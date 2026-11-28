@@ -49,8 +49,8 @@ the web app has finished rendering. A screenshot wakes a hidden tab for a
 fresh paint and hides it again.
 
 ```js
-await tools.browser({action:"navigate", url:"http://localhost:5173"});
-image(await tools.browser({action:"screenshot"}));
+await tools.browser({ action: "navigate", url: "http://localhost:5173" });
+image(await tools.browser({ action: "screenshot" }));
 ```
 
 Evaluation rejects results whose traversal exceeds 128 levels, 262,144 properties,
@@ -75,15 +75,15 @@ them. Use **⋯ → Fit to panel** or the tool to restore normal sizing; closing
 the tab discards the override.
 
 ```js
-await tools.browser({action:"viewport", width:390, height:844});
-await tools.browser({action:"wait", role:"button", name:"Menu"});
-const tree = await tools.browser({action:"inspect"});
+await tools.browser({ action: "viewport", width: 390, height: 844 });
+await tools.browser({ action: "wait", role: "button", name: "Menu" });
+const tree = await tools.browser({ action: "inspect" });
 // For a large page, read tree.snapshot_file instead (complete JSON in /tmp).
-const menu = tree.nodes.find(n => n.role === "button" && n.name === "Menu");
-await tools.browser({action:"click", ref:menu.ref});
-await tools.browser({action:"wait", role:"link", name:"Guide"});
-image(await tools.browser({action:"screenshot"}));
-await tools.browser({action:"viewport", mode:"fit"});
+const menu = tree.nodes.find((n) => n.role === "button" && n.name === "Menu");
+await tools.browser({ action: "click", ref: menu.ref });
+await tools.browser({ action: "wait", role: "link", name: "Guide" });
+image(await tools.browser({ action: "screenshot" }));
+await tools.browser({ action: "viewport", mode: "fit" });
 ```
 
 - **Inspect** returns the main document's accessibility tree in reading order
@@ -113,9 +113,10 @@ It can read application globals and the DOM, with the page's usual origin
 permissions. For example, to diagnose horizontal overflow:
 
 ```js
-const {value} = await tools.browser({
+const { value } = await tools.browser({
   action: "evaluate",
-  expression: "({viewport: document.documentElement.clientWidth, content: document.documentElement.scrollWidth})"
+  expression:
+    "({viewport: document.documentElement.clientWidth, content: document.documentElement.scrollWidth})",
 });
 text(value);
 ```
@@ -172,7 +173,7 @@ form at a fixed, root-owned path and load the included AppArmor profile. For a
 first install, from an empty directory containing the verified AppImage:
 
 ```sh
-./Orbit-0.1.0-x86_64.AppImage --appimage-extract
+./Orbit-0.1.1-x86_64.AppImage --appimage-extract
 sudo cp -RT squashfs-root /opt/orbit
 sudo chmod -R go-w /opt/orbit
 sudo install -m644 /opt/orbit/usr/share/orbit/apparmor/orbit-browser /etc/apparmor.d/orbit-browser
