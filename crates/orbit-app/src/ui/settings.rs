@@ -27,7 +27,7 @@ impl std::fmt::Display for DictionaryChoice<'_> {
     }
 }
 
-fn caption(label: &'static str) -> iced::widget::Text<'static> {
+fn caption<'a>(label: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
     text(label)
         .size(10)
         .style(theme::muted)
@@ -307,8 +307,28 @@ impl App {
         .style(theme::input)
         .size(13)
         .padding(8);
+        let usage = self.account_limits.as_ref().and_then(|r| r.as_ref().ok());
+        let plan = usage.and_then(|limits| limits.plan_type.as_deref());
+        let show_limits = self.account.is_some() && usage.is_none_or(|limits| limits.has_windows());
+        let subscription = column![subscription].spacing(14).push(show_limits.then(|| {
+            let mut rows = self.limit_rows();
+            if let Some(Err(reason)) = &self.account_limits {
+                rows = rows.push(text(reason.as_str()).size(12).style(theme::muted));
+            }
+            column![
+                section_bar(row![
+                    caption("USAGE LIMITS").width(Fill),
+                    caption("REMAINING")
+                ]),
+                rows
+            ]
+            .spacing(10)
+        }));
         column![
-            section("CHATGPT SUBSCRIPTION"),
+            section_bar(
+                row![caption("CHATGPT SUBSCRIPTION").width(Fill)]
+                    .push(plan.map(|p| caption(p.replace('_', " ").to_uppercase())))
+            ),
             subscription,
             rule::horizontal(1),
             section("OPENAI API KEY / IMAGES ONLY"),

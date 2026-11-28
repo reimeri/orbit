@@ -90,3 +90,14 @@ word/line mode). Grouping, memory bounds and draft ownership live in orbit-app.
 native range edits, so block indentation preserves logical lines, selection
 direction and undo history without replacing the whole draft. It does not
 change how literal tabs are rendered.
+
+## Layer merging
+
+`layer-merge-target.patch` fixes the merge destination in `Stack::merge`.
+The backward scan accepted the layer at `current - 1` but recorded `current`
+as the destination. When it skipped an empty layer, later primitives could
+therefore be drawn with that empty layer’s unrelated scissor. In Orbit, the
+composer can open an underline clip but paint nothing while the marked word
+is being typed. The Settings gear could then be clipped out while the ring
+in the base layer was still visible. The regression
+`typing_a_marked_word_keeps_the_settings_gear_visible` renders both frames.

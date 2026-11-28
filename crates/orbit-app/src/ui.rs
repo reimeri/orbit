@@ -1,3 +1,4 @@
+mod account_limits;
 mod browser;
 mod capture;
 mod changes;
@@ -50,7 +51,7 @@ use orbit_core::{
         ConversationStatus, FilingAction, FilingOutcome, Harness,
         subagents::{ChildStatus, Profile, RunInfo, RunKey},
     },
-    auth::Login,
+    auth::{Login, limits::AccountLimits},
     code_mode::ToolStop,
     models::{MODELS, model},
     shell::CommandStatus,
@@ -299,6 +300,8 @@ pub struct App {
     project_request: u64,
     error: Option<String>,
     account: Option<String>,
+    account_generation: u64,
+    account_limits: Option<Result<AccountLimits, String>>,
     login_cancel: Option<CancellationToken>,
     login_url: Option<String>,
     tick: u64,
@@ -521,6 +524,7 @@ pub enum Message {
     LoginStarted(Result<(PendingLogin, String), String>),
     LoggedIn(Result<String, String>),
     Account(Option<String>),
+    AccountLimits(u64, Result<AccountLimits, String>),
     CancelLogin,
     Logout,
     SidebarBranch(PathBuf, Option<String>),
@@ -674,6 +678,8 @@ impl App {
             project_request: 0,
             error,
             account: None,
+            account_generation: 0,
+            account_limits: None,
             login_cancel: None,
             login_url: None,
             tick: 0,
@@ -2835,12 +2841,21 @@ impl App {
                 self.login_url = None;
                 match result {
                     Ok(account) => {
-                        self.account = Some(account);
+                        return self.update_inner(Message::Account(Some(account)));
                     }
                     Err(e) => self.error = Some(e),
                 }
             }
-            Message::Account(account) => self.account = account,
+            Message::Account(account) => {
+                self.account_generation += 1;
+                self.account = account;
+                self.account_limits = None;
+            }
+            Message::AccountLimits(generation, limits) => {
+                if generation == self.account_generation {
+                    self.account_limits = Some(limits);
+                }
+            }
             Message::CancelLogin => {
                 if let Some(cancel) = &self.login_cancel {
                     cancel.cancel();
@@ -3062,6 +3077,16 @@ impl App {
                             }
                             self.acknowledge_selected_attention();
                         }
+                    } else if key.as_ref() == keyboard::Key::Character(",")
+                        && modifiers == keyboard::Modifiers::CTRL
+                        && self.modal.is_none()
+                        && self.context_menu.is_none()
+                        && self.active_questionnaire.is_none()
+                    {
+                        if self.right_panel != Some(RightPanel::Settings) {
+                            self.set_right_panel(Some(RightPanel::Settings));
+                        }
+                        return self.update_inner(Message::SettingsTab(SettingsTab::Account));
                     } else if key.as_ref() == keyboard::Key::Character("f")
                         && modifiers == keyboard::Modifiers::CTRL
                     {
@@ -3300,6 +3325,12 @@ impl App {
         let mounted_rows = &self.sidebar_rows[self.sidebar_list.visible()];
         if let Some(harness) = &self.harness {
             subscriptions.push(Subscription::run_with(Updates(harness.clone()), updates));
+            if self.account.is_some() {
+                subscriptions.push(Subscription::run_with(
+                    (Updates(harness.clone()), self.account_generation),
+                    account_limits::poll,
+                ));
+            }
             if let Some(id) = &self.browser.mounted {
                 subscriptions.push(Subscription::run_with(
                     (Updates(harness.clone()), id.clone()),
@@ -3488,16 +3519,12 @@ impl App {
                     self.right_panel == Some(RightPanel::Agents),
                     Message::ToggleAgents,
                 ))
-                .push(rail_button(
-                    Icon::Settings.view(24.),
-                    "Settings",
-                    self.right_panel == Some(RightPanel::Settings),
-                    Message::ToggleSettings,
-                ))
+                .push(self.settings_control())
+                .align_x(iced::Center)
                 .spacing(12)
                 .width(Fill),
         )
-        .padding([14, 8])
+        .padding([14, 4])
         .height(Fill)
         .width(RAIL_WIDTH)
         .style(if self.right_panel.is_some() {
@@ -4961,7 +4988,7 @@ fn rail_button<'a>(
 ) -> Element<'a, Message> {
     tooltip(
         theme::button(container(icon).center_x(Fill).center_y(34))
-            .width(Fill)
+            .width(34)
             .padding(0)
             .style(if open { secondary } else { theme::text_button })
             .on_press(on_press),

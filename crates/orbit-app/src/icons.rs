@@ -36,6 +36,7 @@ pub enum Icon {
     BookOpen,
     Map,
     Settings,
+    SettingsInRings,
     Star,
     StarFilled,
     ChevronRight,
@@ -68,10 +69,11 @@ pub enum Icon {
 impl Icon {
     fn glyph(self) -> Glyph {
         macro_rules! asset {
-            ($file:literal) => {{
+            ($file:literal) => { asset!(bytes: include_bytes!($file).as_slice()) };
+            (bytes: $bytes:expr) => {{
                 static HANDLE: std::sync::OnceLock<svg::Handle> = std::sync::OnceLock::new();
                 HANDLE
-                    .get_or_init(|| svg::Handle::from_memory(include_bytes!($file).as_slice()))
+                    .get_or_init(|| svg::Handle::from_memory($bytes))
                     .clone()
             }};
         }
@@ -92,6 +94,14 @@ impl Icon {
             Self::Map => asset!("icons/map.svg"),
             Self::Bot => asset!("icons/bot.svg"),
             Self::Settings => asset!("icons/settings.svg"),
+            // Pad the 24-unit Lucide asset symmetrically *inside* its SVG.
+            // The gear and rings then rasterize into the same snapped rectangle,
+            // rather than rounding two independently centered image bounds.
+            Self::SettingsInRings => asset!(bytes: concat!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-10 -10 44 44">"#,
+                include_str!("icons/settings.svg"),
+                "</svg>"
+            ).as_bytes()),
             Self::Star => asset!("icons/star.svg"),
             Self::StarFilled => asset!("icons/star-filled.svg"),
             Self::ChevronRight => asset!("icons/chevron-right.svg"),

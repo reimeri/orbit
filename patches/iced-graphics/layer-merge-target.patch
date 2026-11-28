@@ -1,0 +1,12 @@
+--- a/src/layer.rs
++++ b/src/layer.rs
+@@ -177,8 +177,8 @@
+                 // Candidate is not empty and can be merged into
+                 target = candidate;
+                 target_start = start;
+-                target_index = current;
+                 current -= 1;
++                target_index = current;
+             }
+ 
+             // We merge all the layers scanned into the target

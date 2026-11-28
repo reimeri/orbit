@@ -1,3 +1,4 @@
+pub mod limits;
 use crate::store::{Store, now};
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -46,7 +47,10 @@ impl Auth {
                 current: credentials,
                 needs_save: false,
             })),
-            client: Client::builder().timeout(Duration::from_secs(60)).build()?,
+            client: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(60))
+                .build()?,
         }))
     }
     #[cfg(test)]

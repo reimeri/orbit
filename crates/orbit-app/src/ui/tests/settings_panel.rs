@@ -529,3 +529,274 @@ async fn hide_working_sessions_setting_toggles_live_persists_and_defaults_off() 
         .settings;
     assert!(saved.hide_working_sessions);
 }
+
+#[tokio::test]
+async fn account_limits_display_and_do_not_cross_logins() {
+    use orbit_core::auth::limits::Window;
+    let mut app = app();
+    dispatch(&mut app, Message::Account(Some("first".into()))).await;
+    let generation = app.account_generation;
+    let limits = AccountLimits {
+        plan_type: Some("pro".into()),
+        five_hour: None,
+        weekly: Some(Window {
+            remaining: 63,
+            resets_at: Some(orbit_core::store::now() + 3 * 3600),
+        }),
+    };
+    dispatch(
+        &mut app,
+        Message::AccountLimits(generation, Ok(limits.clone())),
+    )
+    .await;
+    dispatch(&mut app, Message::ToggleSettings).await;
+    let mut renderer = header_renderer();
+    let labels = |app: &App, renderer: &mut iced::Renderer| {
+        let mut ui = iced_runtime::UserInterface::build(
+            app.view(),
+            Size::new(1050., 720.),
+            Default::default(),
+            renderer,
+        );
+        let mut bounds = UiBounds::default();
+        ui.operate(renderer, &mut bounds);
+        bounds
+            .labels
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect::<Vec<_>>()
+    };
+    let visible = labels(&app, &mut renderer);
+    for label in ["PRO", "63%", "Weekly", "USAGE LIMITS"] {
+        assert!(visible.iter().any(|s| s == label), "{label}");
+    }
+    assert!(!visible.iter().any(|s| s == "5-hour" || s == "Not reported"));
+    dispatch(
+        &mut app,
+        Message::AccountLimits(
+            generation,
+            Ok(AccountLimits {
+                plan_type: Some("pro".into()),
+                ..Default::default()
+            }),
+        ),
+    )
+    .await;
+    let visible = labels(&app, &mut renderer);
+    assert!(visible.iter().any(|s| s == "PRO"));
+    assert!(!visible.iter().any(|s| s == "USAGE LIMITS" || s == "Weekly"));
+    dispatch(&mut app, Message::Account(None)).await;
+    dispatch(&mut app, Message::Account(Some("second".into()))).await;
+    dispatch(&mut app, Message::AccountLimits(generation, Ok(limits))).await;
+    let visible = labels(&app, &mut renderer);
+    assert!(visible.iter().any(|s| s == "Checking limits…"));
+    assert!(!visible.iter().any(|s| s == "63%" || s == "PRO"));
+}
+
+#[tokio::test]
+async fn hovering_settings_reveals_both_limits_without_intercepting_settings_click() {
+    use iced::advanced::Renderer as _;
+    use orbit_core::auth::limits::Window;
+    let mut app = app();
+    let now = orbit_core::store::now();
+    app.account = Some("fixture".into());
+    app.account_limits = Some(Ok(AccountLimits {
+        plan_type: None,
+        five_hour: Some(Window {
+            remaining: 64,
+            resets_at: Some(now + 7800),
+        }),
+        weekly: Some(Window {
+            remaining: 18,
+            resets_at: Some(now + 273600),
+        }),
+    }));
+    let size = Size::new(400., 260.);
+    let colors = &app.preset().colors;
+    let mut renderer = header_renderer();
+    let control = app.settings_control();
+    let mut ui = iced_runtime::UserInterface::build(
+        container(control)
+            .align_right(Fill)
+            .align_bottom(Fill)
+            .padding(10),
+        size,
+        Default::default(),
+        &mut renderer,
+    );
+    let mut bounds = UiBounds::default();
+    ui.operate(&renderer, &mut bounds);
+    let control = bounds
+        .containers
+        .iter()
+        .min_by(|a, b| a.area().total_cmp(&b.area()))
+        .unwrap();
+    let target = control.center();
+    let mut frame = |cursor: mouse::Cursor| {
+        ui.update(
+            &[iced::Event::Window(window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            ))],
+            cursor,
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut vec![],
+        );
+        renderer.reset(iced::Rectangle::with_size(size));
+        ui.draw(
+            &mut renderer,
+            &app.preset().theme,
+            &iced::advanced::renderer::Style {
+                text_color: colors.text,
+            },
+            cursor,
+        );
+        crate::test_renderer::screenshot(&mut renderer, Size::new(800, 520), 2., colors.background)
+    };
+    let idle = frame(mouse::Cursor::Unavailable);
+    let hovered = frame(mouse::Cursor::Available(target));
+    // Each ring's tint is present on the gear when idle and on its corresponding
+    // progress bar to the left only when the tooltip is visible.
+    for (tint, wraps_past_half) in [(colors.accent, true), (colors.warning, false)] {
+        let rgb = tint.into_rgba8();
+        let painted_between = |frame: &[u8], x: std::ops::Range<f32>| {
+            frame.as_chunks::<4>().0.iter().enumerate().any(|(i, c)| {
+                x.contains(&((i % 800) as f32 / 2.))
+                    && c[..3].iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 2)
+            })
+        };
+        assert!(painted_between(&idle, target.x..size.width));
+        // Clockwise from noon: 64% reaches the left half, 18% does not.
+        assert_eq!(painted_between(&idle, control.x..target.x), wraps_past_half);
+        assert!(!painted_between(&idle, 0.0..control.x));
+        assert!(painted_between(&hovered, 0.0..control.x));
+    }
+    assert!(matches!(
+        click_at(&mut ui, &mut renderer, target).as_slice(),
+        [Message::ToggleSettings]
+    ));
+}
+
+fn weekly_limit_app() -> App {
+    use orbit_core::auth::limits::Window;
+    let mut app = app();
+    app.account = Some("fixture".into());
+    app.account_limits = Some(Ok(AccountLimits {
+        plan_type: None,
+        weekly: Some(Window {
+            remaining: 100,
+            resets_at: None,
+        }),
+        five_hour: None,
+    }));
+    app
+}
+
+#[tokio::test]
+async fn typing_a_marked_word_keeps_the_settings_gear_visible() {
+    let mut app = weekly_limit_app();
+    let mut session = Session::new("/chat".into(), &app.catalog.settings);
+    session.accept("Review this change".into());
+    app.selected = Some(session.id.clone());
+    app.current_session = Some(session);
+    // Leave room next to the transcript for the prompt rail to draw.
+    app.window_width +=
+        app.catalog.settings.chat_width - app.center_dimensions().1 + app.panel_width();
+    app.rebuild_transcript();
+    app.prepare_visible();
+    app.editor = text_editor::Content::with_text("recieve");
+    app.spellcheck.marks = vec![spellcheck::Mark {
+        line: 0,
+        bytes: 0..7,
+    }];
+    let size = Size::new(app.window_width, app.window_height);
+    let mut renderer = header_renderer();
+    let mut cache = iced_runtime::user_interface::Cache::new();
+    let mut gear = |app: &App| {
+        let mut ui = iced_runtime::UserInterface::build(
+            app.view(),
+            size,
+            std::mem::take(&mut cache),
+            &mut renderer,
+        );
+        let mut bounds = UiBounds::default();
+        ui.operate(&renderer, &mut bounds);
+        let control = bounds
+            .containers
+            .iter()
+            .filter(|r| r.x >= size.width - RAIL_WIDTH)
+            .max_by(|a, b| a.center_y().total_cmp(&b.center_y()))
+            .unwrap();
+        let colors = &app.preset().colors;
+        ui.draw(
+            &mut renderer,
+            &app.preset().theme,
+            &iced::advanced::renderer::Style {
+                text_color: colors.text,
+            },
+            mouse::Cursor::Unavailable,
+        );
+        let pixels = crate::test_renderer::screenshot(
+            &mut renderer,
+            Size::new(size.width as u32, size.height as u32),
+            1.,
+            colors.background,
+        );
+        cache = ui.into_cache();
+        // Sample the middle of the button, inside the limit ring. The scanline
+        // crosses the gear's hub as well as its transparent center.
+        let start = control.center_y() as usize * size.width as usize;
+        let left = (control.x + control.width * 0.25) as usize;
+        let right = (control.x + control.width * 0.75) as usize;
+        pixels.as_chunks::<4>().0[start + left..start + right].to_vec()
+    };
+    let before = gear(&app);
+    assert!(
+        before.iter().any(|pixel| pixel != &before[0]),
+        "baseline gear must be visible"
+    );
+    // While typing, only the mark under the caret is suppressed.
+    app.spellcheck.typing_at = Some(text_editor::Position { line: 0, column: 7 });
+    let during = gear(&app);
+    assert!(
+        before == during,
+        "Suppressing the composing word's underline must not clip the Settings gear"
+    );
+}
+
+#[tokio::test]
+async fn settings_gear_and_limit_ring_snap_as_one_icon() {
+    let app = weekly_limit_app();
+    let mut renderer = header_renderer();
+    let size = Size::new(64., 64.);
+    for scale in [1., 1.5] {
+        let mut at = |inset: f32| {
+            let mut ui = iced_runtime::UserInterface::build(
+                container(app.settings_control()).padding(inset),
+                size,
+                Default::default(),
+                &mut renderer,
+            );
+            ui.draw(
+                &mut renderer,
+                &app.preset().theme,
+                &iced::advanced::renderer::Style {
+                    text_color: app.preset().colors.text,
+                },
+                mouse::Cursor::Unavailable,
+            );
+            crate::test_renderer::screenshot(
+                &mut renderer,
+                Size::new((size.width * scale) as u32, (size.height * scale) as u32),
+                scale,
+                app.preset().colors.background,
+            )
+        };
+        // Both edges of the icon land on the same physical pixels at these
+        // two origins. The hub shouldn't shift independently inside the ring.
+        assert!(
+            at(8.) == at(7.8),
+            "gear shifted within its ring at {scale}×"
+        );
+    }
+}
