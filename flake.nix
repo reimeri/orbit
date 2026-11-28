@@ -135,6 +135,7 @@
           ln -s ${pkgs.cef-binary.src} "$out/cef.tar.bz2"
           ln -s ${spellingData} "$out/dictionaries"
           ln -s ${desktopItem}/share/applications/orbit.desktop "$out/orbit.desktop"
+          ${pkgs.imagemagick}/bin/magick ${./assets/icon/orbit.png} -resize 512x512 -strip "$out/orbit.png"
           echo ${pkgs.rustc.version} > "$out/rust-version"
           ln -s ${pkgs.fetchurl {
             url = "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64";

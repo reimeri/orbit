@@ -104,7 +104,10 @@ packaging/appimage/build.sh result-inputs target/dist
 Build **outside** `nix develop` for this target. Nix supplies the same patched
 crate sources and dictionary as the Nix package, the unmodified upstream CEF
 archive matching the pinned headers, and a checksum-pinned Type 2 AppImage
-runtime. Ubuntu supplies the ELF interpreter and system ABI. The launcher
+runtime. The AppImage ships a 512 px desktop icon, strips the staged CEF binaries,
+and keeps only the US English locale pack for Chromium’s built-in strings. ICU
+and rendering resources are retained for multilingual web content. Ubuntu
+supplies the ELF interpreter and system ABI. The launcher
 finds bundled resources relative to itself; it doesn't change the library
 search path or tools available to agent shell commands.
 

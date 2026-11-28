@@ -78,12 +78,19 @@ jobs:
           export ORBIT_TEST_VULKAN_ICD
           APPIMAGE_EXTRACT_AND_RUN=1 ../scripts/smoke-wayland.sh "./$image"
           "./$image" --appimage-extract >/dev/null
+          browser=squashfs-root/usr/lib/orbit/browser
+          test "$(ls -A "$browser/locales")" = en-US.pak
+          readelf -SW "$browser/libcef.so" > cef-sections.txt
+          if grep -E '\.(debug_[^ ]*|symtab) ' cef-sections.txt; then
+            echo "libcef.so still contains debug or static symbol sections" >&2
+            exit 1
+          fi
           sudo cp -RT squashfs-root /opt/orbit
           sudo chmod -R go-w /opt/orbit
           if [[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
             sudo apparmor_parser -r /opt/orbit/usr/share/orbit/apparmor/orbit-browser
           fi
-          ORBIT_BROWSER_HOST=/opt/orbit/usr/lib/orbit/browser/orbit-browser \
+          LANGUAGE=de_DE ORBIT_BROWSER_HOST=/opt/orbit/usr/lib/orbit/browser/orbit-browser \
             timeout 180s dbus-run-session -- ./browser-tests --ignored native_browser_session_lifecycle --test-threads=1 | tee browser-smoke.log
           grep -F "1 passed;" browser-smoke.log
 

@@ -30,14 +30,19 @@ cmake --build "$work/wrapper" --target libcef_dll_wrapper
 "${CXX:-c++}" -std=c++20 -O2 -I"$cef" browser/host.cc \
     "$work/wrapper/libcef_dll_wrapper/libcef_dll_wrapper.a" -L"$cef/Release" \
     -Wl,-rpath,\$ORIGIN -lcef -lpng -pthread -ldl -o "$host/orbit-browser"
-cp -a "$cef/Release/." "$cef/Resources/." "$host/"
+cp -a "$cef/Release/." "$host/"
+# Even the upstream minimal release contains Chromium's full debug sections.
+strip --strip-unneeded "$host/orbit-browser" "$host/chrome-sandbox" "$host/"*.so "$host/"*.so.*
+install -m644 -t "$host" "$cef/Resources/"*.pak "$cef/Resources/icudtl.dat"
+# Chromium still needs English strings for built-in web controls and error pages.
+install -Dm644 -t "$host/locales" "$cef/Resources/locales/en-US.pak"
 install -Dm644 -t "$app/usr/share/licenses/orbit/cef" "$cef/LICENSE.txt" "$cef/CREDITS.html"
 cp -r docs/licenses/. "$app/usr/share/licenses/orbit/"
 install -m644 packaging/appimage/runtime-LICENSE.txt "$app/usr/share/licenses/orbit/AppImage-runtime.txt"
 # Stage the files, not their read-only Nix store directory, so cleanup can unlink them.
 install -Dm644 -t "$app/usr/share/orbit/dictionaries" "$inputs/dictionaries/"*
 install -Dm644 "$inputs/orbit.desktop" "$app/usr/share/applications/orbit.desktop"
-install -Dm644 assets/icon/orbit.png "$app/usr/share/pixmaps/orbit.png"
+install -Dm644 "$inputs/orbit.png" "$app/usr/share/pixmaps/orbit.png"
 ln -s usr/share/applications/orbit.desktop "$app/orbit.desktop"
 ln -s usr/share/pixmaps/orbit.png "$app/orbit.png"
 ln -s orbit.png "$app/.DirIcon"
