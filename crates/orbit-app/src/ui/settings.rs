@@ -51,6 +51,20 @@ fn section_bar<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Mess
         .into()
 }
 
+fn reset_expiry(remaining: chrono::TimeDelta) -> String {
+    if remaining <= chrono::TimeDelta::zero() {
+        return "Expired".into();
+    }
+    let mins = remaining.num_minutes();
+    match mins {
+        0 => "Expires in <1min".into(),
+        1..60 => format!("Expires in {mins}min"),
+        60..1440 if mins % 60 == 0 => format!("Expires in {}h", mins / 60),
+        60..1440 => format!("Expires in {}h {}min", mins / 60, mins % 60),
+        _ => format!("Expires in {}d", remaining.num_days()),
+    }
+}
+
 fn status(label: &'static str, active: bool) -> Element<'static, Message> {
     container(text(label).size(11))
         .padding([3, 8])
@@ -264,7 +278,7 @@ impl App {
                 theme::button(Icon::LogOut.label(text("Sign out").size(13), 14.))
                     .padding([7, 9])
                     .style(theme::secondary)
-                    .on_press(Message::Logout),
+                    .on_press_maybe(self.resets.pending.is_none().then_some(Message::Logout)),
             ]
             .spacing(8)
             .align_y(Center)
@@ -309,7 +323,10 @@ impl App {
         .padding(8);
         let usage = self.account_limits.as_ref().and_then(|r| r.as_ref().ok());
         let plan = usage.and_then(|limits| limits.plan_type.as_deref());
-        let show_limits = self.account.is_some() && usage.is_none_or(|limits| limits.has_windows());
+        let show_limits = self.account.is_some()
+            && (usage.is_none_or(|limits| limits.has_windows())
+                || self.resets.feedback.is_some()
+                || !matches!(&self.resets.list, Some(Ok(credits)) if credits.is_empty()));
         let subscription = column![subscription].spacing(14).push(show_limits.then(|| {
             let mut rows = self.limit_rows();
             if let Some(Err(reason)) = &self.account_limits {
@@ -320,7 +337,8 @@ impl App {
                     caption("USAGE LIMITS").width(Fill),
                     caption("REMAINING")
                 ]),
-                rows
+                rows,
+                self.reset_rows()
             ]
             .spacing(10)
         }));
@@ -353,6 +371,61 @@ impl App {
                 .on_press(Message::RemoveApiKey)
         }))
         .spacing(14)
+    }
+
+    fn reset_rows(&self) -> Column<'_, Message> {
+        let mut rows = column![caption("AVAILABLE RESETS")].spacing(8);
+        let detail = |label| text(label).size(12).style(theme::muted);
+        match &self.resets.list {
+            None => rows = rows.push(detail("Checking for resets…".into())),
+            Some(Err(error)) => {
+                rows = rows.push(detail(format!(
+                    "Resets unavailable. Retrying automatically. {error}"
+                )))
+            }
+            Some(Ok(credits)) if credits.is_empty() => {
+                rows = rows.push(detail("No resets available.".into()))
+            }
+            Some(Ok(credits)) => {
+                let now = chrono::Utc::now();
+                for credit in credits {
+                    let expiry = match credit.expires_at {
+                        Some(date) => reset_expiry(date - now),
+                        None => "No expiration date".into(),
+                    };
+                    let pending = self.resets.pending.as_ref() == Some(&credit.id);
+                    rows = rows.push(
+                        row![
+                            column![
+                                text(credit.title.as_deref().unwrap_or("Usage limit reset"))
+                                    .size(14),
+                                detail(expiry)
+                            ]
+                            .spacing(3)
+                            .width(Fill),
+                            theme::action(if pending { "Applying…" } else { "Use reset" })
+                                .padding([6, 9])
+                                .style(theme::secondary)
+                                .on_press_maybe(
+                                    (self.resets.pending.is_none() && credit.available_at(now))
+                                        .then(|| Message::UseReset(
+                                            self.account_generation,
+                                            credit.id.clone()
+                                        ))
+                                )
+                        ]
+                        .spacing(8)
+                        .align_y(Center),
+                    );
+                }
+            }
+        }
+        rows.push(
+            self.resets
+                .feedback
+                .as_ref()
+                .map(|feedback| detail(feedback.clone())),
+        )
     }
 
     fn preference_row<'a>(
@@ -621,5 +694,25 @@ impl App {
         ]
         .spacing(3);
         settings.push(model_settings).push(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reset_expiry;
+    use chrono::TimeDelta;
+
+    #[test]
+    fn reset_expiry_switches_units_at_minute_hour_and_day_boundaries() {
+        for (remaining, label) in [
+            (TimeDelta::zero(), "Expired"),
+            (TimeDelta::seconds(59), "Expires in <1min"),
+            (TimeDelta::minutes(1), "Expires in 1min"),
+            (TimeDelta::hours(1), "Expires in 1h"),
+            (TimeDelta::minutes(92), "Expires in 1h 32min"),
+            (TimeDelta::days(1), "Expires in 1d"),
+        ] {
+            assert_eq!(reset_expiry(remaining), label);
+        }
     }
 }

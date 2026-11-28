@@ -4,18 +4,41 @@ use iced::widget::{column, progress_bar, svg};
 use orbit_core::auth::limits::Window;
 use std::fmt::Write;
 
-pub(super) fn poll(data: &(Updates, u64)) -> iced::futures::stream::BoxStream<'static, Message> {
-    let (Updates(harness), generation) = data;
+#[derive(Clone, Copy, Hash)]
+pub(super) enum Query {
+    Limits,
+    Resets,
+}
+
+#[derive(Default)]
+pub(super) struct Resets {
+    pub list: Option<Result<Vec<ResetCredit>, String>>,
+    pub pending: Option<String>,
+    pub feedback: Option<String>,
+    // An ambiguous network failure may already have spent this specific credit.
+    request_ids: HashMap<String, String>,
+}
+
+pub(super) fn poll(
+    data: &(Updates, u64, Query),
+) -> iced::futures::stream::BoxStream<'static, Message> {
+    let (Updates(harness), generation, query) = data;
+    let query = *query;
     let auth = harness.auth.clone();
     let generation = *generation;
     Box::pin(iced::stream::channel(1, async move |mut output| {
         loop {
-            let limits = auth.account_limits().await.map_err(|e| format!("{e:#}"));
-            if output
-                .send(Message::AccountLimits(generation, limits))
-                .await
-                .is_err()
-            {
+            let message = match query {
+                Query::Limits => Message::AccountLimits(
+                    generation,
+                    auth.account_limits().await.map_err(|e| format!("{e:#}")),
+                ),
+                Query::Resets => Message::ResetCredits(
+                    generation,
+                    auth.reset_credits().await.map_err(|e| format!("{e:#}")),
+                ),
+            };
+            if output.send(message).await.is_err() {
                 break;
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -37,6 +60,70 @@ fn reset_label(window: Window, now: u64) -> String {
 }
 
 impl App {
+    pub(super) fn use_reset(&mut self, id: String) -> Task<Message> {
+        self.modal = None;
+        let available = self
+            .resets
+            .list
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .is_some_and(|credits| {
+                credits
+                    .iter()
+                    .any(|c| c.id == id && c.available_at(chrono::Utc::now()))
+            });
+        if !available {
+            self.resets.feedback = Some("This reset is no longer available.".into());
+            return Task::none();
+        }
+        if self.resets.pending.is_some() {
+            return Task::none();
+        }
+        let auth = self
+            .harness
+            .as_ref()
+            .expect("authenticated account")
+            .auth
+            .clone();
+        let generation = self.account_generation;
+        let request_id = self
+            .resets
+            .request_ids
+            .entry(id.clone())
+            .or_insert_with(orbit_core::store::id)
+            .clone();
+        self.resets.pending = Some(id.clone());
+        self.resets.feedback = None;
+        Task::perform(
+            async move {
+                auth.use_reset(&id, &request_id)
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+            },
+            move |result| Message::ResetUsed(generation, result),
+        )
+    }
+
+    pub(super) fn reset_used(&mut self, result: Result<ResetOutcome, String>) {
+        let id = self.resets.pending.take().expect("pending reset");
+        if result.is_ok() {
+            self.resets.request_ids.remove(&id);
+        }
+        self.resets.feedback = Some(match result {
+            Ok(ResetOutcome::Reset | ResetOutcome::AlreadyRedeemed) => "Reset applied.".into(),
+            Ok(ResetOutcome::NoCredit) => "This reset is no longer available.".into(),
+            Ok(ResetOutcome::NothingToReset) => {
+                "No usage limit is eligible for a reset right now.".into()
+            }
+            Err(error) => format!(
+                "Could not confirm the reset: {error}. Check the refreshed list before retrying."
+            ),
+        });
+        // Restart both polls. Responses started before redemption must not restore a spent credit.
+        self.account_generation += 1;
+        self.resets.list = None;
+    }
+
     pub(super) fn settings_control(&self) -> Element<'_, Message> {
         let open = self.right_panel == Some(RightPanel::Settings);
         if self.account.is_none() {

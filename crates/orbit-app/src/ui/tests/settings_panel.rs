@@ -536,6 +536,7 @@ async fn account_limits_display_and_do_not_cross_logins() {
     let mut app = app();
     dispatch(&mut app, Message::Account(Some("first".into()))).await;
     let generation = app.account_generation;
+    dispatch(&mut app, Message::ResetCredits(generation, Ok(vec![]))).await;
     let limits = AccountLimits {
         plan_type: Some("pro".into()),
         five_hour: None,
@@ -591,6 +592,78 @@ async fn account_limits_display_and_do_not_cross_logins() {
     let visible = labels(&app, &mut renderer);
     assert!(visible.iter().any(|s| s == "Checking limits…"));
     assert!(!visible.iter().any(|s| s == "63%" || s == "PRO"));
+}
+
+#[tokio::test]
+async fn reset_buttons_select_their_credit_and_spent_rows_cannot_return_from_an_old_poll() {
+    let mut app = app();
+    dispatch(&mut app, Message::Account(Some("first".into()))).await;
+    let generation = app.account_generation;
+    dispatch(
+        &mut app,
+        Message::AccountLimits(generation, Ok(AccountLimits::default())),
+    )
+    .await;
+    let credits: Vec<ResetCredit> = serde_json::from_value(serde_json::json!([
+        {"id":"first","status":"available","expires_at": chrono::Utc::now() + chrono::TimeDelta::hours(60)},
+        {"id":"second","status":"available","expires_at":null}
+    ]))
+    .unwrap();
+    let poll = Message::ResetCredits(generation, Ok(credits));
+    dispatch(&mut app, poll.clone()).await;
+    dispatch(&mut app, Message::ToggleSettings).await;
+    let size = Size::new(app.panel_width(), 900.);
+    let mut renderer = header_renderer();
+    let messages = {
+        let mut ui = iced_runtime::UserInterface::build(
+            app.settings_panel(),
+            size,
+            Default::default(),
+            &mut renderer,
+        );
+        let mut bounds = UiBounds::default();
+        ui.operate(&renderer, &mut bounds);
+        assert!(
+            bounds
+                .labels
+                .iter()
+                .any(|(text, _)| text == "Expires in 2d")
+        );
+        let permanent = bounds.label("No expiration date");
+        let buttons: Vec<_> = bounds
+            .labels
+            .iter()
+            .filter(|(text, _)| text == "Use reset")
+            .collect();
+        assert_eq!(buttons.len(), 2);
+        let button = buttons
+            .into_iter()
+            .min_by_key(|(_, b)| (b.center_y() - permanent.center_y()).abs() as u32)
+            .unwrap();
+        click_at(&mut ui, &mut renderer, button.1.center())
+    };
+    let [use_reset] = messages.as_slice() else {
+        panic!("expected a reset action: {messages:?}")
+    };
+    dispatch(&mut app, use_reset.clone()).await;
+    assert!(matches!(&app.modal, Some(Modal::UseReset(id)) if id == "second"));
+    // Leave the network task unpolled and deliver its result as the service would.
+    drop(app.update(Message::Confirm));
+    assert!(displayed_text(app.settings_panel(), size).contains("Applying…"));
+    dispatch(
+        &mut app,
+        Message::ResetUsed(generation, Ok(ResetOutcome::Reset)),
+    )
+    .await;
+    dispatch(&mut app, poll.clone()).await;
+    let panel = displayed_text(app.settings_panel(), size);
+    assert!(panel.contains("Reset applied."));
+    assert!(!panel.contains("Use reset"));
+
+    dispatch(&mut app, Message::Account(Some("second account".into()))).await;
+    dispatch(&mut app, poll).await;
+    let panel = displayed_text(app.settings_panel(), size);
+    assert!(!panel.contains("Use reset") && !panel.contains("Reset applied."));
 }
 
 #[tokio::test]

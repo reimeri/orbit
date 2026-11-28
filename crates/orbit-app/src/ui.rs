@@ -51,7 +51,10 @@ use orbit_core::{
         ConversationStatus, FilingAction, FilingOutcome, Harness,
         subagents::{ChildStatus, Profile, RunInfo, RunKey},
     },
-    auth::{Login, limits::AccountLimits},
+    auth::{
+        Login,
+        limits::{AccountLimits, ResetCredit, ResetOutcome},
+    },
     code_mode::ToolStop,
     models::{MODELS, model},
     shell::CommandStatus,
@@ -302,6 +305,7 @@ pub struct App {
     account: Option<String>,
     account_generation: u64,
     account_limits: Option<Result<AccountLimits, String>>,
+    resets: account_limits::Resets,
     login_cancel: Option<CancellationToken>,
     login_url: Option<String>,
     tick: u64,
@@ -361,6 +365,7 @@ enum Modal {
     Delete(String),
     StopCommandsAndFile(String, FilingKind),
     Logout,
+    UseReset(String),
     Quit,
     Link(String),
 }
@@ -525,6 +530,9 @@ pub enum Message {
     LoggedIn(Result<String, String>),
     Account(Option<String>),
     AccountLimits(u64, Result<AccountLimits, String>),
+    ResetCredits(u64, Result<Vec<ResetCredit>, String>),
+    UseReset(u64, String),
+    ResetUsed(u64, Result<ResetOutcome, String>),
     CancelLogin,
     Logout,
     SidebarBranch(PathBuf, Option<String>),
@@ -680,6 +688,7 @@ impl App {
             account: None,
             account_generation: 0,
             account_limits: None,
+            resets: Default::default(),
             login_cancel: None,
             login_url: None,
             tick: 0,
@@ -2811,10 +2820,29 @@ impl App {
                 self.account_generation += 1;
                 self.account = account;
                 self.account_limits = None;
+                self.resets = Default::default();
+                if matches!(self.modal, Some(Modal::UseReset(_))) {
+                    self.modal = None;
+                }
             }
             Message::AccountLimits(generation, limits) => {
                 if generation == self.account_generation {
                     self.account_limits = Some(limits);
+                }
+            }
+            Message::ResetCredits(generation, credits) => {
+                if generation == self.account_generation {
+                    self.resets.list = Some(credits);
+                }
+            }
+            Message::UseReset(generation, id) => {
+                if generation == self.account_generation && self.resets.pending.is_none() {
+                    self.modal = Some(Modal::UseReset(id));
+                }
+            }
+            Message::ResetUsed(generation, result) => {
+                if generation == self.account_generation {
+                    self.reset_used(result);
                 }
             }
             Message::CancelLogin => {
@@ -3202,6 +3230,7 @@ impl App {
                         }));
                 }
             }
+            Some(Modal::UseReset(id)) => return self.use_reset(id),
             Some(Modal::Logout) => {
                 if self
                     .harness
@@ -3288,9 +3317,25 @@ impl App {
             subscriptions.push(Subscription::run_with(Updates(harness.clone()), updates));
             if self.account.is_some() {
                 subscriptions.push(Subscription::run_with(
-                    (Updates(harness.clone()), self.account_generation),
+                    (
+                        Updates(harness.clone()),
+                        self.account_generation,
+                        account_limits::Query::Limits,
+                    ),
                     account_limits::poll,
                 ));
+                if self.right_panel == Some(RightPanel::Settings)
+                    && self.settings_tab == SettingsTab::Account
+                {
+                    subscriptions.push(Subscription::run_with(
+                        (
+                            Updates(harness.clone()),
+                            self.account_generation,
+                            account_limits::Query::Resets,
+                        ),
+                        account_limits::poll,
+                    ));
+                }
             }
             if let Some(id) = &self.browser.mounted {
                 subscriptions.push(Subscription::run_with(
@@ -4757,6 +4802,11 @@ impl App {
                 "Delete session?",
                 "This permanently deletes the saved conversation and all its subagent conversations and results. Project files are not deleted. Stop the parent and its children first.",
                 "Delete",
+            ),
+            Modal::UseReset(_) => (
+                "Use this reset?",
+                "This spends the selected reset to restore eligible usage limits. It cannot be undone.",
+                "Use reset",
             ),
             Modal::Logout => (
                 "Sign out?",

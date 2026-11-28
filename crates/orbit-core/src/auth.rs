@@ -36,6 +36,7 @@ pub struct Auth {
     credentials: Arc<Mutex<LoginState>>,
     client: Client,
     issuer: String,
+    wham: String,
 }
 impl Auth {
     pub fn new(store: Store) -> Result<Arc<Self>> {
@@ -43,6 +44,7 @@ impl Auth {
         Ok(Arc::new(Self {
             store,
             issuer: ISSUER.into(),
+            wham: "https://chatgpt.com/backend-api/wham".into(),
             credentials: Arc::new(Mutex::new(LoginState {
                 current: credentials,
                 needs_save: false,
@@ -56,7 +58,9 @@ impl Auth {
     #[cfg(test)]
     pub(crate) fn fixture(store: Store, issuer: String) -> Arc<Self> {
         let mut auth = Self::new(store).unwrap();
-        Arc::get_mut(&mut auth).unwrap().issuer = issuer;
+        let inner = Arc::get_mut(&mut auth).unwrap();
+        inner.wham = format!("{issuer}/wham");
+        inner.issuer = issuer;
         auth
     }
     pub async fn status(&self) -> Option<String> {
