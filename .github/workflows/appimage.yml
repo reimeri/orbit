@@ -1,0 +1,130 @@
+name: Linux AppImage release
+on:
+  push:
+    tags: ['v[0-9]*.[0-9]*.[0-9]*']
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-26.04
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/appimage
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - name: Prepare pinned sources and native toolchain
+        run: |
+          nix build --out-link result-inputs .#appimage-inputs
+          version=$(cat result-inputs/rust-version)
+          rustup toolchain install "$version" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config mold cmake ninja-build bzip2 jq squashfs-tools binutils zsync \
+            libfontconfig-dev libwayland-dev libxkbcommon-dev libpng-dev nlohmann-json3-dev \
+            libgtk-3-0t64 libnss3 libasound2t64 libcups2t64
+      - name: Build AppImage
+        run: packaging/appimage/build.sh result-inputs dist
+      - name: Build the browser integration test driver
+        run: |
+          cargo test --locked --release --manifest-path result-inputs/source/Cargo.toml \
+            -p orbit-core --lib --no-run --message-format json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "orbit_core" and .executable != null) | .executable' > driver-path
+          cp "$(cat driver-path)" dist/browser-tests
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-build
+          path: dist/
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-build
+          path: dist
+      - name: Exercise the release payload without Nix or the build environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y weston mesa-vulkan-drivers libvulkan1 fonts-dejavu-core libgtk-3-0t64 libnss3 libasound2t64 libcups2t64 apparmor dbus-daemon zsync
+          cd dist
+          image="Orbit-${GITHUB_REF_NAME#v}-x86_64.AppImage"
+          sha256sum -c "$image.sha256"
+          chmod +x "$image" browser-tests
+          repo=$GITHUB_REPOSITORY
+          expected="gh-releases-zsync|${repo%/*}|${repo#*/}|latest|Orbit-*-x86_64.AppImage.zsync"
+          test "$("./$image" --appimage-updateinformation)" = "$expected"
+          grep -aFxq "URL: https://github.com/$repo/releases/download/$GITHUB_REF_NAME/$image" "$image.zsync"
+          zsync -q -i "$image" -o "$RUNNER_TEMP/reconstructed.AppImage" "$image.zsync"
+          cmp "$image" "$RUNNER_TEMP/reconstructed.AppImage"
+          # Use the ICD manifest installed by this release of Mesa.
+          ORBIT_TEST_VULKAN_ICD=$(dpkg -L mesa-vulkan-drivers | grep -E '/icd.d/lvp_icd[^/]*\.json$')
+          export ORBIT_TEST_VULKAN_ICD
+          APPIMAGE_EXTRACT_AND_RUN=1 ../scripts/smoke-wayland.sh "./$image"
+          "./$image" --appimage-extract >/dev/null
+          sudo cp -RT squashfs-root /opt/orbit
+          sudo chmod -R go-w /opt/orbit
+          if [[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
+            sudo apparmor_parser -r /opt/orbit/usr/share/orbit/apparmor/orbit-browser
+          fi
+          ORBIT_BROWSER_HOST=/opt/orbit/usr/lib/orbit/browser/orbit-browser \
+            timeout 180s dbus-run-session -- ./browser-tests --ignored native_browser_session_lifecycle --test-threads=1 | tee browser-smoke.log
+          grep -F "1 passed;" browser-smoke.log
+
+  publish:
+    needs: [build, smoke]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-build
+          path: dist
+      - name: Publish to the tagged GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          cd dist
+          image="Orbit-${GITHUB_REF_NAME#v}-x86_64.AppImage"
+          sha256sum -c "$image.sha256"
+          assets=("$image" "$image.sha256" "$image.zsync")
+          tag=$GITHUB_REF_NAME
+          if [[ $(gh api "repos/{owner}/{repo}/commits/$tag" --jq .sha) != "$BUILT_COMMIT" ]]; then
+            echo "Tag $tag no longer points at the tested commit $BUILT_COMMIT." >&2
+            exit 1
+          fi
+          if existing=$(gh release view "$tag" --json assets --jq '.assets[].name'); then
+            missing=()
+            for file in "${assets[@]}"; do
+              if grep -Fxq "$file" <<< "$existing"; then
+                # Never delete or silently replace a published download on retry.
+                gh release download "$tag" --pattern "$file" --output - | cmp - "$file"
+              else
+                missing+=("$file")
+              fi
+            done
+            if (( ${#missing[@]} )); then gh release upload "$tag" "${missing[@]}"; fi
+          else
+            flags=(--verify-tag --generate-notes)
+            if [[ "${tag%%+*}" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$tag" "${flags[@]}" "${assets[@]}"
+          fi

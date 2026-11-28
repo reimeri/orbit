@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+appdir=$(dirname "$(readlink -f "$0")")
+export ORBIT_BROWSER_HOST="$appdir/usr/lib/orbit/browser/orbit-browser"
+export ORBIT_DICTIONARY_DIR="$appdir/usr/share/orbit/dictionaries"
+# Do not export a private LD_LIBRARY_PATH/PATH: agent commands run on the host.
+exec "$appdir/usr/bin/orbit" "$@"

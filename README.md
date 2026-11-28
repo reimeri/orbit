@@ -25,6 +25,19 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
 ## Install
 
 Orbit requires x86_64 Linux, a Wayland desktop.
+
+### AppImage
+
+Download the `.AppImage` [GitHub release](https://github.com/reimeri/orbit/releases).
+In the download directory, using the filenames for your release:
+
+```sh
+chmod +x Orbit-*-x86_64.AppImage
+./Orbit-*-x86_64.AppImage
+```
+
+### Nix
+
 With [Nix](https://nixos.org/download/) installed, run this command to install
 Orbit from GitHub into your user profile (no clone needed):
 

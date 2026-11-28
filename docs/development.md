@@ -59,6 +59,50 @@ full dependency debug info. Nix packaging builds do not reuse local artifacts.
 Use `just timings` for a Cargo timing report, a temporary `CARGO_TARGET_DIR`
 for cold measurements, or `CARGO_BUILD_JOBS=4` if memory is constrained.
 
+## Publish a Linux AppImage
+
+Set `workspace.package.version` in `Cargo.toml`, update the workspace entries in
+`Cargo.lock`, and commit and push the tested release commit. Then tag **that
+commit** and push the single tag (replace the example version as needed):
+
+```sh
+git tag -a v0.1.0 -m "Orbit 0.1.0"
+git push origin v0.1.0
+```
+
+The [release workflow](../.github/workflows/appimage.yml) only builds new
+version tags; the tag must be exactly `v` plus the Cargo version. It builds on
+x86_64 Ubuntu 26.04, then tests the resulting image on a fresh runner without
+Nix: it checks the embedded update feed, reconstructs the image from its zsync
+control file and a local seed, verifies the checksum, captures a window under
+Weston/Lavapipe, and tests the sandboxed CEF helper with a loopback site.
+Only then does it attach the AppImage, SHA-256 file and `.AppImage.zsync` to
+the tag's GitHub Release. The embedded feed tracks GitHub's latest stable
+release in the publishing repository (`reimeri/orbit` for local builds);
+prereleases still get all three assets but are not advertised by that feed.
+
+No release credentials beyond the workflow's `GITHUB_TOKEN` are needed; the repository
+must allow Actions to write release assets. To retry a failed build or upload,
+rerun the failed jobs for the same tag. Publication skips identical assets and
+refuses to overwrite different bytes. Protect release tags and do not move them.
+
+For a local packaging build, install the Ubuntu build dependencies listed in the
+workflow, plus Nix and rustup. From the checkout on that system:
+
+```sh
+nix build .#appimage-inputs --out-link result-inputs
+export RUSTUP_TOOLCHAIN="$(cat result-inputs/rust-version)"
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+packaging/appimage/build.sh result-inputs target/dist
+```
+
+Build **outside** `nix develop` for this target. Nix supplies the same patched
+crate sources and dictionary as the Nix package, the unmodified upstream CEF
+archive matching the pinned headers, and a checksum-pinned Type 2 AppImage
+runtime. Ubuntu supplies the ELF interpreter and system ABI. The launcher
+finds bundled resources relative to itself; it doesn't change the library
+search path or tools available to agent shell commands.
+
 ## Capture a marketing screenshot
 
 From the repository root, run:

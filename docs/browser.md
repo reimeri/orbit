@@ -150,8 +150,8 @@ replays an evaluation or reloads the page on failure.
 
 ## Packaging and checks
 
-CEF and its API-matched helper are supplied by the pinned Nix package.
-Re-enter `nix develop` for a new helper after changing `browser/`. Persistent
+Both the Nix package and the AppImage ship CEF with its API-matched helper.
+When developing, re-enter `nix develop` for a new helper after changing `browser/`. Persistent
 profiles live under `$XDG_CONFIG_HOME/orbit/browser/` (or
 `~/.config/orbit/browser/`). Removing projects from the sidebar does not erase
 shared site data. To clear **all** project sign-ins, quit Orbit and move that
@@ -162,3 +162,26 @@ Run `nix develop --command just browser-smoke` for a real helper, disposable
 profiles, a loopback site, code-mode screenshot delivery, and an iced
 render/input test. Run as a regular user with Chromium's Linux sandbox
 available; don't work around startup errors by disabling it.
+
+### Ubuntu AppImage and AppArmor
+
+Ubuntu can restrict creation of unprivileged user namespaces. If the AppImage
+runs but the browser reports that no sandbox is available, keep the restriction
+enabled. An administrator can install the **verified** AppImage in extracted
+form at a fixed, root-owned path and load the included AppArmor profile. For a
+first install, from an empty directory containing the verified AppImage:
+
+```sh
+./Orbit-0.1.0-x86_64.AppImage --appimage-extract
+sudo cp -RT squashfs-root /opt/orbit
+sudo chmod -R go-w /opt/orbit
+sudo install -m644 /opt/orbit/usr/share/orbit/apparmor/orbit-browser /etc/apparmor.d/orbit-browser
+sudo apparmor_parser -r /etc/apparmor.d/orbit-browser
+/opt/orbit/AppRun
+```
+
+Use your downloaded filename. Launch Orbit as your normal user, **not** with
+sudo. The profile grants user namespaces only to the installed browser helper;
+it deliberately does not match executables in writable directories or changing
+AppImage mount paths. For updates, quit Orbit and replace the installed tree
+with a fresh, verified extraction rather than overlaying old Chromium files.

@@ -1,0 +1,7 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+# Only the administrator-installed CEF helper, not Orbit or agent shells.
+profile orbit-browser /opt/orbit/usr/lib/orbit/browser/orbit-browser flags=(unconfined) {
+  userns,
+}

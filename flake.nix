@@ -125,7 +125,23 @@
         };
       };
     in {
-      packages.${system} = { default = orbit; inherit orbit browser; };
+      packages.${system} = {
+        default = orbit;
+        inherit orbit browser;
+        # Only inputs, not Nix-linked executables: the AppImage is linked on Ubuntu.
+        appimage-inputs = pkgs.runCommand "orbit-appimage-inputs" { } ''
+          mkdir -p "$out"
+          ln -s ${src} "$out/source"
+          ln -s ${pkgs.cef-binary.src} "$out/cef.tar.bz2"
+          ln -s ${spellingData} "$out/dictionaries"
+          ln -s ${desktopItem}/share/applications/orbit.desktop "$out/orbit.desktop"
+          echo ${pkgs.rustc.version} > "$out/rust-version"
+          ln -s ${pkgs.fetchurl {
+            url = "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64";
+            hash = "sha256-L8qLRDySUQ8Ug6iD9gBhrQm0a5eLJjHIB82HOkfsJg0=";
+          }} "$out/runtime"
+        '';
+      };
       apps.${system}.default = {
         type = "app";
         program = "${orbit}/bin/orbit";
