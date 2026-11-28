@@ -8,30 +8,17 @@ async fn questionnaires_preserve_session_drafts_queue_and_modal_priority() {
     type_message(&mut app, "Unsent composer draft").await;
     let owner = app.selected.clone().unwrap();
     let h = app.harness.as_ref().unwrap().clone();
-    let service = h.get(&owner).unwrap().questionnaires.clone().unwrap();
-    let mut tasks = vec![];
-    let cancel = CancellationToken::new();
-    for id in ["first-ask", "second-ask"] {
-        let service = service.clone();
-        let cancel = cancel.clone();
-        tasks.push(tokio::spawn(async move {
-            service
-                .ask(
-                    id,
-                    r#"{"questions":[{"id":"q","question":"Required answer?","kind":"text"}]}"#,
-                    &cancel,
-                )
-                .await
-        }));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !app.questionnaires.contains_key(id) {
-                dispatch(&mut app, Message::Changed).await;
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-    }
+    h.edit(&owner, |s| {
+        for id in ["first-ask", "second-ask"] {
+            smoke::post_fixture_question(
+                s,
+                id,
+                r#"{"questions":[{"id":"q","question":"Required answer?","kind":"text"}]}"#,
+            );
+        }
+    })
+    .unwrap();
+    dispatch(&mut app, Message::Changed).await;
     assert_eq!(app.active_questionnaire.as_deref(), Some("first-ask"));
     assert!(
         app.sidebar_rows
@@ -71,7 +58,10 @@ async fn questionnaires_preserve_session_drafts_queue_and_modal_priority() {
     assert_eq!(app.editor.text(), "Unsent composer draft");
     app.modal = Some(Modal::Rename(owner.clone()));
     dispatch(&mut app, q("first-ask", questionnaire::Action::Next)).await;
-    assert_eq!(service.pending().len(), 2);
+    assert_eq!(
+        h.store.load_session(&owner).unwrap().async_questions.len(),
+        2
+    );
     dispatch(
         &mut app,
         Message::Event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -86,7 +76,10 @@ async fn questionnaires_preserve_session_drafts_queue_and_modal_priority() {
     )
     .await;
     assert!(app.modal.is_none());
-    assert_eq!(service.pending().len(), 2);
+    assert_eq!(
+        h.store.load_session(&owner).unwrap().async_questions.len(),
+        2
+    );
     // Opening Find by shortcut (rather than clicking outside the panel) must
     // release questionnaire keyboard focus without disabling its buttons.
     let mut renderer = header_renderer();
@@ -134,14 +127,16 @@ async fn questionnaires_preserve_session_drafts_queue_and_modal_priority() {
         "answering doesn't dismiss the floating popup"
     );
     assert_eq!(app.active_questionnaire.as_deref(), Some("second-ask"));
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&tasks.remove(0).await.unwrap().unwrap())
-            .unwrap(),
-        serde_json::json!({"answers":[{"id":"q","answer":"Answer draft λ"}]})
+    assert!(
+        h.store
+            .load_session(&owner)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|e| matches!(e.kind, EntryKind::User { .. })
+                && e.text == "Required answer?\nAnswer\nAnswer draft λ")
     );
-    cancel.cancel();
-    assert!(tasks.remove(0).await.unwrap().is_err());
-    dispatch(&mut app, Message::Changed).await;
+    dispatch(&mut app, q("second-ask", questionnaire::Action::Dismiss)).await;
     assert!(app.active_questionnaire.is_none());
     assert!(app.questionnaires.is_empty());
     assert_eq!(app.editor.text(), "Unsent composer draft");
@@ -199,8 +194,7 @@ async fn sidebar_search_leaves_questionnaire_interactive() {
     assert!(chat_text(&app).contains("Any constraints?"));
 }
 #[tokio::test]
-async fn blocking_questionnaire_preempts_an_async_draft_and_dismiss_does_not_send() {
-    use orbit_core::questionnaire::{Pending, Request};
+async fn questionnaire_draft_survives_eviction_and_dismiss_does_not_send() {
     let mut app = app();
     stored_session(&mut app, PathBuf::from("/project")).await;
     type_message(&mut app, "Unsent composer text").await;
@@ -208,28 +202,8 @@ async fn blocking_questionnaire_preempts_an_async_draft_and_dismiss_does_not_sen
     let h = app.harness.clone().unwrap();
     let args = r#"{"questions":[{"id":"notes","question":"Any notes?","kind":"text"}]}"#;
     h.edit(&owner, |s| {
-        // Fixture for a session with an already accepted tool call.
-        let entry = Entry::new(
-            EntryKind::Tool {
-                name: "ask_user_async".into(),
-                input: args.into(),
-                output: r#"{"accepted":true}"#.into(),
-                complete: true,
-                failed: false,
-                command_status: None,
-                cell_id: None,
-                parent: None,
-                media: vec![],
-                web: None,
-            },
-            "",
-        );
-        for entry in [Entry::new(entry.kind.clone(), ""), entry] {
-            s.async_questions.push(Pending {
-                id: entry.id.clone(),
-                request: Arc::new(Request::parse(args).unwrap()),
-            });
-            s.entries.push(entry);
+        for id in ["notes-first", "notes-second"] {
+            smoke::post_fixture_question(s, id, args);
         }
     })
     .unwrap();
@@ -258,17 +232,6 @@ async fn blocking_questionnaire_preempts_an_async_draft_and_dismiss_does_not_sen
         "keeping a UI draft must not pin the runtime"
     );
     dispatch(&mut app, Message::Select(owner.clone())).await;
-    let c = h.get(&owner).unwrap();
-    let q = c.questionnaires.clone().unwrap();
-    let cancel = CancellationToken::new();
-    let mut ask = Box::pin(q.ask("blocking", args, &cancel));
-    assert!(iced::futures::poll!(&mut ask).is_pending());
-    dispatch(&mut app, Message::Changed).await;
-    assert_eq!(app.active_questionnaire.as_deref(), Some("blocking"));
-    dispatch(&mut app, action(questionnaire::Action::Dismiss)).await; // stale panel event
-    cancel.cancel();
-    assert!(ask.await.is_err());
-    dispatch(&mut app, Message::Changed).await;
     assert_eq!(app.active_questionnaire.as_ref(), Some(&id));
     assert!(app.questionnaires[&id].collapsed);
     assert!(chat_text(&app).contains("Dismiss"));
@@ -279,6 +242,8 @@ async fn blocking_questionnaire_preempts_an_async_draft_and_dismiss_does_not_sen
         .clone()
         .expect("second async request");
     assert_ne!(second, id);
+    dispatch(&mut app, action(questionnaire::Action::Dismiss)).await; // stale panel event
+    assert_eq!(app.active_questionnaire.as_ref(), Some(&second));
     dispatch(
         &mut app,
         Message::Questionnaire(

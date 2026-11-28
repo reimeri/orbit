@@ -103,8 +103,7 @@ waits for the complete output-item event, not just parseable argument text. Call
 execute in response order with at most one `exec`/`wait` invocation active. Missing
 earlier output items hold later calls until their ordering is resolved. A yielded
 cell releases the invocation slot while its background work continues; nested
-`Promise.all` concurrency is unchanged. Unanswered questionnaires retain the
-existing post-tool barrier.
+`Promise.all` concurrency is unchanged.
 
 Completed response items and tool results are journaled durably until the response
 is committed to context. Calls are saved before execution, and results before the
@@ -116,8 +115,8 @@ On a dropped WebSocket, no more calls from that response start. A running
 invocation can finish or yield; its result is saved before reconnecting. Calls
 that never started get explicit not-executed results. Orbit opens a new socket
 and requests a new response from repaired local history (at most three times
-per turn). It does not resume partial text, redispatch old calls or bypass a
-pending questionnaire. Stop still cancels the invocation and reconnection.
+per turn). It does not resume partial text or redispatch old calls. Stop still
+cancels the invocation and reconnection.
 Provider protocol errors, unaccounted-for side effects, and storage failures
 are not transport retries. Restart repair never automatically starts work.
 

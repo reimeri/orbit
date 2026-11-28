@@ -146,4 +146,4 @@ pub async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
 }
 
 mod websocket;
-pub use websocket::{StreamingRequest, gated_server, server_with, streaming_server, ws_server};
+pub use websocket::{StreamingRequest, gated_server, streaming_server, ws_server};

@@ -136,19 +136,17 @@ pub struct CodeMode {
 }
 impl CodeMode {
     pub fn new(shell: Arc<Shell>, observer: Observer) -> Self {
-        Self::with_tools(shell, observer, None, None)
+        Self::with_tools(shell, observer, None)
     }
     pub fn with_tools(
         shell: Arc<Shell>,
         observer: Observer,
         delegation: Option<Delegation>,
-        questionnaires: Option<Arc<crate::questionnaire::Questionnaires>>,
     ) -> Self {
         Self {
             services: Services {
                 shell,
                 delegation,
-                questionnaires,
                 images: None,
                 web: None,
                 browser: None,
@@ -479,7 +477,6 @@ struct Services {
     browser: Option<crate::browser::AgentTab>,
     shell: Arc<Shell>,
     delegation: Option<Delegation>,
-    questionnaires: Option<Arc<crate::questionnaire::Questionnaires>>,
     images: Option<Arc<ImageTools>>,
     web: Option<Arc<crate::web_search::WebSearch>>,
 }
@@ -489,7 +486,6 @@ fn run_cell(
         browser,
         shell,
         delegation,
-        questionnaires,
         images,
         web,
     }: Services,
@@ -612,7 +608,7 @@ fn run_cell(
             browser: browser.is_some() && images.is_some(),
             delegation: delegation.is_some(),
             web: web.is_some(),
-            questionnaires: questionnaires.is_some(),
+            questionnaires: delegation.is_some(),
             images: images.is_some(),
             image_generation: images.as_ref().is_some_and(|i| i.generation),
         });
@@ -645,7 +641,6 @@ fn run_cell(
                         let request = id.clone();
                         let shell = shell.clone();
                         let delegation = delegation.clone();
-                        let questionnaires = questionnaires.clone();
                         let images = images.clone();
                         let browser = browser.clone();
                         let web = web.clone();
@@ -723,13 +718,11 @@ fn run_cell(
                                     "write_stdin" => serde_json::from_str(&args)
                                         .map_err(anyhow::Error::from)
                                         .and_then(|a| shell.write(a, &token)).map(|result| {command_failed=result.failed;result.text}),
-                                    "ask_user" => shell.runtime().block_on(questionnaires.as_ref().expect("validated questionnaire tool").ask(&request, &args, &token)),
                                     _ => delegation.as_ref().expect("validated delegation tool")(&name, &args, &request, &token),
                                 }});
                                 drop(live);
                                 let failed = result.is_err();
                                 let output = result.unwrap_or_else(|e| format!("{e:#}"));
-                                let name_for_output = name.clone();
                                 let saved = observer(Event::Tool(ToolEvent {
                                     id: request.clone(),
                                     parent,
@@ -741,7 +734,6 @@ fn run_cell(
                                     web: web_metadata,
                                 }));
                                 let (output, failed) = match saved { Ok(()) => (output,failed), Err(e) => (format!("{}\nCould not save tool result: {e:#}. Side effects may have occurred; do not blindly repeat the command.",display.unwrap_or_else(||output.clone())),true) };
-                                let output = if name_for_output == "ask_user" { crate::output::preserve_default(&output) } else { output };
                                 let _ = tx.send((request, output, failed, structured));
                             })
                             .map_err(|e| {
@@ -1005,100 +997,6 @@ mod tests {
             )
             .unwrap();
         assert!(out.summary().contains(r#"["undefined","undefined"]"#));
-    }
-    #[test]
-    fn questionnaires_yield_preserve_full_results_and_follow_cell_lifetime() {
-        let (changed, changes) = std::sync::mpsc::channel();
-        let q = Arc::new(crate::questionnaire::Questionnaires::new(move || {
-            let _ = changed.send(());
-        }));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let observer = events.clone();
-        let mode = CodeMode::with_tools(
-            Arc::new(Shell::new(std::env::temp_dir())),
-            Arc::new(move |event| {
-                observer.lock().unwrap().push(event);
-                Ok(())
-            }),
-            None,
-            Some(q.clone()),
-        );
-        let cancel = CancellationToken::new();
-        let source = r#"// @exec: {"yield_time_ms": 1}
-text(await tools.ask_user({questions:[{id:"target",question:"Target?",kind:"text"}]}));"#;
-        let running = mode.exec(source, "parent", &cancel).unwrap();
-        assert!(
-            running.starts_with("Script running with cell ID "),
-            "{running}"
-        );
-        changes.recv_timeout(Duration::from_secs(2)).unwrap();
-        let request = q.pending().pop().unwrap();
-        let text = "Important λ界\n".repeat(20_000);
-        q.submit(&request.id, vec![text.clone()]).unwrap();
-        let cell_id = running
-            .lines()
-            .next()
-            .unwrap()
-            .strip_prefix("Script running with cell ID ")
-            .unwrap();
-        let result = mode
-            .wait(&json!({"cell_id":cell_id}).to_string(), &cancel)
-            .unwrap();
-        assert!(result.starts_with("Script completed"), "{result}");
-        let preserved: Value =
-            serde_json::from_slice(&crate::test_support::saved_output(&result)).unwrap();
-        assert_eq!(
-            preserved,
-            json!({"answers":[{"id":"target","answer":text}]})
-        );
-        assert!(!q.has_pending());
-        let persisted = events.lock().unwrap();
-        assert!(persisted.iter().any(|e| matches!(e, Event::Tool(t) if t.name == "ask_user" && t.output.as_ref().is_some_and(|v| serde_json::from_str::<Value>(v).unwrap() == preserved))));
-        drop(persisted);
-        assert!(
-            mode.wait(&json!({"cell_id":cell_id}).to_string(), &cancel)
-                .is_err()
-        );
-
-        // A detached promise cannot keep a completed cell's questionnaire alive.
-        let result = mode
-            .exec(
-                "tools.ask_user({questions:[{id:'q',question:'?',kind:'text'}]});",
-                "detached",
-                &cancel,
-            )
-            .unwrap();
-        assert!(result.starts_with("Script completed"));
-        assert!(!q.has_pending());
-        let running = mode.exec(source, "cancelled", &cancel).unwrap();
-        let cell_id = running
-            .lines()
-            .next()
-            .unwrap()
-            .strip_prefix("Script running with cell ID ")
-            .unwrap();
-        mode.wait(
-            &json!({"cell_id":cell_id,"terminate":true}).to_string(),
-            &cancel,
-        )
-        .unwrap();
-        assert!(!q.has_pending());
-
-        let child = self::mode();
-        for source in [
-            "text(ALL_TOOLS.some(t=>t.name==='ask_user'));",
-            "text(typeof tools.ask_user);",
-        ] {
-            let result = child.exec(source, "child", &cancel).unwrap();
-            assert!(
-                result.ends_with("false") || result.ends_with("undefined"),
-                "{result}"
-            );
-        }
-        let result = child
-            .exec("text(typeof __call);", "child", &cancel)
-            .unwrap();
-        assert!(result.ends_with("undefined"), "{result}");
     }
     #[test]
     fn stopped_wait_does_not_reopen_a_cell_removed_by_session_stop() {

@@ -1,16 +1,10 @@
-//! Shared questionnaire schema and the in-memory rendezvous for blocking asks.
-use anyhow::{Context, Result, bail, ensure};
+//! Questionnaire schema and conversation replies.
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    fmt::Write,
-    ops::Range,
-    sync::{Arc, Mutex},
-};
-use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
+use std::{fmt::Write, ops::Range, sync::Arc};
 
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
-pub const INSTRUCTIONS: &str = "\nResolve ambiguous implementation details with the user before implementing by calling `tools.ask_user` when the decision blocks progress. Use `tools.ask_user_async` if independent work can continue while the user answers.\n";
+pub const INSTRUCTIONS: &str = "\nWhen a decision needs user input, ask with `tools.ask_user_async`. Never assume an answer or implement anything that depends on it before the user replies. Continue only independent work; if none remains, end the turn and let the user's reply resume it.\n";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,26 +104,6 @@ impl Request {
         );
         Ok(())
     }
-    fn answer(&self, answers: Vec<String>) -> Result<String> {
-        self.validate_answers(&answers)?;
-        #[derive(Serialize)]
-        struct Answer<'a> {
-            id: &'a str,
-            answer: String,
-        }
-        #[derive(Serialize)]
-        struct Answers<'a> {
-            answers: Vec<Answer<'a>>,
-        }
-        Ok(serde_json::to_string(&Answers {
-            answers: self
-                .questions
-                .iter()
-                .zip(answers)
-                .map(|(q, answer)| Answer { id: &q.id, answer })
-                .collect(),
-        })?)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,128 +174,10 @@ impl Reply {
     }
 }
 
-struct Waiting {
-    pending: Pending,
-    cancel: CancellationToken,
-    reply: oneshot::Sender<String>,
-}
-/// One queue per main conversation; UI drafts are separately keyed by request ID.
-struct Registration<'a> {
-    owner: &'a Questionnaires,
-    id: &'a str,
-}
-
-impl Registration<'_> {
-    fn remove(&self) -> bool {
-        let mut waiting = self.owner.waiting.lock().expect("questionnaires");
-        if let Some(i) = waiting.iter().position(|w| w.pending.id == self.id) {
-            waiting.remove(i);
-            drop(waiting);
-            (self.owner.changed)();
-            true
-        } else {
-            false
-        }
-    }
-}
-impl Drop for Registration<'_> {
-    fn drop(&mut self) {
-        self.remove();
-    }
-}
-
-pub struct Questionnaires {
-    waiting: Mutex<Vec<Waiting>>,
-    changed: Box<dyn Fn() + Send + Sync>,
-}
-impl Questionnaires {
-    pub fn new(changed: impl Fn() + Send + Sync + 'static) -> Self {
-        Self {
-            waiting: Mutex::new(Vec::new()),
-            changed: Box::new(changed),
-        }
-    }
-    pub fn pending(&self) -> Vec<Pending> {
-        self.waiting
-            .lock()
-            .expect("questionnaires")
-            .iter()
-            .filter(|w| !w.cancel.is_cancelled())
-            .map(|w| w.pending.clone())
-            .collect()
-    }
-    pub fn has_pending(&self) -> bool {
-        self.waiting
-            .lock()
-            .expect("questionnaires")
-            .iter()
-            .any(|w| !w.cancel.is_cancelled())
-    }
-    pub async fn ask(&self, id: &str, args: &str, cancel: &CancellationToken) -> Result<String> {
-        let request = Arc::new(Request::parse(args)?);
-        let (reply, answer) = oneshot::channel();
-        {
-            let mut waiting = self.waiting.lock().expect("questionnaires");
-            ensure!(!cancel.is_cancelled(), "Questionnaire cancelled");
-            waiting.push(Waiting {
-                pending: Pending {
-                    id: id.into(),
-                    request,
-                },
-                cancel: cancel.clone(),
-                reply,
-            });
-        }
-        let registration = Registration { owner: self, id };
-        (self.changed)();
-        let mut answer = answer;
-        tokio::select! {
-            biased;
-            result = &mut answer => result.context("Questionnaire closed"),
-            _ = cancel.cancelled() => {
-                if registration.remove() {
-                    bail!("Questionnaire cancelled");
-                }
-                // Submit won the queue lock and sent before removing its entry.
-                answer.await.context("Questionnaire closed")
-            }
-        }
-    }
-    /// A failed validation leaves the request and all UI drafts available for retry.
-    pub fn submit(&self, id: &str, answers: Vec<String>) -> Result<()> {
-        let mut waiting = self.waiting.lock().expect("questionnaires");
-        let index = waiting
-            .iter()
-            .position(|w| w.pending.id == id && !w.cancel.is_cancelled())
-            .context("This questionnaire is no longer active")?;
-        let answer = waiting[index].pending.request.answer(answers)?;
-        let sent = waiting.remove(index).reply.send(answer);
-        drop(waiting);
-        (self.changed)();
-        sent.map_err(|_| anyhow::anyhow!("This questionnaire is no longer active"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[tokio::test]
-    async fn dropping_a_wait_removes_it_and_submitted_answers_survive_stop() {
-        let q = Questionnaires::new(|| {});
-        let cancel = CancellationToken::new();
-        let args = r#"{"questions":[{"id":"q","kind":"text","question":"Why?"}]}"#;
-        let mut first = Box::pin(q.ask("first", args, &cancel));
-        assert!(futures_util::poll!(&mut first).is_pending());
-        drop(first);
-        assert!(!q.has_pending());
-        let mut second = Box::pin(q.ask("second", args, &cancel));
-        assert!(futures_util::poll!(&mut second).is_pending());
-        q.submit("second", vec!["Because".into()]).unwrap();
-        cancel.cancel();
-        assert!(second.await.unwrap().contains("Because"));
-    }
 
     #[test]
     fn validates_boundaries_and_keeps_complete_ordered_answers() {
@@ -331,20 +187,23 @@ mod tests {
         ]});
         let request = Request::parse(&valid.to_string()).unwrap();
         let long = "λ界\n".repeat(30_000);
-        let result: serde_json::Value = serde_json::from_str(
-            &request
-                .answer(vec!["Custom platform".into(), long.clone()])
-                .unwrap(),
-        )
-        .unwrap();
+        let pending = Pending {
+            id: "request".into(),
+            request: Arc::new(request),
+        };
+        let (display, reply) = pending
+            .reply(vec!["Custom platform".into(), long.clone()])
+            .unwrap();
         assert_eq!(
-            result,
-            json!({"answers":[{"id":"choice","answer":"Custom platform"},{"id":"notes","answer":long}]})
+            reply.agent_text(&display),
+            format!(
+                "Answers to questionnaire request:\n\n[choice] Platform?\nCustom platform\n\n[notes] Constraints?\n{long}"
+            )
         );
-        assert!(request.answer(vec!["Linux".into()]).is_err());
+        assert!(pending.reply(vec!["Linux".into()]).is_err());
         assert!(
-            request
-                .answer(vec!["Linux".into(), "\u{2003}\n".into()])
+            pending
+                .reply(vec!["Linux".into(), "\u{2003}\n".into()])
                 .is_err()
         );
         for invalid in [
@@ -377,60 +236,5 @@ mod tests {
         assert!(Request::parse(&request).is_ok());
         request.push(' ');
         assert!(Request::parse(&request).is_err());
-    }
-
-    #[tokio::test]
-    async fn queue_routes_answers_and_rejects_stale_or_incomplete_submissions() {
-        let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
-        let questions = Arc::new(Questionnaires::new(move || {
-            let _ = changed.send(());
-        }));
-        let first_cancel = CancellationToken::new();
-        let mut tasks = vec![];
-        for (id, cancel) in [
-            ("first", first_cancel.clone()),
-            ("second", CancellationToken::new()),
-        ] {
-            let q = questions.clone();
-            tasks.push(tokio::spawn(async move {
-                q.ask(
-                    id,
-                    r#"{"questions":[{"id":"q","question":"Choose","kind":"text"}]}"#,
-                    &cancel,
-                )
-                .await
-            }));
-            tokio::time::timeout(std::time::Duration::from_secs(2), changes.recv())
-                .await
-                .unwrap()
-                .unwrap();
-        }
-        assert_eq!(
-            questions
-                .pending()
-                .iter()
-                .map(|p| p.id.as_str())
-                .collect::<Vec<_>>(),
-            ["first", "second"]
-        );
-        assert!(questions.submit("first", vec![]).is_err());
-        assert_eq!(questions.pending().len(), 2);
-        questions
-            .submit("second", vec!["Second answer".into()])
-            .unwrap();
-        assert!(
-            questions
-                .submit("second", vec!["Duplicate".into()])
-                .is_err()
-        );
-        first_cancel.cancel();
-        assert!(questions.submit("first", vec!["Too late".into()]).is_err());
-        let second = tasks.pop().unwrap().await.unwrap().unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&second).unwrap(),
-            json!({"answers":[{"id":"q","answer":"Second answer"}]})
-        );
-        assert!(tasks.pop().unwrap().await.unwrap().is_err());
-        assert!(!questions.has_pending());
     }
 }

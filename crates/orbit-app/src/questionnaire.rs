@@ -60,7 +60,8 @@ impl Answer {
 
 pub struct Draft {
     pub pending: Pending,
-    pub async_owner: Option<String>,
+    // Staged capture panels do not belong to a stored session.
+    pub owner: Option<String>,
     answers: Vec<Answer>,
     pub current: usize,
     pub collapsed: bool,
@@ -76,7 +77,7 @@ pub struct Update {
     pub task: Task<Message>,
 }
 impl Draft {
-    pub fn new(pending: Pending, async_owner: Option<String>) -> Self {
+    pub fn new(pending: Pending, owner: Option<String>) -> Self {
         let answers = pending
             .request
             .questions()
@@ -91,7 +92,7 @@ impl Draft {
             .collect();
         Self {
             pending,
-            async_owner,
+            owner,
             answers,
             current: 0,
             collapsed: false,
@@ -164,7 +165,7 @@ impl Draft {
         if message.question != self.current {
             return result;
         }
-        if self.async_owner.is_some() && matches!(message.action, Action::Dismiss) {
+        if matches!(message.action, Action::Dismiss) {
             self.error = None;
             result.resolution = Some(Resolution::Dismiss);
             return result;
@@ -390,15 +391,11 @@ Shift+Tab goes back · Shift+Enter adds a line";
         ]
         .align_y(iced::Center)
         .spacing(4);
-        let header = if self.async_owner.is_some() {
-            header.push(
-                theme::button("Dismiss")
-                    .on_press(message(Action::Dismiss))
-                    .style(theme::text_button),
-            )
-        } else {
-            header
-        };
+        let header = header.push(
+            theme::button("Dismiss")
+                .on_press(message(Action::Dismiss))
+                .style(theme::text_button),
+        );
         let mut panel = column![header].spacing(10);
         if !self.collapsed {
             let mut body = column![

@@ -2,9 +2,8 @@
 
 Orbit sends native Linux desktop notifications for **main conversations**:
 
-- **Answer needed** when a blocking or async questionnaire first reaches the front of its queue.
-  Blocking questions take priority. Answering or stopping a blocking question withdraws
-  its alert immediately; returning to a previously shown async question does not alert again.
+- **Answer needed** when a questionnaire reaches the front of its queue.
+  Answering or dismissing it withdraws its alert; stopping the turn leaves it pending.
   A questionnaire with multiple questions produces one notification, not one per field.
 - **Agent finished** when the main turn finishes successfully, with no pending
   questionnaire or running subagent assignments. Intermediate tool yields and
@@ -49,7 +48,7 @@ Notification delivery is independent of the existing error acknowledgement state
 `orbit-app/src/notifications.rs` applies focus/selection policy and delivers via
 `org.freedesktop.Notifications` on the session bus, identifying the desktop entry
 as `orbit`. One notification per conversation is replaced as its reason changes.
-Answered/cancelled questions, resumed/deleted sessions and conversations brought
+Answered/dismissed questions, resumed/deleted sessions and conversations brought
 into focus are withdrawn where the desktop supports it. Dismissing or expiring a
 notification does not cause repeated delivery.
 
@@ -83,7 +82,7 @@ Session rows have a subtle blue moving wave while the main agent or its children
 are working. A pending questionnaire takes priority and freezes the wave in yellow;
 otherwise unacknowledged errors/interruption (including child failures) freeze it in
 red once work stops. Opening an error session or the existing Escape acknowledgement
-clears error attention; questions remain yellow until answered or cancelled.
+clears error attention; questions remain yellow until answered or dismissed.
 
 Successful main-turn completion replaces the row's age label with a blue circle
 until that conversation is viewed. The selected conversation's flag clears and

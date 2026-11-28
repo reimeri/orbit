@@ -2,6 +2,32 @@
 use super::sidebar::{COLLAPSED_VISIBLE_ROWS, CollapsedSection};
 use super::*;
 
+/// Stage the durable state of a posted questionnaire without invoking the agent.
+pub(super) fn post_fixture_question(session: &mut Session, id: &str, args: &str) {
+    session.entries.push(Entry {
+        id: id.into(),
+        text: String::new(),
+        kind: EntryKind::Tool {
+            name: "ask_user_async".into(),
+            input: args.into(),
+            output: r#"{"accepted":true}"#.into(),
+            complete: true,
+            failed: false,
+            command_status: None,
+            cell_id: None,
+            parent: None,
+            media: vec![],
+            web: None,
+        },
+    });
+    session
+        .async_questions
+        .push(orbit_core::questionnaire::Pending {
+            id: id.into(),
+            request: Arc::new(orbit_core::questionnaire::Request::parse(args).unwrap()),
+        });
+}
+
 impl App {
     pub(super) fn start_staged_capture(&mut self, id: window::Id) -> Task<Message> {
         match self.launch {

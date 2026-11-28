@@ -1,6 +1,5 @@
 //! Offline scene for the marketing screenshot. Commands are transcript data only.
 use super::*;
-use iced::futures::FutureExt;
 
 impl App {
     pub(super) fn stage_marketing_session(&mut self) {
@@ -32,20 +31,12 @@ impl App {
         let mut waiting = Session::new(project.clone(), &self.settings);
         waiting.title = "Choose a distance unit".into();
         waiting.updated = session.updated - 5 * 60;
-        let waiting = harness.insert(waiting);
-        waiting.running.store(true, Ordering::Release);
-        let mut question = Box::pin(async move {
-            waiting.questionnaires.as_ref().expect("main session").ask(
-                    "distance-unit",
-                    r#"{"questions":[{"id":"unit","kind":"select","question":"Which unit should trail distances use by default?","options":["Kilometers","Miles"]}]}"#,
-                    &CancellationToken::new(),
-                ).await.expect("valid staged question")
-        });
-        // Register the pending question before the first sidebar layout, so the
-        // screenshot cannot catch the row moving from Working to Needs Attention.
-        assert!(question.as_mut().now_or_never().is_none());
-        self.tasks
-            .push(Task::perform(question, |_| Message::Changed));
+        smoke::post_fixture_question(
+            &mut waiting,
+            "distance-unit",
+            r#"{"questions":[{"id":"unit","kind":"select","question":"Which unit should trail distances use by default?","options":["Kilometers","Miles"]}]}"#,
+        );
+        harness.insert(waiting);
 
         let command = |cmd: &str, output: &str, complete: bool| {
             Entry::new(

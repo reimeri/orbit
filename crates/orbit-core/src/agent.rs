@@ -75,18 +75,10 @@ pub enum FilingOutcome {
     RunningCommands(FilingKind),
 }
 
-#[derive(Default)]
-struct QuestionAlerts {
-    front: Option<String>,
-    // Only the FIFO head can return to the front after blocking questions preempt it.
-    last_async: Option<String>,
-}
-
 pub struct Conversation {
     pub id: String,
     notifications: Arc<notifications::Notifications>,
-    pub questionnaires: Option<Arc<crate::questionnaire::Questionnaires>>,
-    question_alerts: Mutex<QuestionAlerts>,
+    front_question: Mutex<Option<String>>,
     revision: AtomicU64,
     changes: tokio::sync::watch::Sender<()>,
     pub state: Mutex<Session>,
@@ -179,31 +171,20 @@ impl Conversation {
     }
 
     fn sync_question_alert(&self, state: &Session) {
-        let Some(questions) = &self.questionnaires else {
-            return;
-        };
-        let mut alerts = self.question_alerts.lock().expect("question alerts");
-        let blocking = questions.pending();
-        let next = blocking
-            .first()
-            .or_else(|| state.async_questions.first())
-            .map(|q| &q.id);
-        if alerts.front.as_ref() == next {
+        let mut front = self.front_question.lock().expect("front question");
+        let next = state.async_questions.first().map(|q| &q.id);
+        if front.as_ref() == next {
             return;
         }
         if let Some(id) = next
-            && (!blocking.is_empty() || alerts.last_async.as_ref() != Some(id))
             && !self.deleted.load(Ordering::Acquire)
         {
             self.notifications
                 .publish(state, notifications::Kind::Question(id.clone()));
-            if blocking.is_empty() {
-                alerts.last_async = Some(id.clone());
-            }
         } else {
             self.notifications.clear_question(&self.id);
         }
-        alerts.front = next.cloned();
+        *front = next.cloned();
     }
 
     pub fn snapshot(&self) -> Session {
@@ -341,12 +322,7 @@ impl Conversation {
         self.is_running() || self.finishing.load(Ordering::Acquire)
     }
     pub fn is_executing(&self) -> bool {
-        self.is_turn_active()
-            || self.code.is_executing()
-            || self
-                .questionnaires
-                .as_ref()
-                .is_some_and(|q| q.has_pending())
+        self.is_turn_active() || self.code.is_executing()
     }
     /// None for historical entries; otherwise whether Stop is still available.
     pub fn tool_stop_state(&self, entry: &str) -> Option<crate::code_mode::ToolStop> {
@@ -586,14 +562,6 @@ impl Harness {
                     CodeEvent::Tool(event) => {
                         let mut session = conversation.state.lock().expect("session lock");
                         if let Some(result) = event.output {
-                            // A successful ask_user result is accepted human input,
-                            // not ordinary tool activity. Save its age with the answer.
-                            if event.name == "ask_user" && !event.failed {
-                                session.updated = crate::store::now();
-                                if let Some(harness) = harness.upgrade() {
-                                    harness.catalog_revision.fetch_add(1, Ordering::Release);
-                                }
-                            }
                             if let Some(entry) = session.entries.by_id_mut(&event.id)
                                 && let EntryKind::Tool {
                                     output,
@@ -636,14 +604,6 @@ impl Harness {
                 }
                 conversation.changed();
                 result
-            });
-            let questionnaires = session.child.is_none().then(|| {
-                let target = weak.clone();
-                Arc::new(crate::questionnaire::Questionnaires::new(move || {
-                    if let Some(c) = target.upgrade() {
-                        c.questions_changed();
-                    }
-                }))
             });
             let history_target = weak.clone();
             let images = Arc::new(crate::image_tools::ImageTools::new(
@@ -713,7 +673,6 @@ impl Harness {
                             },
                         ) as crate::code_mode::Delegation
                     }),
-                    questionnaires.clone(),
                 )
                 .with_images(images)
                 .with_web(web)
@@ -722,14 +681,7 @@ impl Harness {
                     id: id.clone(),
                     project: session.project.clone(),
                 })),
-                questionnaires,
-                question_alerts: Mutex::new({
-                    let restored = session.async_questions.first().map(|q| q.id.clone());
-                    QuestionAlerts {
-                        front: restored.clone(),
-                        last_async: restored,
-                    }
-                }),
+                front_question: Mutex::new(session.async_questions.first().map(|q| q.id.clone())),
                 state: Mutex::new(session),
                 running: AtomicBool::new(false),
                 manual_compaction: AtomicBool::new(false),
@@ -875,11 +827,7 @@ impl Harness {
         let body = self.load_gate(id);
         let _loading = body.lock().expect("loading lock");
         let Some(c) = self.get(id) else { return Ok(()) };
-        if !c.idle_body()
-            || c.code.is_executing()
-            || c.questionnaires.as_ref().is_some_and(|q| q.has_pending())
-            || self.active_children(id) > 0
-        {
+        if !c.idle_body() || c.code.is_executing() || self.active_children(id) > 0 {
             return Ok(());
         }
         // The coordinator/loading guards exclude new starts and eviction.
@@ -995,10 +943,6 @@ impl Harness {
                 let children = self.subagent_runs(id);
                 if conversation.is_turn_active()
                     || conversation.code.cells_executing()
-                    || conversation
-                        .questionnaires
-                        .as_ref()
-                        .is_some_and(|q| q.has_pending())
                     || children.iter().any(|r| {
                         r.status == subagents::RunStatus::Running
                             || self.get(&r.session_id).is_some_and(|c| c.is_executing())
@@ -1404,7 +1348,7 @@ impl Harness {
                             if !cancel.is_cancelled() {
                                 if failed {
                                     conversation.notifications.publish(&state, notifications::Kind::Failed);
-                                } else if state.async_questions.is_empty() && !conversation.questionnaires.as_ref().is_some_and(|q| q.has_pending())
+                                } else if state.async_questions.is_empty()
                                     && harness.active_children(&conversation.id) == 0
                                 {
                                     // This sidebar hint uses ordinary session saves (eviction,
@@ -1820,7 +1764,7 @@ fn recover_after_restart(before: &Session) -> Option<Session> {
             continue;
         };
         let running = *command_status == Some(CommandStatus::Running);
-        let unfinished = !complete && matches!(name.as_str(), "ask_user" | "web__run");
+        let unfinished = !complete && name == "web__run";
         if !running && !unfinished {
             continue;
         }
@@ -1841,11 +1785,7 @@ fn recover_after_restart(before: &Session) -> Option<Session> {
         if unfinished {
             *complete = true;
             *failed = true;
-            *output = if name == "web__run" {
-                "Web request interrupted by application restart. Remote work may have completed and consumed usage. It was not automatically replayed."
-            } else {
-                "Questionnaire cancelled by application restart. Unsubmitted answers were not saved; ask again if still needed."
-            }.into();
+            *output = "Web request interrupted by application restart. Remote work may have completed and consumed usage. It was not automatically replayed.".into();
             abandoned = true;
         }
     }

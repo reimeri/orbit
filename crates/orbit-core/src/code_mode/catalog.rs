@@ -138,23 +138,12 @@ pub(super) fn definitions(capabilities: Capabilities) -> Vec<Tool> {
                     },"required":["id","question","kind"],"additionalProperties":false
                 }}
             },"required":["questions"],"additionalProperties":false});
-        for (name, description) in [
-            (
-                "ask_user",
-                "Ask required clarification questions and wait for the answers.",
-            ),
-            (
-                "ask_user_async",
-                "Post questions and continue working. Returns an acceptance receipt; answers arrive later as a user message. Do not poll or wait for them.",
-            ),
-        ] {
-            tools.push(Tool {
-                name,
-                description,
-                input_schema: input_schema.clone(),
-                output_schema: json!({"type":"string"}),
-            });
-        }
+        tools.push(Tool {
+            name: "ask_user_async",
+            description: "Post questions. The receipt confirms posting, not an answer. Answers arrive later as a user message. Do not poll or guess; end the turn if remaining work depends on a reply.",
+            input_schema,
+            output_schema: json!({"type":"string"}),
+        });
     }
     if capabilities.delegation {
         tools.extend([
@@ -317,7 +306,7 @@ mod tests {
             "exec_command",
             "write_stdin",
             "web__run",
-            "ask_user",
+            "ask_user_async",
             "spawn_subagent",
             "wait_subagent",
             "list_subagents",

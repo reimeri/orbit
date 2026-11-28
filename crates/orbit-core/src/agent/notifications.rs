@@ -173,104 +173,20 @@ mod tests {
         assert!(!h.notification_is_current(&errors[0]));
     }
 
-    #[tokio::test]
-    async fn preempted_async_questionnaire_alerts_only_on_first_promotion() {
+    #[test]
+    fn questionnaires_notify_only_when_the_request_reaches_the_front() {
         let dir = tempfile::tempdir().unwrap();
         let h = Harness::new(Store::open(dir.path().into()).unwrap(), vec![]).unwrap();
         let c = h.insert(Session::new(dir.path().into(), &Settings::default()));
-        let questions = c.questionnaires.as_ref().unwrap();
-        let cancel = c.cancel.lock().unwrap().clone();
-        let args = r#"{"questions":[{"id":"q","kind":"text","question":"What next?"}]}"#;
-        // Hold each future at the rendezvous, so Stop must withdraw its alert
-        // before the cancelled ask is polled again.
-        for (index, blocking) in ["initial", "preempt", "stop"].into_iter().enumerate() {
-            let mut ask = Box::pin(questions.ask(blocking, args, &cancel));
-            assert!(futures_util::poll!(&mut ask).is_pending());
-            let [alert]: [Event; 1] = h.take_notifications().try_into().unwrap();
-            assert_eq!(alert.kind, Kind::Question(blocking.into()));
-            if index == 0 {
-                let worker = c.clone();
-                tokio::task::spawn_blocking(move || {
-                    worker.code.exec(
-                        &format!("text(await tools.ask_user_async({args}));"),
-                        "cell",
-                        &CancellationToken::new(),
-                    )
-                })
-                .await
-                .unwrap()
-                .unwrap();
-                assert!(
-                    h.take_notifications().is_empty(),
-                    "still behind the blocking ask"
-                );
-            }
-            if blocking == "stop" {
-                h.stop(&c.id);
-                assert!(!h.notification_is_current(&alert));
-                assert!(ask.await.is_err());
-            } else {
-                questions.submit(blocking, vec!["Decision".into()]).unwrap();
-                assert!(ask.await.is_ok());
-                assert!(!h.notification_is_current(&alert));
-            }
-            let pending = c.snapshot().async_questions;
-            assert_eq!(pending.len(), 1);
-            let events = h.take_notifications();
-            if index == 0 {
-                let [first]: [Event; 1] = events.try_into().unwrap();
-                assert_eq!(first.kind, Kind::Question(pending[0].id.clone()));
-            } else {
-                assert!(
-                    events.is_empty(),
-                    "do not re-alert for the same async request"
-                );
-            }
+        c.code.exec("for (const id of ['first','second']) text(await tools.ask_user_async({questions:[{id,question:id,kind:'text'}]}));", "post", &CancellationToken::new()).unwrap();
+        let requests = c.snapshot().async_questions;
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            let [event]: [Event; 1] = h.take_notifications().try_into().unwrap();
+            assert_eq!(event.kind, Kind::Question(request.id.clone()));
+            h.dismiss_question(&c.id, &request.id).unwrap();
+            assert!(!h.notification_is_current(&event));
         }
-    }
-
-    #[tokio::test]
-    async fn questionnaires_notify_only_the_actionable_request_and_stop_withdraws_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let h = Harness::new(Store::open(dir.path().into()).unwrap(), vec![]).unwrap();
-        let c = h.insert(Session::new(dir.path().into(), &Settings::default()));
-        let questions = c.questionnaires.as_ref().unwrap();
-        let mut asks = vec![];
-        for id in ["first", "second"] {
-            let q = questions.clone();
-            let cancel = c.cancel.lock().unwrap().clone();
-            asks.push(tokio::spawn(async move { q.ask(id, r#"{"questions":[{"id":"a","question":"Private question","kind":"text"},{"id":"b","question":"Other private question","kind":"text"}]}"#, &cancel).await }));
-            let mut changes = h.subscribe();
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while questions.pending().iter().all(|q| q.id != id) {
-                    changes.changed().await.unwrap();
-                }
-            })
-            .await
-            .unwrap();
-        }
-        let events = h.take_notifications();
-        assert_eq!(
-            events.len(),
-            1,
-            "one notification per actionable questionnaire, not per question or queued ask"
-        );
-        assert_eq!(events[0].kind, Kind::Question("first".into()));
-        questions
-            .submit("first", vec!["Answer one".into(), "Answer two".into()])
-            .unwrap();
-        assert!(!h.notification_is_current(&events[0]));
-        let next = h.take_notifications();
-        assert_eq!(next.len(), 1);
-        assert_eq!(next[0].kind, Kind::Question("second".into()));
-        assert!(asks.remove(0).await.unwrap().is_ok());
-        h.stop(&c.id);
-        assert!(!h.notification_is_current(&next[0]));
-        let second = asks.pop().unwrap().await.unwrap();
-        assert!(second.is_err());
-        assert!(
-            h.take_notifications().is_empty(),
-            "user cancellation is not an error notification"
-        );
+        assert!(h.take_notifications().is_empty());
     }
 }

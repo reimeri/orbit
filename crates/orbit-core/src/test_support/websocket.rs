@@ -83,26 +83,6 @@ pub async fn ws_server(
     (url, rx, task)
 }
 
-pub async fn server_with<F: FnOnce(&str) -> (u16, String) + Send + 'static>(
-    replies: impl IntoIterator<Item = F, IntoIter: Send + 'static>,
-) -> Script {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}", listener.local_addr().unwrap());
-    let (tx, rx) = mpsc::unbounded_channel();
-    let replies = replies.into_iter();
-    let task = tokio::spawn(async move {
-        for reply in replies {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (mut ws, headers) = upgrade(stream).await;
-            let req = request(&mut ws, &headers).await.unwrap();
-            let (status, body) = reply(&req);
-            tx.send(req).unwrap();
-            send(&mut ws, status, &body).await;
-        }
-    });
-    (url, rx, task)
-}
-
 pub async fn gated_server() -> (
     String,
     mpsc::UnboundedReceiver<(String, tokio::sync::oneshot::Sender<(u16, String)>)>,

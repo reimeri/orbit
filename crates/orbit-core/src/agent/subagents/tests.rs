@@ -137,13 +137,12 @@ async fn assert_tool_catalog(f: &Fixture, session: &str, request: &Value, expect
         "web__run",
         "view_image",
         "image_gen__imagegen",
-        "ask_user",
         "ask_user_async",
         "spawn_subagent",
         "wait_subagent",
         "list_subagents",
     ] {
-        if matches!(name, "ask_user" | "ask_user_async") {
+        if name == "ask_user_async" {
             assert_eq!(
                 instructions.contains(&format!("`tools.{name}`")),
                 expected.contains(&name),
@@ -225,18 +224,12 @@ async fn child_activity_tracks_streamed_reasoning_and_message_text() {
 async fn pending_question_prevents_completion_notification_across_a_new_main_turn() {
     let mut f = Fixture::new().await;
     let c = f.h.get(&f.parent).unwrap();
-    let q = c.questionnaires.as_ref().unwrap().clone();
-    let questions = q.clone();
-    let ask = tokio::spawn(async move {
-        questions
-            .ask(
-                "pending-ask",
-                r#"{"questions":[{"id":"answer","question":"Private question","kind":"text"}]}"#,
-                &CancellationToken::new(),
-            )
-            .await
-    });
-    until(|| q.has_pending()).await;
+    let worker = c.clone();
+    tokio::task::spawn_blocking(move || worker.code.exec(
+        "text(await tools.ask_user_async({questions:[{id:'answer',question:'Private question',kind:'text'}]}));",
+        "post", &CancellationToken::new(),
+    )).await.unwrap().unwrap();
+    let request = c.snapshot().async_questions[0].id.clone();
     f.h.start(&f.parent, Settings::default()).unwrap();
     f.request()
         .await
@@ -248,7 +241,7 @@ async fn pending_question_prevents_completion_notification_across_a_new_main_tur
     assert_eq!(events.len(), 1);
     assert_eq!(
         events[0].kind,
-        super::super::notifications::Kind::Question("pending-ask".into())
+        super::super::notifications::Kind::Question(request.clone())
     );
     assert!(f.h.notification_is_current(&events[0]));
     assert!(!c.snapshot().unchecked_completion);
@@ -258,12 +251,11 @@ async fn pending_question_prevents_completion_notification_across_a_new_main_tur
             .unwrap()
             .unchecked_completion
     );
-    q.submit("pending-ask", vec!["Answer".into()]).unwrap();
-    ask.await.unwrap().unwrap();
+    f.h.dismiss_question(&f.parent, &request).unwrap();
     assert!(!f.h.notification_is_current(&events[0]));
     assert!(
         f.h.take_notifications().is_empty(),
-        "answering must not replay a past completion"
+        "dismissal must not replay a past completion"
     );
 }
 
@@ -402,7 +394,6 @@ async fn parallel_children_isolate_context_wake_parent_and_resume_with_stable_re
             "view_image",
             "image_gen__imagegen",
             "browser",
-            "ask_user",
             "ask_user_async",
             "spawn_subagent",
             "wait_subagent",

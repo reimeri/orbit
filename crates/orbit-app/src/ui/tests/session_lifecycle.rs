@@ -14,12 +14,11 @@ async fn delayed_harness_changes_refresh_only_live_parts_of_a_smoke_frame() {
         .edit(&owner, |s| s.title = "Live edit".into())
         .unwrap();
     let request = r#"{"questions":[{"id":"q","kind":"text","question":"Which project?"}]}"#;
-    let conversation = harness.get(&owner).unwrap();
-    let queue = conversation.questionnaires.as_ref().unwrap();
-    let cancel = CancellationToken::new();
-    let mut ask = std::pin::pin!(queue.ask("real-ask", request, &cancel));
-    // Register the real question, but deliver its notice after staging the fixture.
-    assert!(iced::futures::poll!(&mut ask).is_pending());
+    harness
+        .edit(&owner, |s| {
+            smoke::post_fixture_question(s, "real-ask", request)
+        })
+        .unwrap();
     app.stage_smoke_questionnaire(orbit_core::questionnaire::Request::parse(request).unwrap());
     let question = app.active_questionnaire.clone().unwrap();
     dispatch(&mut app, Message::Changed).await;
@@ -46,8 +45,6 @@ async fn delayed_harness_changes_refresh_only_live_parts_of_a_smoke_frame() {
     assert_eq!(app.current().unwrap().title, "New sidebar title");
     assert_eq!(app.active_questionnaire.as_deref(), Some("real-ask"));
     assert!(!app.questionnaires.contains_key(&question));
-    queue.submit("real-ask", vec!["Orbit".into()]).unwrap();
-    ask.await.unwrap();
 }
 
 #[tokio::test]

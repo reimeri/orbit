@@ -798,45 +798,24 @@ impl App {
         let Some(h) = &self.harness else {
             return;
         };
-        let previous: HashSet<_> = self
-            .questionnaires
-            .iter()
-            .filter(|(_, d)| d.async_owner.is_none())
-            .map(|(id, _)| id.clone())
-            .collect();
         let mut active = self.smoke_fixtures.questionnaire.clone();
-        let mut live: HashSet<_> = active.iter().cloned().collect();
-        for c in h.all() {
-            if let Some(questions) = &c.questionnaires {
-                let selected = self.selected.as_ref() == Some(&c.id);
-                for pending in questions.pending() {
-                    live.insert(pending.id.clone());
-                    if selected && active.is_none() {
-                        active = Some(pending.id.clone());
-                    }
-                    self.questionnaires
-                        .entry(pending.id.clone())
-                        .or_insert_with(|| questionnaire::Draft::new(pending, None));
-                }
-                if selected
-                    && active.is_none()
-                    && let Some(pending) = c
-                        .state
-                        .lock()
-                        .expect("session lock")
-                        .async_questions
-                        .first()
-                        .cloned()
-                {
-                    active = Some(pending.id.clone());
-                    self.questionnaires
-                        .entry(pending.id.clone())
-                        .or_insert_with(|| questionnaire::Draft::new(pending, Some(c.id.clone())));
-                }
-            }
-        }
         self.questionnaires
-            .retain(|id, d| d.async_owner.is_some() || live.contains(id));
+            .retain(|id, draft| draft.owner.is_some() || Some(id) == active.as_ref());
+        if active.is_none()
+            && let Some(c) = self.selected.as_ref().and_then(|id| h.get(id))
+            && let Some(pending) = c
+                .state
+                .lock()
+                .expect("session lock")
+                .async_questions
+                .first()
+                .cloned()
+        {
+            active = Some(pending.id.clone());
+            self.questionnaires
+                .entry(pending.id.clone())
+                .or_insert_with(|| questionnaire::Draft::new(pending, Some(c.id.clone())));
+        }
         if active != self.active_questionnaire {
             if let Some(previous) = self
                 .active_questionnaire
@@ -863,9 +842,6 @@ impl App {
             }
             self.active_questionnaire = active;
         }
-        if previous != live && !self.smoke_fixtures.sidebar {
-            self.prepare_sidebar();
-        }
     }
     fn refresh(&mut self) -> bool {
         self.sync_questionnaires();
@@ -886,7 +862,7 @@ impl App {
                     .collect();
                 self.questionnaires.retain(|_, draft| {
                     draft
-                        .async_owner
+                        .owner
                         .as_ref()
                         .is_none_or(|owner| owners.contains(owner))
                 });
@@ -2038,43 +2014,28 @@ impl App {
                 if let Some(draft) = self.questionnaires.get_mut(&id) {
                     let update = draft.update(message);
                     if let Some(resolution) = update.resolution {
-                        if draft.async_owner.is_some() {
-                            let h = self.harness.clone().expect("questionnaire harness");
-                            let session = self.selected.clone().expect("questionnaire session");
-                            let settings = self.catalog.settings.clone();
-                            self.io_busy = true;
-                            return self.io.run_in(
-                                [Lane::Family(h.family_id(&session))],
-                                move || {
-                                    let result = match resolution {
-                                        questionnaire::Resolution::Answer(answers) => {
-                                            h.answer_question(&session, &id, answers, settings)
-                                        }
-                                        questionnaire::Resolution::Dismiss => {
-                                            h.dismiss_question(&session, &id)
-                                        }
-                                    };
-                                    Message::QuestionResolved(
-                                        id,
-                                        result.map_err(|e| format!("{e:#}")),
-                                    )
-                                },
-                            );
-                        }
-                        let questionnaire::Resolution::Answer(answers) = resolution else {
-                            unreachable!("blocking questionnaires cannot be dismissed")
+                        let Some(session) = draft.owner.clone() else {
+                            // A staged panel has no stored request to resolve.
+                            self.smoke_fixtures.questionnaire = None;
+                            self.sync_questionnaires();
+                            return Task::none();
                         };
-                        let result = self
-                            .selected
-                            .as_ref()
-                            .and_then(|session| self.harness.as_ref()?.get(session))
-                            .and_then(|c| c.questionnaires.clone())
-                            .ok_or_else(|| "This questionnaire is no longer active".to_owned())
-                            .and_then(|q| q.submit(&id, answers).map_err(|e| format!("{e:#}")));
-                        match result {
-                            Ok(()) => self.sync_questionnaires(),
-                            Err(error) => draft.error = Some(error),
-                        }
+                        let h = self.harness.clone().expect("questionnaire harness");
+                        let settings = self.catalog.settings.clone();
+                        self.io_busy = true;
+                        return self
+                            .io
+                            .run_in([Lane::Family(h.family_id(&session))], move || {
+                                let result = match resolution {
+                                    questionnaire::Resolution::Answer(answers) => {
+                                        h.answer_question(&session, &id, answers, settings)
+                                    }
+                                    questionnaire::Resolution::Dismiss => {
+                                        h.dismiss_question(&session, &id)
+                                    }
+                                };
+                                Message::QuestionResolved(id, result.map_err(|e| format!("{e:#}")))
+                            });
                     }
                     return update
                         .task

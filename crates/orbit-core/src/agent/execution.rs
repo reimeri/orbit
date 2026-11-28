@@ -41,14 +41,6 @@ impl Recovery {
         self.notice(conversation, format!("Connection lost. Reconnecting from saved progress (attempt {} of {MAX_RECOVERIES})…", self.attempts));
         conversation.set_status(ConversationStatus::Connecting);
         conversation.save_async().await?;
-        let mut changes = conversation.changes.subscribe();
-        while conversation
-            .questionnaires
-            .as_ref()
-            .is_some_and(|q| q.has_pending())
-        {
-            tokio::select! { _ = cancel.cancelled() => bail!("Turn cancelled"), result = changes.changed() => result? }
-        }
         tokio::select! {
             _ = cancel.cancelled() => bail!("Turn cancelled"),
             _ = tokio::time::sleep(Duration::from_secs(1 << (self.attempts - 1))) => Ok(())
@@ -148,8 +140,6 @@ impl Harness {
         let mut response = None;
         let mut next_index = 0;
         let mut active = None;
-        let mut changes = conversation.changes.subscribe();
-        let mut tool_finished = false;
         let result = async {
             loop {
                 tokio::select! {
@@ -187,25 +177,16 @@ impl Harness {
                     } => {
                         active = None;
                         result?;
-                        tool_finished = true;
                     }
-                    changed = changes.changed() => { changed?; }
                     Some((index, item)) = received.recv() => {
                         record_item(conversation, index, item);
                         // Save the raw call before it can produce any side effects.
                         conversation.save_async().await?;
                     }
                 }
-                // Preserve the existing post-tool questionnaire barrier, including waits
-                // on cells that were already asking when this response began.
-                let waiting_for_answers = tool_finished
-                    && conversation
-                        .questionnaires
-                        .as_ref()
-                        .is_some_and(|questions| questions.has_pending());
                 // Completed items double as an ordered queue. Do not run a later
                 // call ahead of an earlier position whose completed item is still missing.
-                while active.is_none() && !waiting_for_answers {
+                while active.is_none() {
                     let item = conversation
                         .state
                         .lock()
@@ -233,7 +214,6 @@ impl Harness {
                     .is_some_and(|(response, _)| next_index == response.output.len())
                     && received.is_empty()
                     && active.is_none()
-                    && !waiting_for_answers
                 {
                     return Ok(response.take().expect("completed response"));
                 }
