@@ -158,7 +158,7 @@
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
           dbus
-          rustc cargo rustfmt clippy rust-analyzer
+          rustc cargo cargo-edit rustfmt clippy rust-analyzer
           pkg-config mold git just time xdg-utils valgrind
           weston wayland-utils
           imagemagick

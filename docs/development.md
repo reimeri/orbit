@@ -61,14 +61,19 @@ for cold measurements, or `CARGO_BUILD_JOBS=4` if memory is constrained.
 
 ## Publish a Linux AppImage
 
-Set `workspace.package.version` in `Cargo.toml`, update the workspace entries in
-`Cargo.lock`, and commit and push the tested release commit. Then tag **that
-commit** and push the single tag (replace the example version as needed):
+On `master`, commit the code you want to ship, then run:
 
 ```sh
-git tag -a v0.1.0 -m "Orbit 0.1.0"
-git push origin v0.1.0
+./scripts/release.sh 0.1.2
 ```
+
+Use a new Cargo version (an optional leading `v` is accepted). The script
+updates the workspace version and lockfile together, shows the diff, and runs
+`just verify` before committing **only** `Cargo.toml` and `Cargo.lock`.
+Keep unrelated edits out of those two files. It creates an annotated tag and
+pushes `master` and that tag to `origin` atomically, triggering the release.
+If verification fails, the edits stay in the checkout; fix the failure and
+rerun the same command. If the push fails, retry the printed push command.
 
 The [release workflow](../.github/workflows/appimage.yml) only builds new
 version tags; the tag must be exactly `v` plus the Cargo version. It builds on
