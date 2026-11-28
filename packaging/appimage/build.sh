@@ -34,7 +34,8 @@ cp -a "$cef/Release/." "$cef/Resources/." "$host/"
 install -Dm644 -t "$app/usr/share/licenses/orbit/cef" "$cef/LICENSE.txt" "$cef/CREDITS.html"
 cp -r docs/licenses/. "$app/usr/share/licenses/orbit/"
 install -m644 packaging/appimage/runtime-LICENSE.txt "$app/usr/share/licenses/orbit/AppImage-runtime.txt"
-cp -rL "$inputs/dictionaries" "$app/usr/share/orbit/dictionaries"
+# Stage the files, not their read-only Nix store directory, so cleanup can unlink them.
+install -Dm644 -t "$app/usr/share/orbit/dictionaries" "$inputs/dictionaries/"*
 install -Dm644 "$inputs/orbit.desktop" "$app/usr/share/applications/orbit.desktop"
 install -Dm644 assets/icon/orbit.png "$app/usr/share/pixmaps/orbit.png"
 ln -s usr/share/applications/orbit.desktop "$app/orbit.desktop"
