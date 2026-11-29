@@ -55,13 +55,13 @@ impl App {
         if let Err(error) = self.file_completion.workspace(workspace, cache) {
             self.error = Some(format!("Could not start file search: {error:#}"));
         }
-        let editor = text_editor::Content::with_text(if self.draft_session.is_some() {
+        let mut editor = text_editor::Content::with_text(if self.draft_session.is_some() {
             &self.new_draft.message
         } else {
             self.current_session.as_ref().map_or("", |s| &s.draft)
         });
         let owner = self.draft_key();
-        self.histories.switch(&self.editor, owner, &editor);
+        self.histories.switch(&self.editor, owner, &mut editor);
         self.editor = editor;
         self.attachment_epoch += 1;
         self.attachments = if self.draft_session.is_some() {

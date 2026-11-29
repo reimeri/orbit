@@ -2,6 +2,32 @@ use super::*;
 use orbit_core::models::ASTRA;
 
 #[tokio::test]
+async fn reopening_a_new_draft_resumes_at_its_last_caret() {
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    // A draft loaded from storage has no in-memory caret or undo history.
+    app.new_draft.message = "first line\n東京!".into();
+    dispatch(&mut app, Message::Create(root.clone())).await;
+    assert_eq!(
+        app.editor.cursor().position,
+        text_editor::Position {
+            line: 1,
+            column: "東京!".len(),
+        }
+    );
+
+    dispatch(
+        &mut app,
+        Message::Editor(text_editor::Action::Move(text_editor::Motion::Left)),
+    )
+    .await;
+    dispatch(&mut app, Message::New).await;
+    dispatch(&mut app, Message::Create(root)).await;
+    type_message(&mut app, " again").await;
+    assert_eq!(app.editor.text(), "first line\n東京 again!");
+}
+
+#[tokio::test]
 async fn composer_history_follows_drafts_and_survives_failed_send() {
     let mut app = app();
     let root = app.smoke_dir.clone().unwrap();
@@ -274,6 +300,11 @@ async fn offscreen_paste_retries_save_without_appending_twice_or_quitting_early(
     // a successful no-op. The next autosave retries persistence, not append.
     dispatch(&mut app, Message::Select(id.clone())).await;
     assert_eq!(app.editor.text(), "original + paste");
+    assert_eq!(
+        app.editor.cursor().position.column,
+        "original + paste".len(),
+        "an offscreen edit invalidates the old caret"
+    );
     sqlite::allow_writes(&db, "sessions");
     dispatch(&mut app, Message::SaveDraft).await;
     assert_eq!(store.load_session(&id).unwrap().draft, "original + paste");

@@ -2,7 +2,7 @@
 use iced::{
     advanced::graphics::text::cosmic_text::{Change, ChangeItem, Cursor, Selection},
     keyboard,
-    widget::text_editor::{self, Action, Content, Edit},
+    widget::text_editor::{self, Action, Content, Edit, Motion, Position},
 };
 use std::{
     collections::VecDeque,
@@ -177,7 +177,14 @@ pub enum Draft {
 pub struct DraftHistories {
     pub active: History,
     owner: Option<Draft>,
-    parked: VecDeque<(Draft, u64, History)>,
+    parked: VecDeque<ParkedDraft>,
+}
+
+struct ParkedDraft {
+    owner: Draft,
+    fingerprint: u64,
+    position: Position,
+    history: History,
 }
 
 // Native offsets refer to logical lines, not a flattened string. Verify them
@@ -194,23 +201,32 @@ fn fingerprint(content: &Content) -> u64 {
 }
 
 impl DraftHistories {
-    pub fn switch(&mut self, old: &Content, owner: Option<Draft>, new: &Content) {
+    pub fn switch(&mut self, old: &Content, owner: Option<Draft>, new: &mut Content) {
         let mut outgoing = std::mem::take(&mut self.active);
         outgoing.separate();
         if let Some(key) = self.owner.take()
-            && !(outgoing.undo.is_empty() && outgoing.redo.is_empty())
+            && !(old.is_empty() && outgoing.undo.is_empty() && outgoing.redo.is_empty())
         {
-            self.parked.push_back((key, fingerprint(old), outgoing));
+            self.parked.push_back(ParkedDraft {
+                owner: key,
+                fingerprint: fingerprint(old),
+                position: old.cursor().position,
+                history: outgoing,
+            });
         }
-        if let Some(i) = self
+        let parked = self
             .parked
             .iter()
-            .position(|(key, ..)| Some(key) == owner.as_ref())
-        {
-            let (_, expected, history) = self.parked.remove(i).expect("located draft");
-            if fingerprint(new) == expected {
-                self.active = history;
-            }
+            .position(|draft| Some(&draft.owner) == owner.as_ref())
+            .and_then(|i| self.parked.remove(i));
+        if let Some(draft) = parked.filter(|draft| draft.fingerprint == fingerprint(new)) {
+            new.move_to(text_editor::Cursor {
+                position: draft.position,
+                selection: None,
+            });
+            self.active = draft.history;
+        } else if !new.is_empty() {
+            new.perform(Action::Move(Motion::DocumentEnd));
         }
         if self.parked.len() > PARKED_DRAFTS {
             self.parked.pop_front();
@@ -224,7 +240,7 @@ impl DraftHistories {
     }
 
     pub fn retain(&mut self, keep: impl Fn(&Draft) -> bool) {
-        self.parked.retain(|(draft, ..)| keep(draft));
+        self.parked.retain(|draft| keep(&draft.owner));
         if self.owner.as_ref().is_some_and(|draft| !keep(draft)) {
             self.reset(None);
         }
@@ -235,7 +251,6 @@ impl DraftHistories {
 mod tests {
     use super::*;
     use Direction::{Redo, Undo};
-    use iced::widget::text_editor::Motion;
     use std::sync::Arc;
 
     #[test]
