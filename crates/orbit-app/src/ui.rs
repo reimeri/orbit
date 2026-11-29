@@ -4473,27 +4473,29 @@ impl App {
 
     fn new_session(&self) -> Element<'_, Message> {
         widget::responsive(|size| {
-            const INSET: f32 = 36.;
-            const GAP: f32 = 36.;
-            const MIN_PICKER: f32 = 300.;
-            let wide = self.harness.is_some()
-                && size.width >= INSET * 2. + MIN_PICKER + GAP + usage_panel::WIDTH;
-            let mut columns = row![container(self.project_picker()).width(Fill)];
-            let mut max_width = 650.;
+            const INSET: f32 = 24.;
+            const GAP: f32 = 24.;
+            const MIN_PICKER: f32 = 240.;
+            const MAX_PICKER: f32 = 580.;
+            let activity_lane = GAP + usage_panel::WIDTH;
+            let wide =
+                self.harness.is_some() && size.width >= MIN_PICKER + 2. * (INSET + activity_lane);
+            // Reserve the same space on the left as the activity needs on the right.
+            let margin = INSET + if wide { activity_lane } else { 0. };
+            let picker_width = (size.width - 2. * margin).clamp(0., MAX_PICKER);
+            let gutter = crate::scrollbar::GUTTER;
+            let mut columns = row![scroll(self.project_picker()).width(picker_width + gutter)];
             if wide {
-                columns = columns
-                    .spacing(GAP)
-                    .push(usage_panel::view(self.usage_summary.as_ref()));
-                max_width += GAP + usage_panel::WIDTH;
+                columns = columns.spacing(GAP - gutter).push(
+                    scroll(usage_panel::view(self.usage_summary.as_ref()))
+                        .width(usage_panel::WIDTH + gutter),
+                );
             }
-            container(scroll(
-                container(columns)
-                    .max_width(max_width - crate::scrollbar::GUTTER)
-                    .padding(iced::Padding::new(INSET).right(INSET - crate::scrollbar::GUTTER)),
-            ))
-            .center_x(Fill)
-            .height(Fill)
-            .into()
+            columns
+                .padding(iced::Padding::from([INSET, 0.]).left((size.width - picker_width) / 2.))
+                .height(Fill)
+                .align_y(iced::Center)
+                .into()
         })
         .into()
     }
@@ -4552,7 +4554,7 @@ impl App {
         if self.account.is_none() {
             content=content.push(container(column![text("Connect your ChatGPT subscription").size(16),text("Sign in from Settings. Your login is saved securely in your private orbit configuration directory.").size(13).style(theme::muted),theme::button(Icon::Settings.label("Open Settings", 16.)).on_press(Message::ToggleSettings).style(theme::text_button)].spacing(10)).padding(18).style(card));
         }
-        content.into()
+        content.width(Fill).into()
     }
     fn footer(&self) -> Element<'_, Message> {
         let footer =

@@ -176,7 +176,6 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
         })
         .collect();
     let mut renderer = header_renderer();
-    let mut heading_y = None;
     let mut summary = orbit_core::store::activity::Summary::default();
     let recent = summary.days.last_mut().unwrap();
     recent.total = 1200;
@@ -200,7 +199,7 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
         (1000., 700., true),
         (350., 700., false),
         (650., 1000., false),
-        (1100., 700., true),
+        (1500., 700., true),
     ] {
         let mut ui = UserInterface::build(
             pointer_input(app.new_session(), false, app.chat_selection.clone()),
@@ -211,13 +210,21 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
         let mut bounds = UiBounds::default();
         ui.operate(&renderer, &mut bounds);
         let heading = bounds.label("New session");
+        // Measure the list itself, from its heading to the last control, not the
+        // combined footprint of the list and activity panel.
+        let last = bounds.label("Stashed projects (1)").center();
+        let picker = bounds
+            .containers
+            .iter()
+            .filter(|r| r.contains(heading.center()) && r.contains(last))
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .unwrap();
+        assert!((picker.center_x() - width / 2.).abs() <= 1.);
+        assert!((picker.center_y() - height / 2.).abs() <= 1.);
         let activity = bounds.labels.iter().find(|(s, _)| s == "ACTIVITY");
         assert_eq!(activity.is_some(), wide);
         if let Some((_, activity)) = activity {
-            assert!(
-                activity.x > bounds.label("Alpha project").x + bounds.label("Alpha project").width
-            );
-            assert!((activity.y - heading.y).abs() < 1.);
+            assert!(activity.x > picker.x + picker.width);
             assert!(bounds.label("Last 30 days").x + bounds.label("Last 30 days").width <= width);
             assert!(bounds.label("50 tok/s").x > activity.x);
             // An empty day's entire slot, not just its one-pixel baseline, opens a tip.
@@ -258,13 +265,6 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
                 "hovering empty chart space must paint details"
             );
         }
-        if let Some(y) = heading_y {
-            assert_eq!(
-                heading.y, y,
-                "the picker stays top-aligned as the window grows"
-            );
-        }
-        heading_y = Some(heading.y);
         let alpha = bounds.label("Alpha project");
         let beta = bounds.label("Beta project");
         assert!(beta.y < alpha.y, "favorites remain first");
