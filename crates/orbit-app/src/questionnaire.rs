@@ -584,7 +584,7 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                 );
             } else {
                 let editor = text_editor(&a.editor)
-                    .style(theme::inline_answer_editor)
+                    .style(theme::transparent_editor)
                     .id(self.editor_id())
                     .placeholder(if self.options().is_empty() {
                         "Your answer…"

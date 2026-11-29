@@ -379,7 +379,7 @@ pub fn questionnaire(theme: &Theme) -> container::Style {
     }
 }
 
-pub fn inline_answer_editor(theme: &Theme, status: text_editor::Status) -> text_editor::Style {
+pub fn transparent_editor(theme: &Theme, status: text_editor::Status) -> text_editor::Style {
     text_editor::Style {
         background: Color::TRANSPARENT.into(),
         border: Default::default(),

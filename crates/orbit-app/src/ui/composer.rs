@@ -246,7 +246,7 @@ impl App {
         let line_height = self.catalog.settings.font_size * COMPOSER_LINE_HEIGHT_FACTOR;
         let editor = text_editor(&self.editor)
             .id("composer")
-            .style(theme::inline_answer_editor)
+            .style(theme::transparent_editor)
             .placeholder(if running {
                 "Steer the agent after its current tool batch…"
             } else {

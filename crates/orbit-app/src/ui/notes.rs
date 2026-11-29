@@ -314,11 +314,7 @@ impl App {
         let mut editor = text_editor(&note.content)
             .id("project-note")
             .padding(10)
-            .style(|theme, status| {
-                let mut style = theme::editor(theme, status);
-                style.border.radius = 0.into();
-                style
-            })
+            .style(theme::transparent_editor)
             .placeholder("Write project notes…")
             .size(self.catalog.settings.font_size)
             .height(Fill);
