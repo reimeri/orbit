@@ -134,7 +134,7 @@ async fn questionnaires_preserve_session_drafts_queue_and_modal_priority() {
             .entries
             .iter()
             .any(|e| matches!(e.kind, EntryKind::User { .. })
-                && e.text == "Required answer?\nAnswer\nAnswer draft λ")
+                && e.text == "Required answer?\nAnswer draft λ")
     );
     dispatch(&mut app, q("second-ask", questionnaire::Action::Dismiss)).await;
     assert!(app.active_questionnaire.is_none());
@@ -218,10 +218,11 @@ async fn questionnaire_draft_survives_eviction_and_dismiss_does_not_send() {
             },
         )
     };
+    let detail = "Keep the answer text aligned when a long line wraps in a narrow conversation.";
     dispatch(
         &mut app,
         action(questionnaire::Action::Editor(text_editor::Action::Edit(
-            text_editor::Edit::Paste(Arc::new("Draft answer".into())),
+            text_editor::Edit::Paste(Arc::new(format!("Draft answer\n{detail}"))),
         ))),
     )
     .await;
@@ -266,10 +267,22 @@ async fn questionnaire_draft_survives_eviction_and_dismiss_does_not_send() {
         .collect();
     assert_eq!(replies.len(), 1, "dismiss must not send another message");
     let index = saved.entries.index_of(&replies[0].id).unwrap();
-    let body = "Any notes?\nAnswer\nDraft answer";
-    let card = displayed_text(app.entry_view(replies[0], index), Size::new(320., 600.));
-    assert!(card.contains("Your answers") && card.contains(body));
-    assert!(!card.contains(&id) && !card.contains("[notes]"));
+    let body = format!("Any notes?\nDraft answer\n{detail}");
+    let bounds = ui_bounds(app.entry_view(replies[0], index), Size::new(200., 600.));
+    let labels: Vec<_> = bounds
+        .labels
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect();
+    assert_eq!(labels, ["Any notes?", "Draft answer", detail]);
+    let question = bounds.label("Any notes?");
+    let answer = bounds.label("Draft answer");
+    let continuation = bounds.label(detail);
+    assert_eq!(question.x, answer.x);
+    assert_eq!(answer.x, continuation.x);
+    assert!(question.y + question.height <= answer.y);
+    assert!(answer.y + answer.height <= continuation.y);
+    assert!(continuation.height > answer.height, "long text should wrap");
     dispatch(&mut app, Message::Find(find::Action::Open)).await;
     for (query, expected) in [(&*id, None), ("Draft answer", body.find("Draft answer"))] {
         dispatch(&mut app, Message::Find(find::Action::Query(query.into()))).await;

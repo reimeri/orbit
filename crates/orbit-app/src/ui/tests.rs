@@ -173,7 +173,7 @@ fn header_renderer() -> iced::Renderer {
     crate::test_renderer::new(16.)
 }
 
-pub(super) fn displayed_text(view: Element<'_, Message>, size: iced::Size) -> String {
+fn ui_bounds(view: Element<'_, Message>, size: iced::Size) -> UiBounds {
     let mut renderer = header_renderer();
     let mut ui = iced_runtime::UserInterface::build(
         view,
@@ -184,6 +184,10 @@ pub(super) fn displayed_text(view: Element<'_, Message>, size: iced::Size) -> St
     let mut bounds = UiBounds::default();
     ui.operate(&renderer, &mut bounds);
     bounds
+}
+
+pub(super) fn displayed_text(view: Element<'_, Message>, size: iced::Size) -> String {
+    ui_bounds(view, size)
         .labels
         .into_iter()
         .map(|(text, _)| text)

@@ -998,7 +998,7 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
     let entry = state.entries.by_id(&state.pending_submissions[0]).unwrap();
     assert_eq!(
         entry.text,
-        format!("Audience?\nAnswer\n{answer}\n\nWhich language?\nAnswer\nfrançais")
+        format!("Audience?\n{answer}\n\nWhich language?\nfrançais")
     );
     let rebuilt = plaintext_context(&state);
     let parts = rebuilt.last().unwrap()["content"].as_array().unwrap();

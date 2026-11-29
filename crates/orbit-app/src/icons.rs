@@ -64,6 +64,8 @@ pub enum Icon {
     LoaderCircle,
     Info,
     CircleAlert,
+    MessageCircleQuestionMark,
+    MessageCircleCheck,
 }
 
 impl Icon {
@@ -128,6 +130,8 @@ impl Icon {
             Self::RefreshCw => asset!("icons/refresh-cw.svg"),
             Self::LoaderCircle => return Glyph::LoaderCircle,
             Self::Info => asset!("icons/info.svg"),
+            Self::MessageCircleQuestionMark => asset!("icons/message-circle-question-mark.svg"),
+            Self::MessageCircleCheck => asset!("icons/message-circle-check.svg"),
             Self::CircleAlert => asset!("icons/circle-alert.svg"),
         })
     }

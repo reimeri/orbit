@@ -142,7 +142,7 @@ impl Pending {
             let start = text.len();
             text.push_str(&q.question);
             let question = start..text.len();
-            text.push_str("\nAnswer\n");
+            text.push('\n');
             let start = text.len();
             text.push_str(&answer.text);
             let image_start = message.images.len();

@@ -241,10 +241,9 @@ impl App {
                     ..
                 } = &entry.kind
                 {
-                    // Image answers use the line layout even in short cards so each
-                    // thumbnail follows its answer without changing Find/Copy offsets.
+                    // Questionnaire cells share the windowed text and thumbnail layout.
                     if entry.text.len() >= crate::message_window::Prompt::MIN_BYTES
-                        || (questionnaire.is_some() && !images.is_empty())
+                        || questionnaire.is_some()
                     {
                         self.prompt_windows
                             .entry(entry.id.clone())
@@ -733,16 +732,6 @@ impl App {
                     ..
                 } = &entry.kind
                 {
-                    if questionnaire.is_some() {
-                        content = content.push(
-                            row![
-                                Icon::Check.colored(14., colors.accent),
-                                text("Your answers").size(13)
-                            ]
-                            .align_y(iced::Center)
-                            .spacing(6),
-                        );
-                    }
                     if *steering {
                         content = content.push(
                             text("Steering · waiting for the next boundary")
@@ -798,9 +787,8 @@ impl App {
                     ));
                 } else {
                     content = content.push(chat_selection::prompt_find(
-                        entry,
+                        &entry.text,
                         self.catalog.settings.font_size,
-                        colors.muted,
                         self.chat_selection.clone(),
                         index,
                         paint,

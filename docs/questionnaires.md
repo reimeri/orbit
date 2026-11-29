@@ -23,7 +23,8 @@ in-memory UI drafts, not saved answers.
 - **Submit** sends one user message with the request ID, question IDs and prompts,
   and complete answers in order. It steers a running agent at the next response
   boundary, or starts a new turn if the agent has finished or stopped. In chat,
-  the **Your answers** card shows each prompt followed by its labeled answer.
+  each prompt and answer has its own row, with a muted question bubble for the
+  prompt and a checked bubble for the answer.
   Find and copy use that text; the IDs are only included in the agent message.
 - **Dismiss** removes the request without sending a message or starting a turn.
   Escape still stops agent work; it does not dismiss the request.

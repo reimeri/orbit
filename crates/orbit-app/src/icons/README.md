@@ -2,7 +2,8 @@
 
 Official SVGs from [Lucide](https://github.com/lucide-icons/lucide), release 0.468.0,
 pinned to commit `f12b0de177fbc2a6795e99be065887e72b237123` (`icons/`).
-See `LICENSE` for the upstream ISC notice, supplemented with the Feather MIT
+The two questionnaire icons (`message-circle-question-mark` and `message-circle-check`)
+come from Lucide release 0.577.0. See `LICENSE` for the upstream ISC notice, supplemented with the Feather MIT
 notice from Lucide commit `86d323875837015ddf74d044df1f4c09e99c6885`.
 
 Only the icons used by Orbit are bundled and embedded at compile time; there are

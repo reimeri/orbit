@@ -3,6 +3,7 @@
 use crate::{
     chat_selection::{self, Viewer},
     conversation_find::Paint,
+    icons::Icon,
     keyed_column::keyed_column,
     ui::Message,
     virtual_list::List,
@@ -12,7 +13,7 @@ use iced::{
     widget::{
         container,
         markdown::{self, Item},
-        space,
+        row, space,
     },
 };
 use std::{
@@ -246,7 +247,27 @@ pub struct Prompt {
     pub window: Window,
     text: Rc<chat_selection::PromptText>,
     image_rows: BTreeMap<usize, usize>,
+    // First hard line of each questionnaire cell, mapped to its role and byte end.
+    cells: BTreeMap<usize, (CellRole, usize)>,
 }
+
+#[derive(Clone, Copy)]
+enum CellRole {
+    Question,
+    Answer,
+}
+
+impl CellRole {
+    fn top_padding(self, row: usize) -> f32 {
+        match self {
+            Self::Question if row == 0 => 0.,
+            Self::Question => 12.,
+            Self::Answer => 4.,
+        }
+    }
+}
+
+const ICON_GAP: f32 = 8.;
 
 impl Prompt {
     pub const MIN_BYTES: usize = 8 * 1024;
@@ -254,7 +275,6 @@ impl Prompt {
     pub fn new(source: std::sync::Arc<orbit_core::store::Entry>, width: f32, size: f32) -> Self {
         let mut list = List::with_overscan(OVERSCAN);
         let mut starts = Vec::new();
-        let columns = (width / (size * 0.5)).max(1.);
         let line_height = iced::widget::text::LineHeight::default()
             .to_absolute(size.into())
             .0;
@@ -267,38 +287,58 @@ impl Prompt {
         else {
             unreachable!("user prompt")
         };
-        let mut groups = questionnaire
-            .iter()
-            .flat_map(|reply| &reply.pairs)
-            .filter(|pair| !pair.images.is_empty())
-            .peekable();
+        let text_width = if questionnaire.is_some() {
+            width - size - ICON_GAP
+        } else {
+            width
+        };
+        let columns = (text_width / (size * 0.5)).max(1.);
+        let mut cells = BTreeMap::new();
         let mut heights = Vec::new();
-        {
-            let mut lines = chat_selection::hard_lines(&source.text)
-                .take_while(|line| line.start < source.text.len())
-                .peekable();
-            while let Some(line) = lines.next() {
-                let next = lines.peek().map_or(source.text.len(), |line| line.start);
-                starts.push(line.start);
-                heights.push((line.len() as f32 / columns).ceil().max(1.) * line_height);
-                if let Some(pair) = groups.next_if(|pair| pair.answer.end <= next) {
-                    for index in pair.images.clone() {
-                        image_rows.insert(starts.len(), index);
-                        // Images have no selectable bytes. Repeated starts resolve Find to
-                        // the following text row rather than to a thumbnail.
-                        starts.push(next);
-                        heights.push(
-                            (images[index].height as f32)
-                                .min(crate::image_view::THUMBNAIL_MAX_HEIGHT)
-                                + 8.,
-                        );
-                    }
-                }
+        let mut add_cell = |bytes: Range<usize>,
+                            role: Option<CellRole>,
+                            attachments: Range<usize>| {
+            let first = starts.len();
+            if let Some(role) = role {
+                cells.insert(first, (role, bytes.end));
             }
+            let text = &source.text[bytes.clone()];
+            for line in chat_selection::hard_lines(text) {
+                if role.is_none() && line.start == text.len() {
+                    break;
+                }
+                let padding = if starts.len() == first {
+                    role.map_or(0., |r| r.top_padding(first))
+                } else {
+                    0.
+                };
+                starts.push(bytes.start + line.start);
+                heights.push((line.len() as f32 / columns).ceil().max(1.) * line_height + padding);
+            }
+            for index in attachments {
+                image_rows.insert(starts.len(), index);
+                starts.push(bytes.end);
+                heights.push(
+                    (images[index].height as f32).min(crate::image_view::THUMBNAIL_MAX_HEIGHT) + 8.,
+                );
+            }
+        };
+        if let Some(reply) = questionnaire {
+            for pair in &reply.pairs {
+                add_cell(pair.question.clone(), Some(CellRole::Question), 0..0);
+                add_cell(
+                    pair.answer.clone(),
+                    Some(CellRole::Answer),
+                    pair.images.clone(),
+                );
+            }
+        } else {
+            add_cell(0..source.text.len(), None, 0..0);
         }
         list.reset(heights.into_iter().enumerate());
         starts.push(source.text.len());
         Self {
+            cells,
             image_rows,
             window: Window {
                 list,
@@ -333,7 +373,7 @@ impl Prompt {
         self.window.rows(self.range(&find), |i| {
             if let Some(index) = self.image_rows.get(&i) {
                 let row = container(thumbnail(*index))
-                    .padding(Padding::ZERO.top(8.))
+                    .padding(Padding::ZERO.top(8.).left(size + ICON_GAP))
                     .into();
                 let Some(frame) = find.frame.clone() else {
                     return row;
@@ -351,12 +391,34 @@ impl Prompt {
                 });
             }
             let mut paint = find.clone();
-            let bytes = self.window.starts[i]..self.window.starts[i + 1];
+            let start = self.window.starts[i];
+            let end = self.window.starts[i + 1];
+            let cell = self.cells.range(..=i).next_back();
+            let bytes = start..cell.map_or(end, |(_, (_, limit))| end.min(*limit));
             if paint.active.is_none_or(|h| !bytes.contains(&h.start)) {
                 paint.reveal = None;
             }
-            self.text
-                .chunk(bytes, entry, size, muted, selection.clone(), paint)
+            let color = matches!(cell, Some((_, (CellRole::Question, _)))).then_some(muted);
+            let text = self
+                .text
+                .chunk(bytes, entry, size, color, selection.clone(), paint);
+            let Some((&first, &(role, _))) = cell else {
+                return text;
+            };
+            if i != first {
+                return container(text)
+                    .padding(Padding::ZERO.left(size + ICON_GAP))
+                    .into();
+            }
+            let icon = match role {
+                CellRole::Question => Icon::MessageCircleQuestionMark.colored(size, muted),
+                CellRole::Answer => Icon::MessageCircleCheck.view(size),
+            };
+            let line_height = iced::widget::text::LineHeight::default().to_absolute(size.into());
+            row![container(icon).center_y(line_height), text]
+                .spacing(ICON_GAP)
+                .padding(Padding::ZERO.top(role.top_padding(first)))
+                .into()
         })
     }
 }
