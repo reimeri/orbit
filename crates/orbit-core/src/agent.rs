@@ -1528,13 +1528,15 @@ impl Harness {
                 .apply(&mut s.input, project_guidance.as_deref());
         }
         let mut instructions = format!(
-            "You are a Codex, an agent based on GPT. You and the user share a workspace: {}. Return a concise explanation of changes and tests. Use subagents when necessary.\n",
+            "You are a Codex, an agent based on GPT. You and the user share a workspace: {}. Return a concise explanation of changes and tests.\n",
             cwd.display()
         );
-        instructions.push_str(profile.map_or(
-            crate::questionnaire::INSTRUCTIONS,
-            subagents::Profile::instructions,
-        ));
+        if let Some(profile) = profile {
+            instructions.push_str(profile.instructions());
+        } else {
+            instructions.push_str("Use explore subagents for project exploration and contained research tasks, explore subagents are around junior developer level. For larger changes, run a review subagent on the diff and address its findings before handoff.\n");
+            instructions.push_str(crate::questionnaire::INSTRUCTIONS);
+        }
         Ok(instructions)
     }
 
