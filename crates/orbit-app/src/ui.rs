@@ -2946,7 +2946,7 @@ impl App {
                     right,
                     position.x,
                     if right {
-                        self.catalog.settings.settings_width
+                        self.panel_width()
                     } else {
                         self.catalog.settings.sidebar_width
                     },
@@ -2996,14 +2996,17 @@ impl App {
                         self.view_epoch = self.view_epoch.wrapping_add(1);
                         self.sidebar_epoch = self.sidebar_epoch.wrapping_add(1);
                         let delta = position.x - start;
-                        let limit = (self.window_width * 0.4).min(if right { 700. } else { 600. });
-                        let minimum: f32 = if right { 260. } else { 160. };
-                        let value = (width + if right { -delta } else { delta })
-                            .clamp(minimum, limit.max(minimum));
                         if right {
+                            let value =
+                                (width - delta).clamp(260., self.max_panel_width().max(260.));
+                            if self.right_panel == Some(RightPanel::Browser) {
+                                self.browser.expanded = false;
+                            }
                             self.catalog.settings.settings_width = value;
                             self.settings.settings_width = value;
                         } else {
+                            let limit = (self.window_width * 0.4).clamp(160., 600.);
+                            let value = (width + delta).clamp(160., limit);
                             self.catalog.settings.sidebar_width = value;
                             self.settings.sidebar_width = value;
                         }
@@ -3801,21 +3804,19 @@ impl App {
             .and_then(|id| self.harness.as_ref().map(|h| h.active_children(id)))
             .unwrap_or(0)
     }
+    fn max_panel_width(&self) -> f32 {
+        self.window_width / 2.
+    }
+
     fn panel_width(&self) -> f32 {
         if self.right_panel == Some(RightPanel::Browser) && self.browser.expanded {
-            return (self.window_width
-                - self
-                    .catalog
-                    .settings
-                    .sidebar_width
-                    .min(self.window_width * 0.4)
-                - 310.)
-                .max(self.window_width * 0.4);
+            self.max_panel_width()
+        } else {
+            self.catalog
+                .settings
+                .settings_width
+                .min(self.max_panel_width())
         }
-        self.catalog
-            .settings
-            .settings_width
-            .min(self.window_width * 0.4)
     }
 
     fn panel_container<'a>(&self, content: widget::Column<'a, Message>) -> Element<'a, Message> {

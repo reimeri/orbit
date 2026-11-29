@@ -334,6 +334,46 @@ async fn resizing_uses_press_position_and_saves_both_panel_widths() {
 }
 
 #[tokio::test]
+async fn right_panel_resizes_from_its_visible_width_up_to_half_the_window() {
+    let mut app = app();
+    app.window_width = 1920.;
+    app.right_panel = Some(RightPanel::Browser);
+    app.browser.expanded = true;
+    let half = app.window_width / 2.;
+    assert_eq!(app.panel_width(), half);
+
+    let start_drag = |x| Message::ResizeStart(true, iced::Point::new(x, 50.));
+    let move_to = |x| {
+        Message::Event(iced::Event::Mouse(mouse::Event::CursorMoved {
+            position: iced::Point::new(x, 50.),
+        }))
+    };
+    let divider = half - RAIL_WIDTH;
+    dispatch(&mut app, start_drag(divider)).await;
+    dispatch(&mut app, move_to(divider + 80.)).await;
+    assert_eq!(app.panel_width(), half - 80.);
+    dispatch(&mut app, move_to(divider - 120.)).await;
+    assert_eq!(app.panel_width(), half);
+    dispatch(
+        &mut app,
+        Message::Event(iced::Event::Mouse(mouse::Event::ButtonReleased(
+            mouse::Button::Left,
+        ))),
+    )
+    .await;
+    let (saved, _, _) = app.harness.as_ref().unwrap().store.load().unwrap();
+    assert_eq!(saved.settings.settings_width, half);
+
+    app.window_width = 1000.;
+    let half = app.window_width / 2.;
+    let divider = half - RAIL_WIDTH;
+    assert_eq!(app.panel_width(), half);
+    dispatch(&mut app, start_drag(divider)).await;
+    dispatch(&mut app, move_to(divider + 25.)).await;
+    assert_eq!(app.panel_width(), half - 25.);
+}
+
+#[tokio::test]
 async fn spelling_menu_scrolls_after_five_single_line_suggestions() {
     let mut app = app();
     let words: Vec<_> = [

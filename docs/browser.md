@@ -7,11 +7,12 @@ the driver menu and **⋯** (browser options) sit to its right. Use **×** at
 the top of the right rail to hide the panel without closing the tab.
 On narrow panels the driver menu shows just the bot or person icon.
 
-Use **⋯** to find text, expand or restore the panel, change logins, or
-close the tab. With the page focused, Ctrl+L selects the address and Ctrl+F
-replaces it with Find. Press Enter for the next match; dismiss Find with its
-× or Escape to restore the address. Clipboard shortcuts exchange plain text
-with the desktop.
+Drag the panel divider to resize it up to half the window width. Use **⋯**
+to expand directly to that width or restore the previous width. The same menu
+lets you find text, change logins, or close the tab. With the page focused,
+Ctrl+L selects the address and Ctrl+F replaces it with Find. Press Enter for
+the next match; dismiss Find with its × or Escape to restore the address.
+Clipboard shortcuts exchange plain text with the desktop.
 
 Orbit starts the sandboxed CEF helper on first use, not on startup. The user
 and the main agent drive **the same tab**. Switching panels or sessions hides

@@ -213,7 +213,7 @@ impl Settings {
             bail!("Context limit must be 8,000–2,000,000; compaction threshold must be 30–95%.");
         }
         if !(160.0..=600.0).contains(&self.sidebar_width)
-            || !(260.0..=700.0).contains(&self.settings_width)
+            || !(260.0..=f32::MAX).contains(&self.settings_width)
             || !(12.0..=24.0).contains(&self.font_size)
             || !(480.0..=1600.0).contains(&self.chat_width)
         {
