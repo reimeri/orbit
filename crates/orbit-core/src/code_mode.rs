@@ -30,8 +30,8 @@ pub enum ToolStop {
 }
 use catalog::Capabilities;
 
-pub fn tools(child: bool) -> Value {
-    let definitions = catalog::definitions(Capabilities::conversation(child));
+pub fn tools(child: bool, workspace: &std::path::Path) -> Value {
+    let definitions = catalog::definitions(Capabilities::conversation(child), workspace);
     let description = catalog::description(DESCRIPTION, &definitions);
     json!([
         {"type":"custom","name":"exec","description":description,"format":{"type":"grammar","syntax":"lark","definition":GRAMMAR}},
@@ -611,7 +611,7 @@ fn run_cell(
             questionnaires: delegation.is_some(),
             images: images.is_some(),
             image_generation: images.as_ref().is_some_and(|i| i.generation),
-        });
+        }, shell.cwd());
         ctx.globals().set("__tools", serde_json::to_string(&definitions)?).map_err(js_error)?;
         let cancellation = cell.cancel.clone();
         let calls = cell.calls.clone();

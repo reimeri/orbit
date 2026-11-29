@@ -126,7 +126,7 @@ impl Provider {
         if let Some(base) = &session.effort_baseline {
             body["reasoning"]["effort"] = json!(base.effort);
         }
-        body["tools"] = code_mode::tools(session.child.is_some());
+        body["tools"] = code_mode::tools(session.child.is_some(), &session.project);
         body["parallel_tool_calls"] = json!(true);
         body
     }

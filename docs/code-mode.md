@@ -10,6 +10,11 @@ The same catalog supplies JavaScript `tools`, `ALL_TOOLS` (including both schema
 and nested-call availability checks. Text-returning tools are
 correctly declared as `Promise<string>`, even when the string contains JSON.
 
+The shell entry suggests `rg`, `fd`/`fdfind`, `locate`/`plocate`, and `jq` only
+when their executables are on the inherited `PATH` in the project directory.
+Discovery does not run commands or shell startup files. A login profile or a
+custom command environment can therefore change which tools are available.
+
 When adding a tool or changing its arguments/results, update its schemas
 alongside its Rust handler. Field descriptions become TypeScript comments.
 

@@ -11,7 +11,7 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc, Mutex, OnceLock,
@@ -273,6 +273,9 @@ impl Shell {
             processes: Mutex::new(HashMap::new()),
             next: AtomicI32::new(rand::random_range(1_000..i32::MAX / 2)),
         }
+    }
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.cwd
     }
     pub fn runtime(&self) -> &tokio::runtime::Handle {
         &self.runtime
