@@ -445,8 +445,16 @@ async fn filing_persists_retries_and_only_accepted_messages_restore() {
     }
 }
 
-#[tokio::test]
-async fn settlement_rejects_unread_attention_work_and_children() {
+fn start_lingering_command(c: &Conversation) {
+    let output = c.code.exec(
+        r#"text(await tools.exec_command({cmd:"sleep 60 & wait", login:false, yield_time_ms:0}));"#,
+        "outer", &CancellationToken::new(),
+    ).unwrap();
+    assert!(output.contains("Process running with session ID"));
+}
+
+#[test]
+fn settlement_rejects_unread_attention_work_and_children() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().into()).unwrap();
     let h = Harness::new(store, vec![]).unwrap();
@@ -502,18 +510,35 @@ async fn settlement_rejects_unread_attention_work_and_children() {
     );
     run.attention_acknowledged = true;
     h.run_index().record(run);
+    start_lingering_command(&child);
     child.finishing.store(true, Ordering::Release);
     assert!(
-        h.file_session(&c.id, FilingAction::File(FilingKind::Settled))
-            .is_err(),
+        h.file_session(
+            &c.id,
+            FilingAction::StopCommandsAndFile(FilingKind::Settled)
+        )
+        .is_err(),
         "terminal assignment still finalizing"
     );
     child.finishing.store(false, Ordering::Release);
     assert_eq!(
         h.file_session(&c.id, FilingAction::File(FilingKind::Settled))
             .unwrap(),
+        FilingOutcome::RunningCommands(FilingKind::Settled)
+    );
+    assert!(c.snapshot().filing.is_none());
+    assert!(child.code.shell().has_running_commands());
+    start_lingering_command(&c);
+    assert_eq!(
+        h.file_session(
+            &c.id,
+            FilingAction::StopCommandsAndFile(FilingKind::Settled)
+        )
+        .unwrap(),
         FilingOutcome::Applied
     );
+    assert!(!child.code.shell().has_running_commands());
+    assert!(!c.code.shell().has_running_commands());
     assert!(c.snapshot().filing.is_some());
     assert!(
         h.file_session(&child.id, FilingAction::File(FilingKind::Settled))
@@ -529,11 +554,7 @@ fn filing_confirms_only_lingering_commands_in_the_clicked_session() {
         let h = Harness::new(store.clone(), vec![]).unwrap();
         let start_session = || {
             let c = h.insert(Session::new(dir.path().into(), &Settings::default()));
-            let output = c.code.exec(
-            r#"text(await tools.exec_command({cmd:"sleep 60 & wait", login:false, yield_time_ms:0}));"#,
-            "outer", &CancellationToken::new(),
-        ).unwrap();
-            assert!(output.contains("Process running with session ID"));
+            start_lingering_command(&c);
             c
         };
         let clicked = start_session();

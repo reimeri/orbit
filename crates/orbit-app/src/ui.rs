@@ -4818,7 +4818,7 @@ impl App {
                     FilingKind::Settled => "Stop running commands and settle?",
                     FilingKind::Deferred => "Stop running commands and defer?",
                 },
-                "Commands are still running in this session. Stopping them won’t undo changes they’ve already made. Other sessions won’t be affected.",
+                "Stop all running shell commands in this session and its subagents? Changes the commands already made won’t be undone.",
                 match kind {
                     FilingKind::Settled => "Stop commands and settle",
                     FilingKind::Deferred => "Stop commands and defer",

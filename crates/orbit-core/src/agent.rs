@@ -941,11 +941,14 @@ impl Harness {
             FilingAction::Undo => None,
             FilingAction::File(kind) | FilingAction::StopCommandsAndFile(kind) => {
                 let children = self.subagent_runs(id);
-                if conversation.is_turn_active()
-                    || conversation.code.cells_executing()
+                let members: Vec<_> = std::iter::once(conversation.clone())
+                    .chain(children.iter().filter_map(|r| self.get(&r.session_id)))
+                    .collect();
+                if members
+                    .iter()
+                    .any(|c| c.is_turn_active() || c.code.cells_executing())
                     || children.iter().any(|r| {
                         r.status == subagents::RunStatus::Running
-                            || self.get(&r.session_id).is_some_and(|c| c.is_executing())
                             || (r.status.needs_attention() && !r.attention_acknowledged)
                     })
                     || !state.async_questions.is_empty()
@@ -958,24 +961,36 @@ impl Harness {
                         "This session is no longer idle. Open it and finish or review its work before filing it away."
                     );
                 }
-                let shell = conversation.code.shell();
-                if shell.has_running_commands() {
+                let running: Vec<_> = members
+                    .iter()
+                    .map(|c| c.code.shell())
+                    .filter(|shell| shell.has_running_commands())
+                    .collect();
+                if !running.is_empty() {
                     if action == FilingAction::File(kind) {
                         return Ok(FilingOutcome::RunningCommands(kind));
                     }
                     // Signal under the start guard, then release it before waiting for
                     // exit/pipe EOF. Recheck all guards before filing.
-                    let stopped = shell.stop_running_commands();
+                    let stopped: Vec<_> = running
+                        .into_iter()
+                        .map(Shell::stop_running_commands)
+                        .collect();
                     drop(coordinator);
                     drop(_library);
-                    shell.runtime().block_on(stopped).context(match kind {
-                        FilingKind::Deferred => {
-                            "Session not deferred. Check its activity and retry Defer."
-                        }
-                        FilingKind::Settled => {
-                            "Session not settled. Check its activity and retry Settle."
-                        }
-                    })?;
+                    conversation
+                        .code
+                        .shell()
+                        .runtime()
+                        .block_on(futures_util::future::try_join_all(stopped))
+                        .context(match kind {
+                            FilingKind::Deferred => {
+                                "Session not deferred. Check its activity and retry Defer."
+                            }
+                            FilingKind::Settled => {
+                                "Session not settled. Check its activity and retry Settle."
+                            }
+                        })?;
                     return self.file_session(id, FilingAction::File(kind));
                 }
                 // Finish outstanding durable delivery before filing. Stopped turns may
