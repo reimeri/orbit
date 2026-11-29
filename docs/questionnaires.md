@@ -26,8 +26,9 @@ in-memory UI drafts, not saved answers.
   each prompt and answer has its own row, with a muted question bubble for the
   prompt and a checked bubble for the answer.
   Find and copy use that text; the IDs are only included in the agent message.
-- **Dismiss** removes the request without sending a message or starting a turn.
-  Escape still stops agent work; it does not dismiss the request.
+- **Esc** dismisses the current request, even when collapsed, without sending a
+  message or starting or stopping agent work. Menus, dialogs, search and side
+  panels handle Esc first.
 - Submitting or dismissing leaves the ordinary composer draft alone. Answer text is literal, not composer file tags or skill mentions. Images follow
   their corresponding answer in both chat and the agent message. If saving fails, the
   panel retains the draft for retry; a committed reply cannot be sent twice.
@@ -89,13 +90,12 @@ While the expanded panel is focused:
 | Shift+Enter | Newline in text |
 | Ctrl+Z / Ctrl+Y | Undo / redo a text edit in the focused answer editor |
 | Ctrl+Backspace / Ctrl+W | Delete previous word, or selected text |
-| Escape | Scoped Stop, unless higher-priority UI handles it |
 
 Within text, letters, digits and arrows edit the answer. Text uses the same iced
 editor and logical Unicode word-deletion implementation as the composer, including
 selection/copy/cut/paste, word movement, Home/End, Shift selection and mouse selection.
 In replacement confirmation, Tab or Left/Right switches actions; Enter activates.
-Questionnaire shortcuts stop when focus moves outside the panel or it is collapsed.
+Answer-editing and navigation shortcuts stop when focus moves outside the panel or it is collapsed.
 
 For local validation and UI tests, run `just test questionnaire` inside
 `nix develop`.

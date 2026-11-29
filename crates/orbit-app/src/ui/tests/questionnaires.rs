@@ -1,5 +1,18 @@
 use super::*;
 
+fn escape(repeat: bool) -> Message {
+    let key = keyboard::Key::Named(keyboard::key::Named::Escape);
+    Message::Event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat,
+    }))
+}
+
 #[tokio::test]
 async fn questionnaires_preserve_session_drafts_queue_and_modal_priority() {
     let mut app = app();
@@ -62,19 +75,7 @@ async fn questionnaires_preserve_session_drafts_queue_and_modal_priority() {
         h.store.load_session(&owner).unwrap().async_questions.len(),
         2
     );
-    dispatch(
-        &mut app,
-        Message::Event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        })),
-    )
-    .await;
+    dispatch(&mut app, escape(false)).await;
     assert!(app.modal.is_none());
     assert_eq!(
         h.store.load_session(&owner).unwrap().async_questions.len(),
@@ -136,7 +137,11 @@ async fn questionnaires_preserve_session_drafts_queue_and_modal_priority() {
             .any(|e| matches!(e.kind, EntryKind::User { .. })
                 && e.text == "Required answer?\nAnswer draft λ")
     );
-    dispatch(&mut app, q("second-ask", questionnaire::Action::Dismiss)).await;
+    dispatch(&mut app, escape(false)).await;
+    assert!(app.find.is_none());
+    dispatch(&mut app, escape(true)).await; // Holding Esc after closing Find.
+    assert_eq!(app.active_questionnaire.as_deref(), Some("second-ask"));
+    dispatch(&mut app, escape(false)).await;
     assert!(app.active_questionnaire.is_none());
     assert!(app.questionnaires.is_empty());
     assert_eq!(app.editor.text(), "Unsent composer draft");
@@ -235,7 +240,7 @@ async fn questionnaire_draft_survives_eviction_and_dismiss_does_not_send() {
     dispatch(&mut app, Message::Select(owner.clone())).await;
     assert_eq!(app.active_questionnaire.as_ref(), Some(&id));
     assert!(app.questionnaires[&id].collapsed);
-    assert!(chat_text(&app).contains("Dismiss"));
+    assert!(!chat_text(&app).contains("Dismiss"));
     dispatch(&mut app, action(questionnaire::Action::Toggle)).await;
     dispatch(&mut app, action(questionnaire::Action::Next)).await;
     let second = app
@@ -251,11 +256,12 @@ async fn questionnaire_draft_survives_eviction_and_dismiss_does_not_send() {
             second,
             questionnaire::Message {
                 question: 0,
-                action: questionnaire::Action::Dismiss,
+                action: questionnaire::Action::Toggle,
             },
         ),
     )
     .await;
+    dispatch(&mut app, escape(false)).await;
     assert!(app.active_questionnaire.is_none());
     assert_eq!(app.editor.text(), "Unsent composer text");
     let saved = h.store.load_session(&owner).unwrap();

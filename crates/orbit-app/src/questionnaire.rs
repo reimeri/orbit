@@ -455,7 +455,7 @@ impl Draft {
             )
         };
         let hint = "↑/↓ or digits select · E edits · Enter/Tab continues
-Shift+Tab goes back · Shift+Enter adds a line";
+Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
         let header = row![
             container(tip(Icon::Info.label("Question", 12.), hint))
                 .width(Fill)
@@ -489,11 +489,6 @@ Shift+Tab goes back · Shift+Enter adds a line";
         ]
         .align_y(iced::Center)
         .spacing(4);
-        let header = header.push(
-            theme::button("Dismiss")
-                .on_press(message(Action::Dismiss))
-                .style(theme::text_button),
-        );
         let mut panel = column![header].spacing(10);
         if !self.collapsed {
             let mut body = column![

@@ -3032,7 +3032,16 @@ impl App {
                         return self.quit();
                     }
                 }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    repeat,
+                    ..
+                }) => {
+                    // Holding Escape must not dismiss the next request or stop the agent.
+                    if repeat && key == keyboard::Key::Named(keyboard::key::Named::Escape) {
+                        return Task::none();
+                    }
                     if self.browser.menu.is_some() {
                         if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
                             self.browser.menu = None;
@@ -3104,6 +3113,14 @@ impl App {
                             return Task::none();
                         } else if self.right_panel.is_some() {
                             self.set_right_panel(None);
+                        } else if let Some(id) = &self.active_questionnaire {
+                            return self.update_inner(Message::Questionnaire(
+                                id.clone(),
+                                questionnaire::Message {
+                                    question: self.questionnaires[id].current,
+                                    action: questionnaire::Action::Dismiss,
+                                },
+                            ));
                         } else {
                             if let (Some(h), Some(id)) = (&self.harness, &self.selected)
                                 && (h.get(id).is_some_and(|s| s.is_executing())
