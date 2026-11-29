@@ -19,6 +19,15 @@ async fn project_management_persists_names_stash_and_retries_deletion_without_to
     let other = app.selected.clone().unwrap();
     let h = app.harness.as_ref().unwrap().clone();
 
+    let orbit_core::store::PublishedImage {
+        image: note_image,
+        synced,
+        ..
+    } = h
+        .store
+        .paste_note_image(&path, include_bytes!("../../fixtures/media.png"))
+        .unwrap();
+    synced.unwrap();
     h.store
         .save_project_note(&path, "private reminder")
         .unwrap();
@@ -83,6 +92,7 @@ async fn project_management_persists_names_stash_and_retries_deletion_without_to
         h.store.load_session(&first).is_ok(),
         "note and conversation deletion must roll back together"
     );
+    assert!(note_image.thumbnail().is_file());
     sqlite::allow_writes(&db, "project_notes");
     dispatch(&mut app, Message::ErrorDismiss).await;
     let delete = app.update(Message::Confirm);
@@ -95,6 +105,7 @@ async fn project_management_persists_names_stash_and_retries_deletion_without_to
     assert!(h.store.load_session(&first).is_err());
     assert!(h.store.load_session(&second).is_err());
     assert!(h.store.load_project_note(&path).unwrap().is_empty());
+    assert!(!note_image.thumbnail().exists());
     assert!(h.store.load_session(&other).is_ok());
     assert_eq!(app.selected.as_ref(), Some(&other));
     assert_eq!(std::fs::read_to_string(file).unwrap(), "project source");
@@ -441,4 +452,39 @@ async fn dismissed_project_operations_cannot_update_a_new_modal() {
     assert_eq!(app.modal_input, before);
     assert!(matches!(app.modal, Some(Modal::AddProject)));
     assert!(app.catalog.projects.is_empty());
+}
+
+#[tokio::test]
+async fn project_cleanup_failure_detaches_an_open_draft_without_reloading_deleted_notes() {
+    let mut app = app();
+    let path = app.smoke_dir.clone().unwrap();
+    let h = app.harness.as_ref().unwrap().clone();
+    dispatch(&mut app, Message::AddProject).await;
+    dispatch(&mut app, Message::ModalInput(path.display().to_string())).await;
+    dispatch(&mut app, Message::Confirm).await;
+    dispatch(&mut app, Message::Create(path.clone())).await;
+    type_message(&mut app, "unsubmitted").await;
+    h.store.save_project_note(&path, "deleted note").unwrap();
+    dispatch(&mut app, Message::Notes(crate::ui::notes::Action::Toggle)).await;
+    let root = h.store.root().join("note-images");
+    std::fs::write(&root, b"not a directory").unwrap();
+    dispatch(&mut app, Message::DeleteProject(path.clone())).await;
+    dispatch(&mut app, Message::Confirm).await;
+    assert!(
+        app.error
+            .as_ref()
+            .unwrap()
+            .contains("private media cleanup")
+    );
+    assert!(app.current().is_none());
+    assert!(displayed_text(app.notes_panel(), Size::new(320., 520.)).contains("Select a project"));
+    assert!(h.store.load_project_note(&path).unwrap().is_empty());
+    let draft = h.store.load_new_draft().unwrap();
+    assert_eq!(draft.project, None);
+    assert_eq!(draft.message, "unsubmitted");
+    std::fs::remove_file(root).unwrap();
+    dispatch(&mut app, Message::ErrorDismiss).await;
+    dispatch(&mut app, Message::Confirm).await;
+    assert!(app.catalog.projects.is_empty());
+    assert!(app.error.is_none());
 }

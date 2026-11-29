@@ -359,6 +359,7 @@ enum MenuTarget {
 }
 #[derive(Clone, Debug)]
 enum Modal {
+    NoteImage(PathBuf),
     Image(orbit_core::media::Media),
     MarkdownImage(Arc<crate::markdown_images::Loaded>),
     AddProject,
@@ -418,7 +419,6 @@ pub enum Message {
     Sent(String, UserMessage, Result<(), String>),
     DraftSaved(String, Result<(), String>),
     Paste,
-    ClipboardImageOffered(u64),
     AttachmentLoaded(Result<crate::attachments::Input, String>),
     AttachmentPublished(Result<(), String>),
     AttachmentSaveFailed(String, Option<crate::attachments::Input>),
@@ -436,7 +436,11 @@ pub enum Message {
     RenameProject(PathBuf),
     StashProject(PathBuf),
     DeleteProject(PathBuf),
-    ProjectDeleted(PathBuf, Result<(), String>),
+    ProjectDeleted {
+        path: PathBuf,
+        library_deleted: bool,
+        result: Result<(), String>,
+    },
     ToggleStashed,
     CopySessionId(String),
     CloseMenu,
@@ -1304,7 +1308,10 @@ impl App {
         {
             self.select(Selection::Session(id));
         }
-        if !matches!(self.modal, Some(Modal::Image(_) | Modal::MarkdownImage(_))) {
+        if !matches!(
+            self.modal,
+            Some(Modal::Image(_) | Modal::MarkdownImage(_) | Modal::NoteImage(_))
+        ) {
             self.image_view.close();
         }
         if let Some(ContextMenu(MenuTarget::Spelling(target, _), _)) = &self.context_menu
@@ -1339,6 +1346,7 @@ impl App {
         }
         let close = if self.close_requested
             && self.imports.is_empty()
+            && !self.notes.image_io_pending()
             && !self.io_busy
             && self.pending_settings.is_none()
             && !self.closing
@@ -1474,7 +1482,6 @@ impl App {
                 self.notice = Some((error, std::time::Instant::now()));
             }
             Message::Paste => self.import(None),
-            Message::ClipboardImageOffered(paste) => self.imports.image_offered(paste),
             Message::AttachmentLoaded(result) => self.import_loaded(result),
             Message::AttachmentPublished(released) => self.import_published(released),
             Message::AttachmentSaveFailed(error, pending) => {
@@ -1542,7 +1549,7 @@ impl App {
                 return task;
             }
             Message::OpenImage(media) => {
-                let task = self.image_view.open(&media).map(Message::Image);
+                let task = self.image_view.open(media.path.clone()).map(Message::Image);
                 self.modal = Some(Modal::Image(media));
                 return task;
             }
@@ -1917,7 +1924,11 @@ impl App {
                 self.context_menu = None;
                 self.modal = Some(Modal::DeleteProject(path));
             }
-            Message::ProjectDeleted(path, result) => {
+            Message::ProjectDeleted {
+                path,
+                library_deleted,
+                result,
+            } => {
                 self.io_busy = false;
                 let selected_deleted = self
                     .selected
@@ -1927,18 +1938,26 @@ impl App {
                     self.draft_dirty = false;
                     self.selected = None;
                 }
-                if result.is_ok() {
+                let draft_deleted = library_deleted
+                    && self.draft_session.is_some()
+                    && self.new_draft.project.as_ref() == Some(&path);
+                if library_deleted {
                     self.notes.forget(&path);
-                    self.catalog.projects.retain(|p| p.path != path);
                     if self.new_draft.project.as_ref() == Some(&path) {
                         self.new_draft.project = None;
                         self.draft_session = None;
                     }
+                }
+                if result.is_err() {
+                    self.close_requested = false;
+                }
+                if result.is_ok() {
+                    self.catalog.projects.retain(|p| p.path != path);
                     self.modal = None;
                 }
                 self.refresh();
                 self.prune_deleted_views();
-                if selected_deleted {
+                if selected_deleted || draft_deleted {
                     self.restore_draft();
                 }
                 if self.catalog_save_after_delete.take() == Some(true) {
@@ -2751,23 +2770,18 @@ impl App {
                 equation_block,
                 source,
             } => {
-                let until = std::time::Instant::now() + Duration::from_secs(2);
+                let (until, timeout) = copy_feedback_timer();
                 if let Some(block) = equation_block {
                     self.equations.mark_copied(entry_id, block, until);
                 } else {
                     self.copied_messages.insert(entry_id, until);
                 }
-                return Task::batch([
-                    iced::clipboard::write(source),
-                    Task::perform(
-                        async move { tokio::time::sleep_until(until.into()).await },
-                        move |_| Message::ClearCopyFeedback(until),
-                    ),
-                ]);
+                return Task::batch([iced::clipboard::write(source), timeout]);
             }
             Message::ClearCopyFeedback(until) => {
                 self.equations.clear_copied(until);
                 self.copied_messages.retain(|_, expiry| *expiry > until);
+                self.notes.copied_images.retain(|_, expiry| *expiry > until);
             }
             Message::Copy(value) => return iced::clipboard::write(value),
             Message::Login => {
@@ -2991,10 +3005,11 @@ impl App {
                     self.window_height = size.height;
                 }
                 iced::Event::Window(window::Event::CloseRequested) => {
-                    if self
-                        .harness
-                        .as_ref()
-                        .is_some_and(|h| h.all().iter().any(|c| c.is_executing()))
+                    if self.notes.reading_clipboard()
+                        || self
+                            .harness
+                            .as_ref()
+                            .is_some_and(|h| h.all().iter().any(|c| c.is_executing()))
                     {
                         self.modal = Some(Modal::Quit);
                     } else {
@@ -3067,6 +3082,10 @@ impl App {
                                 worktrees::Action::Panel
                             };
                             return self.worktree_action(action);
+                        } else if self.right_panel == Some(RightPanel::Notes)
+                            && self.notes.cancel_image_confirmation()
+                        {
+                            return Task::none();
                         } else if self.right_panel.is_some() {
                             self.set_right_panel(None);
                         } else {
@@ -3201,17 +3220,20 @@ impl App {
                         draft.project = None;
                     }
                     self.io_busy = true;
+                    self.notes.cancel_reads(Some(&path));
                     self.catalog_save_after_delete = Some(false);
                     self.tasks.push(self.io.barrier_catalog(move |writer| {
+                        let deleted = h.remove_project(&path);
+                        let library_deleted = deleted.is_ok() || deleted.as_ref().is_err_and(|e| e.is::<orbit_core::agent::DeletionCommitted>());
                         let result = (|| {
-                            h.remove_project(&path)?;
-                            h.store.save_new_draft(&draft)?;
+                            if library_deleted { h.store.save_new_draft(&draft)?; }
+                            deleted?;
                             if catalog.selected.as_ref().is_some_and(|id| h.get(id).is_none()) {
                                 catalog.selected = None;
                             }
                             writer.save_state(&h.store, catalog)
                         })().map_err(|e| format!("Could not finish deleting this project: {e:#}. Fix the problem and retry."));
-                        Message::ProjectDeleted(path, result)
+                        Message::ProjectDeleted { path, library_deleted, result }
                     }));
                 }
             }
@@ -3262,7 +3284,7 @@ impl App {
                     );
                 }
             }
-            Some(Modal::Image(_) | Modal::MarkdownImage(_)) => {}
+            Some(Modal::Image(_) | Modal::MarkdownImage(_) | Modal::NoteImage(_)) => {}
             Some(Modal::StopCommandsAndFile(id, kind)) => {
                 self.modal = None;
                 self.change_filing(id, FilingAction::StopCommandsAndFile(kind));
@@ -3284,7 +3306,12 @@ impl App {
             return Task::none();
         }
         self.imports.retry_on_save = false;
-        if self.io_busy || !self.imports.is_empty() || self.pending_settings.is_some() {
+        self.notes.cancel_reads(None);
+        if self.io_busy
+            || !self.imports.is_empty()
+            || self.notes.image_io_pending()
+            || self.pending_settings.is_some()
+        {
             self.close_requested = true;
             return Task::none();
         }
@@ -4786,6 +4813,14 @@ impl App {
     fn modal_view(&self, modal: &Modal) -> Element<'_, Message> {
         let colors = &self.preset().colors;
         let (title, body, confirm) = match modal {
+            Modal::NoteImage(path) => {
+                return self.image_view.view(
+                    path.display().to_string(),
+                    "Project note image".into(),
+                    self.window_width,
+                    self.window_height,
+                );
+            }
             Modal::Image(media) => {
                 return self.image_view.view(
                     media.path.display().to_string(),
@@ -4819,7 +4854,7 @@ impl App {
             ),
             Modal::DeleteProject(_) => (
                 "Delete project?",
-                "Permanently delete this project from Orbit, its note, and all its saved conversations, including subagents and results. Files in the project folder are not deleted. Stop all running sessions first.",
+                "Permanently delete this project from Orbit, its note and pasted images, and all its saved conversations, including subagents and results. Files in the project folder are not deleted. Stop all running sessions first.",
                 "Delete project",
             ),
             Modal::Rename(_) => (
@@ -4852,6 +4887,11 @@ impl App {
                     FilingKind::Settled => "Stop commands and settle",
                     FilingKind::Deferred => "Stop commands and defer",
                 },
+            ),
+            Modal::Quit if self.notes.reading_clipboard() => (
+                "Quit before the paste finishes?",
+                "Quitting cancels unfinished clipboard transfers and running work. Notes already entered are saved.",
+                "Cancel transfer and quit",
             ),
             Modal::Quit => (
                 "Stop work and quit?",
@@ -5006,6 +5046,15 @@ fn footer_separator() -> Element<'static, Message> {
         .center()
         .into()
 }
+fn copy_feedback_timer() -> (std::time::Instant, Task<Message>) {
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    let timeout = Task::future(async move {
+        tokio::time::sleep_until(until.into()).await;
+        Message::ClearCopyFeedback(until)
+    });
+    (until, timeout)
+}
+
 fn footer_tip<'a>(
     content: impl Into<Element<'a, Message>>,
     details: String,
@@ -5215,6 +5264,15 @@ fn updates(data: &Updates) -> iced::futures::stream::BoxStream<'static, Message>
     ))
 }
 
+fn paste_key(event: &text_editor::KeyPress) -> bool {
+    matches!(event.status, text_editor::Status::Focused { .. })
+        && ((event.modifiers.command()
+            && !event.modifiers.alt()
+            && event.key.to_latin(event.physical_key) == Some('v'))
+            || (event.modifiers == keyboard::Modifiers::SHIFT
+                && event.key == keyboard::Key::Named(keyboard::key::Named::Insert)))
+}
+
 fn composer_key_binding(
     owner: &str,
     event: text_editor::KeyPress,
@@ -5243,10 +5301,7 @@ fn composer_key_binding(
                 text_editor::Action::Edit(edit),
             )));
         }
-        if (event.modifiers.command() && event.key.as_ref() == keyboard::Key::Character("v"))
-            || (event.modifiers.shift()
-                && event.key == keyboard::Key::Named(keyboard::key::Named::Insert))
-        {
+        if paste_key(&event) {
             return Some(text_editor::Binding::Custom(Message::Paste));
         }
         if event.key == keyboard::Key::Named(keyboard::key::Named::Enter)

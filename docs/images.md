@@ -52,6 +52,31 @@ then drop several files (including spaces or Unicode in their paths). Verify
 the images keep their order and survive a restart before sending. Smoke fixtures
 do not exercise transfers from another Wayland client.
 
+## Paste images into project notes
+
+With the Notes editor focused, **Ctrl+V** or **Shift+Insert** pastes an image
+into the thumbnail strip below the text. A text-only clipboard still pastes at
+the caret. While a slow source is transferring, editing stays live: delayed text
+is inserted at the then-current caret in the originating note, without replacing
+a newly selected range. Quitting offers to cancel unfinished transfers.
+Notes and their images follow the project across conversations and
+Orbit-managed worktrees; neither is attached to chat or sent to a model.
+
+Click a thumbnail to open the full-resolution image viewer. **Copy image** puts the original bytes, at their original resolution and in
+their original PNG, JPEG, WebP or GIF format, on the native Wayland clipboard.
+**Delete image → Confirm** (click the red trash button again) removes that paste's private original
+and thumbnail. Escape disarms the confirmation. If a thumbnail or original is
+unreadable, Notes shows the storage error and **Retry images** without reloading
+your text. Duplicate pastes are independent. Deleting the project also
+removes its note images. Deletion does not retract copies already on the
+clipboard or pasted into other apps.
+
+Native acceptance: copy a screenshot from another app, paste twice in Notes,
+replace the clipboard with text, and use **Copy image** on a thumbnail. Paste
+immediately into another image-capable app and verify the full resolution. Delete one of
+the two thumbnails, restart Orbit, and copy the remaining one. Also paste plain
+text into the middle of a note and verify that the chat draft is unchanged.
+
 ## View
 
 ```js

@@ -633,7 +633,7 @@ impl App {
                 )
                 .image(include_bytes!("../fixtures/media.gif"))
                 .expect("valid GIF fixture");
-                let task = self.image_view.open(&media).map(Message::Image);
+                let task = self.image_view.open(media.path.clone()).map(Message::Image);
                 self.modal = Some(Modal::Image(media));
                 return Task::batch([task, delayed_capture()]);
             }
@@ -649,7 +649,7 @@ impl App {
                 )
                 .image(include_bytes!("../fixtures/media.png"))
                 .expect("valid PNG fixture");
-                let task = self.image_view.open(&media).map(Message::Image);
+                let task = self.image_view.open(media.path.clone()).map(Message::Image);
                 self.modal = Some(Modal::Image(media));
                 return Task::batch([task, delayed_capture()]);
             }

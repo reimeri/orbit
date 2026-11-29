@@ -1,6 +1,7 @@
 pub mod attention;
 mod execution;
 mod lifecycle;
+pub use lifecycle::DeletionCommitted;
 mod naming;
 pub mod notifications;
 pub mod subagents;

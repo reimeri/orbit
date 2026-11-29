@@ -1,6 +1,8 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 4bfded8..6b70514 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -103,6 +103,7 @@
+@@ -103,6 +103,7 @@ wayland = [
      "wayland-protocols-plasma",
      "sctk",
      "ahash",
@@ -8,16 +10,17 @@
      "memmap2",
  ]
  wayland-csd-adwaita = [
-@@ -255,6 +256,8 @@
+@@ -255,6 +256,9 @@ version = "0.38.4"
  features = [
      "std",
      "system",
 +    "fs",
 +    "pipe",
++    "event",
      "thread",
      "process",
  ]
-@@ -551,3 +554,7 @@
+@@ -551,3 +555,7 @@ features = [
      "Win32_UI_TextServices",
      "Win32_UI_WindowsAndMessaging",
  ]
@@ -25,61 +28,33 @@
 +[target.'cfg(target_os = "linux")'.dependencies.url]
 +version = "2"
 +optional = true
+diff --git a/src/platform/wayland.rs b/src/platform/wayland.rs
+index 9c1a8e4..c2cc708 100644
 --- a/src/platform/wayland.rs
 +++ b/src/platform/wayland.rs
-@@ -129,3 +129,16 @@
+@@ -129,3 +129,16 @@ impl MonitorHandleExtWayland for MonitorHandle {
          self.inner.native_identifier()
      }
  }
 +
-+/// Request a PNG, JPEG, WebP or GIF from the focused application's ordinary
-+/// Wayland selection. Orbit extension: no clipboard-manager protocol is required.
-+/// `on_image` runs on the event loop when a supported image MIME is selected,
-+/// before the transfer starts. The callback must not block.
-+/// Wait for the reply off the event-loop thread. `None` means no image is offered.
++/// Snapshot the preferred image or UTF-8 text offer on the input seat. Read
++/// the pipe off the event loop; no clipboard-manager protocol is required.
 +#[cfg(wayland_platform)]
-+pub fn request_image_clipboard(
-+    max_bytes: usize,
-+    on_image: impl FnOnce() + Send + 'static,
-+) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<Option<Vec<u8>>>>> {
-+    crate::platform_impl::wayland::data_device::request_image_clipboard(max_bytes, Box::new(on_image))
++pub fn clipboard_offer() -> std::io::Result<Option<(&'static str, std::os::fd::OwnedFd)>> {
++    crate::platform_impl::wayland::data_device::clipboard_offer()
 +}
---- /dev/null
-+++ b/src/platform_impl/linux/wayland/data_device/uri_list.rs
-@@ -0,0 +1,30 @@
-+use std::{io, path::PathBuf};
 +
-+pub(super) fn paths(bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
-+    std::str::from_utf8(bytes)
-+        .map_err(io::Error::other)?
-+        .lines()
-+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-+        .map(|line| {
-+            url::Url::parse(line)
-+                .map_err(io::Error::other)?
-+                .to_file_path()
-+                .map_err(|_| io::Error::other(format!("Not a local file URI: {line}")))
-+        })
-+        .collect()
++/// Set the selection now; the immutable open file can be unlinked after this call.
++#[cfg(wayland_platform)]
++pub fn copy_clipboard_file(mime: &'static str, file: std::fs::File) -> std::io::Result<()> {
++    crate::platform_impl::wayland::data_device::copy_clipboard_file(mime, file)
 +}
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    #[test]
-+    fn local_uri_lists_decode_without_accepting_remote_files() {
-+        assert_eq!(
-+            paths(b"# comment\r\nfile:///tmp/a%20b.png\r\nfile://localhost/tmp/%CE%BB.gif\r\n")
-+                .unwrap(),
-+            vec![PathBuf::from("/tmp/a b.png"), PathBuf::from("/tmp/λ.gif")]
-+        );
-+        assert!(paths(b"file://remote/tmp/private.png").is_err());
-+        assert!(paths(b"https://example.com/image.png").is_err());
-+        assert!(paths(b"file:///tmp/ok.png\n\xff").is_err());
-+    }
-+}
+diff --git a/src/platform_impl/linux/wayland/data_device.rs b/src/platform_impl/linux/wayland/data_device.rs
+new file mode 100644
+index 0000000..8cab45e
 --- /dev/null
 +++ b/src/platform_impl/linux/wayland/data_device.rs
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,406 @@
 +//! Ordinary wl_data_device offers for file drops and image paste. Own dropped
 +//! offers until their transfers finish, independently of the next drag/selection.
 +mod uri_list;
@@ -90,7 +65,6 @@
 +    data_device_manager::ReadPipe,
 +    reexports::{
 +        calloop::{
-+            self, channel,
 +            timer::{TimeoutAction, Timer},
 +            PostAction,
 +        },
@@ -100,6 +74,7 @@
 +                wl_data_device::{self, WlDataDevice},
 +                wl_data_device_manager::{DndAction, WlDataDeviceManager},
 +                wl_data_offer::{self, WlDataOffer},
++                wl_data_source::{self, WlDataSource},
 +                wl_seat::WlSeat,
 +            },
 +            Connection, Dispatch, Proxy, QueueHandle,
@@ -111,30 +86,63 @@
 +    io,
 +    os::fd::AsFd,
 +    rc::Rc,
-+    sync::{mpsc, Mutex},
++    sync::{Arc, Mutex},
 +    time::Duration,
 +};
 +use uri_list::paths;
 +
 +const URI_MIME: &str = "text/uri-list";
 +const IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
-+type Reply = mpsc::Sender<io::Result<Option<Vec<u8>>>>;
-+type OnImage = Box<dyn FnOnce() + Send>;
-+static REQUESTS: Mutex<Option<channel::Sender<(usize, Reply, OnImage)>>> = Mutex::new(None);
++type ObjectId = sctk::reexports::client::backend::ObjectId;
++struct Focus {
++    seat: ObjectId,
++    serial: u32,
++    device: WlDataDevice,
++    manager: WlDataDeviceManager,
++    queue: QueueHandle<WinitState>,
++    selection: Option<Arc<Offer>>,
++}
++static FOCUS: Mutex<Option<Focus>> = Mutex::new(None);
 +
-+pub(crate) fn request_image_clipboard(
-+    max_bytes: usize,
-+    on_image: OnImage,
-+) -> io::Result<mpsc::Receiver<io::Result<Option<Vec<u8>>>>> {
-+    let (reply, receiver) = mpsc::channel();
-+    REQUESTS
-+        .lock()
-+        .unwrap()
-+        .as_ref()
-+        .ok_or_else(|| io::Error::other("Wayland clipboard not initialized"))?
-+        .send((max_bytes, reply, on_image))
-+        .map_err(|_| io::Error::other("Wayland event loop closed"))?;
-+    Ok(receiver)
++pub fn input(devices: &AHashMap<ObjectId, Device>, seat: ObjectId, serial: u32) {
++    *FOCUS.lock().unwrap() = devices.values().find(|d| d.seat == seat).map(|d| Focus {
++        seat, serial, device: d.proxy.clone(), manager: d.manager.clone(),
++        queue: d.queue.clone(), selection: d.selection.clone(),
++    });
++}
++pub fn leave(seat: &ObjectId) {
++    let mut focus = FOCUS.lock().unwrap();
++    if focus.as_ref().is_some_and(|f| &f.seat == seat) { *focus = None; }
++}
++
++pub(crate) fn clipboard_offer() -> io::Result<Option<(&'static str, std::os::fd::OwnedFd)>> {
++    let focus = FOCUS.lock().unwrap();
++    let Some(offer) = focus.as_ref().and_then(|f| f.selection.as_ref()) else { return Ok(None) };
++    let info = offer.0.data::<Mutex<OfferInfo>>().unwrap().lock().unwrap();
++    let supported = |mime: &&&str| info.mimes.iter().any(|m| m == **mime);
++    let mime = if let Some(mime) = IMAGE_MIMES.iter().find(supported) {
++        *mime
++    } else if info.mimes.iter().any(|m| m.starts_with("image/")) {
++        return Err(io::Error::other("Copy a PNG, JPEG, WebP or GIF image instead"));
++    } else if let Some(mime) = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"].iter().find(supported) {
++        *mime
++    } else {
++        return Ok(None);
++    };
++    Ok(Some((mime, offer.receive(mime)?.into())))
++}
++
++struct ImageOffer {
++    mime: &'static str,
++    file: Arc<std::fs::File>,
++}
++pub(crate) fn copy_clipboard_file(mime: &'static str, file: std::fs::File) -> io::Result<()> {
++    let focus = FOCUS.lock().unwrap();
++    let f = focus.as_ref().ok_or_else(|| io::Error::other("Focus Orbit and retry copying"))?;
++    let source = f.manager.create_data_source(&f.queue, ImageOffer { mime, file: Arc::new(file) });
++    source.offer(mime.into());
++    f.device.set_selection(Some(&source), f.serial);
++    Ok(())
 +}
 +
 +pub struct OfferInfo {
@@ -167,7 +175,9 @@
 +    proxy: WlDataDevice,
 +    pending: AHashMap<sctk::reexports::client::backend::ObjectId, Offer>,
 +    drag: Option<(Offer, WindowId)>,
-+    selection: Option<Offer>,
++    selection: Option<Arc<Offer>>,
++    manager: WlDataDeviceManager,
++    queue: QueueHandle<WinitState>,
 +}
 +impl Drop for Device {
 +    fn drop(&mut self) {
@@ -189,62 +199,10 @@
 +                    pending: Default::default(),
 +                    drag: None,
 +                    selection: None,
++                    manager: manager.clone(),
++                    queue: qh.clone(),
 +                },
 +            );
-+        }
-+    }
-+    pub fn init_image_clipboard(&mut self) -> Result<(), calloop::Error> {
-+        let (sender, receiver) = channel::channel();
-+        self.loop_handle
-+            .insert_source(receiver, |event, _, state| {
-+                if let channel::Event::Msg((limit, reply, on_image)) = event {
-+                    state.paste_image(limit, reply, on_image);
-+                }
-+            })
-+            .map_err(|e| e.error)?;
-+        *REQUESTS.lock().unwrap() = Some(sender);
-+        Ok(())
-+    }
-+    fn paste_image(&mut self, limit: usize, reply: Reply, on_image: OnImage) {
-+        // Follow the seat that delivered the latest key press, not hash-map order.
-+        let selection = self
-+            .clipboard_seat
-+            .as_ref()
-+            .and_then(|seat| {
-+                self.data_devices
-+                    .values()
-+                    .find(|device| &device.seat == seat)
-+            })
-+            .and_then(|device| device.selection.as_ref());
-+        let Some(offer) = selection else {
-+            let _ = reply.send(Ok(None));
-+            return;
-+        };
-+        let info = offer.0.data::<Mutex<OfferInfo>>().unwrap().lock().unwrap();
-+        let mime = IMAGE_MIMES
-+            .iter()
-+            .find(|mime| info.mimes.iter().any(|m| m == **mime))
-+            .copied();
-+        let Some(mime) = mime else {
-+            let result = if info.mimes.iter().any(|m| m.starts_with("image/")) {
-+                Err(io::Error::other(
-+                    "Copy a PNG, JPEG, WebP or GIF image instead",
-+                ))
-+            } else {
-+                Ok(None)
-+            };
-+            let _ = reply.send(result);
-+            return;
-+        };
-+        drop(info);
-+        on_image();
-+        match offer.receive(mime) {
-+            Ok(pipe) => self.read_transfer(pipe, limit, move |result, _| {
-+                let _ = reply.send(result.map(Some));
-+            }),
-+            Err(e) => {
-+                let _ = reply.send(Err(e));
-+            }
 +        }
 +    }
 +    fn read_transfer(
@@ -388,7 +346,10 @@
 +                device.drag = None;
 +            }
 +            wl_data_device::Event::Selection { id } => {
-+                device.selection = id.map(|id| device.pending.remove(&id.id()).unwrap());
++                device.selection = id.map(|id| Arc::new(device.pending.remove(&id.id()).unwrap()));
++                if let Some(f) = FOCUS.lock().unwrap().as_mut().filter(|f| f.seat == device.seat) {
++                    f.selection = device.selection.clone();
++                }
 +            }
 +            wl_data_device::Event::Drop => {
 +                if let Some((offer, window)) = device.drag.take() {
@@ -434,9 +395,113 @@
 +        }
 +    }
 +}
++
++impl Dispatch<WlDataSource, ImageOffer> for WinitState {
++    fn event(
++        _: &mut Self,
++        source: &WlDataSource,
++        event: wl_data_source::Event,
++        image: &ImageOffer,
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        match event {
++            wl_data_source::Event::Cancelled => source.destroy(),
++            wl_data_source::Event::Send { mime_type, fd } if mime_type == image.mime => {
++                // A clipboard manager and paste targets may read concurrently. Never
++                // stall the event loop or retain unlimited stalled readers per offer.
++                if Arc::strong_count(&image.file) > 4 {
++                    return;
++                }
++                let file = image.file.clone();
++                if let Err(e) = std::thread::Builder::new()
++                    .name("orbit-clipboard-write".into())
++                    .spawn(move || {
++                        if let Err(e) = write_image(fd, &file) {
++                            tracing::warn!("Image clipboard transfer failed: {e}");
++                        }
++                    })
++                {
++                    tracing::warn!("Could not serve image clipboard: {e}");
++                }
++            }
++            _ => {}
++        }
++    }
++}
++
++fn write_image(fd: std::os::fd::OwnedFd, file: &std::fs::File) -> io::Result<()> {
++    use rustix::{
++        event::{poll, PollFd, PollFlags},
++        fs::{fcntl_getfl, fcntl_setfl, OFlags},
++        io::Errno,
++    };
++    fcntl_setfl(&fd, fcntl_getfl(&fd)? | OFlags::NONBLOCK)?;
++    let deadline = std::time::Instant::now() + Duration::from_secs(10);
++    let mut offset = 0;
++    loop {
++        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
++        if remaining.is_zero() {
++            return Err(io::ErrorKind::TimedOut.into());
++        }
++        match rustix::fs::sendfile(&fd, file, Some(&mut offset), 65536) {
++            Ok(0) => return Ok(()),
++            Ok(_) => continue,
++            Err(Errno::AGAIN) => {
++                match poll(
++                    &mut [PollFd::new(&fd, PollFlags::OUT)],
++                    remaining.as_millis() as i32,
++                ) {
++                    Ok(_) | Err(Errno::INTR) => {}
++                    Err(e) => return Err(e.into()),
++                }
++            }
++            Err(Errno::INTR) => {}
++            Err(e) => return Err(e.into()),
++        }
++    }
++}
+diff --git a/src/platform_impl/linux/wayland/data_device/uri_list.rs b/src/platform_impl/linux/wayland/data_device/uri_list.rs
+new file mode 100644
+index 0000000..757759d
+--- /dev/null
++++ b/src/platform_impl/linux/wayland/data_device/uri_list.rs
+@@ -0,0 +1,30 @@
++use std::{io, path::PathBuf};
++
++pub(super) fn paths(bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
++    std::str::from_utf8(bytes)
++        .map_err(io::Error::other)?
++        .lines()
++        .filter(|line| !line.is_empty() && !line.starts_with('#'))
++        .map(|line| {
++            url::Url::parse(line)
++                .map_err(io::Error::other)?
++                .to_file_path()
++                .map_err(|_| io::Error::other(format!("Not a local file URI: {line}")))
++        })
++        .collect()
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn local_uri_lists_decode_without_accepting_remote_files() {
++        assert_eq!(
++            paths(b"# comment\r\nfile:///tmp/a%20b.png\r\nfile://localhost/tmp/%CE%BB.gif\r\n")
++                .unwrap(),
++            vec![PathBuf::from("/tmp/a b.png"), PathBuf::from("/tmp/λ.gif")]
++        );
++        assert!(paths(b"file://remote/tmp/private.png").is_err());
++        assert!(paths(b"https://example.com/image.png").is_err());
++        assert!(paths(b"file:///tmp/ok.png\n\xff").is_err());
++    }
++}
+diff --git a/src/platform_impl/linux/wayland/mod.rs b/src/platform_impl/linux/wayland/mod.rs
+index 63052b7..91ff932 100644
 --- a/src/platform_impl/linux/wayland/mod.rs
 +++ b/src/platform_impl/linux/wayland/mod.rs
-@@ -15,6 +15,7 @@
+@@ -15,6 +15,7 @@ pub use output::{MonitorHandle, VideoModeHandle};
  pub use window::Window;
  
  mod event_loop;
@@ -444,41 +509,45 @@
  mod output;
  mod seat;
  mod state;
+diff --git a/src/platform_impl/linux/wayland/seat/keyboard/mod.rs b/src/platform_impl/linux/wayland/seat/keyboard/mod.rs
+index f84c386..3fb8235 100644
 --- a/src/platform_impl/linux/wayland/seat/keyboard/mod.rs
 +++ b/src/platform_impl/linux/wayland/seat/keyboard/mod.rs
-@@ -97,6 +97,7 @@
+@@ -97,6 +97,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                  }
              },
              WlKeyboardEvent::Leave { surface, .. } => {
-+                if state.clipboard_seat.as_ref() == Some(&data.seat.id()) { state.clipboard_seat = None; }
++                crate::platform_impl::wayland::data_device::leave(&data.seat.id());
                  let window_id = wayland::make_wid(&surface);
  
                  // NOTE: we should drop the repeat regardless whether it was for the present
-@@ -132,6 +133,7 @@
+@@ -131,7 +132,8 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
+                     state.events_sink.push_window_event(WindowEvent::Focused(false), window_id);
                  }
              },
-             WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Pressed), .. } => {
-+                state.clipboard_seat = Some(data.seat.id());
+-            WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Pressed), .. } => {
++            WlKeyboardEvent::Key { key, serial, state: WEnum::Value(WlKeyState::Pressed), .. } => {
++                crate::platform_impl::wayland::data_device::input(&state.data_devices, data.seat.id(), serial);
                  let key = key + 8;
  
                  key_input(
+diff --git a/src/platform_impl/linux/wayland/seat/mod.rs b/src/platform_impl/linux/wayland/seat/mod.rs
+index eaecd93..3259179 100644
 --- a/src/platform_impl/linux/wayland/seat/mod.rs
 +++ b/src/platform_impl/linux/wayland/seat/mod.rs
-@@ -202,9 +202,10 @@
+@@ -202,9 +202,10 @@ impl SeatHandler for WinitState {
      fn new_seat(
          &mut self,
          _connection: &Connection,
 -        _queue_handle: &QueueHandle<Self>,
--        seat: WlSeat,
--    ) {
 +        queue_handle: &QueueHandle<Self>,
-+        seat: WlSeat,
-+    ) {
+         seat: WlSeat,
+     ) {
 +        self.add_data_device(queue_handle, &seat);
          self.seats.insert(seat.id(), WinitSeatState::new());
      }
  
-@@ -214,6 +215,7 @@
+@@ -214,6 +215,7 @@ impl SeatHandler for WinitState {
          _queue_handle: &QueueHandle<Self>,
          seat: WlSeat,
      ) {
@@ -486,28 +555,62 @@
          let _ = self.seats.remove(&seat.id());
          self.on_keyboard_destroy(&seat.id());
      }
-@@ -221,6 +223,7 @@
+@@ -221,6 +223,7 @@ impl SeatHandler for WinitState {
  
  impl WinitState {
      fn on_keyboard_destroy(&mut self, seat: &ObjectId) {
-+        if self.clipboard_seat.as_ref() == Some(seat) { self.clipboard_seat = None; }
++        crate::platform_impl::wayland::data_device::leave(seat);
          for (window_id, window) in self.windows.get_mut() {
              let mut window = window.lock().unwrap();
              let had_focus = window.has_focus();
+diff --git a/src/platform_impl/linux/wayland/seat/pointer/mod.rs b/src/platform_impl/linux/wayland/seat/pointer/mod.rs
+index 3dcb00b..2654805 100644
+--- a/src/platform_impl/linux/wayland/seat/pointer/mod.rs
++++ b/src/platform_impl/linux/wayland/seat/pointer/mod.rs
+@@ -155,6 +155,7 @@ impl PointerHandler for WinitState {
+                 },
+                 ref kind @ PointerEventKind::Press { button, serial, .. }
+                 | ref kind @ PointerEventKind::Release { button, serial, .. } => {
++                    crate::platform_impl::wayland::data_device::input(&self.data_devices, seat.id(), serial);
+                     // Update the last button serial.
+                     pointer.winit_data().inner.lock().unwrap().latest_button_serial = serial;
+ 
+diff --git a/src/platform_impl/linux/wayland/seat/touch/mod.rs b/src/platform_impl/linux/wayland/seat/touch/mod.rs
+index 124504f..b9e5dfe 100644
+--- a/src/platform_impl/linux/wayland/seat/touch/mod.rs
++++ b/src/platform_impl/linux/wayland/seat/touch/mod.rs
+@@ -21,7 +21,7 @@ impl TouchHandler for WinitState {
+         _: &Connection,
+         _: &QueueHandle<Self>,
+         touch: &WlTouch,
+-        _: u32,
++        serial: u32,
+         _: u32,
+         surface: WlSurface,
+         id: i32,
+@@ -41,6 +41,7 @@ impl TouchHandler for WinitState {
+             },
+         };
+ 
++        crate::platform_impl::wayland::data_device::input(&self.data_devices, touch.seat().id(), serial);
+         // Update the state of the point.
+         let location = LogicalPosition::<f64>::from(position);
+         seat_state.touch_map.insert(id, TouchPoint { surface, location });
+diff --git a/src/platform_impl/linux/wayland/state.rs b/src/platform_impl/linux/wayland/state.rs
+index 13ef99c..05f485e 100644
 --- a/src/platform_impl/linux/wayland/state.rs
 +++ b/src/platform_impl/linux/wayland/state.rs
-@@ -53,6 +53,10 @@
- 
+@@ -54,6 +54,9 @@ pub struct WinitState {
      /// The seat state responsible for all sorts of input.
      pub seat_state: SeatState,
-+
+ 
 +    pub data_device_manager: Option<sctk::reexports::client::protocol::wl_data_device_manager::WlDataDeviceManager>,
 +    pub data_devices: AHashMap<ObjectId, super::data_device::Device>,
-+    pub clipboard_seat: Option<ObjectId>,
- 
++
      /// The shm for software buffers, such as cursors.
      pub shm: Shm,
-@@ -143,6 +147,7 @@
+ 
+@@ -143,6 +146,7 @@ impl WinitState {
  
          let seat_state = SeatState::new(globals, queue_handle);
  
@@ -515,7 +618,7 @@
          let mut seats = AHashMap::default();
          for seat in seat_state.seats() {
              seats.insert(seat.id(), WinitSeatState::new());
-@@ -158,12 +163,15 @@
+@@ -158,12 +162,14 @@ impl WinitState {
          let shm = Shm::bind(globals, queue_handle).map_err(WaylandError::Bind)?;
          let custom_cursor_pool = Arc::new(Mutex::new(SlotPool::new(2, &shm).unwrap()));
  
@@ -528,18 +631,16 @@
              seat_state,
 +            data_device_manager,
 +            data_devices: Default::default(),
-+            clipboard_seat: None,
              shm,
              custom_cursor_pool,
  
-@@ -192,7 +200,10 @@
+@@ -192,7 +198,9 @@ impl WinitState {
              loop_handle,
              // Make it true by default.
              dispatched_events: true,
 -        })
 +        };
 +        for seat in state.seat_state.seats().collect::<Vec<_>>() { state.add_data_device(queue_handle, &seat); }
-+        state.init_image_clipboard().map_err(WaylandError::Calloop)?;
 +        Ok(state)
      }
  

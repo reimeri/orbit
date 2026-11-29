@@ -144,16 +144,8 @@ impl MediaStore {
         Ok(path)
     }
     pub fn image(&self, bytes: &[u8]) -> Result<Media> {
-        static DECODER: Mutex<()> = Mutex::new(());
         let _decoder = DECODER.lock().expect("image decoder lock");
-        let (mut decoded, format) = decode_image(bytes)
-            .and_then(|decoded| {
-                if decoded.1 == ImageFormat::Gif {
-                    validate_gif(bytes)?;
-                }
-                Ok(decoded)
-            })
-            .context(InvalidImage)?;
+        let (mut decoded, format) = validated_image(bytes)?;
         let (width, height) = (decoded.width(), decoded.height());
         let path = self.save(bytes, extension(format))?;
         // Codex unified budget: original detail, at most 6000px/10000 32px patches.
@@ -333,6 +325,18 @@ pub fn decode_image(bytes: &[u8]) -> Result<(image::DynamicImage, ImageFormat)> 
     img.apply_orientation(orientation);
     Ok((img, format))
 }
+// Serialize imports through preparation so full decoded images do not accumulate.
+pub(crate) static DECODER: Mutex<()> = Mutex::new(());
+
+/// Validate the entire animation before accepting an immutable image snapshot.
+pub(crate) fn validated_image(bytes: &[u8]) -> Result<(image::DynamicImage, ImageFormat)> {
+    let decoded = decode_image(bytes).context(InvalidImage)?;
+    if decoded.1 == ImageFormat::Gif {
+        validate_gif(bytes).context(InvalidImage)?;
+    }
+    Ok(decoded)
+}
+
 fn extension(format: ImageFormat) -> &'static str {
     match format {
         ImageFormat::Png => "png",

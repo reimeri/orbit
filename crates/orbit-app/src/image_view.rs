@@ -274,8 +274,8 @@ impl Viewer {
         .padding(3);
         hover(base, remove)
     }
-    pub fn open(&mut self, media: &Media) -> Task<Message> {
-        self.open_source(media.path.clone(), None)
+    pub fn open(&mut self, path: PathBuf) -> Task<Message> {
+        self.open_source(path, None)
     }
     pub fn open_bytes(&mut self, title: &str, bytes: Arc<Vec<u8>>) -> Task<Message> {
         self.open_source(PathBuf::from(title), Some(bytes))
@@ -1576,7 +1576,7 @@ mod tests {
         assert_eq!(frames.len(), 2);
         let mut viewer = Viewer::default();
         let mut recent = RecentPreviews::default();
-        let _task = viewer.open(&media);
+        let _task = viewer.open(media.path.clone());
         let generation = viewer.generation;
         viewer.close();
         viewer.update(Message::Loaded(
@@ -1586,7 +1586,7 @@ mod tests {
         ));
         assert!(viewer.frames.is_none());
         assert!(!viewer.playing);
-        let _task = viewer.open(&media);
+        let _task = viewer.open(media.path.clone());
         viewer.update(Message::Loaded(
             generation,
             media.path.clone(),

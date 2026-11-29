@@ -1,6 +1,16 @@
 //! Family admission, cancellation, and atomic deletion from the session library.
 use super::*;
 
+/// The database deletion succeeded; only private file cleanup remains to retry.
+#[derive(Debug)]
+pub struct DeletionCommitted(String);
+impl std::fmt::Display for DeletionCommitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for DeletionCommitted {}
+
 enum Deletion<'a> {
     Session(&'a str),
     Project(&'a std::path::Path),
@@ -175,6 +185,12 @@ impl Harness {
         drop(local);
         drop(global);
         let mut cleanup_errors = Vec::new();
+        if let Some(path) = deleted_project {
+            let dir = self.store.note_image_dir(path);
+            if let Err(e) = crate::store::remove_note_image_dir(&dir) {
+                cleanup_errors.push(format!("{}: {e:#}", dir.display()));
+            }
+        }
         for owner in unused_media {
             if let Err(e) = crate::media::remove(&self.store.root().join("media").join(&owner)) {
                 cleanup_errors.push(format!("{owner}: {e:#}"));
@@ -183,11 +199,17 @@ impl Harness {
         self.catalog_revision.fetch_add(1, Ordering::Release);
         self.changes.send_replace(());
         if !cleanup_errors.is_empty() {
-            bail!(
-                "Session family was deleted and cannot be recreated by late callbacks, but private media cleanup needs attention under {}: {}",
-                self.store.root().join("media").display(),
+            return Err(DeletionCommitted(format!(
+                "{} was deleted, but private media cleanup needs attention under {}: {}",
+                if project_deletion {
+                    "Project library data"
+                } else {
+                    "Session family"
+                },
+                self.store.root().display(),
                 cleanup_errors.join("; ")
-            );
+            ))
+            .into());
         }
         Ok(())
     }

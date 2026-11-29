@@ -1,66 +1,87 @@
 //! Native Wayland image clipboard input. Snapshot the offer on paste; wait and decode off the UI and storage threads.
 use orbit_core::media::{MAX_BYTES, Media, MediaStore};
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Clone, Debug)]
-pub enum Input {
-    Image(Media),
+pub enum Input<I = Media> {
+    Image(I),
     Text(String),
     Empty,
 }
 
 pub enum Source {
     File(PathBuf),
-    Clipboard {
-        offer: Result<std::sync::mpsc::Receiver<std::io::Result<Option<Vec<u8>>>>, String>,
-        text: std::sync::mpsc::Receiver<Option<String>>,
-    },
+    Clipboard(Clipboard),
+}
+
+/// The MIME and transfer pipe are captured together at the keypress.
+pub struct Clipboard {
+    pub image: bool,
+    transfer: tokio::task::JoinHandle<anyhow::Result<Input<Arc<Vec<u8>>>>>,
+}
+
+impl Clipboard {
+    pub fn capture() -> std::io::Result<Self> {
+        let offer = winit::platform::wayland::clipboard_offer()?;
+        let image = offer
+            .as_ref()
+            .is_some_and(|(mime, _)| mime.starts_with("image/"));
+        // Drain immediately, even if an earlier paste is still being applied.
+        let transfer = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let Some((_, fd)) = offer else {
+                return Ok(Input::Empty);
+            };
+            let mut pipe =
+                tokio::net::unix::pipe::Receiver::from_owned_fd(fd)?.take((MAX_BYTES + 1) as u64);
+            let mut bytes = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), pipe.read_to_end(&mut bytes)).await??;
+            anyhow::ensure!(
+                bytes.len() <= MAX_BYTES,
+                "Clipboard exceeds the {MAX_BYTES} byte limit"
+            );
+            if image {
+                Ok(Input::Image(Arc::new(bytes)))
+            } else {
+                Ok(Input::Text(
+                    String::from_utf8(bytes)?
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n"),
+                ))
+            }
+        });
+        Ok(Self { image, transfer })
+    }
+
+    pub async fn read(mut self) -> anyhow::Result<Input<Arc<Vec<u8>>>> {
+        (&mut self.transfer).await?
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        self.transfer.abort();
+    }
 }
 
 impl Source {
-    pub fn clipboard(
-        text: std::sync::mpsc::Receiver<Option<String>>,
-        on_image: impl FnOnce() + Send + 'static,
-    ) -> Self {
-        Self::Clipboard {
-            offer: winit::platform::wayland::request_image_clipboard(MAX_BYTES, on_image)
-                .map_err(|e| e.to_string()),
-            text,
-        }
-    }
-
-    pub fn prepare(self, root: &Path) -> Result<Input, String> {
-        match self {
+    pub async fn prepare(self, root: PathBuf) -> anyhow::Result<Input> {
+        let store = MediaStore::new(root);
+        let image = match self {
             Self::File(path) => {
-                let bytes = orbit_core::media::read(&path).map_err(|e| format!("{e:#}"))?;
-                image(root, &bytes)
+                tokio::task::spawn_blocking(move || store.image(&orbit_core::media::read(&path)?))
+                    .await??
             }
-            Self::Clipboard { offer, text } => {
-                let bytes = offer?.recv_timeout(Duration::from_secs(12))
-                    .map_err(|e| format!("Could not read clipboard: {e}. Copy the image again or drop its file into the chat."))?
-                    .map_err(|e| e.to_string())?;
-                match bytes {
-                    Some(bytes) => image(root, &bytes),
-                    None => Ok(text
-                        .recv_timeout(Duration::from_secs(12))
-                        .map_err(|e| {
-                            format!("Could not read clipboard text: {e}. Copy it again and retry.")
-                        })?
-                        .map_or(Input::Empty, Input::Text)),
+            Self::Clipboard(clipboard) => match clipboard.read().await? {
+                Input::Image(bytes) => {
+                    tokio::task::spawn_blocking(move || store.image(&bytes)).await??
                 }
-            }
-        }
+                Input::Text(text) => return Ok(Input::Text(text)),
+                Input::Empty => return Ok(Input::Empty),
+            },
+        };
+        Ok(Input::Image(image))
     }
-}
-
-fn image(root: &Path, bytes: &[u8]) -> Result<Input, String> {
-    MediaStore::new(root.to_owned())
-        .image(bytes)
-        .map(Input::Image)
-        .map_err(|e| format!("{e:#}"))
 }
 // Exercise the exact backend URI parser in the normal workspace test suite.
 #[cfg(test)]

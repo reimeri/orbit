@@ -1,6 +1,7 @@
 //! Durable Orbit state. Provider context and the complete visible transcript are separate.
 pub mod activity;
 mod forks;
+mod note_images;
 use crate::{
     agent::subagents::Profile,
     history::{History, Record},
@@ -8,6 +9,8 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 pub use forks::ForkOrigin;
+pub(crate) use note_images::remove_note_image_dir;
+pub use note_images::{NoteImage, PublishedImage};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

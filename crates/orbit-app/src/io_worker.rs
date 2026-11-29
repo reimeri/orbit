@@ -63,6 +63,7 @@ pub enum Lane {
     Family(String),
     NewDraft,
     Notes,
+    NoteImages(std::path::PathBuf),
     Catalog,
     ApiKey,
     Maintenance,

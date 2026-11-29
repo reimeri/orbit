@@ -46,7 +46,7 @@ pub(super) async fn dispatch(app: &mut App, message: Message) {
     let task = app.update(message);
     drain(app, task).await;
 }
-async fn drain(app: &mut App, task: Task<Message>) {
+pub(super) async fn drain(app: &mut App, task: Task<Message>) {
     use iced::futures::StreamExt;
     let mut image_renderer = None;
     let mut pending = std::collections::VecDeque::from([task]);
@@ -173,7 +173,7 @@ fn header_renderer() -> iced::Renderer {
     crate::test_renderer::new(16.)
 }
 
-fn displayed_text(view: Element<'_, Message>, size: iced::Size) -> String {
+pub(super) fn displayed_text(view: Element<'_, Message>, size: iced::Size) -> String {
     let mut renderer = header_renderer();
     let mut ui = iced_runtime::UserInterface::build(
         view,
@@ -335,7 +335,7 @@ impl UiBounds {
     }
 }
 
-fn footer_key(key: keyboard::key::Named) -> Message {
+pub(super) fn footer_key(key: keyboard::key::Named) -> Message {
     Message::Event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(key),
         modified_key: keyboard::Key::Named(key),

@@ -1,4 +1,4 @@
-# Orbit Wayland image input
+# Orbit Wayland image clipboard and file drops
 
 Base: the official crates.io `winit` **0.30.13** release archive.
 `default.nix` pins its version and SHA-256; `wayland-image-input.patch` contains
@@ -8,23 +8,24 @@ store, not copied into this repository.
 Upstream 0.30 has no Wayland `wl_data_device` destination; iced's clipboard API
 only exposes text. Orbit's local patch registers an ordinary data device per seat,
 negotiates Copy for local `text/uri-list` drops, and emits the existing
-`WindowEvent::DroppedFile`. A small `platform::wayland::request_image_clipboard`
-API lets Orbit's worker request PNG/JPEG/WebP/GIF bytes from the focused client's
-selection, without unsafe/raw handles or clipboard-manager protocols. A nonblocking
-callback signals a supported image offer before opening its transfer pipe, so the
-composer can show a pending tile without flashing one for a text paste. It neither
-owns/replaces the clipboard nor moves/deletes source files. No X11 features are
-enabled.
+`WindowEvent::DroppedFile`. `platform::wayland::clipboard_offer` selects the preferred
+image or UTF-8 text MIME on the input seat and returns its pipe immediately.
+Orbit drains that single pipe asynchronously with a ten-second timeout and byte
+limit. No X11, helper executable or clipboard-manager protocol is involved.
 
-All pipe reads run through calloop with nonblocking descriptors, a ten-second
-timeout and byte limits (1 MiB of URI metadata; caller-provided image limit).
+For a copy, `copy_clipboard_file` sets the selection during the button action,
+using the seat's input serial and an open file. It does not first read the image
+or round-trip through the storage worker. Requests from paste targets stream the
+original bytes off the event loop, even after Orbit loses focus or unlinks the
+note image. Nonblocking writes have a ten-second deadline.
+
+URI reads run through calloop with a ten-second timeout and a 1 MiB limit.
 Dropped offers are owned by their transfer until finish/destruction, not the next
 drag's enter/leave lifecycle. The implementation dispatches the small destination
 protocol directly to avoid SCTK 0.19's destruction of still-transferring dropped
-offers when a new drag enters. Clipboard requests arrive via a waking channel;
-there is no polling timer. Selection follows the seat delivering the latest key
-press and is cleared on keyboard-focus loss/removal. Pipe descriptors are created
-close-on-exec so agent subprocesses cannot inherit clipboard transfers. The app waits for replies only off its UI thread.
+offers when a new drag enters. Selection follows the latest keyboard, pointer-button
+or touch input and is cleared on keyboard-focus loss/removal. Transfer pipes
+are close-on-exec so agent subprocesses cannot inherit them.
 
 Cargo uses the application's root lockfile, not the release archive's. App tests
 include the patched URI parser directly so spaces, Unicode and rejection of

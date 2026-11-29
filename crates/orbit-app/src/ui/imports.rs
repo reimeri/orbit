@@ -13,7 +13,7 @@ enum Step {
 
 #[derive(PartialEq)]
 enum Tile {
-    AwaitingImageOffer(u64),
+    Hidden,
     Visible,
     PublishingOffscreen,
 }
@@ -30,21 +30,10 @@ struct Import {
 #[derive(Default)]
 pub(super) struct Imports {
     queue: VecDeque<Import>,
-    next_paste: u64,
     pub(super) retry_on_save: bool,
 }
 
 impl Imports {
-    pub(super) fn image_offered(&mut self, paste: u64) {
-        // The transfer can fail or finish before iced delivers its offer notice.
-        if let Some(p) = self
-            .queue
-            .iter_mut()
-            .find(|p| p.tile == Tile::AwaitingImageOffer(paste))
-        {
-            p.tile = Tile::Visible;
-        }
-    }
     pub(super) fn tiles(
         &self,
         owner: Option<DraftKey>,
@@ -117,24 +106,19 @@ impl App {
                     self.error = Some("Two clipboard pastes are pending. Wait for them to finish, then paste again.".into());
                     return;
                 }
-                let (send, text) = std::sync::mpsc::channel();
-                let mut send = Some(send);
-                self.tasks.push(iced::clipboard::read().then(move |text| {
-                    // A deleted draft may already have released its pending request.
-                    let _ = send.take().expect("one clipboard text reply").send(text);
-                    Task::none()
-                }));
-                let paste = self.imports.next_paste;
-                self.imports.next_paste += 1;
-                let (notify, offered) = tokio::sync::oneshot::channel();
-                let source = Source::clipboard(text, move || {
-                    let _ = notify.send(());
-                });
-                self.tasks.push(
-                    Task::future(async move { offered.await.ok() })
-                        .and_then(move |()| Task::done(Message::ClipboardImageOffered(paste))),
-                );
-                (source, Tile::AwaitingImageOffer(paste))
+                let clipboard = match crate::attachments::Clipboard::capture() {
+                    Ok(clipboard) => clipboard,
+                    Err(e) => {
+                        self.error = Some(format!("Could not paste: {e}"));
+                        return;
+                    }
+                };
+                let tile = if clipboard.image {
+                    Tile::Visible
+                } else {
+                    Tile::Hidden
+                };
+                (Source::Clipboard(clipboard), tile)
             }
         };
         self.imports.queue.push_back(Import {
@@ -222,11 +206,10 @@ impl App {
                     let root = h.store.root().join("attachments");
                     self.tasks.push(Task::future(async move {
                         Message::AttachmentLoaded(
-                            tokio::task::spawn_blocking(move || source.prepare(&root))
+                            source
+                                .prepare(root)
                                 .await
-                                .unwrap_or_else(|e| {
-                                    Err(format!("Attachment preparation failed: {e}"))
-                                }),
+                                .map_err(|e| format!("Attachment preparation failed: {e:#}")),
                         )
                     }));
                     break;
@@ -310,25 +293,15 @@ mod tests {
     use crate::ui::tests::{app, dispatch};
 
     #[tokio::test]
-    async fn clipboard_tiles_follow_confirmed_offers_not_paste_or_reply_order() {
+    async fn a_queued_image_advances_after_a_text_paste() {
         let mut app = app();
         let root = app.smoke_dir.clone().unwrap();
         dispatch(&mut app, Message::Create(root)).await;
 
-        // Stand in for two Wayland offers. Neither MIME has arrived yet.
-        let mut paste = || {
-            let _ = app.update(Message::Paste);
-            let Tile::AwaitingImageOffer(id) = app.imports.queue.back().unwrap().tile else {
-                panic!("paste should await its offer");
-            };
-            id
-        };
-        let text_paste = paste();
-        let image_paste = paste();
+        let _ = app.update(Message::Paste); // empty/text clipboard: no tile
         let tiles = |app: &App| app.imports.tiles(app.draft_key()).collect::<Vec<_>>();
         assert!(tiles(&app).is_empty());
-
-        dispatch(&mut app, Message::ClipboardImageOffered(image_paste)).await;
+        app.import(Some(PathBuf::from("image.png")));
         assert!(matches!(
             tiles(&app).as_slice(),
             [PendingAttachment::Queued]
@@ -344,7 +317,7 @@ mod tests {
             Message::AttachmentLoaded(Err("transfer failed".into())),
         )
         .await;
-        dispatch(&mut app, Message::ClipboardImageOffered(text_paste)).await;
+
         assert!(tiles(&app).is_empty());
     }
 }

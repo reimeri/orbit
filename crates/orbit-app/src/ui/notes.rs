@@ -1,12 +1,15 @@
+pub(super) mod images;
 use super::*;
 use crate::editor_history::History;
 use iced::widget::column;
+use orbit_core::store::NoteImage;
 use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub enum Input {
     Editor(text_editor::Action),
     History(Direction),
+    Paste,
 }
 
 #[derive(Clone, Debug)]
@@ -15,6 +18,7 @@ pub enum Action {
     Autosave(Instant),
     Edit(PathBuf, Input),
     Loaded(PathBuf, u64, Result<String, String>),
+    Images(PathBuf, images::Action),
     Saved(PathBuf, u64, Result<(), String>),
     Retry(PathBuf),
 }
@@ -31,14 +35,34 @@ struct Note {
     generation: u64,
     content: text_editor::Content,
     history: History,
+    images: images::Strip,
     status: Status,
     saving: bool,
+}
+
+impl Note {
+    fn edit(&mut self, action: Input) {
+        let changed = match action {
+            Input::Editor(action) => {
+                let changed = matches!(action, text_editor::Action::Edit(_));
+                self.history.perform(&mut self.content, action);
+                changed
+            }
+            Input::Paste => unreachable!("handled as a clipboard request"),
+            Input::History(dir) => self.history.replay(&mut self.content, dir),
+        };
+        if changed {
+            self.status = Status::Dirty(Instant::now() + Duration::from_millis(500));
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct State {
     active: Option<PathBuf>,
     generation: u64,
+    paste_id: u64,
+    pub(super) copied_images: HashMap<NoteImage, Instant>,
     // Keep inactive editors only until outstanding I/O completes or a failed save is retried.
     notes: HashMap<PathBuf, Note>,
 }
@@ -49,6 +73,30 @@ impl State {
         if self.active.as_deref() == Some(project) {
             self.active = None;
         }
+    }
+
+    pub(super) fn image_io_pending(&self) -> bool {
+        self.notes.values().any(|n| n.images.writing())
+    }
+
+    pub(super) fn reading_clipboard(&self) -> bool {
+        self.notes.values().any(|note| note.images.reading())
+    }
+
+    pub(super) fn cancel_reads(&mut self, project: Option<&Path>) {
+        for (path, note) in &mut self.notes {
+            if project.is_none_or(|p| p == path) {
+                note.images.cancel_reads();
+            }
+        }
+    }
+
+    pub(super) fn cancel_image_confirmation(&mut self) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|p| self.notes.get_mut(p))
+            .and_then(|note| note.images.confirm.take())
+            .is_some()
     }
 
     pub(super) fn needs_autosave(&self) -> bool {
@@ -79,6 +127,12 @@ impl App {
         }
         let next = project.map(Path::to_owned);
         if let Some(old) = std::mem::replace(&mut self.notes.active, next.clone()) {
+            self.notes
+                .notes
+                .get_mut(&old)
+                .expect("mounted note")
+                .images
+                .confirm = None;
             self.finish_inactive_note(&old);
         }
         if let Some(path) = next
@@ -103,15 +157,18 @@ impl App {
                 generation,
                 content: text_editor::Content::new(),
                 history: History::default(),
+                images: Default::default(),
                 status: Status::Loading,
                 saving: false,
             },
         );
+        let gallery = self.load_note_images(path.clone(), generation);
+        self.tasks.push(gallery);
         self.tasks.push(self.io.run_in([Lane::Notes], move || {
-            let result = store
+            let text = store
                 .load_project_note(&path)
                 .map_err(|e| format!("Could not load notes: {e:#}"));
-            Message::Notes(Action::Loaded(path, generation, result))
+            Message::Notes(Action::Loaded(path, generation, text))
         }));
     }
 
@@ -122,7 +179,9 @@ impl App {
         }
         match note.status {
             Status::Loading | Status::Clean | Status::LoadFailed(_) => {
-                self.notes.notes.remove(path);
+                if !note.images.busy() {
+                    self.notes.notes.remove(path);
+                }
             }
             Status::Dirty(_) => self.save_note(path),
             Status::SaveFailed(_) => {}
@@ -185,30 +244,24 @@ impl App {
                     self.save_note(&path);
                 }
             }
+            Action::Edit(path, Input::Paste) => {
+                return self.note_image_action(path, images::Action::Paste);
+            }
+            Action::Images(path, action) => return self.note_image_action(path, action),
             Action::Edit(path, action) => {
                 if self.notes.active.as_ref() == Some(&path) && self.notes_editable() {
                     let note = self.notes.notes.get_mut(&path).expect("mounted note");
                     if !matches!(note.status, Status::Loading | Status::LoadFailed(_)) {
-                        let changed = match action {
-                            Input::Editor(action) => {
-                                let changed = matches!(action, text_editor::Action::Edit(_));
-                                note.history.perform(&mut note.content, action);
-                                changed
-                            }
-                            Input::History(dir) => note.history.replay(&mut note.content, dir),
-                        };
-                        if changed {
-                            note.status =
-                                Status::Dirty(Instant::now() + Duration::from_millis(500));
-                        }
+                        note.images.confirm = None;
+                        note.edit(action);
                     }
                 }
             }
-            Action::Loaded(path, generation, result) => {
+            Action::Loaded(path, generation, text) => {
                 if let Some(note) = self.notes.notes.get_mut(&path)
                     && note.generation == generation
                 {
-                    match result {
+                    match text {
                         Ok(value) => {
                             note.content = text_editor::Content::with_text(&value);
                             note.status = Status::Clean;
@@ -266,7 +319,9 @@ impl App {
         if !matches!(note.status, Status::Loading | Status::LoadFailed(_)) && self.notes_editable()
         {
             editor = editor.on_action(Input::Editor).key_binding(|event| {
-                if let Some(dir) = Direction::from_key_press(&event) {
+                if super::paste_key(&event) {
+                    Some(text_editor::Binding::Custom(Input::Paste))
+                } else if let Some(dir) = Direction::from_key_press(&event) {
                     Some(text_editor::Binding::Custom(Input::History(dir)))
                 } else {
                     text_editor::Binding::from_key_press(event)
@@ -275,6 +330,24 @@ impl App {
         }
         let editor: Element<'_, Input> = editor.into();
         let mut body = column![editor.map(move |a| Message::Notes(Action::Edit(path.clone(), a)))];
+        if !matches!(note.status, Status::Loading | Status::LoadFailed(_)) {
+            if let Some(strip) = note.images.view(path, &self.notes.copied_images) {
+                body = body.push(strip);
+            }
+            if !note.images.gallery.errors.is_empty() {
+                body = body.push(
+                    column![
+                        text(note.images.gallery.errors.join("\n")).size(13),
+                        theme::button("Retry images")
+                            .on_press_maybe((!note.images.busy()).then(|| Message::Notes(
+                                Action::Images(path.clone(), images::Action::Reload)
+                            )))
+                            .style(secondary)
+                    ]
+                    .padding(RIGHT_PANEL_PADDING),
+                );
+            }
+        }
         match &note.status {
             Status::LoadFailed(e) | Status::SaveFailed(e) => {
                 body = body.push(
