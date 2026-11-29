@@ -42,7 +42,11 @@ impl Harness {
     fn remove_sessions(&self, target: Deletion<'_>) -> Result<()> {
         // A project spans an open-ended set of families; close admission while
         // discovering and deleting it. A single-family deletion is local.
-        let project_deletion = matches!(target, Deletion::Project(_));
+        let deleted_project = match target {
+            Deletion::Project(path) => Some(path),
+            Deletion::Session(_) => None,
+        };
+        let project_deletion = deleted_project.is_some();
         let global = project_deletion.then(|| self.library.write().expect("library lock"));
         let local = (!project_deletion).then(|| self.library.read().expect("library lock"));
         let parents: HashSet<String> = match target {
@@ -126,7 +130,7 @@ impl Harness {
             .filter_map(|c| c.code.media_lifecycle())
             .collect();
         // Delete the whole family atomically before evicting runtime state.
-        let unused_media = self.store.delete_sessions(&ids)?;
+        let unused_media = self.store.delete_sessions(&ids, deleted_project)?;
         for lease in &mut media_leases {
             **lease = false;
         }

@@ -81,12 +81,12 @@ For a declarative NixOS install, add Orbit as an input and package in your syste
 
 Orbit stores state under `$XDG_CONFIG_HOME/orbit` (default `~/.config/orbit`):
 
-| Path                              | Contents                                                                    |
-| --------------------------------- | --------------------------------------------------------------------------- |
-| `settings.json`                   | Projects, favorites, layout and defaults                                    |
-| `browser/`                        | CEF state and per-project browser profiles (cookies and site storage)       |
-| `worktrees/`                      | Orbit-managed Git worktrees, grouped by repository; not a disposable cache  |
-| `sessions.sqlite3`                | Sessions, drafts, transcripts, provider context, forks and subagent results |
-| `media/`, `attachments/`          | Saved tool media and snapshots of images attached to prompts                |
-| `auth.json`, `image-api-key.json` | OAuth credentials and the optional image API key                            |
-| `instance.lock`                   | Prevents concurrent writes by two app instances                             |
+| Path                              | Contents                                                                                   |
+| --------------------------------- | ------------------------------------------------------------------------------------------ |
+| `settings.json`                   | Projects, favorites, layout and defaults                                                   |
+| `browser/`                        | CEF state and per-project browser profiles (cookies and site storage)                      |
+| `worktrees/`                      | Orbit-managed Git worktrees, grouped by repository; not a disposable cache                 |
+| `sessions.sqlite3`                | Project notes, sessions, drafts, transcripts, provider context, forks and subagent results |
+| `media/`, `attachments/`          | Saved tool media and snapshots of images attached to prompts                               |
+| `auth.json`, `image-api-key.json` | OAuth credentials and the optional image API key                                           |
+| `instance.lock`                   | Prevents concurrent writes by two app instances                                            |

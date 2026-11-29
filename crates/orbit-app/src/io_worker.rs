@@ -62,6 +62,7 @@ impl CatalogWriter {
 pub enum Lane {
     Family(String),
     NewDraft,
+    Notes,
     Catalog,
     ApiKey,
     Maintenance,

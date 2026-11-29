@@ -19,6 +19,9 @@ async fn project_management_persists_names_stash_and_retries_deletion_without_to
     let other = app.selected.clone().unwrap();
     let h = app.harness.as_ref().unwrap().clone();
 
+    h.store
+        .save_project_note(&path, "private reminder")
+        .unwrap();
     dispatch(&mut app, Message::RenameProject(path.clone())).await;
     dispatch(&mut app, Message::ModalInput("   ".into())).await;
     dispatch(&mut app, Message::Confirm).await;
@@ -63,7 +66,24 @@ async fn project_management_persists_names_stash_and_retries_deletion_without_to
     assert_eq!(h.store.load().unwrap().0.projects.len(), 1);
     assert!(h.store.load_session(&first).is_ok());
     assert!(h.store.load_session(&second).is_ok());
+    assert_eq!(
+        h.store.load_project_note(&path).unwrap(),
+        "private reminder"
+    );
     sqlite::allow_writes(&db, "sessions");
+    sqlite::fail_writes(&db, "project_notes", "fixture note delete failure");
+    dispatch(&mut app, Message::Confirm).await;
+    assert!(
+        app.error
+            .as_ref()
+            .unwrap()
+            .contains("fixture note delete failure")
+    );
+    assert!(
+        h.store.load_session(&first).is_ok(),
+        "note and conversation deletion must roll back together"
+    );
+    sqlite::allow_writes(&db, "project_notes");
     dispatch(&mut app, Message::ErrorDismiss).await;
     let delete = app.update(Message::Confirm);
     let resume = !app.catalog.settings.resume_last;
@@ -74,6 +94,7 @@ async fn project_management_persists_names_stash_and_retries_deletion_without_to
     assert!(h.store.load().unwrap().0.projects.is_empty());
     assert!(h.store.load_session(&first).is_err());
     assert!(h.store.load_session(&second).is_err());
+    assert!(h.store.load_project_note(&path).unwrap().is_empty());
     assert!(h.store.load_session(&other).is_ok());
     assert_eq!(app.selected.as_ref(), Some(&other));
     assert_eq!(std::fs::read_to_string(file).unwrap(), "project source");

@@ -1,0 +1,305 @@
+use super::*;
+use crate::editor_history::History;
+use iced::widget::column;
+use std::time::Instant;
+
+#[derive(Clone, Debug)]
+pub enum Input {
+    Editor(text_editor::Action),
+    History(Direction),
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    Toggle,
+    Autosave(Instant),
+    Edit(PathBuf, Input),
+    Loaded(PathBuf, u64, Result<String, String>),
+    Saved(PathBuf, u64, Result<(), String>),
+    Retry(PathBuf),
+}
+
+enum Status {
+    Loading,
+    LoadFailed(String),
+    Clean,
+    Dirty(Instant),
+    SaveFailed(String),
+}
+
+struct Note {
+    generation: u64,
+    content: text_editor::Content,
+    history: History,
+    status: Status,
+    saving: bool,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    active: Option<PathBuf>,
+    generation: u64,
+    // Keep inactive editors only until outstanding I/O completes or a failed save is retried.
+    notes: HashMap<PathBuf, Note>,
+}
+
+impl State {
+    pub(super) fn forget(&mut self, project: &Path) {
+        self.notes.remove(project);
+        if self.active.as_deref() == Some(project) {
+            self.active = None;
+        }
+    }
+
+    pub(super) fn needs_autosave(&self) -> bool {
+        self.notes
+            .values()
+            .any(|n| !n.saving && matches!(n.status, Status::Dirty(_)))
+    }
+
+    pub(super) fn unsaved(&self) -> Vec<(PathBuf, String)> {
+        self.notes
+            .iter()
+            .filter(|(_, n)| {
+                n.saving || matches!(n.status, Status::Dirty(_) | Status::SaveFailed(_))
+            })
+            .map(|(p, n)| (p.clone(), n.content.text()))
+            .collect()
+    }
+}
+
+impl App {
+    pub(super) fn sync_notes(&mut self) {
+        let project = self
+            .current()
+            .filter(|_| self.right_panel == Some(RightPanel::Notes))
+            .map(|s| self.catalog.project_origin(&s.project));
+        if self.notes.active.as_deref() == project {
+            return;
+        }
+        let next = project.map(Path::to_owned);
+        if let Some(old) = std::mem::replace(&mut self.notes.active, next.clone()) {
+            self.finish_inactive_note(&old);
+        }
+        if let Some(path) = next
+            && !self.notes.notes.contains_key(&path)
+        {
+            self.load_note(path);
+        }
+    }
+
+    fn load_note(&mut self, path: PathBuf) {
+        let store = self
+            .harness
+            .as_ref()
+            .expect("selected project")
+            .store
+            .clone();
+        self.notes.generation += 1;
+        let generation = self.notes.generation;
+        self.notes.notes.insert(
+            path.clone(),
+            Note {
+                generation,
+                content: text_editor::Content::new(),
+                history: History::default(),
+                status: Status::Loading,
+                saving: false,
+            },
+        );
+        self.tasks.push(self.io.run_in([Lane::Notes], move || {
+            let result = store
+                .load_project_note(&path)
+                .map_err(|e| format!("Could not load notes: {e:#}"));
+            Message::Notes(Action::Loaded(path, generation, result))
+        }));
+    }
+
+    fn finish_inactive_note(&mut self, path: &Path) {
+        let note = &self.notes.notes[path];
+        if note.saving {
+            return;
+        }
+        match note.status {
+            Status::Loading | Status::Clean | Status::LoadFailed(_) => {
+                self.notes.notes.remove(path);
+            }
+            Status::Dirty(_) => self.save_note(path),
+            Status::SaveFailed(_) => {}
+        }
+    }
+
+    fn save_note(&mut self, path: &Path) {
+        // Project deletion owns the next storage barrier. Don't enqueue writes behind it.
+        if self.catalog_save_after_delete.is_some() || self.closing || self.close_requested {
+            return;
+        }
+        let note = self.notes.notes.get_mut(path).expect("note to save");
+        let store = self
+            .harness
+            .as_ref()
+            .expect("selected project")
+            .store
+            .clone();
+        let value = note.content.text();
+        let generation = note.generation;
+        let path = path.to_owned();
+        note.saving = true;
+        note.status = Status::Clean;
+        self.tasks.push(self.io.run_in([Lane::Notes], move || {
+            let result = store.save_project_note(&path, &value)
+                .map_err(|e| format!("Could not save notes for {}: {e:#}. Your edits are still in Orbit; fix storage and retry in Notes.", path.display()));
+            Message::Notes(Action::Saved(path, generation, result))
+        }));
+    }
+
+    fn notes_editable(&self) -> bool {
+        self.modal.is_none()
+            && self.context_menu.is_none()
+            && !self.close_requested
+            && !self.closing
+            && self.catalog_save_after_delete.is_none()
+    }
+
+    pub(super) fn note_action(&mut self, action: Action) -> Task<Message> {
+        match action {
+            Action::Toggle => {
+                self.toggle_right_panel(RightPanel::Notes);
+                if self.right_panel == Some(RightPanel::Notes) {
+                    self.file_completion.dismiss();
+                    self.chat_selection.borrow_mut().clear();
+                    return widget::operation::focus("project-note");
+                }
+            }
+            Action::Autosave(now) => {
+                let due: Vec<_> = self
+                    .notes
+                    .notes
+                    .iter()
+                    .filter(|(_, n)| {
+                        !n.saving && matches!(n.status, Status::Dirty(deadline) if now >= deadline)
+                    })
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                for path in due {
+                    self.save_note(&path);
+                }
+            }
+            Action::Edit(path, action) => {
+                if self.notes.active.as_ref() == Some(&path) && self.notes_editable() {
+                    let note = self.notes.notes.get_mut(&path).expect("mounted note");
+                    if !matches!(note.status, Status::Loading | Status::LoadFailed(_)) {
+                        let changed = match action {
+                            Input::Editor(action) => {
+                                let changed = matches!(action, text_editor::Action::Edit(_));
+                                note.history.perform(&mut note.content, action);
+                                changed
+                            }
+                            Input::History(dir) => note.history.replay(&mut note.content, dir),
+                        };
+                        if changed {
+                            note.status =
+                                Status::Dirty(Instant::now() + Duration::from_millis(500));
+                        }
+                    }
+                }
+            }
+            Action::Loaded(path, generation, result) => {
+                if let Some(note) = self.notes.notes.get_mut(&path)
+                    && note.generation == generation
+                {
+                    match result {
+                        Ok(value) => {
+                            note.content = text_editor::Content::with_text(&value);
+                            note.status = Status::Clean;
+                        }
+                        Err(error) => note.status = Status::LoadFailed(error),
+                    }
+                }
+            }
+            Action::Saved(path, generation, result) => {
+                if let Some(note) = self.notes.notes.get_mut(&path)
+                    && note.generation == generation
+                {
+                    note.saving = false;
+                    if let Err(error) = result {
+                        if self.notes.active.as_ref() != Some(&path) {
+                            self.error = Some(error.clone());
+                        }
+                        note.status = Status::SaveFailed(error);
+                    }
+                    if self.notes.active.as_ref() != Some(&path) {
+                        self.finish_inactive_note(&path);
+                    }
+                }
+            }
+            Action::Retry(path) => {
+                if self.notes.active.as_ref() == Some(&path) {
+                    match self.notes.notes[&path].status {
+                        Status::LoadFailed(_) => self.load_note(path),
+                        Status::SaveFailed(_) => self.save_note(&path),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
+    pub(super) fn notes_panel(&self) -> Element<'_, Message> {
+        let Some(path) = &self.notes.active else {
+            return self
+                .panel_container(column![text("Select a project to write notes.").size(13)]);
+        };
+        let note = &self.notes.notes[path];
+        let mut editor = text_editor(&note.content)
+            .id("project-note")
+            .padding(10)
+            .style(|theme, status| {
+                let mut style = theme::editor(theme, status);
+                style.border.radius = 0.into();
+                style
+            })
+            .placeholder("Write project notes…")
+            .size(self.catalog.settings.font_size)
+            .height(Fill);
+        if !matches!(note.status, Status::Loading | Status::LoadFailed(_)) && self.notes_editable()
+        {
+            editor = editor.on_action(Input::Editor).key_binding(|event| {
+                if let Some(dir) = Direction::from_key_press(&event) {
+                    Some(text_editor::Binding::Custom(Input::History(dir)))
+                } else {
+                    text_editor::Binding::from_key_press(event)
+                }
+            });
+        }
+        let editor: Element<'_, Input> = editor.into();
+        let mut body = column![editor.map(move |a| Message::Notes(Action::Edit(path.clone(), a)))];
+        match &note.status {
+            Status::LoadFailed(e) | Status::SaveFailed(e) => {
+                body = body.push(
+                    column![
+                        text(e).size(13),
+                        theme::button("Retry")
+                            .on_press(Message::Notes(Action::Retry(path.clone())))
+                            .style(secondary)
+                    ]
+                    .spacing(12)
+                    .padding(RIGHT_PANEL_PADDING),
+                );
+            }
+            Status::Loading => {
+                body = body.push(
+                    container(text("Loading notes…").style(theme::muted).size(12))
+                        .padding(RIGHT_PANEL_PADDING),
+                );
+            }
+            _ => {}
+        }
+        container(body)
+            .width(self.panel_width())
+            .height(Fill)
+            .style(right_panel)
+            .into()
+    }
+}

@@ -257,9 +257,11 @@ async fn right_panels_share_a_close_button_at_the_top_of_the_rail() {
         app.window_width = width;
         let size = iced::Size::new(width, 560.);
         let mut headers = Vec::new();
+        let mut close_buttons = Vec::new();
         for (name, panel) in [
             ("Settings", RightPanel::Settings),
             ("Agents", RightPanel::Agents),
+            ("Notes", RightPanel::Notes),
             ("Worktrees", RightPanel::Worktrees),
             ("Changes", RightPanel::Changes),
         ] {
@@ -267,10 +269,13 @@ async fn right_panels_share_a_close_button_at_the_top_of_the_rail() {
             let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
             let mut bounds = UiBounds::default();
             ui.operate(&renderer, &mut bounds);
-            let title = bounds.label(name);
             let close = bounds.top_rail_control(width);
-            assert!(close.center_y() < title.y + title.height);
-            headers.push((title, close));
+            if app.right_panel != Some(RightPanel::Notes) {
+                let title = bounds.label(name);
+                assert!(close.center_y() < title.y + title.height);
+                headers.push(title);
+            }
+            close_buttons.push(close);
 
             let messages = click_at(&mut ui, &mut renderer, close.center());
             assert!(matches!(messages.as_slice(), [Message::CloseRightPanel]));
@@ -285,6 +290,11 @@ async fn right_panels_share_a_close_button_at_the_top_of_the_rail() {
         assert!(
             headers.iter().all(|header| header == &headers[0]),
             "headers differ at width {width}: {headers:?}"
+        );
+        assert!(
+            close_buttons
+                .iter()
+                .all(|button| button == &close_buttons[0])
         );
     }
 }

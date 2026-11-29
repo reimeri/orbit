@@ -8,6 +8,7 @@ mod forks;
 mod imports;
 #[cfg(any(test, feature = "staged-capture"))]
 mod marketing;
+mod notes;
 mod panels;
 mod transcript;
 use panels::RightPanel;
@@ -35,6 +36,7 @@ use crate::{
     pointer_input::{Press, dismiss_layer, pointer_input},
     spellcheck, tool_output,
 };
+use anyhow::Context as _;
 use iced::Theme;
 use iced::futures::SinkExt;
 use iced::{
@@ -266,6 +268,7 @@ pub struct App {
     api_key_configured: bool,
     forks: forks::Index,
     right_panel: Option<RightPanel>,
+    notes: notes::State,
     jump_after_select: Option<(String, String)>,
     context_menu: Option<ContextMenu>,
     stashed_open: bool,
@@ -466,6 +469,7 @@ pub enum Message {
     ToggleSettings,
     CloseRightPanel,
     ToggleAgents,
+    Notes(notes::Action),
     Changes(changes::Action),
     Worktree(worktrees::Action),
     StopAgent(String),
@@ -652,6 +656,7 @@ impl App {
             api_key_configured: false,
             forks: Default::default(),
             right_panel: None,
+            notes: notes::State::default(),
             jump_after_select: None,
             context_menu: None,
             stashed_open: false,
@@ -834,7 +839,10 @@ impl App {
                 previous.separate_edits();
             }
             if let Some(id) = &active
-                && self.right_panel != Some(RightPanel::Settings)
+                && !matches!(
+                    self.right_panel,
+                    Some(RightPanel::Settings | RightPanel::Notes)
+                )
                 && !self.search_active
                 && self.find.is_none()
                 && self.modal.is_none()
@@ -1265,6 +1273,7 @@ impl App {
         );
         let task = self.update_inner(message);
         self.sync_browser();
+        self.sync_notes();
         self.advance_imports();
         if let Some(RightPanel::Forks(panel)) = &self.right_panel
             && self.fork_family() != Some(panel.family.as_str())
@@ -1709,6 +1718,7 @@ impl App {
                             .is_some_and(|session| session.child.is_none())
                             && self.active_questionnaire.is_none()
                             && self.modal.is_none()
+                            && self.right_panel != Some(RightPanel::Notes)
                         {
                             self.tasks.push(widget::operation::focus("composer"));
                         }
@@ -1918,6 +1928,7 @@ impl App {
                     self.selected = None;
                 }
                 if result.is_ok() {
+                    self.notes.forget(&path);
                     self.catalog.projects.retain(|p| p.path != path);
                     if self.new_draft.project.as_ref() == Some(&path) {
                         self.new_draft.project = None;
@@ -2218,6 +2229,7 @@ impl App {
             Message::Changes(action) => return self.changes_action(action),
             Message::Browser(a) => return self.browser_action(a),
             Message::CloseRightPanel => self.set_right_panel(None),
+            Message::Notes(action) => return self.note_action(action),
             Message::ToggleAgents => self.toggle_right_panel(RightPanel::Agents),
             Message::ToggleSettings => {
                 self.toggle_right_panel(RightPanel::Settings);
@@ -3277,6 +3289,7 @@ impl App {
             return Task::none();
         }
         self.closing = true;
+        let notes = self.notes.unsaved();
         let draft = self.take_draft();
         let new_draft = self.new_draft.clone();
         let mut catalog = self.catalog.clone();
@@ -3295,6 +3308,7 @@ impl App {
                         anyhow::ensure!(std::time::Instant::now() < deadline, "Agent work has not stopped yet; wait for it to finish and retry closing");
                         std::thread::sleep(Duration::from_millis(20));
                     }
+                    for (project, text) in notes { h.store.save_project_note(&project, &text).with_context(|| format!("Save notes for {}", project.display()))?; }
                     if let Some((id,draft))=draft {h.edit(&id,|s| { s.draft=draft.text; s.draft_images=draft.images; })?;}
                     h.store.save_new_draft(&new_draft)?;
                     writer.save_state(&h.store, catalog)?;
@@ -3377,6 +3391,12 @@ impl App {
         if self.notice.is_some() {
             subscriptions
                 .push(iced::time::every(Duration::from_secs(1)).map(|_| Message::NoticeTick));
+        }
+        if self.notes.needs_autosave() {
+            subscriptions.push(
+                iced::time::every(Duration::from_secs(1))
+                    .map(|now| Message::Notes(notes::Action::Autosave(now))),
+            );
         }
         if self.draft_dirty || self.new_draft_dirty || self.imports.retry_on_save {
             subscriptions
@@ -3479,6 +3499,7 @@ impl App {
                 RightPanel::Changes => self.changes_panel(),
                 RightPanel::Worktrees => self.worktrees_panel(),
                 RightPanel::Agents => self.agents_panel(),
+                RightPanel::Notes => self.notes_panel(),
                 RightPanel::Forks(panel) => self.forks_panel(panel),
             });
             controls = controls.push(rail_button(
@@ -3507,6 +3528,12 @@ impl App {
         }
         let rail = container(
             controls
+                .push(rail_button(
+                    Icon::Pencil.view(22.),
+                    "Notes",
+                    self.right_panel == Some(RightPanel::Notes),
+                    Message::Notes(notes::Action::Toggle),
+                ))
                 .push(rail_button(
                     Icon::Diff.view(22.),
                     "Changes",
@@ -4067,8 +4094,10 @@ impl App {
                         && self.context_menu.is_none()
                         && !self.footer_menu_open
                         && self.worktrees.popup.is_none(),
-                    self.right_panel != Some(RightPanel::Settings)
-                        && !self.search_active
+                    !matches!(
+                        self.right_panel,
+                        Some(RightPanel::Settings | RightPanel::Notes)
+                    ) && !self.search_active
                         && self.find.is_none()
                         && self.modal.is_none()
                         && !self.footer_menu_open
@@ -4790,7 +4819,7 @@ impl App {
             ),
             Modal::DeleteProject(_) => (
                 "Delete project?",
-                "Permanently delete this project from Orbit and all its saved conversations, including subagents and results. Files in the project folder are not deleted. Stop all running sessions first.",
+                "Permanently delete this project from Orbit, its note, and all its saved conversations, including subagents and results. Files in the project folder are not deleted. Stop all running sessions first.",
                 "Delete project",
             ),
             Modal::Rename(_) => (

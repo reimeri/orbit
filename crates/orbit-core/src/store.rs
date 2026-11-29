@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -737,6 +740,7 @@ impl Store {
         let db = Connection::open(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS project_notes (project BLOB PRIMARY KEY NOT NULL, note TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS new_session_draft (singleton INTEGER PRIMARY KEY CHECK(singleton=1), data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, updated INTEGER NOT NULL, summary TEXT NOT NULL, metadata TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS browser_policy (session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, isolated INTEGER NOT NULL, user_control INTEGER NOT NULL);
@@ -879,6 +883,33 @@ impl Store {
         catalog.settings.validate()?;
         self.write("settings.json", catalog)
     }
+    /// Private UI notes are keyed by project, independent of conversation history.
+    pub fn load_project_note(&self, project: &Path) -> Result<String> {
+        let db = self.db.lock().expect("database lock");
+        let note = db
+            .query_row(
+                "SELECT note FROM project_notes WHERE project=?1",
+                [project.as_os_str().as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(note.unwrap_or_default())
+    }
+
+    pub fn save_project_note(&self, project: &Path, note: &str) -> Result<()> {
+        let db = self.db.lock().expect("database lock");
+        let key = project.as_os_str().as_bytes();
+        if note.is_empty() {
+            db.execute("DELETE FROM project_notes WHERE project=?1", [key])?;
+        } else {
+            db.execute(
+                "INSERT INTO project_notes VALUES (?1,?2) ON CONFLICT(project) DO UPDATE SET note=excluded.note",
+                params![key, note],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn load_new_draft(&self) -> Result<NewSessionDraft> {
         let db = self.db.lock().expect("database lock");
         let json: Option<String> = db
@@ -985,6 +1016,7 @@ impl Store {
     pub(crate) fn delete_sessions(
         &self,
         ids: &std::collections::HashSet<String>,
+        deleted_project: Option<&Path>,
     ) -> Result<Vec<String>> {
         let mut db = self.db.lock().expect("database lock");
         let tx = db.transaction()?;
@@ -995,6 +1027,12 @@ impl Store {
                 candidates.insert(row?);
             }
             tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+        }
+        if let Some(path) = deleted_project {
+            tx.execute(
+                "DELETE FROM project_notes WHERE project=?1",
+                [path.as_os_str().as_bytes()],
+            )?;
         }
         let mut unused = Vec::new();
         for owner in candidates {

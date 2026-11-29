@@ -385,7 +385,7 @@ mod tests {
         let fork = source.fork("second", &settings)?;
         db.save_session(&fork)?;
         assert!(
-            db.delete_sessions(&[source.id.clone()].into())
+            db.delete_sessions(&[source.id.clone()].into(), None)
                 .unwrap()
                 .is_empty()
         );
@@ -416,9 +416,12 @@ mod tests {
         assert_eq!(reused[0].inline.as_deref(), Some("added"));
         assert_eq!(reused[1], files[0]);
         db.save_session(&nested)?;
-        assert!(db.delete_sessions(&[fork.id.clone()].into())?.is_empty());
+        assert!(
+            db.delete_sessions(&[fork.id.clone()].into(), None)?
+                .is_empty()
+        );
         let unused: std::collections::HashSet<_> = db
-            .delete_sessions(&[nested.id.clone()].into())?
+            .delete_sessions(&[nested.id.clone()].into(), None)?
             .into_iter()
             .collect();
         assert_eq!(unused, [source.id, fork.id, nested.id].into());

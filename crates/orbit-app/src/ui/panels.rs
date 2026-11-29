@@ -6,6 +6,7 @@ pub(super) enum RightPanel {
     Browser,
     Changes,
     Forks(forks::Panel),
+    Notes,
     Settings,
     Worktrees,
 }

@@ -9,6 +9,7 @@ mod fork_actions;
 mod images;
 mod import_probe;
 mod long_reply;
+mod notes;
 mod panels_and_menus;
 mod projects;
 mod questionnaires;
@@ -225,6 +226,7 @@ struct UiBounds {
     browser_field: Option<iced::Rectangle>,
     find_input: Option<iced::Rectangle>,
     composer: Option<iced::Rectangle>,
+    note_editor: Option<iced::Rectangle>,
     focused: Option<iced::advanced::widget::Id>,
     labels: Vec<(String, iced::Rectangle)>,
     containers: Vec<iced::Rectangle>,
@@ -257,6 +259,9 @@ impl iced::advanced::widget::Operation for UiBounds {
         }
         if id == Some(&iced::advanced::widget::Id::new("composer")) {
             self.composer = Some(bounds);
+        }
+        if id == Some(&iced::advanced::widget::Id::new("project-note")) {
+            self.note_editor = Some(bounds);
         }
         if state.is_focused() {
             self.focused = id.cloned();
