@@ -139,3 +139,57 @@ async fn project_notes_survive_a_failed_background_save_and_retry() {
     dispatch(&mut app, Message::Notes(Action::Retry(path.clone()))).await;
     assert_eq!(store.load_project_note(&path).unwrap(), "new\ntext");
 }
+
+#[tokio::test]
+async fn focused_note_word_deletions_are_dirty_and_individually_undoable() {
+    let mut app = app();
+    let path = app.smoke_dir.clone().unwrap();
+    let store = app.harness.as_ref().unwrap().store.clone();
+    store
+        .save_project_note(&path, "keep café checklist")
+        .unwrap();
+    stored_session(&mut app, path.clone()).await;
+    let mut renderer = header_renderer();
+    let size = Size::new(app.window_width, app.window_height);
+    let mut cache = Default::default();
+    drive_ui_messages(
+        App::view,
+        &mut app,
+        &mut renderer,
+        &mut cache,
+        size,
+        vec![Message::Notes(Action::Toggle)],
+    )
+    .await;
+    dispatch(
+        &mut app,
+        Message::Notes(Action::Edit(
+            path.clone(),
+            Input::Editor(text_editor::Action::Move(text_editor::Motion::DocumentEnd)),
+        )),
+    )
+    .await;
+
+    for (ctrl_w, expected) in [(false, "keep café "), (true, "keep ")] {
+        let mut ui = iced_runtime::UserInterface::build(app.view(), size, cache, &mut renderer);
+        let mut messages = Vec::new();
+        ui.update(
+            &word_delete_events(ctrl_w),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        cache = ui.into_cache();
+        for message in messages {
+            dispatch(&mut app, message).await;
+        }
+        assert_eq!(app.notes.unsaved(), [(path.clone(), expected.into())]);
+    }
+    dispatch(
+        &mut app,
+        Message::Notes(Action::Edit(path.clone(), Input::History(Direction::Undo))),
+    )
+    .await;
+    assert_eq!(app.notes.unsaved(), [(path, "keep café ".into())]);
+}

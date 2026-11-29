@@ -9,6 +9,7 @@ use std::time::Instant;
 pub enum Input {
     Editor(text_editor::Action),
     History(Direction),
+    DeletePreviousWord,
     Paste,
 }
 
@@ -47,6 +48,11 @@ impl Note {
                 let changed = matches!(action, text_editor::Action::Edit(_));
                 self.history.perform(&mut self.content, action);
                 changed
+            }
+            Input::DeletePreviousWord => {
+                self.history
+                    .transaction(&mut self.content, questionnaire::delete_previous_word);
+                true
             }
             Input::Paste => unreachable!("handled as a clipboard request"),
             Input::History(dir) => self.history.replay(&mut self.content, dir),
@@ -321,6 +327,8 @@ impl App {
             editor = editor.on_action(Input::Editor).key_binding(|event| {
                 if super::paste_key(&event) {
                     Some(text_editor::Binding::Custom(Input::Paste))
+                } else if questionnaire::word_delete(&event) {
+                    Some(text_editor::Binding::Custom(Input::DeletePreviousWord))
                 } else if let Some(dir) = Direction::from_key_press(&event) {
                     Some(text_editor::Binding::Custom(Input::History(dir)))
                 } else {

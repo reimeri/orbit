@@ -339,6 +339,32 @@ impl UiBounds {
     }
 }
 
+fn word_delete_events(ctrl_w: bool) -> [iced::Event; 2] {
+    let (key, code) = if ctrl_w {
+        (
+            keyboard::Key::Character("w".into()),
+            keyboard::key::Code::KeyW,
+        )
+    } else {
+        (
+            keyboard::Key::Named(keyboard::key::Named::Backspace),
+            keyboard::key::Code::Backspace,
+        )
+    };
+    [
+        iced::Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL)),
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        }),
+    ]
+}
+
 pub(super) fn footer_key(key: keyboard::key::Named) -> Message {
     Message::Event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(key),

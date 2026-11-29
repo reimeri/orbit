@@ -697,7 +697,7 @@ pub fn word_delete(event: &text_editor::KeyPress) -> bool {
             }
         }
 }
-/// Shared by composer and questionnaires, using logical Unicode word boundaries.
+/// Delete the selection or the preceding word using logical Unicode word boundaries.
 pub fn delete_previous_word(editor: &mut text_editor::Content) {
     let cursor = editor.cursor();
     if cursor.selection.is_none() {

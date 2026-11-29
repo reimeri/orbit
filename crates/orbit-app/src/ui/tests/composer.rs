@@ -690,32 +690,6 @@ fn composer_grows_and_shrinks_within_its_configured_limits() {
     }
 }
 
-fn word_delete_events(ctrl_w: bool) -> [iced::Event; 2] {
-    let (key, code) = if ctrl_w {
-        (
-            keyboard::Key::Character("w".into()),
-            keyboard::key::Code::KeyW,
-        )
-    } else {
-        (
-            keyboard::Key::Named(keyboard::key::Named::Backspace),
-            keyboard::key::Code::Backspace,
-        )
-    };
-    [
-        iced::Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL)),
-        iced::Event::Keyboard(keyboard::Event::KeyPressed {
-            key: key.clone(),
-            modified_key: key,
-            physical_key: keyboard::key::Physical::Code(code),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::CTRL,
-            text: None,
-            repeat: false,
-        }),
-    ]
-}
-
 #[test]
 fn text_fields_delete_words_or_selection_with_both_shortcuts() {
     use iced::advanced::widget::operation::{focusable, text_input as input};
