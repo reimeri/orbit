@@ -18,9 +18,15 @@ enum Tile {
     PublishingOffscreen,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum Owner {
+    Composer(DraftKey),
+    Answer(String, usize),
+}
+
 struct Import {
     tile: Tile,
-    owner: DraftKey,
+    owner: Owner,
     clipboard: bool,
     left_composer: bool,
     // None while the front request is running on a worker.
@@ -36,7 +42,7 @@ pub(super) struct Imports {
 impl Imports {
     pub(super) fn tiles(
         &self,
-        owner: Option<DraftKey>,
+        owner: Option<Owner>,
     ) -> impl Iterator<Item = PendingAttachment> + '_ {
         self.queue
             .iter()
@@ -59,7 +65,9 @@ impl Imports {
         }
     }
     pub(super) fn holds_paste_cursor(&self) -> bool {
-        self.queue.iter().any(|p| p.clipboard && !p.left_composer)
+        self.queue
+            .iter()
+            .any(|p| p.clipboard && matches!(p.owner, Owner::Composer(_)) && !p.left_composer)
     }
 }
 
@@ -81,9 +89,10 @@ impl App {
     }
     pub(super) fn composer_importing(&self) -> bool {
         !self.imports.is_empty()
-            && self
-                .draft_key()
-                .is_some_and(|owner| self.imports.queue.iter().any(|p| p.owner == owner))
+            && self.draft_key().is_some_and(|owner| {
+                let owner = Owner::Composer(owner);
+                self.imports.queue.iter().any(|p| p.owner == owner)
+            })
     }
 
     pub(super) fn cancel_import_send(&mut self, reason: &'static str) {
@@ -97,6 +106,33 @@ impl App {
             return;
         }
         self.cancel_import_send("Pending send cancelled because another import was requested.");
+        self.queue_import(
+            path,
+            Owner::Composer(self.draft_key().expect("composer owner")),
+            true,
+        );
+    }
+
+    pub(super) fn answer_import(&mut self, path: Option<PathBuf>, editor: bool) {
+        let Some(id) = &self.active_questionnaire else {
+            return;
+        };
+        let draft = &self.questionnaires[id];
+        if self.io_busy
+            || self.closing
+            || self.close_requested
+            || self.modal.is_some()
+            || self.context_menu.is_some()
+            || self.worktrees.popup.is_some()
+            || self.footer_menu_open
+            || draft.collapsed
+        {
+            return;
+        }
+        self.queue_import(path, Owner::Answer(id.clone(), draft.current), editor);
+    }
+
+    fn queue_import(&mut self, path: Option<PathBuf>, owner: Owner, allow_text: bool) {
         let clipboard = path.is_none();
         let (source, tile) = match path {
             Some(path) => (Source::File(path), Tile::Visible),
@@ -113,6 +149,9 @@ impl App {
                         return;
                     }
                 };
+                if !clipboard.image && !allow_text {
+                    return;
+                }
                 let tile = if clipboard.image {
                     Tile::Visible
                 } else {
@@ -121,9 +160,19 @@ impl App {
                 (Source::Clipboard(clipboard), tile)
             }
         };
+        if let Owner::Answer(id, question) = &owner {
+            let draft = self
+                .questionnaires
+                .get_mut(id)
+                .expect("questionnaire draft");
+            draft.importing += 1;
+            if tile == Tile::Hidden {
+                draft.start_text_paste(*question);
+            }
+        }
         self.imports.queue.push_back(Import {
             tile,
-            owner: self.draft_key().expect("composer owner"),
+            owner,
             clipboard,
             left_composer: false,
             next: Some(Step::Prepare(source)),
@@ -131,12 +180,35 @@ impl App {
     }
 
     pub(super) fn import_loaded(&mut self, result: Result<Input, String>) {
+        let import = self.imports.queue.front().expect("preparation in flight");
+        if let Owner::Answer(id, question) = &import.owner {
+            if let Some(draft) = self.questionnaires.get_mut(id) {
+                draft.importing -= 1;
+                match result {
+                    Ok(input) => draft.imported(*question, input),
+                    Err(error) => {
+                        self.close_requested = false;
+                        let action = if import.tile == Tile::Hidden {
+                            "paste text into"
+                        } else {
+                            "attach image to"
+                        };
+                        self.error = Some(format!(
+                            "Could not {action} question {}: {error}",
+                            question + 1
+                        ));
+                    }
+                }
+                if import.tile == Tile::Hidden {
+                    draft.finish_text_paste(*question);
+                }
+            }
+            self.imports.queue.pop_front();
+            self.prepare_visible();
+            return;
+        }
         if !matches!(result, Ok(Input::Text(_) | Input::Image(_)))
-            && self
-                .imports
-                .queue
-                .front()
-                .is_some_and(|p| Some(&p.owner) == self.draft_key().as_ref())
+            && Some(&import.owner) == self.draft_key().map(Owner::Composer).as_ref()
         {
             self.cancel_import_send(
                 "Not sent: an import did not complete. Review the draft and press Enter to send.",
@@ -190,11 +262,18 @@ impl App {
             let Some(step) = p.next.take() else { break };
             let h = self.harness.as_ref().expect("active harness");
             let current = match &p.owner {
-                DraftKey::New => self.draft_session.is_some(),
-                DraftKey::Session(id) => self.selected.as_ref() == Some(id),
+                Owner::Answer(id, _) => {
+                    if !self.questionnaires.contains_key(id) {
+                        self.imports.queue.pop_front();
+                        continue;
+                    }
+                    false
+                }
+                Owner::Composer(DraftKey::New) => self.draft_session.is_some(),
+                Owner::Composer(DraftKey::Session(id)) => self.selected.as_ref() == Some(id),
             };
             if !current
-                && let DraftKey::Session(id) = &p.owner
+                && let Owner::Composer(DraftKey::Session(id)) = &p.owner
                 && !self.sessions.iter().any(|s| &s.id == id)
             {
                 // Owner explicitly deleted. Skip even the read for queued files.
@@ -206,10 +285,7 @@ impl App {
                     let root = h.store.root().join("attachments");
                     self.tasks.push(Task::future(async move {
                         Message::AttachmentLoaded(
-                            source
-                                .prepare(root)
-                                .await
-                                .map_err(|e| format!("Attachment preparation failed: {e:#}")),
+                            source.prepare(root).await.map_err(|e| format!("{e:#}")),
                         )
                     }));
                     break;
@@ -218,7 +294,7 @@ impl App {
                     let append_text = p.left_composer;
                     self.apply_composer_input(input, append_text);
                 }
-                Step::Publish(input) if p.owner == DraftKey::New => {
+                Step::Publish(input) if p.owner == Owner::Composer(DraftKey::New) => {
                     append(
                         input,
                         &mut self.new_draft.message,
@@ -227,7 +303,7 @@ impl App {
                     self.new_draft_dirty = true;
                 }
                 Step::Publish(_) | Step::SaveSession => {
-                    let DraftKey::Session(id) = &p.owner else {
+                    let Owner::Composer(DraftKey::Session(id)) = &p.owner else {
                         unreachable!("session write")
                     };
                     let mut pending = if let Step::Publish(input) = step {
@@ -299,7 +375,11 @@ mod tests {
         dispatch(&mut app, Message::Create(root)).await;
 
         let _ = app.update(Message::Paste); // empty/text clipboard: no tile
-        let tiles = |app: &App| app.imports.tiles(app.draft_key()).collect::<Vec<_>>();
+        let tiles = |app: &App| {
+            app.imports
+                .tiles(app.draft_key().map(Owner::Composer))
+                .collect::<Vec<_>>()
+        };
         assert!(tiles(&app).is_empty());
         app.import(Some(PathBuf::from("image.png")));
         assert!(matches!(

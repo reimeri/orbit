@@ -1031,8 +1031,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
                         },
                     ..self.at
                 };
-                let (first, last) = frame.visible.get().unwrap_or((start, end));
-                frame.visible.set(Some((first.min(start), last.max(end))));
+                frame.include(start, end);
             }
             if let Some(token) = self.find.reveal
                 && let Some(hit) = self.find.active.filter(|h| h.block == self.at.block)

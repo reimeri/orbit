@@ -2051,6 +2051,13 @@ impl App {
                     return Task::none();
                 }
                 if let Some(draft) = self.questionnaires.get_mut(&id) {
+                    if let questionnaire::Action::Paste { editor } = message.action {
+                        if message.question == draft.current {
+                            self.answer_import(None, editor);
+                        }
+                        return Task::none();
+                    }
+                    let previous = (draft.current, draft.collapsed, draft.images().len());
                     let update = draft.update(message);
                     if let Some(resolution) = update.resolution {
                         let Some(session) = draft.owner.clone() else {
@@ -2075,6 +2082,9 @@ impl App {
                                 };
                                 Message::QuestionResolved(id, result.map_err(|e| format!("{e:#}")))
                             });
+                    }
+                    if previous != (draft.current, draft.collapsed, draft.images().len()) {
+                        self.prepare_visible();
                     }
                     return update
                         .task
@@ -2974,7 +2984,13 @@ impl App {
                         draft.separate_edits();
                     }
                 }
-                iced::Event::Window(window::Event::FileDropped(path)) => self.import(Some(path)),
+                iced::Event::Window(window::Event::FileDropped(path)) => {
+                    if self.active_questionnaire.is_some() {
+                        self.answer_import(Some(path), false);
+                    } else {
+                        self.import(Some(path));
+                    }
+                }
                 iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     if let Some((right, start, width)) = self.drag {
                         self.view_epoch = self.view_epoch.wrapping_add(1);
@@ -3865,6 +3881,30 @@ impl App {
         self.panel_container(content)
     }
 
+    fn attachment_strip<'a>(
+        &'a self,
+        media: &[orbit_core::media::Media],
+        owner: Option<imports::Owner>,
+        remove: impl Fn(usize) -> Message,
+    ) -> Option<Element<'a, Message>> {
+        let mut pending = self.imports.tiles(owner).peekable();
+        if media.is_empty() && pending.peek().is_none() {
+            return None;
+        }
+        let tiles = media
+            .iter()
+            .enumerate()
+            .map(|(i, m)| self.image_view.attachment(m, remove(i)))
+            .chain(pending.map(crate::image_view::PendingAttachment::view));
+        Some(
+            column![
+                crate::scrollbar::horizontal(row(tiles).spacing(8)),
+                space().height(10)
+            ]
+            .into(),
+        )
+    }
+
     fn center(&self) -> Element<'_, Message> {
         let colors = &self.preset().colors;
         let Some(session) = self.current() else {
@@ -4111,6 +4151,32 @@ impl App {
             && let Some(draft) = self.questionnaires.get(id)
         {
             let id = id.clone();
+            let strip = (!draft.collapsed)
+                .then(|| {
+                    self.attachment_strip(
+                        draft.images(),
+                        Some(imports::Owner::Answer(id.clone(), draft.current)),
+                        |index| {
+                            Message::Questionnaire(
+                                id.clone(),
+                                questionnaire::Message {
+                                    question: draft.current,
+                                    action: questionnaire::Action::RemoveImage(
+                                        index,
+                                        draft.image_epoch(),
+                                    ),
+                                },
+                            )
+                        },
+                    )
+                })
+                .flatten();
+            let strip = crate::keyed_column::keyed_column(
+                strip
+                    .into_iter()
+                    .map(|strip| ((id.clone(), draft.current), strip))
+                    .collect(),
+            );
             let panel = draft
                 .view(
                     self.catalog.settings.font_size,
@@ -4135,7 +4201,7 @@ impl App {
             return column![
                 chat,
                 container(
-                    container(panel)
+                    container(column![strip, panel])
                         .max_width(self.catalog.settings.chat_width)
                         .width(Fill)
                 )
@@ -4146,25 +4212,12 @@ impl App {
             .height(Fill)
             .into();
         }
-        // Keep the editor in a fixed sibling slot as attachments and completions come and go.
-        let mut above_editor = column![];
         let gap = 10;
-        let mut pending = self.imports.tiles(self.draft_key()).peekable();
-        if !self.attachments.is_empty() || pending.peek().is_some() {
-            let images = row(self
-                .attachments
-                .iter()
-                .enumerate()
-                .map(|(index, media)| {
-                    self.image_view
-                        .attachment(media, index, self.attachment_epoch)
-                })
-                .chain(pending.map(crate::image_view::PendingAttachment::view)))
-            .spacing(8);
-            above_editor = above_editor
-                .push(crate::scrollbar::horizontal(images))
-                .push(space().height(gap));
-        }
+        let mut above_editor = column(self.attachment_strip(
+            &self.attachments,
+            self.draft_key().map(imports::Owner::Composer),
+            |index| Message::RemoveAttachment(index, self.attachment_epoch),
+        ));
         if self.file_completion.is_open() && self.file_completion_enabled() {
             above_editor = above_editor
                 .push(
@@ -5266,11 +5319,17 @@ fn updates(data: &Updates) -> iced::futures::stream::BoxStream<'static, Message>
 
 fn paste_key(event: &text_editor::KeyPress) -> bool {
     matches!(event.status, text_editor::Status::Focused { .. })
-        && ((event.modifiers.command()
-            && !event.modifiers.alt()
-            && event.key.to_latin(event.physical_key) == Some('v'))
-            || (event.modifiers == keyboard::Modifiers::SHIFT
-                && event.key == keyboard::Key::Named(keyboard::key::Named::Insert)))
+        && paste_shortcut(&event.key, event.physical_key, event.modifiers)
+}
+
+pub(crate) fn paste_shortcut(
+    key: &keyboard::Key,
+    physical: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> bool {
+    (modifiers.command() && !modifiers.alt() && key.to_latin(physical) == Some('v'))
+        || (modifiers == keyboard::Modifiers::SHIFT
+            && *key == keyboard::Key::Named(keyboard::key::Named::Insert))
 }
 
 fn composer_key_binding(

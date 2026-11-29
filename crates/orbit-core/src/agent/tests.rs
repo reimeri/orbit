@@ -961,11 +961,28 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
     sqlite::fail_writes(&db, "entries", "fixture answer write failure");
     std::fs::write(dir.path().join("private-notes"), "not an attachment")?;
     let answer = "  Engineers\n@private-notes worldwide\n\n[locale] Answer  ";
+    let image = |color| -> Result<_> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(3, 2, image::Rgba(color))
+            .write_to(&mut png, image::ImageFormat::Png)?;
+        crate::media::MediaStore::new(store.root().join("attachments")).image(png.get_ref())
+    };
+    let first_image = image([0, 128, 64, 255])?;
+    let second_image = image([255, 0, 0, 255])?;
     let reply = || {
         h.answer_question(
             &id,
             &early.id,
-            vec![answer.into(), "français".into()],
+            vec![
+                crate::questionnaire::Answer {
+                    text: answer.into(),
+                    images: vec![first_image.clone()],
+                },
+                crate::questionnaire::Answer {
+                    text: "français".into(),
+                    images: vec![second_image.clone()],
+                },
+            ],
             settings.clone(),
         )
     };
@@ -977,41 +994,60 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
     assert!(reply().is_err(), "do not accept a stale submission");
     let state = store.load_session(&id)?;
     assert_eq!(state.draft, "Unrelated composer draft");
-    assert_eq!(state.pending.len(), 1);
-    let text = &state.pending[0].text;
+    assert_eq!(state.pending_submissions.len(), 1);
+    let entry = state.entries.by_id(&state.pending_submissions[0]).unwrap();
     assert_eq!(
-        text,
-        &format!(
-            "Answers to questionnaire {}:\n\n[audience] Audience?\n{answer}\n\n[locale] Which language?\nfrançais",
+        entry.text,
+        format!("Audience?\nAnswer\n{answer}\n\nWhich language?\nAnswer\nfrançais")
+    );
+    let rebuilt = plaintext_context(&state);
+    let parts = rebuilt.last().unwrap()["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 6);
+    assert_eq!(
+        parts[0]["text"],
+        format!(
+            "Answers to questionnaire {}:\n\n[audience] Audience?\n{answer}",
             early.id
         )
     );
-    let display = &state
-        .entries
-        .by_id(&state.pending_submissions[0])
-        .unwrap()
-        .text;
+    assert_eq!(parts[2]["media"]["path"], json!(first_image.path));
+    assert_eq!(parts[3]["text"], "\n\n[locale] Which language?\nfrançais");
+    assert_eq!(parts[5]["media"]["path"], json!(second_image.path));
+    // The queued multimodal answer must also survive automatic fallback compaction.
+    let mut completion: Value = serde_json::from_str(&completed(json!([])))?;
+    completion["response"]["usage"]["input_tokens"] = json!(settings.context_limit);
+    working.reply.send(completion.to_string())?;
+    let native = tokio::time::timeout(timeout, requests.recv())
+        .await?
+        .unwrap();
     assert_eq!(
-        display,
-        &format!("Audience?\nAnswer\n{answer}\n\nWhich language?\nAnswer\nfrançais")
+        native.body["input"].as_array().unwrap().last().unwrap()["type"],
+        "compaction_trigger"
     );
-    assert_eq!(
-        plaintext_context(&state).last().unwrap()["content"],
-        *text,
-        "rebuilding agent context from a saved transcript retains the IDs"
-    );
-    working.reply.send(completed(json!([])))?;
+    native.reply.send(completed(json!([])))?;
+    let summary = tokio::time::timeout(timeout, requests.recv())
+        .await?
+        .unwrap();
+    assert_eq!(summary.body["tools"], json!([]));
+    summary.reply.send(completed(json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Continue the report."}]}])))?;
     let steered = tokio::time::timeout(timeout, requests.recv())
         .await?
         .unwrap();
     let inputs = steered.body["input"].as_array().unwrap();
-    assert_eq!(
-        inputs
-            .iter()
-            .filter(|v| v["role"] == "user" && v["content"] == *text)
-            .count(),
-        1
-    );
+    let answers: Vec<_> = inputs
+        .iter()
+        .filter(|v| v["role"] == "user" && v["content"][0]["text"] == parts[0]["text"])
+        .collect();
+    assert_eq!(answers.len(), 1);
+    let wire = &answers[0]["content"];
+    assert_eq!(wire[3], parts[3]);
+    for (index, image) in [(2, first_image), (5, second_image)] {
+        assert_eq!(wire[index]["type"], "input_image");
+        assert_eq!(
+            wire[index]["image_url"],
+            crate::media::data_url(image.prepared.as_ref().unwrap(), "image/png")?
+        );
+    }
     steered.reply.send(completed(json!([])))?;
     until(|| !c.is_executing()).await;
     assert_eq!(c.status(), ConversationStatus::Completed);
@@ -1127,9 +1163,12 @@ fn file_submissions_are_durable_idempotent_and_keep_failed_drafts() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(2));
     }
-    let captured = c.snapshot().pending[0].clone();
-    assert_eq!(captured.files.len(), 1);
-    assert_eq!(captured.files[0].inline.as_deref(), Some("captured λ"));
+    let state = c.snapshot();
+    let EntryKind::User { files, .. } = &state.entries.by_id("files").unwrap().kind else {
+        panic!("expected user submission")
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].inline.as_deref(), Some("captured λ"));
     std::fs::remove_file(project.join("source.rs")).unwrap();
     h.edit(&id, |s| s.consume_pending()).unwrap();
     h.send(&id, "files", text.into(), Settings::default())
@@ -1146,7 +1185,7 @@ fn file_submissions_are_durable_idempotent_and_keep_failed_drafts() {
     }
     let fork = h.fork(&id, "files", &Settings::default()).unwrap();
     h.remove(&id).unwrap();
-    let snapshot_path = &captured.files[0].snapshot;
+    let snapshot_path = &files[0].snapshot;
     assert_eq!(
         std::fs::read_to_string(snapshot_path).unwrap(),
         "captured λ"
@@ -1209,7 +1248,12 @@ fn failed_acceptance_can_be_edited_and_restarted_without_queuing_old_text() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert_eq!(c.snapshot().pending, vec!["corrected text".into()]);
+    let accepted = c.snapshot();
+    assert_eq!(accepted.pending_submissions, ["new"]);
+    assert_eq!(
+        accepted.entries.by_id("new").unwrap().text,
+        "corrected text"
+    );
     assert!(
         matches!(
             c.snapshot().entries.by_id("new").unwrap().kind,
@@ -1265,7 +1309,7 @@ fn failed_submission_retry_is_idempotent_and_interrupted_load_keeps_positions() 
     assert!(!c.is_running());
     assert_eq!(c.snapshot().updated, 77);
     assert!(
-        c.snapshot().pending.is_empty(),
+        c.snapshot().pending_submissions.is_empty(),
         "failed acceptance must not be published"
     );
     crate::test_support::sqlite::allow_writes(&db, "sessions");
@@ -1530,7 +1574,14 @@ fn missing_login_preserves_a_message_across_retry_and_restart() {
             std::thread::sleep(Duration::from_millis(5));
         }
         let snapshot = harness.get(&id).unwrap().snapshot();
-        assert_eq!(snapshot.pending, vec!["Do not lose this request".into()]);
+        assert_eq!(
+            snapshot
+                .entries
+                .by_id(&snapshot.pending_submissions[0])
+                .unwrap()
+                .text,
+            "Do not lose this request"
+        );
         assert_eq!(
             snapshot
                 .entries
@@ -1545,9 +1596,11 @@ fn missing_login_preserves_a_message_across_retry_and_restart() {
         }
     }
     let (_, sessions, _) = store.load().unwrap();
+    let restored = store.load_session(&sessions[0].id).unwrap();
+    assert_eq!(restored.pending_submissions, ["preserved-submission"]);
     assert_eq!(
-        store.load_session(&sessions[0].id).unwrap().pending,
-        vec!["Do not lose this request".into()]
+        restored.entries.by_id("preserved-submission").unwrap().text,
+        "Do not lose this request"
     );
 }
 #[test]

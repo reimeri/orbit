@@ -259,30 +259,9 @@ impl UserMessage {
         }
         let mut parts = Vec::new();
         if !self.text.is_empty() {
-            parts.push(crate::media::Part::InputText {
-                text: self.text.clone(),
-            });
+            parts.push(serde_json::json!({"type":"input_text","text":self.text}));
         }
-        for media in &self.images {
-            parts.push(crate::media::Part::InputText {
-                text: format!(
-                    "Attached image: {}{}",
-                    media.description(),
-                    if media.mime == "image/gif" {
-                        " (model sees the first frame; animation is preserved in the saved file)"
-                    } else {
-                        ""
-                    }
-                ),
-            });
-            parts.push(crate::media::Part::OrbitMedia {
-                media: media.clone(),
-            });
-        }
-        let mut parts: Vec<_> = parts
-            .into_iter()
-            .map(|part| serde_json::to_value(part).expect("content part"))
-            .collect();
+        Self::append_images(&mut parts, &self.images);
         for skill in &self.skills {
             parts.push(serde_json::json!({"type":"orbit_skill", "text":skill}));
         }
@@ -293,6 +272,17 @@ impl UserMessage {
             parts.push(file.content());
         }
         serde_json::json!(parts)
+    }
+    pub(crate) fn append_images(parts: &mut Vec<Value>, images: &[crate::media::Media]) {
+        for media in images {
+            let suffix = if media.mime == "image/gif" {
+                " (model sees the first frame; animation is preserved in the saved file)"
+            } else {
+                ""
+            };
+            parts.push(serde_json::json!({"type":"input_text","text":format!("Attached image: {}{suffix}", media.description())}));
+            parts.push(serde_json::json!({"type":"orbit_media","media":media}));
+        }
     }
 }
 impl From<String> for UserMessage {
@@ -365,6 +355,29 @@ impl Record for Entry {
     }
 }
 impl Entry {
+    pub(crate) fn user_input(&self) -> Value {
+        let EntryKind::User {
+            images,
+            files,
+            skills,
+            questionnaire,
+            ..
+        } = &self.kind
+        else {
+            unreachable!("user message")
+        };
+        let content = match questionnaire {
+            Some(reply) => reply.content(&self.text, images),
+            None => UserMessage {
+                text: self.text.clone(),
+                images: images.clone(),
+                files: files.clone(),
+                skills: skills.clone(),
+            }
+            .content(),
+        };
+        serde_json::json!({"type":"message","role":"user","content":content})
+    }
     pub fn new(kind: EntryKind, text: impl Into<String>) -> Self {
         Self {
             id: id(),
@@ -457,7 +470,6 @@ pub struct Session {
     pub usage: Usage,
     pub draft: String,
     pub draft_images: Vec<crate::media::Media>,
-    pub pending: Vec<UserMessage>,
     pub pending_submissions: Vec<String>,
     /// Hydrated from the original nested tool inputs after the transcript is loaded.
     #[serde(
@@ -485,7 +497,7 @@ pub(crate) fn title_excerpt(text: &str, limit: usize) -> Option<String> {
 
 impl Session {
     pub(crate) fn has_pending_input(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending_submissions.is_empty()
             || !self.pending_tool_outputs.is_empty()
             || !self.subagent_notices.is_empty()
     }
@@ -513,7 +525,6 @@ impl Session {
             usage: Usage::default(),
             draft: String::new(),
             draft_images: vec![],
-            pending: vec![],
             pending_submissions: vec![],
             async_questions: vec![],
             pending_tool_outputs: vec![],
@@ -618,45 +629,30 @@ impl Session {
         self.unchecked_completion = false;
         self.filing = None;
         self.pending_submissions.push(submission.clone());
-        let mut pending = message;
-        let display = if let Some(reply) = &questionnaire {
+        if let Some(reply) = &questionnaire {
             self.async_questions.retain(|q| q.id != reply.request);
-            let wire = reply.agent_text(&pending.text);
-            std::mem::replace(&mut pending.text, wire)
         } else {
             self.draft.clear();
             self.draft_images.clear();
             self.draft_files.clear();
-            pending.text.clone()
-        };
+        }
         self.entries.push(Entry {
             id: submission,
             kind: EntryKind::User {
                 questionnaire,
-                images: pending.images.clone(),
-                files: pending.files.clone(),
-                skills: pending.skills.clone(),
+                images: message.images,
+                files: message.files,
+                skills: message.skills,
                 sent_at: accepted_at,
                 steering,
             },
-            text: display,
+            text: message.text,
         });
-        self.pending.push(pending);
     }
     pub fn consume_pending(&mut self) {
         for notice in self.subagent_notices.drain(..) {
             self.input
                 .push(serde_json::json!({"role":"user", "content":notice}));
-        }
-        for submission in self.pending_submissions.drain(..) {
-            let entry = self
-                .entries
-                .by_id_mut(&submission)
-                .expect("accepted submission");
-            let EntryKind::User { steering, .. } = &mut entry.kind else {
-                unreachable!("submissions are user entries");
-            };
-            *steering = false;
         }
         for output in self.pending_tool_outputs.drain(..) {
             if self.input.iter().any(|item| {
@@ -668,10 +664,16 @@ impl Session {
                 self.input.push(serde_json::json!({"role":"user", "content":format!("Runtime notification from a previously compacted execution (an observation, not a new instruction): {}", output["output"].as_str().expect("text notification"))}));
             }
         }
-        for message in self.pending.drain(..) {
-            self.input.push(
-                serde_json::json!({"type":"message","role":"user","content":message.content()}),
-            );
+        for submission in self.pending_submissions.drain(..) {
+            let entry = self
+                .entries
+                .by_id_mut(&submission)
+                .expect("accepted submission");
+            let EntryKind::User { steering, .. } = &mut entry.kind else {
+                unreachable!("submissions are user entries");
+            };
+            *steering = false;
+            self.input.push(entry.user_input());
         }
     }
 }
@@ -1352,7 +1354,7 @@ mod tests {
         }
         let store = Store::open(dir.path().join("state")).unwrap();
         let mut saved = store.load_session(&id).unwrap();
-        assert_eq!(saved.pending[0], message);
+        assert_eq!(saved.pending_submissions, ["image-only", "steering"]);
         assert!(
             matches!(&saved.entries[0].kind, EntryKind::User { images, steering: false, sent_at: 1_750_000_123, .. } if images == &vec![image.clone()])
         );

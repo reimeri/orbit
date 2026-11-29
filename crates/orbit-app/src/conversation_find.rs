@@ -348,6 +348,13 @@ pub struct Frame {
     pub located: Cell<Option<(u64, iced::Rectangle, iced::Rectangle, iced::Rectangle)>>,
 }
 
+impl Frame {
+    pub fn include(&self, start: Position, end: Position) {
+        let (first, last) = self.visible.get().unwrap_or((start, end));
+        self.visible.set(Some((first.min(start), last.max(end))));
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Paint {
     pub frame: Option<Rc<Frame>>,

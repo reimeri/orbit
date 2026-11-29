@@ -10,7 +10,8 @@ an image. Drag one or more local image files anywhere into a main conversation
 window to attach them to its current draft. PNG, JPEG, WebP and GIF are supported;
 non-image files produce an error without discarding existing attachments. Text
 clipboard content still pastes normally. Attachments are unavailable in read-only
-child conversations, questionnaires and while a modal is open.
+child conversations and while a modal is open. In an expanded [questionnaire](questionnaires.md),
+images attach to the current answer instead of the chat draft.
 
 Thumbnails appear in a separate, left-aligned, horizontally scrollable row above
 the text field. Each dropped file gets a tile immediately. An image paste gets
@@ -45,7 +46,9 @@ The pinned iced/winit stack does not implement Wayland file drops or expose imag
 clipboard reads. See the [winit patch notes](../patches/winit/README.md).
 It uses ordinary `wl_data_device` on the application's connection, not X11 or
 clipboard-manager/data-control protocols. Transfers are nonblocking and time out
-after ten seconds. File drops negotiate **Copy**, never Move.
+after ten seconds. File drops negotiate **Copy**, never Move. The app chooses the
+destination when Wayland delivers the filenames. With a slow drag source, wait for
+the tiles to appear before switching drafts or questions.
 
 Check native input on a Wayland desktop: paste both a screenshot and plain text,
 then drop several files (including spaces or Unicode in their paths). Verify

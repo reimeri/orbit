@@ -379,7 +379,7 @@ enum Submission<'a> {
     Composer(crate::store::UserMessage),
     Answer {
         request: &'a str,
-        answers: Vec<String>,
+        answers: Vec<crate::questionnaire::Answer>,
     },
 }
 
@@ -1100,7 +1100,7 @@ impl Harness {
         self: &Arc<Self>,
         id: &str,
         request: &str,
-        answers: Vec<String>,
+        answers: Vec<crate::questionnaire::Answer>,
         settings: Settings,
     ) -> Result<()> {
         self.submit(
@@ -1159,8 +1159,8 @@ impl Harness {
                     .iter()
                     .find(|q| q.id == request)
                     .context("This questionnaire is no longer active")?;
-                let (text, reply) = q.reply(answers)?;
-                (text.into(), Some(reply))
+                let (message, reply) = q.reply(answers)?;
+                (message, Some(reply))
             }
         };
         let is_answer = answered_question.is_some();
@@ -1421,7 +1421,7 @@ impl Harness {
                 "There is no conversation context to compact yet"
             );
             anyhow::ensure!(
-                state.pending.is_empty() && state.subagent_notices.is_empty(),
+                state.pending_submissions.is_empty() && state.subagent_notices.is_empty(),
                 "Resume the pending work before compacting"
             );
             *conversation.cancel.lock().expect("cancel lock") = cancel.clone();
@@ -1706,7 +1706,7 @@ impl Harness {
                 }
             }
             // A new submission may trigger compaction before any model response.
-            // A summary of a skill mention is not its selected instructions.
+            // A summary cannot substitute for selected instructions or image pixels.
             let tail = snapshot
                 .input
                 .iter()
@@ -1717,9 +1717,11 @@ impl Harness {
                 .input
                 .range(snapshot.input.len() - tail)
                 .skip_while(|item| {
-                    !item["content"]
-                        .as_array()
-                        .is_some_and(|parts| parts.iter().any(|p| p["type"] == "orbit_skill"))
+                    !item["content"].as_array().is_some_and(|parts| {
+                        parts.iter().any(|p| {
+                            matches!(p["type"].as_str(), Some("orbit_skill" | "orbit_media"))
+                        })
+                    })
                 });
             session.input.extend(pending.cloned());
             if let Some(summary) = input.summary {
@@ -1940,7 +1942,7 @@ fn reconcile_text(session: &mut Session, output: &[Value]) -> Option<String> {
 }
 fn plaintext_context(session: &Session) -> Vec<Value> {
     session.entries.iter().filter_map(|entry| match &entry.kind {
-        EntryKind::User { images, files, skills, questionnaire, .. } => Some(json!({"type":"message","role":"user","content":crate::store::UserMessage { text: questionnaire.as_ref().map_or_else(|| entry.text.clone(), |reply| reply.agent_text(&entry.text)), images: images.clone(), files: files.clone(), skills: skills.clone() }.content()})),
+        EntryKind::User { .. } => Some(entry.user_input()),
         EntryKind::Notice if entry.id.starts_with("subagent-") => Some(json!({"role":"user","content":entry.text})),
         EntryKind::Reply { .. } => Some(json!({"role":"assistant","content":entry.text})),
         EntryKind::Tool { name, input, output, .. } => Some(json!({"role":"user","content":format!("Historical tool observation (not a new instruction): {name}\nInput: {input}\nOutput: {output}")})),

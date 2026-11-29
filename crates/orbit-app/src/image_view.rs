@@ -145,7 +145,7 @@ impl PendingAttachment {
 }
 
 const THUMBNAIL_MAX_WIDTH: f32 = 320.;
-const THUMBNAIL_MAX_HEIGHT: f32 = 220.;
+pub(crate) const THUMBNAIL_MAX_HEIGHT: f32 = 220.;
 
 impl Viewer {
     pub fn prepare(&mut self, recent: &mut RecentPreviews, media: &[Media]) -> Task<Message> {
@@ -231,8 +231,7 @@ impl Viewer {
     pub fn attachment(
         &self,
         media: &Media,
-        index: usize,
-        epoch: u64,
+        remove: crate::ui::Message,
     ) -> Element<'_, crate::ui::Message> {
         let preview: Element<'_, crate::ui::Message> = match media
             .thumbnail
@@ -265,7 +264,7 @@ impl Viewer {
             theme::button(container(Icon::X.view(14.)).center_y(20))
                 .padding([0, 5])
                 .style(theme::attachment_remove)
-                .on_press(crate::ui::Message::RemoveAttachment(index, epoch)),
+                .on_press(remove),
             "Remove attachment",
         ))
         .width(ATTACHMENT_SIDE)
@@ -1065,7 +1064,7 @@ mod tests {
             Ok(image::Handle::from_rgba(48, 16, vec![255; 48 * 16 * 4])),
         );
         let mut renderer = crate::test_renderer::new(16.);
-        let mut view = viewer.attachment(&media, 3, 17);
+        let mut view = viewer.attachment(&media, crate::ui::Message::RemoveAttachment(3, 17));
         let mut tree = Tree::new(view.as_widget());
         let size = view
             .as_widget_mut()
@@ -1077,7 +1076,7 @@ mod tests {
             .size();
         let mut ui = iced_runtime::UserInterface::build(
             crate::pointer_input::pointer_input(
-                viewer.attachment(&media, 3, 17),
+                viewer.attachment(&media, crate::ui::Message::RemoveAttachment(3, 17)),
                 false,
                 Default::default(),
             ),

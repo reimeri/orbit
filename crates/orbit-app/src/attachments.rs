@@ -1,4 +1,5 @@
 //! Native Wayland image clipboard input. Snapshot the offer on paste; wait and decode off the UI and storage threads.
+use anyhow::Context;
 use orbit_core::media::{MAX_BYTES, Media, MediaStore};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -69,8 +70,12 @@ impl Source {
         let store = MediaStore::new(root);
         let image = match self {
             Self::File(path) => {
-                tokio::task::spawn_blocking(move || store.image(&orbit_core::media::read(&path)?))
-                    .await??
+                tokio::task::spawn_blocking(move || {
+                    store
+                        .image(&orbit_core::media::read(&path)?)
+                        .with_context(|| format!("Cannot attach {}", path.display()))
+                })
+                .await??
             }
             Self::Clipboard(clipboard) => match clipboard.read().await? {
                 Input::Image(bytes) => {

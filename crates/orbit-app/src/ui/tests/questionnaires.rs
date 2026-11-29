@@ -295,3 +295,216 @@ async fn questionnaire_draft_survives_eviction_and_dismiss_does_not_send() {
         body
     );
 }
+
+#[tokio::test]
+async fn questionnaire_drops_follow_the_answer_and_never_replace_required_text() {
+    use questionnaire::Action;
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, root.clone()).await;
+    let id = app.selected.clone().unwrap();
+    let h = app.harness.as_ref().unwrap().clone();
+    h.edit(&id, |s| smoke::post_fixture_question(s, "ask", r#"{"questions":[{"id":"before","question":"Before?","kind":"select","options":["Desktop"]},{"id":"after","question":"After?","kind":"text"}]}"#)).unwrap();
+    dispatch(&mut app, Message::Changed).await;
+    let action = |question, action| {
+        Message::Questionnaire("ask".into(), questionnaire::Message { question, action })
+    };
+    let file = |name, bytes: &[u8]| {
+        let path = root.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        Message::Event(iced::Event::Window(window::Event::FileDropped(path)))
+    };
+    let png = || file("before.png", include_bytes!("../../fixtures/media.png"));
+    let gif = || file("after.gif", include_bytes!("../../fixtures/media.gif"));
+    dispatch(&mut app, png()).await;
+    dispatch(&mut app, action(0, Action::Next)).await;
+    assert_eq!(app.questionnaires["ask"].images()[0].mime, "image/png");
+    assert_eq!(app.questionnaires["ask"].current, 0);
+
+    let duplicate = app.update(png());
+    dispatch(&mut app, action(0, Action::Select(0))).await;
+    dispatch(&mut app, action(0, Action::Next)).await;
+    assert!(app.questionnaires["ask"].images().is_empty());
+    dispatch(
+        &mut app,
+        action(
+            1,
+            Action::Editor(text_editor::Action::Edit(text_editor::Edit::Paste(
+                Arc::new("Changed layout".into()),
+            ))),
+        ),
+    )
+    .await;
+    dispatch(&mut app, action(1, Action::Next)).await;
+    assert_eq!(
+        app.active_questionnaire.as_deref(),
+        Some("ask"),
+        "cannot submit while another answer's drop is pending"
+    );
+    drain(&mut app, duplicate).await;
+    dispatch(&mut app, gif()).await;
+    assert_eq!(app.questionnaires["ask"].images()[0].mime, "image/gif");
+    dispatch(&mut app, action(1, Action::Back)).await;
+    let images = app.questionnaires["ask"].images();
+    assert_eq!(images.len(), 2);
+    let remove = Action::RemoveImage(0, app.questionnaires["ask"].image_epoch());
+    dispatch(&mut app, action(0, remove.clone())).await;
+    dispatch(&mut app, action(0, remove)).await; // stale click on an identical snapshot
+    assert_eq!(app.questionnaires["ask"].images().len(), 1);
+    dispatch(&mut app, action(0, Action::Next)).await;
+    dispatch(&mut app, action(1, Action::Next)).await;
+
+    let saved = h.store.load_session(&id).unwrap();
+    let (index, entry) = saved
+        .entries
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| matches!(entry.kind, EntryKind::User { .. }))
+        .unwrap();
+    let EntryKind::User {
+        images,
+        questionnaire: Some(reply),
+        ..
+    } = &entry.kind
+    else {
+        panic!("expected questionnaire reply")
+    };
+    assert_eq!(images[reply.pairs[0].images.clone()][0].mime, "image/png");
+    assert_eq!(images[reply.pairs[1].images.clone()][0].mime, "image/gif");
+    assert_eq!(images.len(), 2);
+    assert!(app.attachments.is_empty());
+
+    // A cold viewer exposes a text placeholder at each image's actual layout position.
+    app.image_view = Default::default();
+    let card = displayed_text(app.entry_view(entry, index), Size::new(600., 900.));
+    assert!(
+        card.contains("DesktopLoading image preview…After?"),
+        "{card}"
+    );
+    assert!(
+        card.ends_with("Changed layoutLoading image preview…"),
+        "{card}"
+    );
+}
+
+#[tokio::test]
+async fn questionnaire_delayed_text_pastes_keep_edits_in_order_even_on_failure() {
+    use crate::attachments::Input;
+    use questionnaire::Action;
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, root).await;
+    app.stage_smoke_questionnaire(
+        orbit_core::questionnaire::Request::parse(
+            r#"{"questions":[{"id":"q","question":"Label?","kind":"text"}]}"#,
+        )
+        .unwrap(),
+    );
+    let action = |action| {
+        Message::Questionnaire(
+            "smoke-questionnaire".into(),
+            questionnaire::Message {
+                question: 0,
+                action,
+            },
+        )
+    };
+    let type_char = |ch| {
+        action(Action::Editor(text_editor::Action::Edit(
+            text_editor::Edit::Insert(ch),
+        )))
+    };
+    let paste = || action(Action::Paste { editor: true });
+    // Drive the clipboard completions explicitly, after later keystrokes have arrived.
+    let _ = app.update(paste());
+    dispatch(&mut app, type_char('B')).await;
+    let _ = app.update(paste());
+    dispatch(&mut app, type_char('C')).await;
+    // Publishing the first result also starts the second (still pending) transfer.
+    let _ = app.update(Message::AttachmentLoaded(Ok(Input::Text("A".into()))));
+    dispatch(
+        &mut app,
+        Message::AttachmentLoaded(Err("clipboard disconnected".into())),
+    )
+    .await;
+    assert!(app.error.as_deref().unwrap().contains("paste text"));
+    let draft = app.questionnaires.get_mut("smoke-questionnaire").unwrap();
+    let submission = draft.update(questionnaire::Message {
+        question: 0,
+        action: Action::Next,
+    });
+    let Some(questionnaire::Resolution::Answer(answers)) = submission.resolution else {
+        panic!("expected a valid answer")
+    };
+    assert_eq!(answers[0].text, "ABC");
+}
+
+#[tokio::test]
+async fn questionnaire_large_gallery_bounds_previews_and_reveals_following_text() {
+    use orbit_core::questionnaire::Answer;
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, root.clone()).await;
+    let id = app.selected.clone().unwrap();
+    let h = app.harness.as_ref().unwrap().clone();
+    h.edit(&id, |s| smoke::post_fixture_question(s, "photos", r#"{"questions":[{"id":"photos","question":"Examples?","kind":"text"},{"id":"change","question":"Recommendation?","kind":"text"}]}"#)).unwrap();
+    let photo = orbit_core::media::MediaStore::new(root.join("attachments"))
+        .image(include_bytes!("../../fixtures/media.png"))
+        .unwrap();
+    let count = 120;
+    h.answer_question(
+        &id,
+        "photos",
+        vec![
+            Answer {
+                text: "Examples attached.".into(),
+                images: vec![photo; count],
+            },
+            Answer {
+                text: "Change the margins.".into(),
+                images: vec![],
+            },
+        ],
+        app.catalog.settings.clone(),
+    )
+    .unwrap();
+    let session = h.store.load_session(&id).unwrap();
+    let index = session
+        .entries
+        .iter()
+        .position(|e| matches!(e.kind, EntryKind::User { .. }))
+        .unwrap();
+    let entry = session.entries.shared(index);
+    let prompt = crate::message_window::Prompt::new(entry.clone(), 500., 16.);
+    let paint = crate::conversation_find::Paint::default();
+    let render = |paint| {
+        displayed_text(
+            prompt.view(
+                |_| text("photo tile").into(),
+                index,
+                16.,
+                theme::default_colors().muted,
+                app.chat_selection.clone(),
+                paint,
+            ),
+            Size::new(500., 500.),
+        )
+    };
+    let first = render(paint.clone());
+    assert!(first.contains("Examples attached.") && !first.contains("Recommendation?"));
+    let tiles = first.matches("photo tile").count();
+    assert!(tiles > 0 && tiles < count / 2);
+    assert_eq!(tiles, prompt.visible_images(&paint).count());
+    let start = entry.text.find("Recommendation?").unwrap();
+    let reveal = crate::conversation_find::Paint {
+        active: Some(crate::conversation_find::Hit {
+            block: 0,
+            start,
+            end: start + "Recommendation?".len(),
+        }),
+        reveal: Some(1),
+        ..paint
+    };
+    let last = render(reveal);
+    assert!(last.contains("Recommendation?") && !last.contains("Examples attached."));
+}

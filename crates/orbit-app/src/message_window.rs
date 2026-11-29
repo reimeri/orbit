@@ -15,7 +15,12 @@ use iced::{
         space,
     },
 };
-use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    rc::Rc,
+};
 
 const MIN_ITEMS: usize = 64;
 const OVERSCAN: f32 = 160.;
@@ -240,6 +245,7 @@ impl Window {
 pub struct Prompt {
     pub window: Window,
     text: Rc<chat_selection::PromptText>,
+    image_rows: BTreeMap<usize, usize>,
 }
 
 impl Prompt {
@@ -252,20 +258,48 @@ impl Prompt {
         let line_height = iced::widget::text::LineHeight::default()
             .to_absolute(size.into())
             .0;
-        list.reset(
-            chat_selection::hard_lines(&source.text)
+        let mut image_rows = BTreeMap::new();
+        let orbit_core::store::EntryKind::User {
+            questionnaire,
+            images,
+            ..
+        } = &source.kind
+        else {
+            unreachable!("user prompt")
+        };
+        let mut groups = questionnaire
+            .iter()
+            .flat_map(|reply| &reply.pairs)
+            .filter(|pair| !pair.images.is_empty())
+            .peekable();
+        let mut heights = Vec::new();
+        {
+            let mut lines = chat_selection::hard_lines(&source.text)
                 .take_while(|line| line.start < source.text.len())
-                .enumerate()
-                .map(|(i, line)| {
-                    starts.push(line.start);
-                    (
-                        i,
-                        (line.len() as f32 / columns).ceil().max(1.) * line_height,
-                    )
-                }),
-        );
+                .peekable();
+            while let Some(line) = lines.next() {
+                let next = lines.peek().map_or(source.text.len(), |line| line.start);
+                starts.push(line.start);
+                heights.push((line.len() as f32 / columns).ceil().max(1.) * line_height);
+                if let Some(pair) = groups.next_if(|pair| pair.answer.end <= next) {
+                    for index in pair.images.clone() {
+                        image_rows.insert(starts.len(), index);
+                        // Images have no selectable bytes. Repeated starts resolve Find to
+                        // the following text row rather than to a thumbnail.
+                        starts.push(next);
+                        heights.push(
+                            (images[index].height as f32)
+                                .min(crate::image_view::THUMBNAIL_MAX_HEIGHT)
+                                + 8.,
+                        );
+                    }
+                }
+            }
+        }
+        list.reset(heights.into_iter().enumerate());
         starts.push(source.text.len());
         Self {
+            image_rows,
             window: Window {
                 list,
                 starts,
@@ -276,18 +310,46 @@ impl Prompt {
         }
     }
 
-    pub fn view(
-        &self,
+    fn range(&self, find: &Paint) -> Range<usize> {
+        self.window
+            .range(find.reveal.and(find.active).map(|hit| hit.start))
+    }
+
+    pub fn visible_images(&self, find: &Paint) -> impl Iterator<Item = usize> + '_ {
+        self.image_rows
+            .range(self.range(find))
+            .map(|(_, index)| *index)
+    }
+
+    pub fn view<'a>(
+        &'a self,
+        thumbnail: impl Fn(usize) -> Element<'a, Message>,
         entry: usize,
         size: f32,
         muted: iced::Color,
         selection: chat_selection::Shared,
         find: Paint,
-    ) -> Element<'_, Message> {
-        let range = self
-            .window
-            .range(find.reveal.and(find.active).map(|hit| hit.start));
-        self.window.rows(range, |i| {
+    ) -> Element<'a, Message> {
+        self.window.rows(self.range(&find), |i| {
+            if let Some(index) = self.image_rows.get(&i) {
+                let row = container(thumbnail(*index))
+                    .padding(Padding::ZERO.top(8.))
+                    .into();
+                let Some(frame) = find.frame.clone() else {
+                    return row;
+                };
+                let at = chat_selection::Position {
+                    entry,
+                    block: 0,
+                    byte: self.window.starts[i],
+                };
+                return crate::transcript_viewport::observe_layout(row, move |layout, viewport| {
+                    if layout.bounds().intersects(viewport) {
+                        frame.include(at, at);
+                    }
+                    None
+                });
+            }
             let mut paint = find.clone();
             let bytes = self.window.starts[i]..self.window.starts[i + 1];
             if paint.active.is_none_or(|h| !bytes.contains(&h.start)) {

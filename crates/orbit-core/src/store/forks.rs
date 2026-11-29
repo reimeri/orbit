@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(fork.summary, "past summary");
         assert_eq!(fork.entries[1].text, "updated tool status");
         assert!(fork.entries.by_id("second").is_none());
-        assert!(fork.pending.is_empty() && !fork.interrupted);
+        assert!(fork.pending_submissions.is_empty() && !fork.interrupted);
         assert_eq!(fork.draft, "different");
         let nested = fork.fork("first", &settings)?;
         assert_eq!(nested.origin.as_ref().unwrap().family, source.id);

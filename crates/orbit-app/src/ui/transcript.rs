@@ -138,7 +138,15 @@ impl App {
         Task::none()
     }
     pub(super) fn prepare_visible(&mut self) {
-        let mut visible_media = self.attachments.clone();
+        let mut visible_media = match self
+            .active_questionnaire
+            .as_ref()
+            .and_then(|id| self.questionnaires.get(id))
+        {
+            Some(draft) if draft.collapsed => Vec::new(),
+            Some(draft) => draft.images().to_vec(),
+            None => self.attachments.clone(),
+        };
         let mut image_urls = HashMap::new();
         if self.current_session.is_none() {
             self.tool_previews.clear();
@@ -226,8 +234,18 @@ impl App {
                         .expect("historical run reader")
                     }));
                 }
-                if let EntryKind::User { images, files, .. } = &entry.kind {
-                    if entry.text.len() >= crate::message_window::Prompt::MIN_BYTES {
+                if let EntryKind::User {
+                    images,
+                    files,
+                    questionnaire,
+                    ..
+                } = &entry.kind
+                {
+                    // Image answers use the line layout even in short cards so each
+                    // thumbnail follows its answer without changing Find/Copy offsets.
+                    if entry.text.len() >= crate::message_window::Prompt::MIN_BYTES
+                        || (questionnaire.is_some() && !images.is_empty())
+                    {
                         self.prompt_windows
                             .entry(entry.id.clone())
                             .or_insert_with(|| {
@@ -246,7 +264,18 @@ impl App {
                                 prompt
                             });
                     }
-                    visible_media.extend(images.iter().cloned());
+                    if questionnaire.is_some() && !images.is_empty() {
+                        let paint = self
+                            .find
+                            .as_ref()
+                            .map(|find| find.paint(index, entry))
+                            .unwrap_or_default();
+                        let prompt = &self.prompt_windows[&entry.id];
+                        visible_media
+                            .extend(prompt.visible_images(&paint).map(|i| images[i].clone()));
+                    } else {
+                        visible_media.extend(images.iter().cloned());
+                    }
                     visible_media.extend(files.iter().filter_map(|file| file.image.clone()));
                 }
                 // User text is literal, including newlines and Markdown syntax.
@@ -721,8 +750,10 @@ impl App {
                                 .color(colors.accent),
                         );
                     }
-                    for media in images {
-                        content = content.push(self.image_view.thumbnail(media));
+                    if questionnaire.is_none() {
+                        for media in images {
+                            content = content.push(self.image_view.thumbnail(media));
+                        }
                     }
                     for file in files {
                         content = content.push(
@@ -754,7 +785,11 @@ impl App {
                         &viewer,
                     ));
                 } else if let Some(prompt) = self.prompt_windows.get(&entry.id) {
+                    let EntryKind::User { images, .. } = &entry.kind else {
+                        unreachable!("user prompt")
+                    };
                     content = content.push(prompt.view(
+                        |i| self.image_view.thumbnail(&images[i]),
                         index,
                         self.catalog.settings.font_size,
                         colors.muted,

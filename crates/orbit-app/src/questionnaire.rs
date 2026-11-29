@@ -13,7 +13,10 @@ use iced::{
     mouse,
     widget::{self, column, container, row, scrollable, text, text_editor},
 };
-use orbit_core::questionnaire::{Pending, QuestionKind};
+use orbit_core::{
+    media::Media,
+    questionnaire::{Answer as SubmittedAnswer, Pending, QuestionKind},
+};
 use std::{cell::Cell, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -29,6 +32,8 @@ pub enum Action {
     SwitchConfirmation,
     Confirm,
     Next,
+    Paste { editor: bool },
+    RemoveImage(usize, u64),
     Back,
     Editor(text_editor::Action),
     Scroll(crate::growing_editor::ScrollTo),
@@ -40,7 +45,18 @@ pub struct Message {
     pub question: usize,
     pub action: Action,
 }
+enum EditorChange {
+    Separate,
+    Native(text_editor::Action),
+    DeleteWord,
+    History(Direction),
+}
+
 struct Answer {
+    // Edits following each unresolved text paste, in keyboard order.
+    after_paste: std::collections::VecDeque<Vec<EditorChange>>,
+    image_epoch: u64,
+    images: Vec<Media>,
     selected: Option<usize>,
     editor: text_editor::Content,
     history: History,
@@ -48,6 +64,25 @@ struct Answer {
     replace_focused: bool,
 }
 impl Answer {
+    fn edit(&mut self, change: EditorChange) {
+        if let Some(deferred) = self.after_paste.back_mut() {
+            deferred.push(change);
+        } else {
+            self.apply(change);
+        }
+    }
+    fn apply(&mut self, change: EditorChange) {
+        match change {
+            EditorChange::Separate => self.history.separate(),
+            EditorChange::Native(action) => self.history.perform(&mut self.editor, action),
+            EditorChange::DeleteWord => self
+                .history
+                .transaction(&mut self.editor, delete_previous_word),
+            EditorChange::History(direction) => {
+                self.history.replay(&mut self.editor, direction);
+            }
+        }
+    }
     fn replace_text(&mut self, text: String) {
         self.history.transaction(&mut self.editor, |editor| {
             editor.perform(text_editor::Action::SelectAll);
@@ -64,12 +99,13 @@ pub struct Draft {
     pub owner: Option<String>,
     answers: Vec<Answer>,
     pub current: usize,
+    pub importing: usize,
     pub collapsed: bool,
     pub error: Option<String>,
 }
 #[derive(Debug, PartialEq)]
 pub enum Resolution {
-    Answer(Vec<String>),
+    Answer(Vec<SubmittedAnswer>),
     Dismiss,
 }
 pub struct Update {
@@ -83,6 +119,9 @@ impl Draft {
             .questions()
             .iter()
             .map(|_| Answer {
+                after_paste: Default::default(),
+                image_epoch: 0,
+                images: vec![],
                 selected: None,
                 editor: text_editor::Content::new(),
                 history: History::default(),
@@ -95,12 +134,49 @@ impl Draft {
             owner,
             answers,
             current: 0,
+            importing: 0,
             collapsed: false,
             error: None,
         }
     }
+    pub fn images(&self) -> &[Media] {
+        &self.answers[self.current].images
+    }
+
+    pub fn image_epoch(&self) -> u64 {
+        self.answers[self.current].image_epoch
+    }
+
+    pub fn start_text_paste(&mut self, question: usize) {
+        self.answers[question].after_paste.push_back(Vec::new());
+    }
+
+    pub fn finish_text_paste(&mut self, question: usize) {
+        let answer = &mut self.answers[question];
+        for change in answer.after_paste.pop_front().expect("pending text paste") {
+            answer.apply(change);
+        }
+    }
+
+    pub fn imported(&mut self, question: usize, input: crate::attachments::Input) {
+        let answer = &mut self.answers[question];
+        match input {
+            crate::attachments::Input::Image(media) => {
+                answer.images.push(media);
+                answer.image_epoch += 1;
+            }
+            crate::attachments::Input::Text(text) => {
+                answer.history.perform(
+                    &mut answer.editor,
+                    text_editor::Action::Edit(text_editor::Edit::Paste(text.into())),
+                );
+            }
+            crate::attachments::Input::Empty => {}
+        }
+    }
+
     pub fn separate_edits(&mut self) {
-        self.answers[self.current].history.separate();
+        self.answers[self.current].edit(EditorChange::Separate);
     }
 
     fn options(&self) -> &[String] {
@@ -176,7 +252,11 @@ impl Draft {
         if self.answers[self.current].replace.is_some()
             && !matches!(
                 message.action,
-                Action::Toggle | Action::Replace(_) | Action::SwitchConfirmation | Action::Confirm
+                Action::RemoveImage(..)
+                    | Action::Toggle
+                    | Action::Replace(_)
+                    | Action::SwitchConfirmation
+                    | Action::Confirm
             )
         {
             return result;
@@ -225,7 +305,9 @@ impl Draft {
                     });
                 }
             }
-            Action::Edit(index) if index < count => {
+            Action::Edit(index)
+                if index < count && self.answers[self.current].after_paste.is_empty() =>
+            {
                 let option = self.options()[index].clone();
                 let a = &mut self.answers[self.current];
                 let draft = a.editor.text();
@@ -265,18 +347,31 @@ impl Draft {
                     reveal = true;
                 }
             }
-            Action::Next => {
+            Action::RemoveImage(index, epoch) => {
+                let answer = &mut self.answers[self.current];
+                if epoch == answer.image_epoch {
+                    answer.images.remove(index);
+                    answer.image_epoch += 1;
+                    focus = true;
+                }
+            }
+            Action::Next if self.answers[self.current].after_paste.is_empty() => {
                 if !self.answered(self.current) {
                     self.error = Some("An answer is required before continuing.".into());
                 } else if self.current + 1 < self.answers.len() {
                     self.current += 1;
                     focus = true;
-                } else {
+                } else if self.importing == 0 {
                     result.resolution = self
                         .answers
                         .iter()
                         .enumerate()
-                        .map(|(i, _)| self.value(i))
+                        .map(|(i, answer)| {
+                            self.value(i).map(|text| SubmittedAnswer {
+                                text,
+                                images: answer.images.clone(),
+                            })
+                        })
                         .collect::<Option<Vec<_>>>()
                         .map(Resolution::Answer);
                     if result.resolution.is_none() {
@@ -294,21 +389,21 @@ impl Draft {
                 if !matches!(action, text_editor::Action::Scroll { .. }) {
                     a.selected = Some(count);
                 }
-                a.history.perform(&mut a.editor, action);
+                a.edit(EditorChange::Native(action));
             }
             Action::Scroll(scroll) => scroll.apply(&mut self.answers[self.current].editor),
             Action::DeleteWord if self.uses_editor() => {
                 let a = &mut self.answers[self.current];
-                a.history.transaction(&mut a.editor, delete_previous_word);
+                a.edit(EditorChange::DeleteWord);
             }
             Action::History(direction) if self.uses_editor() => {
                 let a = &mut self.answers[self.current];
-                a.history.replay(&mut a.editor, direction);
+                a.edit(EditorChange::History(direction));
             }
             _ => {}
         }
         if focus || self.answers[old_current].replace.is_some() {
-            self.answers[old_current].history.separate();
+            self.answers[old_current].edit(EditorChange::Separate);
         }
         let scroll = if old_current != self.current {
             widget::operation::snap_to(self.scroll_id(), scrollable::RelativeOffset::START)
@@ -347,7 +442,10 @@ impl Draft {
         let editor_focused = Rc::new(Cell::new(false));
         let last = self.current + 1 == self.answers.len();
         let navigating = !self.collapsed && a.replace.is_none();
-        let can_advance = navigating && self.answered(self.current);
+        let can_advance = navigating
+            && a.after_paste.is_empty()
+            && self.answered(self.current)
+            && (!last || self.importing == 0);
         let header_button = |icon: Icon, action: Option<Action>, hint| {
             tip(
                 theme::button(icon.view(14.))
@@ -439,7 +537,11 @@ Shift+Tab goes back · Shift+Enter adds a line";
                         label,
                         theme::button(Icon::Pencil.label("Edit", 12.))
                             .padding([7, 10])
-                            .on_press(message(Action::Edit(index)))
+                            .on_press_maybe(
+                                a.after_paste
+                                    .is_empty()
+                                    .then(|| message(Action::Edit(index)))
+                            )
                             .style(theme::sidebar_control),
                     ]
                     .align_y(iced::Center);
@@ -504,7 +606,19 @@ Shift+Tab goes back · Shift+Enter adds a line";
                         } else if word_delete(&event) {
                             Some(text_editor::Binding::Custom(message(Action::DeleteWord)))
                         } else {
-                            text_editor::Binding::from_key_press(event)
+                            let binding = text_editor::Binding::from_key_press(event);
+                            // Cut reads the selection now but applies its deletion through
+                            // the edit queue. Never split it across a pending paste.
+                            if !a.after_paste.is_empty()
+                                && matches!(
+                                    binding,
+                                    Some(text_editor::Binding::Copy | text_editor::Binding::Cut)
+                                )
+                            {
+                                Some(text_editor::Binding::Sequence(Vec::new()))
+                            } else {
+                                binding
+                            }
                         }
                     });
                 let editor = crate::growing_editor::growing_editor(
@@ -543,6 +657,15 @@ Shift+Tab goes back · Shift+Enter adds a line";
                         .style(move |theme| theme::answer_row(theme, focused.get())),
                 );
             }
+        }
+        if !self.collapsed && !a.after_paste.is_empty() {
+            panel = panel.push(text("Pasting text…").size(12).style(theme::muted));
+        } else if last && !self.collapsed && self.importing > 0 {
+            panel = panel.push(
+                text("Waiting for attachments…")
+                    .size(12)
+                    .style(theme::muted),
+            );
         }
         if let Some(error) = &self.error {
             panel = panel.push(text(error).size(12).style(|t| text::Style {
@@ -787,18 +910,21 @@ impl Widget<Message, Theme, iced::Renderer> for Input<'_> {
         viewport: &Rectangle,
     ) {
         let focus = tree.state.downcast_mut::<Focus>();
-        match event {
-            Event::Mouse(mouse::Event::ButtonPressed(_)) => {
-                focus.focused = cursor.is_over(layout.bounds())
-            }
-            Event::Window(iced::window::Event::Unfocused) => focus.focused = false,
-            _ => {}
+        // Window deactivation is not a focus transfer to another Orbit widget.
+        if let Event::Mouse(mouse::Event::ButtonPressed(_)) = event {
+            focus.focused = cursor.is_over(layout.bounds());
         }
         if matches!(event, Event::Keyboard(_) | Event::InputMethod(_)) {
             if !self.enabled || self.collapsed || !(focus.focused || self.editor_focused.get()) {
                 return;
             }
-            if let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event {
+            if let Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                physical_key,
+                ..
+            }) = event
+            {
                 let plain = !modifiers.control() && !modifiers.alt() && !modifiers.logo();
                 let action = if self.confirmation {
                     match key.as_ref() {
@@ -808,6 +934,10 @@ impl Widget<Message, Theme, iced::Renderer> for Input<'_> {
                         keyboard::Key::Named(Named::Enter) => Some(Action::Confirm),
                         _ => None,
                     }
+                } else if crate::ui::paste_shortcut(key, *physical_key, *modifiers) {
+                    Some(Action::Paste {
+                        editor: self.editor_focused.get(),
+                    })
                 } else if plain {
                     match key.as_ref() {
                         keyboard::Key::Named(Named::Tab) => Some(if modifiers.shift() {
@@ -1436,7 +1566,16 @@ mod tests {
         apply(&mut d, Action::Next);
         assert_eq!(
             apply(&mut d, Action::Next).resolution.unwrap(),
-            Resolution::Answer(vec!["A command-line tool".to_owned(), long])
+            Resolution::Answer(vec![
+                SubmittedAnswer {
+                    text: "A command-line tool".into(),
+                    images: vec![]
+                },
+                SubmittedAnswer {
+                    text: long,
+                    images: vec![]
+                }
+            ])
         );
     }
 
@@ -1503,7 +1642,16 @@ mod tests {
         apply(&mut d, Action::History(Direction::Undo));
         assert_eq!(
             apply(&mut d, Action::Next).resolution.unwrap(),
-            Resolution::Answer(vec!["my platform".into(), "offline only".into()])
+            Resolution::Answer(vec![
+                SubmittedAnswer {
+                    text: "my platform".into(),
+                    images: vec![]
+                },
+                SubmittedAnswer {
+                    text: "offline only".into(),
+                    images: vec![]
+                }
+            ])
         );
     }
 
@@ -1557,6 +1705,28 @@ mod tests {
         ));
         drop(ui);
         let mut d = draft();
+        let paste = key(
+            keyboard::Key::Character("v".into()),
+            keyboard::Modifiers::CTRL,
+            None,
+        );
+        assert!(matches!(
+            events(
+                &mut d,
+                true,
+                &[
+                    Event::Window(iced::window::Event::Unfocused),
+                    Event::Window(iced::window::Event::Focused),
+                    paste.clone()
+                ],
+                false
+            )
+            .as_slice(),
+            [Message {
+                action: Action::Paste { editor: false },
+                ..
+            }]
+        ));
         events(
             &mut d,
             true,
@@ -1579,6 +1749,13 @@ mod tests {
             false,
         );
         assert!(d.uses_editor());
+        assert!(matches!(
+            events(&mut d, true, &[paste], false).as_slice(),
+            [Message {
+                action: Action::Paste { editor: true },
+                ..
+            }]
+        ));
         events(
             &mut d,
             true,

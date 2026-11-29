@@ -1,7 +1,8 @@
 //! Questionnaire schema and conversation replies.
+use crate::{media::Media, store::UserMessage};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{fmt::Write, ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const INSTRUCTIONS: &str = "\nWhen a decision needs user input, ask with `tools.ask_user_async`. Never assume an answer or implement anything that depends on it before the user replies. Continue only independent work; if none remains, end the turn and let the user's reply resume it.\n";
@@ -93,16 +94,31 @@ impl Request {
     pub fn questions(&self) -> &[Question] {
         &self.questions
     }
-    fn validate_answers(&self, answers: &[String]) -> Result<()> {
+    fn validate_answers(&self, answers: &[Answer]) -> Result<()> {
         ensure!(
             answers.len() == self.questions.len(),
             "Answer every question before submitting"
         );
         ensure!(
-            answers.iter().all(|s| !s.trim().is_empty()),
+            answers.iter().all(|s| !s.text.trim().is_empty()),
             "Answers must not be blank"
         );
         Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answer {
+    pub text: String,
+    pub images: Vec<Media>,
+}
+#[cfg(test)]
+impl From<&str> for Answer {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            images: vec![],
+        }
     }
 }
 
@@ -114,9 +130,10 @@ pub struct Pending {
 impl Pending {
     pub(crate) const ACCEPTED: &str = r#"{"accepted":true}"#;
 
-    pub(crate) fn reply(&self, answers: Vec<String>) -> Result<(String, Reply)> {
+    pub(crate) fn reply(&self, answers: Vec<Answer>) -> Result<(UserMessage, Reply)> {
         self.request.validate_answers(&answers)?;
-        let mut text = String::new();
+        let mut message = UserMessage::default();
+        let text = &mut message.text;
         let mut pairs = Vec::with_capacity(answers.len());
         for (q, answer) in self.request.questions().iter().zip(answers) {
             if !pairs.is_empty() {
@@ -127,15 +144,18 @@ impl Pending {
             let question = start..text.len();
             text.push_str("\nAnswer\n");
             let start = text.len();
-            text.push_str(&answer);
+            text.push_str(&answer.text);
+            let image_start = message.images.len();
+            message.images.extend(answer.images);
             pairs.push(AnswerPair {
                 id: q.id.clone(),
+                images: image_start..message.images.len(),
                 question,
                 answer: start..text.len(),
             });
         }
         Ok((
-            text,
+            message,
             Reply {
                 request: self.id.clone(),
                 pairs,
@@ -149,6 +169,9 @@ impl Pending {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AnswerPair {
     id: String,
+    /// Indices in the user entry’s flat list of image attachments.
+    #[serde(default)]
+    pub images: Range<usize>,
     pub question: Range<usize>,
     pub answer: Range<usize>,
 }
@@ -158,8 +181,10 @@ pub struct Reply {
     pub pairs: Vec<AnswerPair>,
 }
 impl Reply {
-    pub(crate) fn agent_text(&self, display: &str) -> String {
+    pub(crate) fn content(&self, display: &str, images: &[Media]) -> serde_json::Value {
+        use std::fmt::Write;
         let mut text = format!("Answers to questionnaire {}:", self.request);
+        let mut parts = Vec::new();
         for pair in &self.pairs {
             write!(
                 text,
@@ -169,8 +194,20 @@ impl Reply {
                 &display[pair.answer.clone()]
             )
             .expect("write to string");
+            if !pair.images.is_empty() {
+                parts.push(
+                    serde_json::json!({"type":"input_text", "text":std::mem::take(&mut text)}),
+                );
+                UserMessage::append_images(&mut parts, &images[pair.images.clone()]);
+            }
         }
-        text
+        if parts.is_empty() {
+            return text.into();
+        }
+        if !text.is_empty() {
+            parts.push(serde_json::json!({"type":"input_text", "text":text}));
+        }
+        parts.into()
     }
 }
 
@@ -192,10 +229,10 @@ mod tests {
             request: Arc::new(request),
         };
         let (display, reply) = pending
-            .reply(vec!["Custom platform".into(), long.clone()])
+            .reply(vec!["Custom platform".into(), long.as_str().into()])
             .unwrap();
         assert_eq!(
-            reply.agent_text(&display),
+            reply.content(&display.text, &display.images),
             format!(
                 "Answers to questionnaire request:\n\n[choice] Platform?\nCustom platform\n\n[notes] Constraints?\n{long}"
             )
