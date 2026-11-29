@@ -3,6 +3,46 @@ use browser::Action;
 use iced::advanced::Renderer as _;
 use iced_runtime::{UserInterface, user_interface::Cache};
 
+#[tokio::test]
+async fn clicking_a_project_outside_the_browser_blurs_the_page() {
+    let mut app = app();
+    let project = PathBuf::from("/divider-focus");
+    app.catalog.projects.push(Project {
+        path: project.clone(),
+        display_name: Some("Focus test project".into()),
+        favorite: false,
+        stashed: false,
+    });
+    app.right_panel = Some(RightPanel::Browser);
+    app.browser.mounted = Some("focus-test".into());
+    let mut renderer = header_renderer();
+    let mut ui = UserInterface::build(
+        app.view(),
+        Size::new(app.window_width, app.window_height),
+        Cache::new(),
+        &mut renderer,
+    );
+    ui.operate(
+        &renderer,
+        &mut iced::advanced::widget::operation::focusable::focus::<()>("browser-page".into()),
+    );
+    assert!(app.browser.page_focused());
+    let mut bounds = UiBounds::default();
+    ui.operate(&renderer, &mut bounds);
+    let messages = click_at(
+        &mut ui,
+        &mut renderer,
+        bounds.label("Focus test project").center(),
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| matches!(m, Message::Create(p) if p == &project)),
+        "{messages:?}"
+    );
+    assert!(!app.browser.page_focused());
+}
+
 async fn refresh_frame(app: &mut App) {
     let h = app.harness.clone().unwrap();
     let id = app.selected.clone().unwrap();

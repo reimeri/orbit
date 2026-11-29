@@ -126,6 +126,9 @@ pub enum SettingsSave {
 type PendingLogin = Arc<tokio::sync::Mutex<Option<Login>>>;
 
 const RAIL_WIDTH: f32 = 50.;
+const DIVIDER_HIT_WIDTH: f32 = 5.;
+const DIVIDER_LINE_WIDTH: f32 = 1.;
+const DIVIDER_OVERLAP: f32 = (DIVIDER_HIT_WIDTH - DIVIDER_LINE_WIDTH) / 2.;
 const RIGHT_PANEL_PADDING: f32 = 18.;
 const TOOLBAR_BUTTON_HEIGHT: f32 = 26.;
 const TOOLBAR_INSET: f32 = 6.;
@@ -3548,7 +3551,7 @@ impl App {
         }
         let mut body = row![
             self.sidebar(),
-            self.divider(false),
+            widget::rule::vertical(DIVIDER_LINE_WIDTH),
             column![notices, self.center(), self.footer()]
                 .width(Fill)
                 .height(Fill)
@@ -3556,7 +3559,7 @@ impl App {
         .height(Fill);
         let mut controls = column![];
         if let Some(panel) = &self.right_panel {
-            body = body.push(self.divider(true)).push(match panel {
+            let panel = match panel {
                 RightPanel::Browser => self.browser_panel(),
                 RightPanel::Settings => self.settings_panel(),
                 RightPanel::Changes => self.changes_panel(),
@@ -3564,7 +3567,10 @@ impl App {
                 RightPanel::Agents => self.agents_panel(),
                 RightPanel::Notes => self.notes_panel(),
                 RightPanel::Forks(panel) => self.forks_panel(panel),
-            });
+            };
+            body = body
+                .push(widget::rule::vertical(DIVIDER_LINE_WIDTH))
+                .push(panel);
             controls = controls.push(rail_button(
                 Icon::X.view(22.),
                 "Close panel",
@@ -3630,7 +3636,7 @@ impl App {
         });
         // Keep the main UI at the same tree position when popups open/close,
         // otherwise iced discards its scroll offsets and other widget state.
-        let layers = stack![body.push(rail)];
+        let layers = stack![body.push(rail), self.resize_handles()];
         if let Some(modal) = &self.modal {
             let shade = mouse_area(container(space().width(Fill).height(Fill)).style(move |_| {
                 container::Style {
@@ -3779,17 +3785,24 @@ impl App {
             layers.into()
         }
     }
-    fn divider(&self, right: bool) -> Element<'_, Message> {
-        let colors = &self.preset().colors;
-        mouse_area(
-            container(space().width(5).height(Fill)).style(move |_| container::Style {
-                background: Some(colors.border.into()),
-                ..Default::default()
-            }),
-        )
-        .on_press(Message::Press(Press::Resize(right)))
-        .interaction(mouse::Interaction::ResizingHorizontally)
-        .into()
+    fn resize_handles(&self) -> Element<'_, Message> {
+        let handle = |right| {
+            mouse_area(space().width(DIVIDER_HIT_WIDTH).height(Fill))
+                .on_press(Message::Press(Press::Resize(right)))
+                .interaction(mouse::Interaction::ResizingHorizontally)
+        };
+        // Only the line occupies layout space. Its transparent grab area overlaps both neighbors.
+        let mut handles = row![
+            space().width(self.sidebar_width() - DIVIDER_OVERLAP),
+            handle(false),
+            space().width(Fill)
+        ];
+        if self.right_panel.is_some() {
+            handles = handles
+                .push(handle(true))
+                .push(space().width(RAIL_WIDTH + self.panel_width() - DIVIDER_OVERLAP));
+        }
+        handles.into()
     }
 
     fn parent_id(&self) -> Option<&str> {
@@ -4303,16 +4316,18 @@ impl App {
             .into()
     }
 
-    fn center_dimensions(&self) -> (f32, f32) {
-        let left = self
-            .catalog
+    fn sidebar_width(&self) -> f32 {
+        self.catalog
             .settings
             .sidebar_width
             .min(self.window_width * 0.4)
-            + 5.;
+    }
+
+    fn center_dimensions(&self) -> (f32, f32) {
+        let left = self.sidebar_width() + DIVIDER_LINE_WIDTH;
         let right = RAIL_WIDTH
             + if self.right_panel.is_some() {
-                self.panel_width() + 5.
+                self.panel_width() + DIVIDER_LINE_WIDTH
             } else {
                 0.
             };

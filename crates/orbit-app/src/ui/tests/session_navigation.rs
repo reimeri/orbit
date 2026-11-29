@@ -209,6 +209,7 @@ async fn child_navigation_preserves_parent_draft_scroll_and_disables_child_edits
     assert_eq!(app.current().unwrap().model, original.model);
     assert_eq!(app.current().unwrap().entries.len(), original.entries.len());
     let mut renderer = header_renderer();
+    app.error = Some("Fixture banner".into());
     for (width, height) in [(1200., 800.), (860., 560.)] {
         app.window_width = width;
         app.window_height = height;
@@ -220,6 +221,40 @@ async fn child_navigation_preserves_parent_draft_scroll_and_disables_child_edits
         );
         let mut bounds = UiBounds::default();
         ui.operate(&renderer, &mut bounds);
+        // Both full-width surfaces must meet the divider, not stop at the edge of its hit area.
+        ui.draw(
+            &mut renderer,
+            &theme::app(),
+            &Default::default(),
+            mouse::Cursor::Unavailable,
+        );
+        let colors = theme::default_colors();
+        let pixels = crate::test_renderer::screenshot(
+            &mut renderer,
+            Size::new(width as u32, height as u32),
+            1.,
+            colors.background,
+        );
+        let rows = pixels.as_chunks::<4>().0.chunks_exact(width as usize);
+        let left = app.sidebar_width() as usize;
+        let right = (width - RAIL_WIDTH - app.panel_width()) as usize - 1;
+        for (label, surface) in [
+            ("●", colors.panel),
+            ("Fixture banner", colors.error_surface),
+        ] {
+            let row = rows
+                .clone()
+                .nth(bounds.label(label).center_y() as usize)
+                .unwrap();
+            for (edge, inside) in [(left, left + 1), (right, right - 1)] {
+                assert_eq!(row[edge], colors.border.into_rgba8(), "{label} divider");
+                assert_eq!(
+                    row[inside],
+                    surface.into_rgba8(),
+                    "{label} must touch its divider at x={inside}"
+                );
+            }
+        }
         let profile = bounds.label("Explore");
         let status = bounds.label("Completed");
         let title = bounds.label("Inspect cancellation");
@@ -241,6 +276,7 @@ async fn child_navigation_preserves_parent_draft_scroll_and_disables_child_edits
             );
         }
     }
+    app.error = None;
     // Measure the actual available center width, independently of side panels.
     let conversation = app.harness.as_ref().unwrap().get(&child_id).unwrap();
     for (width, running, wide) in [

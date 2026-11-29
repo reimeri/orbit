@@ -502,12 +502,7 @@ impl App {
                 bottom: SIDEBAR_VERTICAL_INSET,
                 left: 8.,
             })
-            .width(
-                self.catalog
-                    .settings
-                    .sidebar_width
-                    .min(self.window_width * 0.4),
-            )
+            .width(self.sidebar_width())
             .height(Fill)
             .style(panel)
             .into()

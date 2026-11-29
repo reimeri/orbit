@@ -300,6 +300,61 @@ async fn right_panels_share_a_close_button_at_the_top_of_the_rail() {
 }
 
 #[tokio::test]
+async fn divider_drag_targets_straddle_flush_panel_edges() {
+    let mut app = app();
+    let (left, right) = (237, 309);
+    app.catalog.settings.sidebar_width = left as f32;
+    app.catalog.settings.settings_width = right as f32;
+    app.right_panel = Some(RightPanel::Settings);
+    let size = Size::new(app.window_width, app.window_height);
+    let mut renderer = header_renderer();
+    let mut ui =
+        iced_runtime::UserInterface::build(app.view(), size, Default::default(), &mut renderer);
+    ui.draw(
+        &mut renderer,
+        &theme::app(),
+        &Default::default(),
+        mouse::Cursor::Unavailable,
+    );
+    let colors = theme::default_colors();
+    let pixels = crate::test_renderer::screenshot(
+        &mut renderer,
+        Size::new(size.width as u32, size.height as u32),
+        1.,
+        colors.background,
+    );
+    let scanlines = pixels.as_chunks::<4>().0.chunks_exact(size.width as usize);
+    for (edge, right_side) in [
+        (left, false),
+        ((size.width - RAIL_WIDTH) as usize - right - 1, true),
+    ] {
+        for scanline in scanlines.clone() {
+            assert_eq!(scanline[edge], colors.border.into_rgba8());
+        }
+        let top = scanlines.clone().next().unwrap();
+        assert_ne!(top[edge - 1], top[edge]);
+        assert_ne!(top[edge + 1], top[edge]);
+        let center = edge as f32 + 0.5;
+        let reach = DIVIDER_HIT_WIDTH / 2.;
+        for offset in [-reach - 0.5, -reach + 0.5, 0., reach - 0.5, reach + 0.5] {
+            let messages = click_at(
+                &mut ui,
+                &mut renderer,
+                iced::Point::new(center + offset, 4.),
+            );
+            let resized = messages
+                .iter()
+                .any(|msg| matches!(msg, Message::ResizeStart(r, _) if *r == right_side));
+            assert_eq!(
+                resized,
+                offset.abs() < reach,
+                "right={right_side} offset={offset}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn resizing_uses_press_position_and_saves_both_panel_widths() {
     let mut app = app();
     app.catalog.settings.sidebar_width = 260.;
