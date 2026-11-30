@@ -83,9 +83,11 @@ impl Widget<Message, Theme, iced::Renderer> for Rail {
         limits: &layout::Limits,
     ) -> layout::Node {
         let pane = limits.max();
-        layout::Node::new(Size::new(theme::SCROLLBAR_WIDTH, pane.height)).move_to(Point::new(
+        let inset = theme::CHAT_SCROLLBAR_VERTICAL_INSET;
+        let height = (pane.height - 2. * inset).max(0.);
+        layout::Node::new(Size::new(theme::SCROLLBAR_WIDTH, height)).move_to(Point::new(
             pane.width - theme::SCROLLBAR_WIDTH - self.right_inset,
-            0.,
+            inset,
         ))
     }
 

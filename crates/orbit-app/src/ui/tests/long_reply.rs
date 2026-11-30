@@ -992,8 +992,16 @@ async fn window_rails_stay_in_place_when_the_composer_grows() {
         );
         // Grab the thumb beside the footer, below the actual transcript, then drag to the top.
         let x = viewport.bounds.x + viewport.bounds.width - theme::SCROLLBAR_WIDTH / 2.;
-        let bottom = iced::Point::new(x, size.height - 1.);
-        let top = iced::Point::new(x, 0.);
+        let inset = theme::CHAT_SCROLLBAR_VERTICAL_INSET;
+        for y in [inset / 2., size.height - inset / 2.] {
+            assert!(
+                !click_at(&mut ui, &mut renderer, iced::Point::new(x, y))
+                    .iter()
+                    .any(|m| matches!(m, Message::ChatRail(..)))
+            );
+        }
+        let bottom = iced::Point::new(x, size.height - inset - 1.);
+        let top = iced::Point::new(x, inset);
         cache = ui.into_cache();
         for (point, event) in [
             (bottom, mouse::Event::ButtonPressed(mouse::Button::Left)),
