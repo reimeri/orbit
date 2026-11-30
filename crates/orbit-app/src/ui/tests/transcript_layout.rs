@@ -547,7 +547,19 @@ async fn chat_measurements_prepare_newly_exposed_rows_without_a_scroll() {
     }
     // A scrollbar jump refreshes the narrow window in one update, and end
     // anchoring uses the actual small viewport rather than the 600px fallback.
-    dispatch(&mut app, Message::Scroll(epoch, 2020., 240., false)).await;
+    dispatch(
+        &mut app,
+        Message::Scroll(
+            epoch,
+            ChatViewport {
+                top: 0.,
+                offset: 2020.,
+                height: 240.,
+                content_height: 3020.,
+            },
+        ),
+    )
+    .await;
     assert!(app.transcript.visible().start > 1);
     for &i in &app.transcript.order[app.transcript.visible()] {
         assert_eq!(entry_text(&app, i), format!("Row {i} with λ"));

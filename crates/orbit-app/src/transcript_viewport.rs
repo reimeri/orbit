@@ -13,11 +13,19 @@ use iced::{
     mouse, window,
 };
 
+#[derive(Debug, Clone, Copy)]
+pub struct Geometry {
+    pub top: f32,
+    pub offset: f32,
+    pub height: f32,
+    pub content_height: f32,
+}
+
 pub fn observe<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     epoch: u64,
     frame: Option<std::rc::Rc<crate::conversation_find::Frame>>,
-    on_change: impl Fn(f32, f32, f32) -> Message + 'a,
+    on_change: impl Fn(Geometry) -> Message + 'a,
 ) -> Element<'a, Message> {
     Element::new(Viewport {
         frame,
@@ -41,7 +49,7 @@ pub fn observe_layout<'a, Message: 'a>(
 
 type Probe<'a, Message> = dyn Fn(Layout<'_>, &Rectangle) -> Option<Message> + 'a;
 enum Observer<'a, Message> {
-    Viewport(u64, Box<dyn Fn(f32, f32, f32) -> Message + 'a>),
+    Viewport(u64, Box<dyn Fn(Geometry) -> Message + 'a>),
     Layout(Box<Probe<'a, Message>>),
 }
 struct Viewport<'a, Message> {
@@ -115,13 +123,14 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Viewport<'_, Mess
                 state.last = Some(geometry);
                 // Publish before row measurements so bottom-following uses the
                 // actual viewport height from the very first frame.
-                shell.publish(on_change(
-                    viewport.y - bounds.y,
-                    viewport.height,
+                shell.publish(on_change(Geometry {
+                    top: bounds.y,
+                    offset: viewport.y - bounds.y,
+                    height: viewport.height,
                     // The gutter container may be taller than fitting content;
                     // scroll extent still includes at least the whole viewport.
-                    bounds.height.max(viewport.height),
-                ));
+                    content_height: bounds.height.max(viewport.height),
+                }));
             }
         }
         self.content.as_widget_mut().update(
@@ -229,7 +238,7 @@ mod tests {
                 space().height(content_height).width(Length::Fill),
                 epoch,
                 None,
-                |offset, height, content| (offset, height, content),
+                |view| (view.offset, view.height, view.content_height),
             );
             // Nonzero origin ensures offsets are content-relative, not window Y.
             let view = container(crate::scrollbar::scroll(content).height(height)).padding(17);

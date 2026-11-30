@@ -2,6 +2,7 @@ mod account_limits;
 mod browser;
 mod capture;
 mod changes;
+mod chat_scrollbar;
 mod composer;
 pub(crate) mod find;
 mod forks;
@@ -28,6 +29,7 @@ use crate::io_worker::Lane;
 use crate::scrollbar::scroll;
 use crate::session_wave::Status as SessionStatus;
 use crate::theme::{self, card, footer_surface, panel, right_panel, secondary, sidebar_control};
+use crate::transcript_viewport::Geometry as ChatViewport;
 use crate::{
     chat_selection::{self, Position},
     chevron_icon::chevron_icon,
@@ -240,6 +242,7 @@ pub struct App {
     collapsed: [CollapsedList; 3],
     catalog_revision: u64,
     view_epoch: u64,
+    chat_scroll: Option<(u64, ChatViewport)>,
     sidebar_epoch: u64,
     sidebar_keys: HashMap<String, usize>,
     next_sidebar_key: usize,
@@ -522,7 +525,8 @@ pub enum Message {
     ToggleToolRaw(String),
     ToggleGroup(String),
     ToggleExecution(String),
-    Scroll(u64, f32, f32, bool),
+    Scroll(u64, ChatViewport),
+    ChatRail(u64, chat_scrollbar::Action),
     JumpToLatest,
     JumpToPrompt(String),
     RowSize(u64, usize, f32),
@@ -633,6 +637,7 @@ impl App {
             collapsed: std::array::from_fn(|_| CollapsedList::new()),
             catalog_revision: u64::MAX,
             view_epoch: 0,
+            chat_scroll: None,
             sidebar_epoch: 0,
             sidebar_keys: HashMap::new(),
             next_sidebar_key: 3,
@@ -2617,19 +2622,26 @@ impl App {
                 self.prepare_visible();
                 return bottom();
             }
-            Message::Scroll(epoch, offset, height, at_bottom) => {
+            Message::ChatRail(epoch, action) => {
+                if epoch == self.view_epoch {
+                    return action.apply();
+                }
+            }
+            Message::Scroll(epoch, view) => {
                 if epoch != self.view_epoch {
                     return Task::none();
                 }
+                self.chat_scroll = Some((epoch, view));
+                let at_bottom = view.offset + view.height >= view.content_height - 40.;
                 // Composer growth can leave the old absolute offset above the
                 // new bottom without the reader having scrolled away.
-                let follow_resize = self.auto_scroll && height < self.transcript.viewport;
+                let follow_resize = self.auto_scroll && view.height < self.transcript.viewport;
                 // A jump to a recent prompt can be clamped to the bottom. That
                 // geometry report isn't a request to follow a growing reply.
                 self.hold_prompt_at_bottom &= at_bottom && !self.auto_scroll;
                 self.auto_scroll = follow_resize || (at_bottom && !self.hold_prompt_at_bottom);
-                self.transcript.offset = (offset - CHAT_VERTICAL_PADDING).max(0.);
-                self.transcript.viewport = height;
+                self.transcript.offset = (view.offset - CHAT_VERTICAL_PADDING).max(0.);
+                self.transcript.viewport = view.height;
                 self.prepare_visible();
                 if follow_resize {
                     return bottom();
@@ -3555,12 +3567,40 @@ impl App {
                 }),
             );
         }
-        let mut body = row![
-            self.sidebar(),
-            widget::rule::vertical(DIVIDER_LINE_WIDTH),
+        let geometry = self
+            .chat_scroll
+            .filter(|(epoch, _)| *epoch == self.view_epoch)
+            .map(|(_, view)| view);
+        let mut center = stack![
             column![notices, self.center(), self.footer()]
                 .width(Fill)
                 .height(Fill)
+        ];
+        if let Some(session) = self.current()
+            && !self.activity.prompts.is_empty()
+        {
+            center = center.push(prompt_rail::rail(
+                session,
+                &self.activity.prompts,
+                self.catalog.settings.chat_width,
+                geometry.map_or(0., |view| view.top),
+            ));
+        }
+        if let Some(view) = geometry
+            && view.content_height > view.height
+        {
+            // Leave the panel divider's overlapping resize handle fully usable.
+            let inset = if self.right_panel.is_some() {
+                DIVIDER_OVERLAP
+            } else {
+                0.
+            };
+            center = center.push(chat_scrollbar::rail(self.view_epoch, view, inset));
+        }
+        let mut body = row![
+            self.sidebar(),
+            widget::rule::vertical(DIVIDER_LINE_WIDTH),
+            center,
         ]
         .height(Fill);
         let mut controls = column![];
@@ -4068,26 +4108,18 @@ impl App {
                 ),
                 epoch,
                 self.find.as_ref().map(|f| f.frame.clone()),
-                move |offset, height, content_height| {
-                    Message::Scroll(
-                        epoch,
-                        offset,
-                        height,
-                        offset + height >= content_height - 40.,
-                    )
-                },
+                move |view| Message::Scroll(epoch, view),
             );
-            scroll(content).id("chat").height(Fill).into()
+            scroll(content)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::hidden(),
+                ))
+                .id("chat")
+                .height(Fill)
+                .into()
         };
         // Keep the scrollable at the base of the same stack even when Find is closed.
         let mut chat = stack![chat].width(Fill).height(Fill);
-        if !self.activity.prompts.is_empty() {
-            chat = chat.push(prompt_rail::rail(
-                session,
-                &self.activity.prompts,
-                self.catalog.settings.chat_width,
-            ));
-        }
         if let Some(find) = &self.find {
             chat = chat.push(find.popup());
         }

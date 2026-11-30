@@ -187,7 +187,7 @@ fn selection_scroll_benchmark() {
                     container(element).width(Length::Fill),
                     0,
                     None,
-                    |offset, height, _| Message::Scroll(0, offset, height, false),
+                    |view| Message::Scroll(0, view),
                 ))
                 .width(Length::Fill)
                 .id("scroll-probe")

@@ -60,7 +60,19 @@ async fn child_navigation_preserves_parent_draft_scroll_and_disables_child_edits
     dispatch(&mut app, Message::Changed).await;
     type_message(&mut app, "Keep this unsent parent draft λ").await;
     let epoch = app.view_epoch;
-    dispatch(&mut app, Message::Scroll(epoch, 437., 300., false)).await;
+    dispatch(
+        &mut app,
+        Message::Scroll(
+            epoch,
+            ChatViewport {
+                top: 0.,
+                offset: 437.,
+                height: 300.,
+                content_height: 1437.,
+            },
+        ),
+    )
+    .await;
     let parent_offset = app.transcript.offset;
     let mut child = Session::new(path, &app.catalog.settings);
     child.child = Some(Child {
@@ -352,7 +364,19 @@ async fn child_navigation_preserves_parent_draft_scroll_and_disables_child_edits
     assert_eq!(app.transcript.offset, parent_offset);
     // Expanding a historical notice resolves that assignment, not its successor.
     let epoch = app.view_epoch;
-    dispatch(&mut app, Message::Scroll(epoch, 0., 300., false)).await;
+    dispatch(
+        &mut app,
+        Message::Scroll(
+            epoch,
+            ChatViewport {
+                top: 0.,
+                offset: 0.,
+                height: 300.,
+                content_height: 1000.,
+            },
+        ),
+    )
+    .await;
     dispatch(&mut app, Message::ToggleEntry("subagent-earlier".into())).await;
     let labels = chat_text(&app);
     assert!(labels.contains("Inspect retry") && labels.contains("Open subagent"));

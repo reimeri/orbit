@@ -23,11 +23,13 @@ pub(super) fn rail<'a>(
     session: &'a Session,
     prompts: &'a [usize],
     chat_width: f32,
+    chat_top: f32,
 ) -> Element<'a, Message> {
     Element::new(Rail {
         session,
         prompts,
         chat_width,
+        chat_top,
     })
 }
 
@@ -35,6 +37,7 @@ struct Rail<'a> {
     session: &'a Session,
     prompts: &'a [usize],
     chat_width: f32,
+    chat_top: f32,
 }
 
 struct State {
@@ -128,17 +131,17 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Rail<'_> {
         _: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        // The stack sizes itself from the scrollable, then offers this layer the
-        // actual pane. Never change transcript padding to make room for the rail.
+        // Keep the strip centered on the window. Leave symmetric clearance
+        // for notices or the child-session header instead of covering their controls.
         let pane = limits.max();
         let state = tree.state.downcast_mut::<State>();
-        state.pane_height = pane.height;
+        state.pane_height = (pane.height - 2. * self.chat_top).max(0.);
         state.slots = if (pane.width - self.chat_width) * 0.5 < WIDTH {
             0
         } else {
             self.prompts
                 .len()
-                .min(((pane.height - 2. * INSET) / PITCH) as usize)
+                .min(((state.pane_height - 2. * INSET) / PITCH) as usize)
         };
         state.offset = state.offset.min((self.prompts.len() - state.slots) as f64);
         let height = state.slots as f32 * PITCH;
@@ -317,7 +320,7 @@ mod tests {
         let size = Size::new(680., 200.);
         let mut renderer = crate::test_renderer::new(16.);
         let mut ui = UserInterface::build(
-            rail(&session, &prompts, 400.),
+            rail(&session, &prompts, 400., 0.),
             size,
             Cache::new(),
             &mut renderer,
@@ -395,7 +398,7 @@ mod tests {
             let mut projection = crate::activity::Projection::default();
             projection.sync(&session.entries);
             let mut ui = UserInterface::build(
-                rail(&session, &projection.prompts, 600.),
+                rail(&session, &projection.prompts, 600., 0.),
                 size,
                 Cache::new(),
                 &mut renderer,

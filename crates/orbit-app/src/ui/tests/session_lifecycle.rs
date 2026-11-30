@@ -229,7 +229,19 @@ async fn pending_transitions_block_stale_edits_autosaves_and_measurements() {
     );
     assert_eq!(app.editor.text(), "other draft");
     let offset = app.transcript.offset;
-    dispatch(&mut app, Message::Scroll(old_epoch, 200000., 300., false)).await;
+    dispatch(
+        &mut app,
+        Message::Scroll(
+            old_epoch,
+            ChatViewport {
+                top: 0.,
+                offset: 200000.,
+                height: 300.,
+                content_height: 201000.,
+            },
+        ),
+    )
+    .await;
     dispatch(&mut app, Message::RowSize(old_epoch, 0, 100000.)).await;
     assert_eq!(app.transcript.offset, offset);
     dispatch(&mut app, Message::Select(first.clone())).await;

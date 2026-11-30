@@ -52,6 +52,17 @@ async fn settle(
     size: Size,
     jump: Option<f32>,
 ) {
+    settle_view(App::center, app, renderer, cache, size, jump).await;
+}
+
+async fn settle_view(
+    view: fn(&App) -> Element<'_, Message>,
+    app: &mut App,
+    renderer: &mut iced::Renderer,
+    cache: &mut Cache,
+    size: Size,
+    jump: Option<f32>,
+) {
     let mut ops: Vec<Box<dyn Operation>> = Vec::new();
     if let Some(y) = jump {
         ops.push(Box::new(snap_to(
@@ -63,7 +74,7 @@ async fn settle(
         )));
     }
     for _ in 0..20 {
-        let mut ui = UserInterface::build(app.center(), size, std::mem::take(cache), renderer);
+        let mut ui = UserInterface::build(view(app), size, std::mem::take(cache), renderer);
         for mut op in ops.drain(..) {
             ui.operate(renderer, op.as_mut());
         }
@@ -934,6 +945,111 @@ async fn find_popup_overlays_the_upper_right_and_fits_narrow_transcripts() {
         fields[2].width > 0. && fields[2].width < fields[1].width,
         "input should shrink in a narrow pane"
     );
+}
+
+#[tokio::test]
+async fn window_rails_stay_in_place_when_the_composer_grows() {
+    let mut app = app();
+    let mut session = Session::new(app.smoke_dir.clone().unwrap(), &app.catalog.settings);
+    session.accept("Opening question".into());
+    let prompt = session.entries[0].id.clone();
+    session.entries.push(Entry::new(
+        EntryKind::Reply { final_at: None },
+        format!("{}Last paragraph.", "A paragraph.\n\n".repeat(80)),
+    ));
+    app.selected = Some(session.id.clone());
+    app.harness.as_ref().unwrap().insert(session);
+    app.refresh();
+    app.window_width += app.catalog.settings.chat_width - app.center_dimensions().1 + 200.;
+    let size = Size::new(app.window_width, app.window_height);
+    let mut renderer = header_renderer();
+    let mut cache = Cache::new();
+    let mut previous_height = None;
+    for draft in ["one line", "one\ntwo\nthree\nfour\nfive"] {
+        app.editor = text_editor::Content::with_text(draft);
+        settle_view(
+            App::view,
+            &mut app,
+            &mut renderer,
+            &mut cache,
+            size,
+            Some(1.),
+        )
+        .await;
+        let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
+        let mut viewport = Viewport::default();
+        ui.operate(&renderer, &mut viewport);
+        assert!(viewport.dy > 0.);
+        if let Some(height) = previous_height {
+            assert!(viewport.bounds.height < height);
+        }
+        previous_height = Some(viewport.bounds.height);
+        let middle = iced::Point::new(viewport.bounds.x + 6., size.height / 2.);
+        assert!(
+            click_at(&mut ui, &mut renderer, middle)
+                .iter()
+                .any(|m| matches!(m, Message::JumpToPrompt(id) if *id == prompt))
+        );
+        // Grab the thumb beside the footer, below the actual transcript, then drag to the top.
+        let x = viewport.bounds.x + viewport.bounds.width - theme::SCROLLBAR_WIDTH / 2.;
+        let bottom = iced::Point::new(x, size.height - 1.);
+        let top = iced::Point::new(x, 0.);
+        cache = ui.into_cache();
+        for (point, event) in [
+            (bottom, mouse::Event::ButtonPressed(mouse::Button::Left)),
+            (top, mouse::Event::CursorMoved { position: top }),
+            (top, mouse::Event::ButtonReleased(mouse::Button::Left)),
+            (bottom, mouse::Event::CursorMoved { position: bottom }),
+        ] {
+            let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
+            let mut messages = vec![];
+            ui.update(
+                &[iced::Event::Mouse(event)],
+                mouse::Cursor::Available(point),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            cache = ui.into_cache();
+            drive_ui_messages(
+                App::view,
+                &mut app,
+                &mut renderer,
+                &mut cache,
+                size,
+                messages,
+            )
+            .await;
+        }
+        settle_view(App::view, &mut app, &mut renderer, &mut cache, size, None).await;
+        let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
+        ui.operate(&renderer, &mut viewport);
+        assert_eq!(
+            viewport.dy, 0.,
+            "the extended thumb drags all the way to the top"
+        );
+        let messages = click_at(&mut ui, &mut renderer, bottom);
+        cache = ui.into_cache();
+        drive_ui_messages(
+            App::view,
+            &mut app,
+            &mut renderer,
+            &mut cache,
+            size,
+            messages,
+        )
+        .await;
+        settle_view(App::view, &mut app, &mut renderer, &mut cache, size, None).await;
+        let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
+        ui.operate(&renderer, &mut viewport);
+        let mut bounds = UiBounds::default();
+        ui.operate(&renderer, &mut bounds);
+        let last = bounds.label("Last paragraph.") - iced::Vector::new(0., viewport.dy);
+        assert!(viewport.dy > 0. && last.is_within(&viewport.bounds));
+        assert!(last.y + last.height <= bounds.composer.unwrap().y);
+        assert!(app.auto_scroll);
+        cache = ui.into_cache();
+    }
 }
 
 #[tokio::test]
