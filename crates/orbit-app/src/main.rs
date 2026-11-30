@@ -21,6 +21,7 @@ mod notifications;
 mod pointer_input;
 mod questionnaire;
 mod recent_previews;
+mod rotated_label;
 #[cfg(any(test, feature = "staged-capture"))]
 mod screenshot_check;
 mod scrollbar;

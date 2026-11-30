@@ -1,9 +1,31 @@
 //! Response activity on the project picker. Never query storage from layout or hover.
 use super::*;
+use crate::rotated_label::rotated_label;
 use iced::widget::column;
 use orbit_core::store::activity::{DAYS, Summary};
 
 pub(super) const WIDTH: f32 = 280.;
+pub(super) const RAIL_WIDTH: f32 = 30.;
+
+pub(super) fn toggle(collapsed: bool) -> Element<'static, Message> {
+    let glyphs = column![
+        text(if collapsed { "›" } else { "‹" }).size(18),
+        rotated_label("Activity", 12., iced::Degrees(-90.)),
+    ]
+    .align_x(iced::Center)
+    .spacing(4);
+    icon_tip(
+        theme::button(container(glyphs).center_x(RAIL_WIDTH).center_y(80))
+            .padding(0)
+            .style(sidebar_control)
+            .on_press(Message::ToggleUsagePanel),
+        if collapsed {
+            "Expand activity"
+        } else {
+            "Collapse activity"
+        },
+    )
+}
 
 pub(super) fn summaries(data: &Updates) -> iced::futures::stream::BoxStream<'static, Message> {
     let store = data.0.store.clone();

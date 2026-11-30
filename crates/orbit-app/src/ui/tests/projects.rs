@@ -224,8 +224,10 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
         let activity = bounds.labels.iter().find(|(s, _)| s == "ACTIVITY");
         assert_eq!(activity.is_some(), wide);
         if let Some((_, activity)) = activity {
-            assert!(activity.x > picker.x + picker.width);
-            assert!(bounds.label("Last 30 days").x + bounds.label("Last 30 days").width <= width);
+            assert!(activity.x < picker.x);
+            assert!(
+                bounds.label("Last 30 days").x + bounds.label("Last 30 days").width <= picker.x
+            );
             assert!(bounds.label("50 tok/s").x > activity.x);
             // An empty day's entire slot, not just its one-pixel baseline, opens a tip.
             // Iced tooltips do not expose their contents to widget operations.
@@ -320,6 +322,47 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
     dispatch(&mut app, Message::StashProject(PathBuf::from("/project-2"))).await;
     assert!(app.context_menu.is_none());
     assert!(!app.catalog.projects[2].stashed);
+}
+
+#[tokio::test]
+async fn usage_fold_persists_without_moving_the_picker() {
+    use iced_runtime::{UserInterface, user_interface::Cache};
+    let mut app = app();
+    let size = iced::Size::new(app.window_width, app.window_height);
+    let resize_edge = app.sidebar_width() + DIVIDER_LINE_WIDTH + DIVIDER_OVERLAP;
+    let rail = iced::Point::new(resize_edge + 1., (size.height - FOOTER_HEIGHT) / 2.);
+    let mut renderer = header_renderer();
+    let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
+    let mut bounds = UiBounds::default();
+    ui.operate(&renderer, &mut bounds);
+    let heading = bounds.label("New session");
+    let activity = bounds.label("ACTIVITY");
+    assert!(rail.x < activity.x && activity.x < heading.x);
+
+    let divider = iced::Point::new(resize_edge - 1., rail.y);
+    let resize = click_at(&mut ui, &mut renderer, divider);
+    assert!(matches!(
+        resize.first(),
+        Some(Message::ResizeStart(false, _))
+    ));
+    for open_after_click in [false, true] {
+        let messages = click_at(&mut ui, &mut renderer, rail);
+        let [toggle] = messages
+            .try_into()
+            .expect("one click on the sidebar-edge rail");
+        let cache = ui.into_cache();
+        dispatch(&mut app, toggle).await;
+        let saved = app.harness.as_ref().unwrap().store.load().unwrap().0;
+        assert_eq!(saved.usage_collapsed, !open_after_click);
+        ui = UserInterface::build(app.view(), size, cache, &mut renderer);
+        let mut bounds = UiBounds::default();
+        ui.operate(&renderer, &mut bounds);
+        assert_eq!(bounds.label("New session"), heading);
+        assert_eq!(
+            bounds.labels.iter().any(|(s, _)| s == "ACTIVITY"),
+            open_after_click
+        );
+    }
 }
 
 #[tokio::test]

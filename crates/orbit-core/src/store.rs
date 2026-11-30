@@ -229,6 +229,8 @@ pub struct Catalog {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub worktree_origins: BTreeMap<PathBuf, PathBuf>,
     pub selected: Option<String>,
+    #[serde(default)]
+    pub usage_collapsed: bool,
     pub settings: Settings,
 }
 impl Catalog {

@@ -432,6 +432,7 @@ pub enum Message {
     Changed,
     GitTick,
     SaveDraft,
+    ToggleUsagePanel,
     UsageSummary(Result<Arc<orbit_core::store::activity::Summary>, String>),
     Press(Press),
     SessionMenu(String, iced::Point),
@@ -1402,6 +1403,7 @@ impl App {
                     | Message::SessionFast(_)
                     | Message::Favorite(_)
                     | Message::StashProject(_)
+                    | Message::ToggleUsagePanel
                     | Message::ApplySettings
                     | Message::Theme(_)
                     | Message::Font(_)
@@ -1870,6 +1872,10 @@ impl App {
                 }
             },
             Message::Tick => self.tick += 1,
+            Message::ToggleUsagePanel => {
+                self.catalog.usage_collapsed = !self.catalog.usage_collapsed;
+                self.save_catalog();
+            }
             Message::UsageSummary(result) => self.usage_summary = Some(result),
             Message::SaveDraft => {
                 self.imports.retry_on_save = false;
@@ -3425,7 +3431,7 @@ impl App {
             }
             subscriptions
                 .push(iced::time::every(Duration::from_secs(60)).map(|_| Message::AgeTick));
-            if self.current().is_none() {
+            if self.current().is_none() && !self.catalog.usage_collapsed {
                 subscriptions.push(Subscription::run_with(
                     Updates(harness.clone()),
                     usage_panel::summaries,
@@ -4474,28 +4480,37 @@ impl App {
     fn new_session(&self) -> Element<'_, Message> {
         widget::responsive(|size| {
             const INSET: f32 = 24.;
-            const GAP: f32 = 24.;
+            const GAP: f32 = 12.;
             const MIN_PICKER: f32 = 240.;
             const MAX_PICKER: f32 = 580.;
-            let activity_lane = GAP + usage_panel::WIDTH;
-            let wide =
-                self.harness.is_some() && size.width >= MIN_PICKER + 2. * (INSET + activity_lane);
-            // Reserve the same space on the left as the activity needs on the right.
-            let margin = INSET + if wide { activity_lane } else { 0. };
+            const RAIL_GAP: f32 = 4.;
+            let activity_lane =
+                DIVIDER_OVERLAP + usage_panel::RAIL_WIDTH + RAIL_GAP + usage_panel::WIDTH + GAP;
+            let wide = self.harness.is_some() && size.width >= MIN_PICKER + 2. * activity_lane;
+            // Reserve the expanded lane in both states so the picker doesn't jump.
+            let margin = if wide { activity_lane } else { INSET };
             let picker_width = (size.width - 2. * margin).clamp(0., MAX_PICKER);
             let gutter = crate::scrollbar::GUTTER;
-            let mut columns = row![scroll(self.project_picker()).width(picker_width + gutter)];
+            let mut activity = row![].spacing(RAIL_GAP).align_y(iced::Center);
             if wide {
-                columns = columns.spacing(GAP - gutter).push(
-                    scroll(usage_panel::view(self.usage_summary.as_ref()))
-                        .width(usage_panel::WIDTH + gutter),
-                );
+                activity = activity
+                    .padding(iced::Padding::ZERO.left(DIVIDER_OVERLAP))
+                    .push(usage_panel::toggle(self.catalog.usage_collapsed));
+                if !self.catalog.usage_collapsed {
+                    activity = activity.push(
+                        scroll(usage_panel::view(self.usage_summary.as_ref()))
+                            .width(usage_panel::WIDTH + gutter),
+                    );
+                }
             }
-            columns
-                .padding(iced::Padding::from([INSET, 0.]).left((size.width - picker_width) / 2.))
-                .height(Fill)
-                .align_y(iced::Center)
-                .into()
+            row![
+                container(activity).width((size.width - picker_width) / 2.),
+                scroll(self.project_picker()).width(picker_width + gutter)
+            ]
+            .padding([INSET, 0.])
+            .height(Fill)
+            .align_y(iced::Center)
+            .into()
         })
         .into()
     }
