@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicI32, AtomicUsize, Ordering},
     },
     thread,
@@ -82,7 +82,7 @@ enum Read<'a> {
 }
 struct Process {
     output: Arc<(Mutex<Output>, tokio::sync::Notify)>,
-    stdin: Option<tokio::sync::Mutex<Arc<Async<FileDescriptor>>>>,
+    stdin: Option<tokio::sync::Mutex<Weak<Async<FileDescriptor>>>>,
     runtime: tokio::runtime::Handle,
     pid: u32,
     started: Instant,
@@ -299,7 +299,7 @@ impl Shell {
         }
         if processes.len() >= 64 {
             bail!(
-                "64 command sessions are open. Poll or stop existing sessions before starting more."
+                "64 command sessions are open. Poll existing sessions to collect their results before starting more."
             );
         }
         let cwd = args
@@ -361,7 +361,8 @@ impl Shell {
             });
             Arc::new(Process {
                 output,
-                stdin: Some(tokio::sync::Mutex::new(pty)),
+                // The reader owns the PTY; keeping unread output must not pin its descriptor.
+                stdin: Some(tokio::sync::Mutex::new(Arc::downgrade(&pty))),
                 runtime: self.runtime.clone(),
                 pid,
                 started: Instant::now(),
@@ -500,11 +501,12 @@ impl Shell {
                 "stdin is closed for this session; rerun exec_command with tty=true for interactive input",
             )?;
             self.runtime.block_on(async {
-                let stdin = tokio::select! {
+                let writer = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => bail!("Input cancelled before writing"),
                     lock = stdin.lock() => lock,
                 };
+                let stdin = writer.upgrade().context("PTY stdin closed; poll the session for remaining output")?;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                 let mut remaining = args.chars.as_bytes();
                 while !remaining.is_empty() {
@@ -581,7 +583,7 @@ impl Shell {
         !self.processes.lock().expect("process lock").is_empty()
     }
     pub fn stop_all(&self) {
-        for (_, process) in self.processes.lock().expect("process lock").drain() {
+        for process in self.processes.lock().expect("process lock").values() {
             process.stop();
         }
     }
@@ -631,7 +633,7 @@ mod tests {
         let result = shell
             .exec_observed(
                 serde_json::from_value(serde_json::json!({
-                    "cmd": "while [ ! -f release ]; do sleep 0.01; done &",
+                    "cmd": "(while [ ! -f release ]; do sleep 0.01; done; printf unread; touch emitted; exec sleep 120) &",
                     "login": false, "yield_time_ms": 0
                 }))
                 .unwrap(),
@@ -669,11 +671,29 @@ mod tests {
             received.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
         ));
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        while !dir.path().join("emitted").exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
         shell.stop_all();
         assert_eq!(
             received.recv_timeout(Duration::from_secs(5)).unwrap(),
             CommandStatus::Failed
         );
+        let poll = || {
+            shell.write(
+                StdinArgs {
+                    session_id: id,
+                    chars: String::new(),
+                    yield_time_ms: 0,
+                    max_output_tokens: None,
+                },
+                &CancellationToken::new(),
+            )
+        };
+        assert!(poll().unwrap().text.ends_with("unread"));
+        assert!(poll().is_err(), "consumed results release their handle");
     }
 
     #[test]

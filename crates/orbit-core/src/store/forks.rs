@@ -64,6 +64,8 @@ struct ContextState {
     effort_baseline: Option<EffortBaseline>,
     summary: String,
     summarized_entries: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unanswered_submissions: Vec<String>,
     account: Option<String>,
     input_tokens: u64,
 }
@@ -119,6 +121,7 @@ impl Session {
                     effort_baseline: self.effort_baseline.clone(),
                     summary: self.summary.clone(),
                     summarized_entries: self.summarized_entries,
+                    unanswered_submissions: boundary.unanswered_submissions,
                     account: self.context_account.clone(),
                     input_tokens: self.usage.input,
                 },
@@ -165,6 +168,8 @@ impl Session {
             .clone_from(&point.context.effort_baseline);
         fork.summary.clone_from(&point.context.summary);
         fork.summarized_entries = point.context.summarized_entries;
+        fork.unanswered_submissions
+            .clone_from(&point.context.unanswered_submissions);
         fork.context_account.clone_from(&point.context.account);
         fork.usage.input = point.context.input_tokens;
         fork.points.records = self

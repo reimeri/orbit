@@ -250,9 +250,11 @@ pub struct Catalog {
     pub settings: Settings,
 }
 impl Catalog {
+    /// An explicitly registered project owns its own sessions and notes.
     pub fn project_origin<'a>(&'a self, checkout: &'a Path) -> &'a Path {
         self.worktree_origins
             .get(checkout)
+            .filter(|_| !self.projects.iter().any(|p| p.path == checkout))
             .map_or(checkout, PathBuf::as_path)
     }
 }
@@ -504,6 +506,9 @@ pub struct Session {
     pub draft: String,
     pub draft_attachments: Vec<crate::chat_attachment::ChatAttachment>,
     pub pending_submissions: Vec<String>,
+    /// Already in provider input, but not yet handled by a model response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unanswered_submissions: Vec<String>,
     /// Hydrated from the original nested tool inputs after the transcript is loaded.
     #[serde(
         rename = "async_question_ids",
@@ -559,6 +564,7 @@ impl Session {
             draft: String::new(),
             draft_attachments: vec![],
             pending_submissions: vec![],
+            unanswered_submissions: vec![],
             async_questions: vec![],
             pending_tool_outputs: vec![],
             in_progress_response: None,
@@ -708,6 +714,7 @@ impl Session {
             };
             *steering = false;
             self.input.push(entry.user_input());
+            self.unanswered_submissions.push(submission);
         }
     }
 }

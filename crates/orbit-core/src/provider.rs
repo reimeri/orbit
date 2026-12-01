@@ -159,7 +159,7 @@ impl Provider {
             "prompt_cache_key": request_id,
         });
         let response = self.request(&request_id, body, cancel, &|_| {}).await?;
-        let title = final_text(&response.output);
+        let title = generated_text(&response.output)?;
         let title = title.trim();
         if title.is_empty() || title.chars().count() > 80 || title.chars().any(char::is_control) {
             bail!("Luna returned an unusable session title");
@@ -275,7 +275,7 @@ impl Provider {
             body["input"].as_array_mut().expect("request input").push(json!({"role":"user","content":format!("Previous summary:\n{summary}\n\nNext historical chunk:\n{chunk}")}));
             let response = self.request(&session.id, body, cancel, &|_| {}).await.context("Compaction failed; the original context and transcript are preserved. Check your connection and retry")?;
             account(&response);
-            summary = final_text(&response.output);
+            summary = generated_text(&response.output)?;
             if summary.trim().is_empty() {
                 bail!(
                     "Model returned an empty summary. Original context preserved; retry compaction."
@@ -352,22 +352,50 @@ pub(crate) fn is_answer(item: &Value) -> bool {
         && item["phase"] != "commentary"
 }
 
+pub(crate) fn handled_request(output: &[Value]) -> bool {
+    output
+        .iter()
+        .any(|item| is_tool_call(item) || is_answer(item))
+}
+
 pub(crate) fn final_text(output: &[Value]) -> String {
     output
         .iter()
         .filter(|item| is_answer(item))
-        .flat_map(|item| text_parts(&item["content"], "output_text"))
+        .flat_map(item_text_parts)
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-pub(crate) fn text_parts<'a>(content: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a str> {
-    content
+// Refusals are answers to the user, but are not usable generated titles or summaries.
+fn generated_text(output: &[Value]) -> Result<String> {
+    for item in output.iter().filter(|item| is_answer(item)) {
+        if let Some(refusal) = item["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["type"] == "refusal")
+        {
+            bail!(
+                "Model declined the request: {}",
+                refusal["refusal"].as_str().expect("validated refusal")
+            );
+        }
+    }
+    Ok(final_text(output))
+}
+
+pub(crate) fn item_text_parts(item: &Value) -> impl Iterator<Item = &str> {
+    let reasoning = item["type"] == "reasoning";
+    item[if reasoning { "summary" } else { "content" }]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(move |part| part["type"] == kind)
-        .filter_map(|part| part["text"].as_str())
+        .filter_map(move |part| match (reasoning, part["type"].as_str()?) {
+            (false, "output_text") | (true, "summary_text") => part["text"].as_str(),
+            (false, "refusal") => part["refusal"].as_str(),
+            _ => None,
+        })
 }
 
 pub(crate) fn is_tool_call(item: &Value) -> bool {
@@ -391,6 +419,10 @@ fn validate_output_item(item: &Value) -> Result<()> {
                 part["text"]
                     .as_str()
                     .context("Completed output_text missing text")?;
+            } else if kind == "refusal" {
+                part["refusal"]
+                    .as_str()
+                    .context("Completed refusal missing refusal text")?;
             }
         }
     }
@@ -475,6 +507,7 @@ impl ResponseStream<'_> {
             event["type"].as_str(),
             Some(
                 "response.output_text.delta"
+                    | "response.refusal.delta"
                     | "response.reasoning_text.delta"
                     | "response.reasoning_summary_text.delta"
                     | "response.function_call_arguments.delta"
@@ -490,7 +523,9 @@ impl ResponseStream<'_> {
             return Err(ContextLimit.into());
         }
         match event["type"].as_str().unwrap_or("") {
-            "response.output_text.delta" | "response.reasoning_summary_text.delta" => {
+            "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.reasoning_summary_text.delta" => {
                 let id = event["item_id"]
                     .as_str()
                     .context("Text delta missing item ID")?;

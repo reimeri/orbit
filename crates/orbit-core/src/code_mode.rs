@@ -10,14 +10,18 @@ use anyhow::{Context as _, Result, bail};
 use rquickjs::{Context, Function, Module, Runtime, Value as JsValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+
+const CELL_LIMIT: u32 = 32;
+const WORKER_LIMIT: u32 = 64;
 
 pub const GRAMMAR: &str = "\nstart: pragma_source | plain_source\npragma_source: PRAGMA_LINE NEWLINE SOURCE\nplain_source: SOURCE\n\nPRAGMA_LINE: /[ \\t]*\\/\\/ @exec:[^\\r\\n]*/\nNEWLINE: /\\r?\\n/\nSOURCE: /[\\s\\S]+/\n";
 mod catalog;
@@ -131,8 +135,8 @@ pub struct CodeMode {
     cells: Mutex<HashMap<String, Arc<Cell>>>,
     stored: Arc<Mutex<Stored>>,
     observer: Observer,
-    workers: Arc<AtomicUsize>,
-    active_cells: Arc<AtomicUsize>,
+    workers: Arc<Semaphore>,
+    active_cells: Arc<Semaphore>,
 }
 impl CodeMode {
     pub fn new(shell: Arc<Shell>, observer: Observer) -> Self {
@@ -154,8 +158,8 @@ impl CodeMode {
             cells: Mutex::new(HashMap::new()),
             stored: Arc::new(Mutex::new(Stored::default())),
             observer,
-            workers: Arc::new(AtomicUsize::new(0)),
-            active_cells: Arc::new(AtomicUsize::new(0)),
+            workers: Arc::new(Semaphore::new(WORKER_LIMIT as usize)),
+            active_cells: Arc::new(Semaphore::new(CELL_LIMIT as usize)),
         }
     }
     pub fn with_images(mut self, images: Arc<ImageTools>) -> Self {
@@ -220,9 +224,14 @@ impl CodeMode {
         if cancel.is_cancelled() {
             bail!("Execution cancelled");
         }
-        if cells.len() >= 32 {
+        if cells.len() >= CELL_LIMIT as usize {
             bail!("Too many open cells. Wait for or terminate existing cells.");
         }
+        let active = self
+            .active_cells
+            .clone()
+            .try_acquire_owned()
+            .context("Previous cells are still finishing; retry shortly")?;
         let cell_id = id();
         let cell = Arc::new(Cell {
             calls: calls.cloned(),
@@ -249,8 +258,6 @@ impl CodeMode {
         let parent = parent.to_owned();
         let worker = cell.clone();
         let workers = self.workers.clone();
-        self.active_cells.fetch_add(1, Ordering::AcqRel);
-        let active = WorkerPermit(self.active_cells.clone());
         thread::spawn(move || {
             let _active = active;
             let result = run_cell(
@@ -271,7 +278,6 @@ impl CodeMode {
             };
             let tracked = live.is_some();
             drop(live);
-            worker.cancel.cancel();
             let mut state = worker.state.0.lock().expect("cell state");
             if let Err(error) = result {
                 state.error = Some(format!("{error:#}"));
@@ -371,72 +377,76 @@ impl CodeMode {
             bail!("Wait stopped. Use wait with cell_id {id} to collect remaining output.");
         }
         anyhow::ensure!(!state.collected, "Cell result was already collected");
-        let result = (|| {
-            let mut budget = character_budget(tokens);
-            let mut pending = Vec::new();
-            for part in &mut state.parts {
-                pending.push(match part {
-                    BufferedPart::Text(buffer) => {
-                        let text = buffer.prepare_read(budget).with_context(|| {
-                            format!("Could not return cell output; retry wait with cell_id {id}")
-                        })?;
-                        budget = budget.saturating_sub(text.chars().count());
-                        Part::InputText { text }
-                    }
-                    BufferedPart::Media(media) => Part::OrbitMedia {
-                        media: media.clone(),
-                    },
-                });
-            }
-            let output = state.output.prepare_read(budget).with_context(|| {
-                format!("Could not return cell output; retry wait with cell_id {id}")
-            })?;
-            if !output.is_empty() {
-                pending.push(Part::InputText { text: output });
-            }
-            state.yielded = false;
-            state.parts.clear();
-            state.output = OutputBuffer::default();
-            let status = if state.done {
-                state.collected = true;
-                self.cells.lock().expect("cell lock").remove(id);
-                match &state.error {
-                    Some(e) => format!(
-                        "Script failed: {}",
-                        crate::output::preserve_text(e, character_budget(tokens))
-                    ),
-                    None if interrupted => "Script cancelled".into(),
-                    None => "Script completed".into(),
+        let mut budget = character_budget(tokens);
+        let mut pending = Vec::new();
+        for part in &mut state.parts {
+            pending.push(match part {
+                BufferedPart::Text(buffer) => {
+                    let text = buffer.prepare_read(budget).with_context(|| {
+                        format!("Could not return cell output; retry wait with cell_id {id}")
+                    })?;
+                    budget = budget.saturating_sub(text.chars().count());
+                    Part::InputText { text }
                 }
-            } else {
-                format!("Script running with cell ID {id}")
-            };
-            let mut parts = vec![Part::InputText {
-                text: format!("{status}\nOutput:"),
-            }];
-            parts.extend(pending);
-            Ok(Output {
-                parts,
-                failed: interrupted || state.error.is_some(),
-                cell_id: Some(id.to_owned()),
-            })
-        })();
-        if result.is_err() || (interrupted && !state.done) {
-            // Stop may have removed the ID while this observation was active. Failed
-            // output preservation must still leave its unread buffers available to wait.
-            self.cells
-                .lock()
-                .expect("cell lock")
-                .insert(id.to_owned(), cell.clone());
+                BufferedPart::Media(media) => Part::OrbitMedia {
+                    media: media.clone(),
+                },
+            });
         }
-        result
+        let output = state.output.prepare_read(budget).with_context(|| {
+            format!("Could not return cell output; retry wait with cell_id {id}")
+        })?;
+        if !output.is_empty() {
+            pending.push(Part::InputText { text: output });
+        }
+        state.yielded = false;
+        state.parts.clear();
+        state.output = OutputBuffer::default();
+        let status = if state.done {
+            state.collected = true;
+            self.cells.lock().expect("cell lock").remove(id);
+            match &state.error {
+                Some(e) => format!(
+                    "Script failed: {}",
+                    crate::output::preserve_text(e, character_budget(tokens))
+                ),
+                None if interrupted => "Script cancelled".into(),
+                None => "Script completed".into(),
+            }
+        } else {
+            format!("Script running with cell ID {id}")
+        };
+        let mut parts = vec![Part::InputText {
+            text: format!("{status}\nOutput:"),
+        }];
+        parts.extend(pending);
+        Ok(Output {
+            parts,
+            failed: interrupted || state.error.is_some(),
+            cell_id: Some(id.to_owned()),
+        })
     }
 
     pub(crate) fn shell(&self) -> &Shell {
         &self.services.shell
     }
     pub(crate) fn cells_executing(&self) -> bool {
-        self.active_cells.load(Ordering::Acquire) > 0 || self.workers.load(Ordering::Acquire) > 0
+        self.active_cells.available_permits() < CELL_LIMIT as usize
+            || self.workers.available_permits() < WORKER_LIMIT as usize
+    }
+    /// Called only between Session Stop and its next turn, never for a normal
+    /// follow-up: live yielded cells are allowed to span ordinary turns.
+    pub(crate) async fn settle_stopped_calls(&self) {
+        let _cells = self
+            .active_cells
+            .acquire_many(CELL_LIMIT)
+            .await
+            .expect("cell slots");
+        let _workers = self
+            .workers
+            .acquire_many(WORKER_LIMIT)
+            .await
+            .expect("worker slots");
     }
     pub fn is_executing(&self) -> bool {
         self.cells_executing() || self.shell().is_executing()
@@ -447,7 +457,7 @@ impl CodeMode {
             || !self.stored.lock().expect("store lock").values.is_empty()
     }
     pub fn stop_all(&self) {
-        for (_, cell) in self.cells.lock().expect("cell lock").drain() {
+        for cell in self.cells.lock().expect("cell lock").values() {
             cell.cancel.cancel();
         }
         self.services.shell.stop_all();
@@ -480,6 +490,32 @@ struct Services {
     images: Option<Arc<ImageTools>>,
     web: Option<Arc<crate::web_search::WebSearch>>,
 }
+// A shell read is consumptive. If Stop interrupts delivery to JavaScript, route
+// the result through the ordinary durable notification path instead of losing it.
+struct Completion {
+    id: String,
+    output: String,
+    failed: bool,
+    structured: bool,
+    on_stop: Option<(CancellationToken, Observer, String)>,
+}
+impl Drop for Completion {
+    fn drop(&mut self) {
+        if let Some((stop, notify, parent)) = self.on_stop.take()
+            && stop.is_cancelled()
+            && let Err(error) = notify(Event::Notification {
+                parent,
+                text: format!(
+                    "Shell result retained from stopped cell (call {}):\n{}",
+                    self.id, self.output
+                ),
+            })
+        {
+            eprintln!("Could not checkpoint recovered shell result: {error:#}");
+        }
+    }
+}
+
 fn run_cell(
     code: String,
     Services {
@@ -492,7 +528,7 @@ fn run_cell(
     stored: Arc<Mutex<Stored>>,
     observer: Observer,
     parent: String,
-    workers: Arc<AtomicUsize>,
+    workers: Arc<Semaphore>,
     cell: &Cell,
 ) -> Result<()> {
     let executor = shell.runtime().clone();
@@ -516,7 +552,7 @@ fn run_cell(
                 }),
             )
             .map_err(js_error)?;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String, bool, bool)>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Completion>();
         let notify_observer = observer.clone();
         let notify_parent = parent.clone();
         ctx.globals()
@@ -613,7 +649,10 @@ fn run_cell(
             image_generation: images.as_ref().is_some_and(|i| i.generation),
         }, shell.cwd());
         ctx.globals().set("__tools", serde_json::to_string(&definitions)?).map_err(js_error)?;
-        let cancellation = cell.cancel.clone();
+        let stop = cell.cancel.clone();
+        let cancellation = stop.child_token();
+        // Unawaited native calls end with their cell; that is not a user Stop.
+        let _end_native = cancellation.clone().drop_guard();
         let calls = cell.calls.clone();
         ctx.globals()
             .set(
@@ -628,15 +667,11 @@ fn run_cell(
                                 "Unknown nested tool",
                             ));
                         }
-                        if workers.fetch_add(1, Ordering::AcqRel) >= 64 {
-                            workers.fetch_sub(1, Ordering::AcqRel);
-                            return Err(rquickjs::Error::new_from_js_message(
+                        let permit = workers.clone().try_acquire_owned().map_err(|_| rquickjs::Error::new_from_js_message(
                                 "call",
                                 "tool",
                                 "64 nested calls already active; await them before starting more",
-                            ));
-                        }
-                        let permit = WorkerPermit(workers.clone());
+                            ))?;
                         let id = id();
                         let request = id.clone();
                         let shell = shell.clone();
@@ -655,6 +690,8 @@ fn run_cell(
                         let mut live = calls.as_ref().map(|calls| calls.register(request.clone(), &token));
                         let cancellation = cancellation.clone();
                         let parent = parent.clone();
+                        let on_stop = matches!(name.as_str(), "exec_command" | "write_stdin")
+                            .then(|| (stop.clone(), observer.clone(), parent.clone()));
                         thread::Builder::new()
                             .spawn(move || {
                                 let _permit = permit;
@@ -667,7 +704,7 @@ fn run_cell(
                                         Ok(()) => crate::questionnaire::Pending::ACCEPTED.to_owned(),
                                         Err(error) => format!("{error:#}"),
                                     };
-                                    let _ = tx.send((request, output, failed, false));
+                                    let _ = tx.send(Completion { id: request, output, failed, structured: false, on_stop: None });
                                     return;
                                 }
                                 let started = observer(Event::Tool(ToolEvent {
@@ -734,7 +771,7 @@ fn run_cell(
                                     web: web_metadata,
                                 }));
                                 let (output, failed) = match saved { Ok(()) => (output,failed), Err(e) => (format!("{}\nCould not save tool result: {e:#}. Side effects may have occurred; do not blindly repeat the command.",display.unwrap_or_else(||output.clone())),true) };
-                                let _ = tx.send((request, output, failed, structured));
+                                let _ = tx.send(Completion { id: request, output, failed, structured, on_stop });
                             })
                             .map_err(|e| {
                                 rquickjs::Error::new_from_js_message("call", "tool", e.to_string())
@@ -751,6 +788,7 @@ fn run_cell(
         let deliver: Function = scheduler.get("deliver").map_err(js_error)?;
         let promise =
             Module::evaluate(ctx.clone(), "cell", code).map_err(|e| exception(&ctx, e))?;
+        let mut delivering = None;
         loop {
             if cell.cancel.is_cancelled() {
                 bail!("Cell terminated");
@@ -768,6 +806,8 @@ fn run_cell(
             if exited.load(Ordering::Relaxed) {
                 return Ok(());
             }
+            // Promise continuations have now had a chance to observe the last result.
+            drop(delivering.take());
             if let Some(result) = promise.result::<JsValue>() {
                 return result.map(|_| ()).map_err(|e| exception(&ctx, e));
             }
@@ -780,8 +820,9 @@ fn run_cell(
                     _=async {match delay {Some(ms)=>tokio::time::sleep(Duration::from_secs_f64((ms/1000.).clamp(0.,86400.))).await,None=>std::future::pending().await}}=>None,
                 }
             });
-            if let Some((id,output,failed,structured))=completion {
-                deliver.call::<_,()>((id,output,failed,structured)).map_err(|e|exception(&ctx,e))?;
+            if let Some(reply) = completion {
+                deliver.call::<_,()>((reply.id.as_str(),reply.output.as_str(),reply.failed,reply.structured)).map_err(|e|exception(&ctx,e))?;
+                delivering = Some(reply);
             }
             tick.call::<_,()>(()).map_err(|e|exception(&ctx,e))?;
         }
@@ -790,12 +831,6 @@ fn run_cell(
         Ok(())
     } else {
         result
-    }
-}
-struct WorkerPermit(Arc<AtomicUsize>);
-impl Drop for WorkerPermit {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 fn js_error(error: rquickjs::Error) -> anyhow::Error {
@@ -999,18 +1034,24 @@ mod tests {
         assert!(out.summary().contains(r#"["undefined","undefined"]"#));
     }
     #[test]
-    fn stopped_wait_does_not_reopen_a_cell_removed_by_session_stop() {
+    fn session_stop_preserves_unread_cell_output_even_if_a_wait_was_stopped() {
         let mode = mode();
         let cancel = CancellationToken::new();
         let id = mode
             .exec_output(
-                "await yield_control(); await new Promise(() => {});",
+                "await yield_control(); while (!load('go')) await new Promise(r=>setTimeout(r,1)); text('unread'); store('buffered',true); await new Promise(() => {});",
                 "outer",
                 &cancel,
             )
             .unwrap()
             .cell_id
             .unwrap();
+        mode.exec(
+            "store('go', true); while (!load('buffered')) await new Promise(r=>setTimeout(r,1));",
+            "release",
+            &cancel,
+        )
+        .unwrap();
         // This wait already resolved its ID when the panel and session stops arrived.
         let waiting = mode.cells.lock().unwrap()[&id].clone();
         let stop = CancellationToken::new();
@@ -1021,7 +1062,66 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("Wait stopped"));
         let next = mode.wait(&json!({"cell_id":id}).to_string(), &cancel);
-        assert!(next.unwrap_err().to_string().contains("already closed"));
+        assert!(next.unwrap().contains("unread"));
+        assert!(
+            mode.wait(&json!({"cell_id":id}).to_string(), &cancel)
+                .unwrap_err()
+                .to_string()
+                .contains("already closed")
+        );
+    }
+
+    #[test]
+    fn stopped_cell_notifies_a_terminal_shell_poll_that_js_never_received() {
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        let (terminal, read) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let (notice, recovered) = mpsc::channel();
+        let mode = CodeMode::new(
+            Arc::new(Shell::new(dir.path().into())),
+            Arc::new(move |event| {
+                match event {
+                    Event::Tool(e) if e.name == "write_stdin" => match e.output {
+                        None => std::fs::write(&release, "")?,
+                        Some(output) => {
+                            terminal.send(output).unwrap();
+                            gate.lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(5))
+                                .unwrap();
+                        }
+                    },
+                    Event::Notification { text, .. } => notice.send(text).unwrap(),
+                    _ => {}
+                }
+                Ok(())
+            }),
+        );
+        let cancel = CancellationToken::new();
+        let cell = mode.exec_output(r#"// @exec: {"yield_time_ms":1}
+const start = await tools.exec_command({cmd:"while [ ! -f release ]; do sleep 0.01; done; printf handoff",login:false,yield_time_ms:0});
+text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[1]),yield_time_ms:300000}));
+"#, "outer", &cancel).unwrap().cell_id.unwrap();
+        let result = read.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(result.ends_with("handoff"));
+        mode.stop_all();
+        let stopped = mode
+            .wait_output(&json!({"cell_id":cell}).to_string(), &cancel)
+            .unwrap();
+        assert!(stopped.failed);
+        mode.shell().runtime().block_on(async {
+            let settled = mode.settle_stopped_calls();
+            tokio::pin!(settled);
+            assert!(futures_util::poll!(&mut settled).is_pending());
+            resume.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), settled)
+                .await
+                .unwrap();
+            assert!(recovered.try_recv().unwrap().ends_with(&result));
+        });
     }
 
     #[test]
@@ -1051,10 +1151,7 @@ mod tests {
         assert!(result.contains("Script running"));
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         mode.stop_all();
-        assert!(
-            mode.is_executing(),
-            "draining IDs must not hide live callbacks"
-        );
+        assert!(mode.is_executing(), "Stop must not hide live callbacks");
         *release.0.lock().unwrap() = true;
         release.1.notify_all();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);

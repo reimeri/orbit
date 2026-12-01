@@ -160,6 +160,9 @@ impl Harness {
                             conversation.turn_usage.lock().expect("turn usage lock")
                                 .record_response(&completed);
                             session.usage.record_response(completed.usage.clone());
+                            if crate::provider::handled_request(&completed.output) {
+                                session.unanswered_submissions.clear();
+                            }
                             conversation.pending_activity.lock().expect("activity lock")
                                 .push(crate::store::activity::Sample::new(snapshot, &completed));
                             let answer = reconcile_text(&mut session, &completed.output);

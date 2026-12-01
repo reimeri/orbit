@@ -243,6 +243,7 @@ async fn project_guidance_changes_append_and_compaction_keeps_only_the_current_v
             suffix = &suffix[1..];
         }
         assert_eq!(suffix[0]["content"], submission);
+        let response = json!({"type":"message","role":"assistant","phase":if step == 1 { "commentary" } else { "final_answer" },"content":[{"type":"output_text","text":format!("step {step}")}]});
         if step == 2 {
             assert_eq!(suffix.len(), 2);
             assert_eq!(suffix[1]["type"], "compaction_trigger");
@@ -253,16 +254,20 @@ async fn project_guidance_changes_append_and_compaction_keeps_only_the_current_v
                 .unwrap()
                 .unwrap();
             previous = next.body["input"].as_array().unwrap().clone();
-            assert_eq!(previous.len(), 3);
+            assert_eq!(previous.len(), 5);
             assert_eq!(previous[0], input[0]);
             assert_eq!(previous[1], compact);
             assert_eq!(previous[2], input[start]);
-            next.reply.send(completed(json!([]))).unwrap();
+            // The previous commentary-only response did not answer turn-1.
+            assert_eq!(previous[3]["content"], "turn-1");
+            assert_eq!(previous[4], suffix[0]);
+            next.reply.send(completed(json!([response]))).unwrap();
         } else {
             assert_eq!(suffix.len(), 1);
             previous = input.clone();
-            request.reply.send(completed(json!([]))).unwrap();
+            request.reply.send(completed(json!([response]))).unwrap();
         }
+        previous.push(response);
         until(|| !h.get(&id).unwrap().is_turn_active()).await;
         // Exercise the durable context rather than an in-memory "already sent" flag.
         h.evict_inactive(None).unwrap();
@@ -285,6 +290,7 @@ async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> 
     let id = h.insert(s).id.clone();
     let update = json!({"type":"configuration_update","reasoning":{"effort":"none"}});
     let compact = json!({"type":"compaction","encrypted_content":"opaque"});
+    let answer = |turn: usize| json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":format!("Answer {turn}")}]});
     for turn in 0..4 {
         let msg = format!("turn {turn}");
         if turn == 1 {
@@ -311,7 +317,7 @@ async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> 
             0 => {
                 assert_eq!(input.len(), 2);
                 assert_eq!(input[1]["content"], msg);
-                req.reply.send(json!({"type":"response.completed","response":{"status":"completed","id":"first","output":[]}}).to_string())?;
+                req.reply.send(json!({"type":"response.completed","response":{"status":"completed","id":"first","output":[answer(turn)]}}).to_string())?;
             }
             1 => {
                 assert_eq!(req.body["previous_response_id"], "first");
@@ -322,31 +328,36 @@ async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> 
                         json!({"type":"message","role":"user","content":msg})
                     ]
                 );
-                req.reply.send(completed(json!([])))?;
+                req.reply.send(completed(json!([answer(turn)])))?;
             }
             2 => {
                 assert!(req.body.get("previous_response_id").is_none());
-                assert_eq!(input.len(), 6);
+                assert_eq!(input.len(), 8);
                 assert_eq!(input[1]["content"], "turn 0");
-                assert_eq!(input[2], update);
-                assert_eq!(input[3]["content"], "turn 1");
-                assert_eq!(input[4]["content"], msg);
-                assert_eq!(input[5]["type"], "compaction_trigger");
+                assert_eq!(input[2], answer(0));
+                assert_eq!(input[3], update);
+                assert_eq!(input[4]["content"], "turn 1");
+                assert_eq!(input[5], answer(1));
+                assert_eq!(input[6]["content"], msg);
+                assert_eq!(input[7]["type"], "compaction_trigger");
                 req.reply.send(completed(json!([compact])))?;
                 let next = tokio::time::timeout(Duration::from_secs(5), requests.recv())
                     .await?
                     .unwrap();
                 assert_eq!(next.body["reasoning"]["effort"], "low");
-                assert_eq!(next.body["input"], json!([input[0], compact, update]));
-                next.reply.send(completed(json!([])))?;
+                assert_eq!(
+                    next.body["input"],
+                    json!([input[0], compact, update, input[6]])
+                );
+                next.reply.send(completed(json!([answer(turn)])))?;
             }
             _ => {
                 // Luna's "none" cannot be sent to Sol, but its conversation is retained.
                 assert_eq!(
                     req.body["input"],
-                    json!([input[0],compact,{"type":"message","role":"user","content":msg}])
+                    json!([input[0],compact,{"type":"message","role":"user","content":"turn 2"},answer(2),{"type":"message","role":"user","content":msg}])
                 );
-                req.reply.send(completed(json!([])))?;
+                req.reply.send(completed(json!([answer(turn)])))?;
             }
         }
         until(|| !h.get(&id).unwrap().is_turn_active()).await;

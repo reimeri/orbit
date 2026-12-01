@@ -198,9 +198,9 @@ async fn child_activity_tracks_streamed_reasoning_and_message_text() {
             ConversationStatus::Thinking,
         ),
         (
-            "response.output_text.delta",
+            "response.refusal.delta",
             "answer",
-            "Finished",
+            "Unable",
             ConversationStatus::Writing,
         ),
     ] {
@@ -215,9 +215,18 @@ async fn child_activity_tracks_streamed_reasoning_and_message_text() {
         assert_eq!(child.status(), expected);
         assert!(child.is_running());
     }
-    request.reply.send(answer("Finished")).unwrap();
+    let refusal = "Unable to provide that information.";
+    request.reply.send(crate::test_support::completed(json!([{"type":"message","id":"answer","content":[{"type":"refusal","refusal":refusal}]}]))).unwrap();
     until(|| !child.is_running()).await;
     assert_eq!(child.status(), ConversationStatus::Completed);
+    assert_eq!(
+        f.wait(vec![run.run_id], 5000).await["runs"][0]["final_response"],
+        refusal
+    );
+    let saved = f.h.store.load_session(&child.id).unwrap();
+    let reply = saved.entries.by_id("answer").unwrap();
+    assert_eq!(reply.text, refusal);
+    assert!(matches!(reply.kind, EntryKind::Reply { final_at: Some(_) }));
 }
 
 #[tokio::test]
@@ -651,11 +660,27 @@ async fn concurrent_capacity_is_per_parent_and_single_child_stop_wakes_only_its_
 async fn project_deletion_is_atomic_includes_children_and_preserves_other_projects() {
     let mut f = Fixture::new().await;
     let project = f.h.load(&f.parent).unwrap().snapshot().project;
-    let second = Session::new(project.clone(), &Settings::default());
+    let checkout = project.join("managed-checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    let mut catalog = crate::store::Catalog::default();
+    catalog
+        .worktree_origins
+        .insert(checkout.clone(), project.clone());
+    let second = Session::new(checkout.clone(), &Settings::default());
     let second_id = second.id.clone();
     f.h.store.save_session(&second).unwrap();
     f.h.insert(second);
     let other = Session::new(project.join("other-project"), &Settings::default());
+    // A checkout registered as its own project is not owned by the original project.
+    catalog.projects.push(crate::store::Project {
+        path: other.project.clone(),
+        display_name: None,
+        favorite: false,
+        stashed: false,
+    });
+    catalog
+        .worktree_origins
+        .insert(other.project.clone(), project.clone());
     let other_id = other.id.clone();
     f.h.store.save_session(&other).unwrap();
     f.h.insert(other);
@@ -665,7 +690,7 @@ async fn project_deletion_is_atomic_includes_children_and_preserves_other_projec
         .unwrap();
     let _request = f.request().await;
     assert!(
-        f.h.remove_project(&project)
+        f.h.remove_project(&project, &catalog)
             .unwrap_err()
             .to_string()
             .contains("Stop")
@@ -690,7 +715,7 @@ await new Promise(r => setTimeout(r, 60000));"#,
     .unwrap();
     assert!(!background.is_running());
     assert!(background.is_executing());
-    assert!(f.h.remove_project(&project).is_err());
+    assert!(f.h.remove_project(&project, &catalog).is_err());
     assert!(
         background.is_executing(),
         "refusal must not cancel outstanding work"
@@ -710,9 +735,9 @@ await new Promise(r => setTimeout(r, 60000));"#,
     );
     assert!(!background.is_running());
     assert!(background.is_executing());
-    assert!(f.h.remove_project(&project).is_err());
+    assert!(f.h.remove_project(&project, &catalog).is_err());
     assert!(background.is_executing());
-    std::fs::write(project.join("release-shell"), "").unwrap();
+    std::fs::write(checkout.join("release-shell"), "").unwrap();
     until(|| !background.is_executing()).await;
     assert!(
         background.code.has_work(),
@@ -726,14 +751,14 @@ await new Promise(r => setTimeout(r, 60000));"#,
         BEGIN SELECT RAISE(FAIL, 'fixture deletion failure'); END;",
     )
     .unwrap();
-    assert!(f.h.remove_project(&project).is_err());
+    assert!(f.h.remove_project(&project, &catalog).is_err());
     for id in [&f.parent, &second_id, &child.session_id, &other_id] {
         assert!(f.h.get(id).is_some());
         assert!(f.h.store.load_session(id).is_ok());
     }
     db.execute_batch("DROP TRIGGER reject_project_delete")
         .unwrap();
-    f.h.remove_project(&project).unwrap();
+    f.h.remove_project(&project, &catalog).unwrap();
     for id in [&f.parent, &second_id, &child.session_id] {
         assert!(f.h.get(id).is_none());
         assert!(f.h.store.load_session(id).is_err());
@@ -744,7 +769,7 @@ await new Promise(r => setTimeout(r, 60000));"#,
         summaries.iter().map(|s| &s.id).collect::<Vec<_>>(),
         vec![&other_id]
     );
-    f.h.remove_project(&project).unwrap();
+    f.h.remove_project(&project, &catalog).unwrap();
     assert!(f.h.store.load_session(&other_id).is_ok());
 }
 

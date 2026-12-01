@@ -83,7 +83,11 @@ an immutable snapshot, not a growing log. Files survive command, cell, session a
 app exit; Orbit does not clean them up. Read or search files using shell commands.
 If saving fails, buffered data is retained and the error provides the session/cell
 ID for retry after fixing disk space or permissions; do not rerun the command.
-The app cancels process groups on Stop and exit. Deliberately daemonized/re-parented processes can escape process-group
+Session Stop cancels cells and process groups without discarding unread output.
+Use the original cell or command ID to collect it while Orbit remains open. If a
+shell read already consumed the output but Stop interrupted delivery to JavaScript,
+Orbit queues that result as a cell notification for the next turn.
+The app also cancels process groups on exit. Deliberately daemonized/re-parented processes can escape process-group
 cleanup; this is not a sandbox or a process supervisor.
 
 ### Stopping a single tool

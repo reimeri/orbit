@@ -13,7 +13,7 @@ impl std::error::Error for DeletionCommitted {}
 
 enum Deletion<'a> {
     Session(&'a str),
-    Project(&'a std::path::Path),
+    Project(&'a std::path::Path, &'a crate::store::Catalog),
 }
 
 impl Harness {
@@ -45,15 +45,19 @@ impl Harness {
 
     /// Delete every conversation in a project as one database transaction.
     /// The library barrier excludes creation of new families during discovery.
-    pub fn remove_project(&self, project: &std::path::Path) -> Result<()> {
-        self.remove_sessions(Deletion::Project(project))
+    pub fn remove_project(
+        &self,
+        project: &std::path::Path,
+        catalog: &crate::store::Catalog,
+    ) -> Result<()> {
+        self.remove_sessions(Deletion::Project(project, catalog))
     }
 
     fn remove_sessions(&self, target: Deletion<'_>) -> Result<()> {
         // A project spans an open-ended set of families; close admission while
         // discovering and deleting it. A single-family deletion is local.
         let deleted_project = match target {
-            Deletion::Project(path) => Some(path),
+            Deletion::Project(path, _) => Some(path),
             Deletion::Session(_) => None,
         };
         let project_deletion = deleted_project.is_some();
@@ -74,10 +78,10 @@ impl Harness {
                 }
                 [session.to_owned()].into()
             }
-            Deletion::Project(project) => self
+            Deletion::Project(project, catalog) => self
                 .summaries()
                 .into_iter()
-                .filter(|s| s.project == project && s.child.is_none())
+                .filter(|s| s.child.is_none() && catalog.project_origin(&s.project) == project)
                 .map(|s| s.id)
                 .collect(),
         };

@@ -1346,7 +1346,7 @@ impl Harness {
     }
     fn start_turn(self: &Arc<Self>, conversation: Arc<Conversation>, settings: Settings) {
         *conversation.last_settings.lock().expect("settings lock") = settings.clone();
-        let cancel = {
+        let (cancel, after_stop) = {
             let mut state = conversation.state.lock().expect("session lock");
             if conversation.is_running() {
                 // A stopping tool may itself need family admission to settle.
@@ -1367,7 +1367,11 @@ impl Harness {
                 .restart_after_stop
                 .store(false, Ordering::Release);
             let cancel = CancellationToken::new();
-            *conversation.cancel.lock().expect("cancel lock") = cancel.clone();
+            let after_stop = std::mem::replace(
+                &mut *conversation.cancel.lock().expect("cancel lock"),
+                cancel.clone(),
+            )
+            .is_cancelled();
             *conversation.turn_usage.lock().expect("turn usage lock") = TurnUsage::default();
             conversation.set_status(ConversationStatus::Connecting);
             // cancel() takes the same state lock: it cannot cancel an obsolete
@@ -1379,7 +1383,7 @@ impl Harness {
             state.filing = None;
             conversation.running.store(true, Ordering::Release);
             conversation.notifications.clear_terminal(&conversation.id);
-            cancel
+            (cancel, after_stop)
         };
         conversation.changed();
         self.catalog_revision.fetch_add(1, Ordering::Release);
@@ -1388,6 +1392,14 @@ impl Harness {
         let harness = self.clone();
         let activity = conversation.activity_guard(generation);
         self.runtime.as_ref().expect("live runtime").spawn(async move {
+            if after_stop {
+                // Don't take the next request snapshot ahead of a stopped shell read
+                // that has consumed its bytes but not yet published their recovery.
+                tokio::select! {
+                    _ = conversation.code.settle_stopped_calls() => {}
+                    _ = cancel.cancelled() => {}
+                }
+            }
             let mut recovery = execution::Recovery::default();
             loop {
                 let submission = conversation.submissions.load(Ordering::Acquire);
@@ -1765,25 +1777,15 @@ impl Harness {
                     session.input.push(item.clone());
                 }
             }
-            // A new submission may trigger compaction before any model response.
-            // A summary cannot substitute for selected instructions or image pixels.
-            let tail = snapshot
+            session
                 .input
-                .iter()
-                .rev()
-                .take_while(|item| item["role"] == "user")
-                .count();
-            let pending = snapshot
-                .input
-                .range(snapshot.input.len() - tail)
-                .skip_while(|item| {
-                    !item["content"].as_array().is_some_and(|parts| {
-                        parts.iter().any(|p| {
-                            matches!(p["type"].as_str(), Some("orbit_skill" | "orbit_media"))
-                        })
-                    })
-                });
-            session.input.extend(pending.cloned());
+                .extend(snapshot.unanswered_submissions.iter().map(|id| {
+                    snapshot
+                        .entries
+                        .by_id(id)
+                        .expect("accepted submission")
+                        .user_input()
+                }));
             if let Some(summary) = input.summary {
                 session.summary = summary;
                 session.summarized_entries = input.summarized_entries;
@@ -1842,7 +1844,7 @@ fn recover_after_restart(before: &Session) -> Option<Session> {
             continue;
         };
         let running = *command_status == Some(CommandStatus::Running);
-        let unfinished = !complete && name == "web__run";
+        let unfinished = !complete;
         if !running && !unfinished {
             continue;
         }
@@ -1863,7 +1865,11 @@ fn recover_after_restart(before: &Session) -> Option<Session> {
         if unfinished {
             *complete = true;
             *failed = true;
-            *output = "Web request interrupted by application restart. Remote work may have completed and consumed usage. It was not automatically replayed.".into();
+            *output = if name == "web__run" {
+                "Web request interrupted by application restart. Remote work may have completed and consumed usage. It was not automatically replayed."
+            } else {
+                "Interrupted by application restart; inspect workspace before retrying."
+            }.into();
             abandoned = true;
         }
     }
@@ -1893,6 +1899,9 @@ fn commit_progress(session: &mut Session) {
             .into_iter()
             .map(|(_, value)| value)
             .collect();
+        if crate::provider::handled_request(&output) {
+            session.unanswered_submissions.clear();
+        }
         reconcile_text(session, &output);
         let progress = session.in_progress_response.take().unwrap();
         session.input.extend(output);
@@ -1918,36 +1927,25 @@ fn repair_calls(session: &mut Session) {
     let missing: Vec<_> = session.input.iter()
         .filter(|v| is_tool_call(v) && v["call_id"].as_str().is_some_and(|id| !completed.contains(id)))
         .map(|call| json!({"type":if call["type"]=="custom_tool_call" {"custom_tool_call_output"}else{"function_call_output"},"call_id":call["call_id"],"output":"Execution interrupted. It may have performed side effects. Inspect the workspace before deciding whether to retry; do not assume it did nothing. Runtime cell IDs are no longer valid after restart."})).collect();
-    session.input.extend(missing);
-    let incomplete: Vec<_> = session
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| {
-            matches!(
-                e.kind,
-                EntryKind::Tool {
-                    complete: false,
-                    ..
-                }
-            )
-        })
-        .map(|(i, _)| i)
-        .collect();
-    for index in incomplete {
-        let entry = &mut session.entries[index];
-        if let EntryKind::Tool {
-            complete,
-            output,
-            failed,
-            ..
-        } = &mut entry.kind
+    for output in missing {
+        // Only a missing top-level result belongs to this failed response.
+        // Yielded cells can still be servicing nested tools in a later turn.
+        if let Some(entry) = session
+            .entries
+            .by_id_mut(output["call_id"].as_str().expect("call ID"))
+            && let EntryKind::Tool {
+                complete,
+                failed,
+                output,
+                ..
+            } = &mut entry.kind
             && !*complete
         {
             *complete = true;
             *failed = true;
             *output = "Interrupted; inspect workspace before retrying.".into();
         }
+        session.input.push(output);
     }
 }
 fn response_row(session: &mut Session, wire: &str) -> String {
@@ -1970,16 +1968,12 @@ fn response_row(session: &mut Session, wire: &str) -> String {
 fn reconcile_text(session: &mut Session, output: &[Value]) -> Option<String> {
     let mut last_answer = None;
     for item in output {
-        let (kind, content, part) = match item["type"].as_str() {
-            Some("message") => (
-                EntryKind::Reply { final_at: None },
-                &item["content"],
-                "output_text",
-            ),
-            Some("reasoning") => (EntryKind::Reasoning, &item["summary"], "summary_text"),
+        let kind = match item["type"].as_str() {
+            Some("message") => EntryKind::Reply { final_at: None },
+            Some("reasoning") => EntryKind::Reasoning,
             _ => continue,
         };
-        let text = crate::provider::text_parts(content, part)
+        let text = crate::provider::item_text_parts(item)
             .collect::<Vec<_>>()
             .join("\n");
         if text.is_empty() {

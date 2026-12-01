@@ -119,7 +119,12 @@ async fn project_deletion_recovers_catalog_failure_and_detaches_saved_draft() {
     dispatch(&mut app, Message::AddProject).await;
     dispatch(&mut app, Message::ModalInput(root.display().to_string())).await;
     dispatch(&mut app, Message::Confirm).await;
-    dispatch(&mut app, Message::Create(root.clone())).await;
+    let checkout = root.join("managed");
+    std::fs::create_dir(&checkout).unwrap();
+    app.catalog
+        .worktree_origins
+        .insert(checkout.clone(), root.clone());
+    dispatch(&mut app, Message::Create(checkout.clone())).await;
     dispatch(
         &mut app,
         Message::Editor(text_editor::Action::Edit(text_editor::Edit::Paste(
@@ -128,7 +133,7 @@ async fn project_deletion_recovers_catalog_failure_and_detaches_saved_draft() {
     )
     .await;
     dispatch(&mut app, Message::SaveDraft).await;
-    stored_session(&mut app, root.clone()).await;
+    stored_session(&mut app, checkout.clone()).await;
     let id = app.selected.clone().unwrap();
     let h = app.harness.as_ref().unwrap().clone();
     let settings = h.store.root().join("settings.json");
@@ -157,7 +162,21 @@ async fn project_deletion_recovers_catalog_failure_and_detaches_saved_draft() {
         draft.message, "Unsent draft",
         "deletion must not discard unsent text"
     );
-    assert!(h.store.load().unwrap().0.selected.is_none());
+    let catalog = h.store.load().unwrap().0;
+    assert!(catalog.selected.is_none());
+    assert_eq!(catalog.project_origin(&checkout), root);
+    assert!(checkout.is_dir());
+
+    // Deleting chats does not unmanage the surviving checkout. Reopen it under
+    // the re-added project and verify subsequent conversations have the same owner.
+    dispatch(&mut app, Message::AddProject).await;
+    dispatch(&mut app, Message::ModalInput(root.display().to_string())).await;
+    dispatch(&mut app, Message::Confirm).await;
+    stored_session(&mut app, checkout).await;
+    let new_id = app.selected.clone().unwrap();
+    dispatch(&mut app, Message::DeleteProject(root)).await;
+    dispatch(&mut app, Message::Confirm).await;
+    assert!(h.store.load_session(&new_id).is_err());
 }
 
 #[tokio::test]

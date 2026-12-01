@@ -525,6 +525,7 @@ impl Harness {
         session.title = title.clone();
         // An interrupted/offline earlier task is history, not a second pending assignment.
         session.consume_pending();
+        session.unanswered_submissions.clear();
         let run = RunInfo {
             run_id: id(),
             session_id: session.id.clone(),

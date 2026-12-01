@@ -171,6 +171,119 @@ fn result(session: &Session, id: &str) -> Option<String> {
 const HOLD: &str = "await new Promise(resolve => { const poll = () => load('release') ? resolve() : setTimeout(poll, 2); poll(); });";
 
 #[tokio::test]
+async fn context_limit_recovery_keeps_the_request_and_later_steering_in_order() {
+    let mut f = Fixture::new().await;
+    f.finish().await;
+    f.h.send(
+        &f.c.id,
+        "one",
+        "Stop editing and show the diff.".into(),
+        Settings::default(),
+    )
+    .unwrap();
+    f.request()
+        .await
+        .reply
+        .send(json!({"type":"error","error":{"code":"context_length_exceeded"}}).to_string())
+        .unwrap();
+    let native = f.request().await;
+    assert_eq!(
+        native.body["input"].as_array().unwrap().last().unwrap()["type"],
+        "compaction_trigger"
+    );
+    native.reply.send(completed(json!([]))).unwrap();
+    let summary = f.request().await;
+    assert_eq!(summary.body["tool_choice"], "none");
+    summary.reply.send(completed(json!([{"type":"message","content":[{"type":"refusal","refusal":"No summary available."}]}]))).unwrap();
+    until(|| !f.c.is_turn_active()).await;
+    assert_eq!(f.c.status(), ConversationStatus::NeedsAttention);
+    let id = f.c.id.clone();
+    f.h.evict_idle(&id).unwrap();
+    f.c = f.h.load(&id).unwrap();
+    f.h.send(&id, "retry", "Retry.".into(), Settings::default())
+        .unwrap();
+    f.request()
+        .await
+        .reply
+        .send(json!({"type":"error","error":{"code":"context_length_exceeded"}}).to_string())
+        .unwrap();
+    f.request().await.reply.send(completed(json!([]))).unwrap();
+    let summary = f.request().await;
+    assert_eq!(summary.body["tool_choice"], "none");
+    f.h.send(
+        &f.c.id,
+        "two",
+        "Only the Rust files.".into(),
+        Settings::default(),
+    )
+    .unwrap();
+    summary
+        .reply
+        .send(completed(
+            json!([{"type":"message","content":[{"type":"output_text","text":"Earlier work."}]}]),
+        ))
+        .unwrap();
+    let retry = f.request().await;
+    let input = retry.body["input"].as_array().unwrap();
+    let messages: Vec<_> = input
+        .iter()
+        .filter(|v| v["type"] == "message" && v["role"] == "user")
+        .map(|v| v["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "Stop editing and show the diff.",
+            "Retry.",
+            "Only the Rust files."
+        ]
+    );
+    retry.reply.send(completed(json!([]))).unwrap();
+    until(|| !f.c.is_turn_active()).await;
+}
+
+#[tokio::test]
+async fn next_turn_leaves_yielded_nested_tool_live_until_it_finishes() {
+    let mut f = Fixture::new().await;
+    let js = r#"// @exec: {"yield_time_ms":1}
+text(await tools.exec_command({cmd:"while [ ! -f release ]; do sleep 0.01; done; printf done",login:false,yield_time_ms:30000}));"#;
+    f.request()
+        .await
+        .reply
+        .send(completed(json!([call("bg", js)])))
+        .unwrap();
+    let nested = |s: &Session| {
+        s.entries
+            .iter()
+            .find(|e| matches!(&e.kind, EntryKind::Tool{name,..} if name=="exec_command"))
+            .cloned()
+    };
+    until(|| nested(&f.c.snapshot()).is_some()).await;
+    f.finish().await;
+    f.h.send(
+        &f.c.id,
+        "follow",
+        "Check progress".into(),
+        Settings::default(),
+    )
+    .unwrap();
+    let next = f.request().await;
+    assert!(matches!(
+        nested(&f.saved()).unwrap().kind,
+        EntryKind::Tool {
+            complete: false,
+            ..
+        }
+    ));
+    std::fs::write(f.dir.path().join("release"), "").unwrap();
+    next.reply.send(completed(json!([]))).unwrap();
+    until(|| !f.c.is_executing()).await;
+    assert!(
+        matches!(nested(&f.saved()).unwrap().kind, EntryKind::Tool{complete:true,failed:false,output,..} if output.ends_with("done"))
+    );
+}
+
+#[tokio::test]
 async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
     let mut f = Fixture::new().await;
     let id = f.c.id.clone();

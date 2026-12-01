@@ -2036,12 +2036,15 @@ impl App {
                     self.draft_dirty = false;
                     self.selected = None;
                 }
-                let draft_deleted = library_deleted
-                    && self.draft_session.is_some()
-                    && self.new_draft.project.as_ref() == Some(&path);
+                let detach = self
+                    .new_draft
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| self.catalog.project_origin(p) == path);
+                let draft_deleted = library_deleted && self.draft_session.is_some() && detach;
                 if library_deleted {
                     self.notes.forget(&path);
-                    if self.new_draft.project.as_ref() == Some(&path) {
+                    if detach {
                         self.new_draft.project = None;
                         self.draft_session = None;
                     }
@@ -3378,9 +3381,12 @@ impl App {
                 if let Some(h) = &self.harness {
                     let h = h.clone();
                     let mut catalog = self.catalog.clone();
-                    catalog.projects.retain(|p| p.path != path);
                     let mut draft = self.new_draft.clone();
-                    if draft.project.as_ref() == Some(&path) {
+                    if draft
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| catalog.project_origin(p) == path)
+                    {
                         draft.project = None;
                     }
                     self.io_busy = true;
@@ -3388,11 +3394,12 @@ impl App {
                     self.notes.cancel_reads(Some(&path));
                     self.catalog_save_after_delete = Some(false);
                     self.tasks.push(self.io.barrier_catalog(move |writer| {
-                        let deleted = h.remove_project(&path);
+                        let deleted = h.remove_project(&path, &catalog);
                         let library_deleted = deleted.is_ok() || deleted.as_ref().is_err_and(|e| e.is::<orbit_core::agent::DeletionCommitted>());
                         let result = (|| {
                             if library_deleted { h.store.save_new_draft(&draft)?; }
                             deleted?;
+                            catalog.projects.retain(|p| p.path != path);
                             if catalog.selected.as_ref().is_some_and(|id| h.get(id).is_none()) {
                                 catalog.selected = None;
                             }
@@ -5089,7 +5096,7 @@ impl App {
             ),
             Modal::DeleteProject(_) => (
                 "Delete project?",
-                "Permanently delete this project from Orbit, its note and pasted images, and all its saved conversations, including subagents and results. Files in the project folder are not deleted. Stop all running sessions first.",
+                "Permanently delete this project from Orbit, its note and pasted images, and all its saved conversations, including those in managed worktrees, subagents and results. Project and worktree files are not deleted. Stop all running sessions first.",
                 "Delete project",
             ),
             Modal::Rename(_) => (

@@ -19,6 +19,8 @@ It sends the file as user-role project guidance, separate from Orbit’s own
 instructions. If the file changes, Orbit appends the new guidance; if removed or
 emptied, it appends a removal notice. Unchanged guidance is not appended again.
 After compaction, only the latest guidance item is carried forward explicitly.
+Automatic compaction also carries unanswered user submissions forward verbatim, in order,
+so a history summary cannot replace the current request.
 
 A changed prefix, compaction, socket loss, cancellation, restart or account
 change invalidates continuation. The next request sends full current input.
