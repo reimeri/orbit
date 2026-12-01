@@ -73,37 +73,46 @@ async fn image_drafts_survive_navigation_storage_and_failed_image_only_send() {
     )
     .await;
     std::fs::remove_file(&source).unwrap();
-    let images = app.attachments.clone();
-    assert_eq!(images.len(), 1);
+    let attachments = app.attachments.clone();
+    assert_eq!(attachments.len(), 1);
     assert!(
-        images[0].path.is_file(),
+        attachments[0].image().unwrap().path.is_file(),
         "attachment is independent of its source"
     );
     dispatch(&mut app, Message::SaveDraft).await;
-    assert_eq!(h.store.load_new_draft().unwrap().images, images);
+    assert_eq!(h.store.load_new_draft().unwrap().attachments, attachments);
     stored_session(&mut app, root.clone()).await;
     let existing = app.selected.clone().unwrap();
     assert!(app.attachments.is_empty());
     dispatch(&mut app, Message::Create(root.clone())).await;
-    assert_eq!(app.attachments, images);
+    assert_eq!(app.attachments, attachments);
     let _ = app.update(Message::Paste);
     dispatch(
         &mut app,
-        Message::AttachmentLoaded(Ok(crate::attachments::Input::Image(images[0].clone()))),
+        Message::AttachmentLoaded(Ok(crate::attachments::Input::Attachment(
+            attachments[0].clone(),
+        ))),
     )
     .await;
     assert_eq!(app.attachments.len(), 2);
     let remove = Message::RemoveAttachment(0, app.attachment_epoch);
     dispatch(&mut app, remove.clone()).await;
     dispatch(&mut app, remove).await; // stale second click must not remove the next image
-    assert_eq!(app.attachments, images);
-    dispatch(&mut app, Message::OpenImage(images[0].clone())).await;
+    assert_eq!(app.attachments, attachments);
+    dispatch(
+        &mut app,
+        Message::OpenImage(attachments[0].image().unwrap().clone()),
+    )
+    .await;
     assert!(matches!(app.modal, Some(Modal::Image(_))));
     {
         let msg = Message::RemoveAttachment(0, app.attachment_epoch);
         dispatch(&mut app, msg).await
     };
-    assert_eq!(app.attachments, images, "modal blocks background edits");
+    assert_eq!(
+        app.attachments, attachments,
+        "modal blocks background edits"
+    );
     dispatch(&mut app, Message::Dismiss).await;
     let db = rusqlite::Connection::open(h.store.root().join("sessions.sqlite3")).unwrap();
     sqlite::fail_writes(&db, "sessions", "image fixture failure");
@@ -114,7 +123,7 @@ async fn image_drafts_survive_navigation_storage_and_failed_image_only_send() {
             .unwrap()
             .contains("image fixture failure")
     );
-    assert_eq!(app.attachments, images);
+    assert_eq!(app.attachments, attachments);
     sqlite::allow_writes(&db, "sessions");
     send_current(&mut app).await;
     assert!(app.attachments.is_empty());
@@ -124,23 +133,25 @@ async fn image_drafts_survive_navigation_storage_and_failed_image_only_send() {
         .unwrap();
     assert_eq!(saved.entries[0].text, "");
     assert!(
-        matches!(&saved.entries[0].kind, EntryKind::User { images: saved_images, .. } if saved_images == &images)
+        matches!(&saved.entries[0].kind, EntryKind::User { attachments: saved_images, .. } if saved_images == &attachments)
     );
-    assert!(h.store.load_new_draft().unwrap().images.is_empty());
+    assert!(h.store.load_new_draft().unwrap().attachments.is_empty());
     dispatch(&mut app, Message::Select(existing.clone())).await;
     let _ = app.update(Message::Paste);
     dispatch(
         &mut app,
-        Message::AttachmentLoaded(Ok(crate::attachments::Input::Image(images[0].clone()))),
+        Message::AttachmentLoaded(Ok(crate::attachments::Input::Attachment(
+            attachments[0].clone(),
+        ))),
     )
     .await;
     dispatch(&mut app, Message::New).await;
     assert_eq!(
-        h.store.load_session(&existing).unwrap().draft_images,
-        images
+        h.store.load_session(&existing).unwrap().draft_attachments,
+        attachments
     );
     dispatch(&mut app, Message::Select(existing)).await;
-    assert_eq!(app.attachments, images);
+    assert_eq!(app.attachments, attachments);
     {
         let msg = Message::RemoveAttachment(0, app.attachment_epoch);
         dispatch(&mut app, msg).await
@@ -150,7 +161,7 @@ async fn image_drafts_survive_navigation_storage_and_failed_image_only_send() {
         h.store
             .load_session(app.selected.as_ref().unwrap())
             .unwrap()
-            .draft_images
+            .draft_attachments
             .is_empty()
     );
 }
@@ -239,9 +250,9 @@ async fn multiple_file_drops_are_ordered_and_cannot_leak_into_another_session() 
         store
             .load_session(&id)
             .unwrap()
-            .draft_images
+            .draft_attachments
             .iter()
-            .map(|m| m.mime.as_str())
+            .map(|m| m.image().unwrap().mime.as_str())
             .collect::<Vec<_>>(),
         ["image/png", "image/gif"]
     );
@@ -265,7 +276,7 @@ async fn multiple_file_drops_are_ordered_and_cannot_leak_into_another_session() 
         app.error
             .as_ref()
             .unwrap()
-            .contains("Could not attach image")
+            .contains("Could not attach file")
     );
     assert_eq!(app.attachments.len(), 2);
     assert!(!app.io_busy);
@@ -540,13 +551,16 @@ async fn enter_during_import_sends_the_complete_draft_once() {
         .entries
         .iter()
         .filter_map(|entry| match &entry.kind {
-            EntryKind::User { images, .. } => Some(images),
+            EntryKind::User { attachments, .. } => Some(attachments),
             _ => None,
         })
         .collect();
     assert_eq!(users.len(), 1);
     assert_eq!(
-        users[0].iter().map(|m| m.mime.as_str()).collect::<Vec<_>>(),
+        users[0]
+            .iter()
+            .map(|m| m.image().unwrap().mime.as_str())
+            .collect::<Vec<_>>(),
         ["image/png", "image/gif"]
     );
     assert!(app.attachments.is_empty());
@@ -626,4 +640,96 @@ async fn pending_file_search_does_not_arm_a_send_on_paste_completion() {
             .as_ref()
             .is_some_and(|(text, _)| text.contains("file search"))
     );
+}
+
+#[tokio::test]
+async fn dropped_file_only_draft_keeps_its_snapshot_and_sends_only_a_reference() {
+    use orbit_core::chat_attachment::ChatAttachment;
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    let store = app.harness.as_ref().unwrap().store.clone();
+    dispatch(&mut app, Message::Create(root.clone())).await;
+    let path = root.join("screen recording.mp4");
+    let payload = b"\x00\xffnever-inline-this-movie";
+    std::fs::write(&path, payload).unwrap();
+    dispatch(
+        &mut app,
+        Message::Event(iced::Event::Window(window::Event::FileDropped(
+            path.clone(),
+        ))),
+    )
+    .await;
+    std::fs::remove_file(path).unwrap();
+    dispatch(&mut app, Message::SaveDraft).await;
+    let draft = store.load_new_draft().unwrap();
+    let [ChatAttachment::File(file)] = draft.attachments.as_slice() else {
+        panic!("expected a saved file attachment")
+    };
+    assert_eq!(file.name, "screen recording.mp4");
+    assert_eq!(file.bytes, payload.len() as u64);
+    assert!(file.snapshot.is_absolute());
+    assert_eq!(std::fs::read(&file.snapshot).unwrap(), payload);
+    let mut content = app.composer_message().content();
+    orbit_core::media::project(&mut content, false).unwrap();
+    let parts = content.as_array().unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0]["type"], "input_text");
+    let text = parts[0]["text"].as_str().unwrap();
+    assert!(text.contains(&file.name) && text.contains(file.snapshot.to_str().unwrap()));
+    assert!(text.contains(&format!("{} bytes", payload.len())));
+    assert!(!text.contains("never-inline-this-movie"));
+
+    send_current(&mut app).await;
+    let saved = store.load_session(app.selected.as_ref().unwrap()).unwrap();
+    assert!(
+        matches!(&saved.entries[0].kind, EntryKind::User { attachments, .. } if *attachments == draft.attachments)
+    );
+    assert!(app.attachments.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_file_in_a_paste_preserves_siblings_and_cancels_the_waiting_send() {
+    use orbit_core::chat_attachment::ChatAttachment;
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, root.clone()).await;
+    let first = root.join("first.pdf");
+    let last = root.join("second.mp4");
+    std::fs::write(&first, b"document").unwrap();
+    std::fs::write(&last, b"video").unwrap();
+    let _ = app.update(Message::Paste);
+    let task = app.update(Message::AttachmentPaths(vec![
+        first,
+        root.join("missing"),
+        last,
+    ]));
+    type_message(&mut app, "edits during file capture").await;
+    press_composer_enter(&mut app).await;
+    drain(&mut app, task).await;
+    assert_eq!(app.editor.text(), "edits during file capture");
+    assert!(
+        matches!(app.attachments.as_slice(), [ChatAttachment::File(first), ChatAttachment::File(last)]
+        if first.name == "first.pdf" && last.name == "second.mp4")
+    );
+    assert!(app.error.as_ref().unwrap().contains("missing"));
+    assert!(app.current().unwrap().entries.is_empty());
+}
+
+#[tokio::test]
+async fn typing_and_a_new_selection_survive_a_delayed_clipboard_paste() {
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    dispatch(&mut app, Message::Create(root)).await;
+    type_message(&mut app, "first").await;
+    dispatch(&mut app, Message::Editor(text_editor::Action::SelectAll)).await;
+    let _ = app.update(Message::Paste);
+    // Select new text with exactly the same coordinates as the old selection.
+    type_message(&mut app, "later").await;
+    dispatch(&mut app, Message::Editor(text_editor::Action::SelectAll)).await;
+    dispatch(
+        &mut app,
+        Message::AttachmentLoaded(Ok(crate::attachments::Input::Text(" pasted".into()))),
+    )
+    .await;
+    assert_eq!(app.editor.text(), "later pasted");
 }

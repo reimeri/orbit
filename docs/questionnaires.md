@@ -29,7 +29,7 @@ in-memory UI drafts, not saved answers.
 - **Esc** dismisses the current request, even when collapsed, without sending a
   message or starting or stopping agent work. Menus, dialogs, search and side
   panels handle Esc first.
-- Submitting or dismissing leaves the ordinary composer draft alone. Answer text is literal, not composer file tags or skill mentions. Images follow
+- Submitting or dismissing leaves the ordinary composer draft alone. Answer text is literal, not composer file tags or skill mentions. Attachments follow
   their corresponding answer in both chat and the agent message. If saving fails, the
   panel retains the draft for retry; a committed reply cannot be sent twice.
 
@@ -51,10 +51,10 @@ The non-modal **Question** panel replaces the composer. Chat,
 selection/copy, sidebar navigation, search and settings remain available. Sessions
 with pending questions appear under **Needs attention**, ahead of Working.
 
-- Paste a screenshot or drop one or more image files onto the expanded questionnaire.
-  The attachment strip above the panel shows only the current answer’s images. Click a
-  thumbnail to open it or its × to remove it. Switching options keeps the images.
-  Images are supporting material: each question still needs text or a selected option.
+- Paste a screenshot or files, or drop one or more local files onto the expanded questionnaire.
+  The attachment strip above the panel shows only the current answer’s attachments. Click a
+  thumbnail to open it or its × to remove it. Switching options keeps the attachments.
+  Files are passed as local references, just like in chat. Attachments are supporting material: each question still needs text or a selected option.
   You can move between answered questions while imports finish, but cannot submit
   until they finish. A drop belongs to the answer on screen when Wayland delivers the
   filenames, not when you release the mouse. If the drag source is slow, wait for the

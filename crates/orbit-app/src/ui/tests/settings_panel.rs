@@ -250,8 +250,8 @@ async fn model_defaults_footer_fast_and_retired_session_recovery_persist() {
         EntryKind::User {
             questionnaire: None,
             skills: vec![],
-            files: vec![],
-            images: vec![],
+            tagged_files: vec![],
+            attachments: vec![],
             sent_at: 1_750_000_123,
             steering: false,
         },

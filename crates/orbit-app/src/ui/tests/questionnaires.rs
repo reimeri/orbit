@@ -337,13 +337,24 @@ async fn questionnaire_drops_follow_the_answer_and_never_replace_required_text()
     let gif = || file("after.gif", include_bytes!("../../fixtures/media.gif"));
     dispatch(&mut app, png()).await;
     dispatch(&mut app, action(0, Action::Next)).await;
-    assert_eq!(app.questionnaires["ask"].images()[0].mime, "image/png");
+    assert_eq!(
+        app.questionnaires["ask"].attachments()[0]
+            .image()
+            .unwrap()
+            .mime,
+        "image/png"
+    );
     assert_eq!(app.questionnaires["ask"].current, 0);
 
-    let duplicate = app.update(png());
+    let pdf = root.join("brief.pdf");
+    std::fs::write(&pdf, b"example document").unwrap();
+    // Resolve a single ambiguous paste into two independent file imports. Move
+    // to the next answer before either result comes back.
+    let _ = app.update(action(0, Action::Paste { editor: true }));
+    let batch = app.update(Message::AttachmentPaths(vec![root.join("before.png"), pdf]));
     dispatch(&mut app, action(0, Action::Select(0))).await;
     dispatch(&mut app, action(0, Action::Next)).await;
-    assert!(app.questionnaires["ask"].images().is_empty());
+    assert!(app.questionnaires["ask"].attachments().is_empty());
     dispatch(
         &mut app,
         action(
@@ -360,20 +371,26 @@ async fn questionnaire_drops_follow_the_answer_and_never_replace_required_text()
         Some("ask"),
         "cannot submit while another answer's drop is pending"
     );
-    drain(&mut app, duplicate).await;
+    drain(&mut app, batch).await;
     dispatch(&mut app, gif()).await;
-    assert_eq!(app.questionnaires["ask"].images()[0].mime, "image/gif");
+    assert_eq!(
+        app.questionnaires["ask"].attachments()[0]
+            .image()
+            .unwrap()
+            .mime,
+        "image/gif"
+    );
     dispatch(&mut app, action(1, Action::Back)).await;
-    let images = app.questionnaires["ask"].images();
-    assert_eq!(images.len(), 2);
-    let remove = Action::RemoveImage(0, app.questionnaires["ask"].image_epoch());
+    let attachments = app.questionnaires["ask"].attachments();
+    assert_eq!(attachments.len(), 3);
+    let remove = Action::RemoveAttachment(0, app.questionnaires["ask"].attachment_epoch());
     dispatch(&mut app, action(0, remove.clone())).await;
     dispatch(&mut app, action(0, remove)).await; // stale click on an identical snapshot
-    assert_eq!(app.questionnaires["ask"].images().len(), 1);
+    assert_eq!(app.questionnaires["ask"].attachments().len(), 2);
     dispatch(&mut app, action(0, Action::Next)).await;
     dispatch(&mut app, action(1, Action::Next)).await;
 
-    let saved = h.store.load_session(&id).unwrap();
+    let mut saved = h.store.load_session(&id).unwrap();
     let (index, entry) = saved
         .entries
         .iter()
@@ -381,29 +398,71 @@ async fn questionnaire_drops_follow_the_answer_and_never_replace_required_text()
         .find(|(_, entry)| matches!(entry.kind, EntryKind::User { .. }))
         .unwrap();
     let EntryKind::User {
-        images,
+        attachments,
         questionnaire: Some(reply),
         ..
     } = &entry.kind
     else {
         panic!("expected questionnaire reply")
     };
-    assert_eq!(images[reply.pairs[0].images.clone()][0].mime, "image/png");
-    assert_eq!(images[reply.pairs[1].images.clone()][0].mime, "image/gif");
-    assert_eq!(images.len(), 2);
+    assert_eq!(
+        attachments[reply.pairs[0].attachments.clone()][0]
+            .image()
+            .unwrap()
+            .mime,
+        "image/png"
+    );
+    assert_eq!(
+        attachments[reply.pairs[1].attachments.clone()][0]
+            .image()
+            .unwrap()
+            .mime,
+        "image/gif"
+    );
+    assert_eq!(attachments.len(), 3);
     assert!(app.attachments.is_empty());
 
     // A cold viewer exposes a text placeholder at each image's actual layout position.
     app.image_view = Default::default();
     let card = displayed_text(app.entry_view(entry, index), Size::new(600., 900.));
     assert!(
-        card.contains("DesktopLoading image preview…After?"),
+        card.contains("DesktopLoading image preview…brief.pdf · 16 bytesAfter?"),
         "{card}"
     );
     assert!(
         card.ends_with("Changed layoutLoading image preview…"),
         "{card}"
     );
+    let [_, orbit_core::chat_attachment::ChatAttachment::File(file)] =
+        &attachments[reply.pairs[0].attachments.clone()]
+    else {
+        panic!("document belongs to first answer")
+    };
+    let snapshot = file.snapshot.clone();
+    saved.consume_pending();
+    let parts = saved
+        .input
+        .iter()
+        .find_map(|v| {
+            v["content"].as_array().filter(|parts| {
+                parts.first().is_some_and(|p| {
+                    p["text"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Answers to questionnaire"))
+                })
+            })
+        })
+        .unwrap();
+    let doc = parts
+        .iter()
+        .position(|p| {
+            p["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("brief.pdf") && s.contains(snapshot.to_str().unwrap()))
+        })
+        .unwrap();
+    assert_eq!(parts[doc]["type"], "input_text");
+    assert!(parts[doc + 1]["text"].as_str().unwrap().contains("After?"));
 }
 
 #[tokio::test]
@@ -446,7 +505,12 @@ async fn questionnaire_delayed_text_pastes_keep_edits_in_order_even_on_failure()
         Message::AttachmentLoaded(Err("clipboard disconnected".into())),
     )
     .await;
-    assert!(app.error.as_deref().unwrap().contains("paste text"));
+    assert!(
+        app.error
+            .as_deref()
+            .unwrap()
+            .contains("paste into question 1: clipboard disconnected")
+    );
     let draft = app.questionnaires.get_mut("smoke-questionnaire").unwrap();
     let submission = draft.update(questionnaire::Message {
         question: 0,
@@ -477,11 +541,11 @@ async fn questionnaire_large_gallery_bounds_previews_and_reveals_following_text(
         vec![
             Answer {
                 text: "Examples attached.".into(),
-                images: vec![photo; count],
+                attachments: vec![orbit_core::chat_attachment::ChatAttachment::Image(photo); count],
             },
             Answer {
                 text: "Change the margins.".into(),
-                images: vec![],
+                attachments: vec![],
             },
         ],
         app.catalog.settings.clone(),
@@ -513,7 +577,7 @@ async fn questionnaire_large_gallery_bounds_previews_and_reveals_following_text(
     assert!(first.contains("Examples attached.") && !first.contains("Recommendation?"));
     let tiles = first.matches("photo tile").count();
     assert!(tiles > 0 && tiles < count / 2);
-    assert_eq!(tiles, prompt.visible_images(&paint).count());
+    assert_eq!(tiles, prompt.visible_attachments(&paint).count());
     let start = entry.text.find("Recommendation?").unwrap();
     let reveal = crate::conversation_find::Paint {
         active: Some(crate::conversation_find::Hit {

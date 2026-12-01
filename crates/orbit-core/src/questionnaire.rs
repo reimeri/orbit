@@ -1,5 +1,5 @@
 //! Questionnaire schema and conversation replies.
-use crate::{media::Media, store::UserMessage};
+use crate::{chat_attachment::ChatAttachment, store::UserMessage};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{ops::Range, sync::Arc};
@@ -110,14 +110,14 @@ impl Request {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Answer {
     pub text: String,
-    pub images: Vec<Media>,
+    pub attachments: Vec<ChatAttachment>,
 }
 #[cfg(test)]
 impl From<&str> for Answer {
     fn from(text: &str) -> Self {
         Self {
             text: text.into(),
-            images: vec![],
+            attachments: vec![],
         }
     }
 }
@@ -145,11 +145,11 @@ impl Pending {
             text.push('\n');
             let start = text.len();
             text.push_str(&answer.text);
-            let image_start = message.images.len();
-            message.images.extend(answer.images);
+            let attachment_start = message.attachments.len();
+            message.attachments.extend(answer.attachments);
             pairs.push(AnswerPair {
                 id: q.id.clone(),
-                images: image_start..message.images.len(),
+                attachments: attachment_start..message.attachments.len(),
                 question,
                 answer: start..text.len(),
             });
@@ -169,9 +169,8 @@ impl Pending {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AnswerPair {
     id: String,
-    /// Indices in the user entry’s flat list of image attachments.
-    #[serde(default)]
-    pub images: Range<usize>,
+    /// Indices in the user entry’s flat list of chat attachments.
+    pub attachments: Range<usize>,
     pub question: Range<usize>,
     pub answer: Range<usize>,
 }
@@ -181,7 +180,11 @@ pub struct Reply {
     pub pairs: Vec<AnswerPair>,
 }
 impl Reply {
-    pub(crate) fn content(&self, display: &str, images: &[Media]) -> serde_json::Value {
+    pub(crate) fn content(
+        &self,
+        display: &str,
+        attachments: &[ChatAttachment],
+    ) -> serde_json::Value {
         use std::fmt::Write;
         let mut text = format!("Answers to questionnaire {}:", self.request);
         let mut parts = Vec::new();
@@ -194,11 +197,11 @@ impl Reply {
                 &display[pair.answer.clone()]
             )
             .expect("write to string");
-            if !pair.images.is_empty() {
+            if !pair.attachments.is_empty() {
                 parts.push(
                     serde_json::json!({"type":"input_text", "text":std::mem::take(&mut text)}),
                 );
-                UserMessage::append_images(&mut parts, &images[pair.images.clone()]);
+                UserMessage::append_attachments(&mut parts, &attachments[pair.attachments.clone()]);
             }
         }
         if parts.is_empty() {
@@ -232,7 +235,7 @@ mod tests {
             .reply(vec!["Custom platform".into(), long.as_str().into()])
             .unwrap();
         assert_eq!(
-            reply.content(&display.text, &display.images),
+            reply.content(&display.text, &display.attachments),
             format!(
                 "Answers to questionnaire request:\n\n[choice] Platform?\nCustom platform\n\n[notes] Constraints?\n{long}"
             )

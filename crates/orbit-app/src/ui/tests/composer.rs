@@ -171,7 +171,9 @@ async fn image_paste_preserves_composer_focus_across_attachment_changes() {
                 let _ = app.update(Message::Paste);
                 dispatch(
                     &mut app,
-                    Message::AttachmentLoaded(Ok(crate::attachments::Input::Image(image.clone()))),
+                    Message::AttachmentLoaded(Ok(crate::attachments::Input::Attachment(
+                        orbit_core::chat_attachment::ChatAttachment::Image(image.clone()),
+                    ))),
                 )
                 .await;
             }
@@ -596,7 +598,11 @@ async fn completed_tag_for_a_deleted_file_sends_as_authored_text() {
         .load_session(app.selected.as_ref().unwrap())
         .unwrap();
     assert_eq!(saved.entries[0].text, draft);
-    let EntryKind::User { files, .. } = &saved.entries[0].kind else {
+    let EntryKind::User {
+        tagged_files: files,
+        ..
+    } = &saved.entries[0].kind
+    else {
         panic!("user entry")
     };
     assert!(files.is_empty());
@@ -1046,8 +1052,8 @@ async fn empty_workspace_welcome_centers_above_composer_and_fits_long_names() {
         EntryKind::User {
             questionnaire: None,
             skills: vec![],
-            files: vec![],
-            images: vec![],
+            tagged_files: vec![],
+            attachments: vec![],
             sent_at: 1_750_000_123,
             steering: false,
         },

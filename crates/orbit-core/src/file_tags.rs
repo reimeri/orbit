@@ -124,7 +124,12 @@ pub fn encode(path: &Path) -> String {
     {
         return format!("@{text}");
     }
-    let mut out = String::from("@\"");
+    format!("@\"{}\"", escaped_path_bytes(bytes))
+}
+
+/// Lossless filename text, without file-tag syntax or quote delimiters.
+pub(crate) fn escaped_path_bytes(bytes: &[u8]) -> String {
+    let mut out = String::new();
     let mut at = 0;
     while at < bytes.len() {
         match bytes[at] {
@@ -156,7 +161,6 @@ pub fn encode(path: &Path) -> String {
         }
         at += 1;
     }
-    out.push('"');
     out
 }
 

@@ -100,11 +100,12 @@ async fn two_4k_import_probe() {
         .load_session(&owner)
         .unwrap();
     assert!(app.attachments.is_empty());
-    assert_eq!(saved.draft_images.len(), 2);
+    assert_eq!(saved.draft_attachments.len(), 2);
     assert!(
         saved
-            .draft_images
+            .draft_attachments
             .iter()
+            .map(|a| a.image().unwrap())
             .all(|m| (m.width, m.height) == (3840, 2160))
     );
     eprintln!(

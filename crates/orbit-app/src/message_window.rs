@@ -246,7 +246,7 @@ impl Window {
 pub struct Prompt {
     pub window: Window,
     text: Rc<chat_selection::PromptText>,
-    image_rows: BTreeMap<usize, usize>,
+    attachment_rows: BTreeMap<usize, usize>,
     // First hard line of each questionnaire cell, mapped to its role and byte end.
     cells: BTreeMap<usize, (CellRole, usize)>,
 }
@@ -278,10 +278,10 @@ impl Prompt {
         let line_height = iced::widget::text::LineHeight::default()
             .to_absolute(size.into())
             .0;
-        let mut image_rows = BTreeMap::new();
+        let mut attachment_rows = BTreeMap::new();
         let orbit_core::store::EntryKind::User {
             questionnaire,
-            images,
+            attachments,
             ..
         } = &source.kind
         else {
@@ -295,9 +295,7 @@ impl Prompt {
         let columns = (text_width / (size * 0.5)).max(1.);
         let mut cells = BTreeMap::new();
         let mut heights = Vec::new();
-        let mut add_cell = |bytes: Range<usize>,
-                            role: Option<CellRole>,
-                            attachments: Range<usize>| {
+        let mut add_cell = |bytes: Range<usize>, role: Option<CellRole>, indices: Range<usize>| {
             let first = starts.len();
             if let Some(role) = role {
                 cells.insert(first, (role, bytes.end));
@@ -315,11 +313,13 @@ impl Prompt {
                 starts.push(bytes.start + line.start);
                 heights.push((line.len() as f32 / columns).ceil().max(1.) * line_height + padding);
             }
-            for index in attachments {
-                image_rows.insert(starts.len(), index);
+            for index in indices {
+                attachment_rows.insert(starts.len(), index);
                 starts.push(bytes.end);
                 heights.push(
-                    (images[index].height as f32).min(crate::image_view::THUMBNAIL_MAX_HEIGHT) + 8.,
+                    attachments[index].image().map_or(line_height, |m| {
+                        (m.height as f32).min(crate::image_view::THUMBNAIL_MAX_HEIGHT)
+                    }) + 8.,
                 );
             }
         };
@@ -329,7 +329,7 @@ impl Prompt {
                 add_cell(
                     pair.answer.clone(),
                     Some(CellRole::Answer),
-                    pair.images.clone(),
+                    pair.attachments.clone(),
                 );
             }
         } else {
@@ -339,7 +339,7 @@ impl Prompt {
         starts.push(source.text.len());
         Self {
             cells,
-            image_rows,
+            attachment_rows,
             window: Window {
                 list,
                 starts,
@@ -355,15 +355,15 @@ impl Prompt {
             .range(find.reveal.and(find.active).map(|hit| hit.start))
     }
 
-    pub fn visible_images(&self, find: &Paint) -> impl Iterator<Item = usize> + '_ {
-        self.image_rows
+    pub fn visible_attachments(&self, find: &Paint) -> impl Iterator<Item = usize> + '_ {
+        self.attachment_rows
             .range(self.range(find))
             .map(|(_, index)| *index)
     }
 
     pub fn view<'a>(
         &'a self,
-        thumbnail: impl Fn(usize) -> Element<'a, Message>,
+        attachment_view: impl Fn(usize) -> Element<'a, Message>,
         entry: usize,
         size: f32,
         muted: iced::Color,
@@ -371,8 +371,8 @@ impl Prompt {
         find: Paint,
     ) -> Element<'a, Message> {
         self.window.rows(self.range(&find), |i| {
-            if let Some(index) = self.image_rows.get(&i) {
-                let row = container(thumbnail(*index))
+            if let Some(index) = self.attachment_rows.get(&i) {
+                let row = container(attachment_view(*index))
                     .padding(Padding::ZERO.top(8.).left(size + ICON_GAP))
                     .into();
                 let Some(frame) = find.frame.clone() else {

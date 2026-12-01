@@ -29,20 +29,16 @@ index 4bfded8..6b70514 100644
 +version = "2"
 +optional = true
 diff --git a/src/platform/wayland.rs b/src/platform/wayland.rs
-index 9c1a8e4..c2cc708 100644
+index 9c1a8e4..ab7e7cd 100644
 --- a/src/platform/wayland.rs
 +++ b/src/platform/wayland.rs
-@@ -129,3 +129,16 @@ impl MonitorHandleExtWayland for MonitorHandle {
+@@ -129,3 +129,12 @@ impl MonitorHandleExtWayland for MonitorHandle {
          self.inner.native_identifier()
      }
  }
 +
-+/// Snapshot the preferred image or UTF-8 text offer on the input seat. Read
-+/// the pipe off the event loop; no clipboard-manager protocol is required.
 +#[cfg(wayland_platform)]
-+pub fn clipboard_offer() -> std::io::Result<Option<(&'static str, std::os::fd::OwnedFd)>> {
-+    crate::platform_impl::wayland::data_device::clipboard_offer()
-+}
++pub use crate::platform_impl::wayland::data_device::{clipboard_offer, local_file_paths, ClipboardOffer};
 +
 +/// Set the selection now; the immutable open file can be unlinked after this call.
 +#[cfg(wayland_platform)]
@@ -51,10 +47,10 @@ index 9c1a8e4..c2cc708 100644
 +}
 diff --git a/src/platform_impl/linux/wayland/data_device.rs b/src/platform_impl/linux/wayland/data_device.rs
 new file mode 100644
-index 0000000..8cab45e
+index 0000000..e0e900b
 --- /dev/null
 +++ b/src/platform_impl/linux/wayland/data_device.rs
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,424 @@
 +//! Ordinary wl_data_device offers for file drops and image paste. Own dropped
 +//! offers until their transfers finish, independently of the next drag/selection.
 +mod uri_list;
@@ -89,10 +85,9 @@ index 0000000..8cab45e
 +    sync::{Arc, Mutex},
 +    time::Duration,
 +};
-+use uri_list::paths;
++pub use uri_list::paths as local_file_paths;
 +
 +const URI_MIME: &str = "text/uri-list";
-+const IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
 +type ObjectId = sctk::reexports::client::backend::ObjectId;
 +struct Focus {
 +    seat: ObjectId,
@@ -110,26 +105,44 @@ index 0000000..8cab45e
 +        queue: d.queue.clone(), selection: d.selection.clone(),
 +    });
 +}
-+pub fn leave(seat: &ObjectId) {
++pub fn leave(devices: &mut AHashMap<ObjectId, Device>, seat: &ObjectId) {
++    for device in devices.values_mut().filter(|d| &d.seat == seat) {
++        device.selection = None;
++    }
 +    let mut focus = FOCUS.lock().unwrap();
 +    if focus.as_ref().is_some_and(|f| &f.seat == seat) { *focus = None; }
 +}
 +
-+pub(crate) fn clipboard_offer() -> io::Result<Option<(&'static str, std::os::fd::OwnedFd)>> {
-+    let focus = FOCUS.lock().unwrap();
-+    let Some(offer) = focus.as_ref().and_then(|f| f.selection.as_ref()) else { return Ok(None) };
-+    let info = offer.0.data::<Mutex<OfferInfo>>().unwrap().lock().unwrap();
-+    let supported = |mime: &&&str| info.mimes.iter().any(|m| m == **mime);
-+    let mime = if let Some(mime) = IMAGE_MIMES.iter().find(supported) {
-+        *mime
-+    } else if info.mimes.iter().any(|m| m.starts_with("image/")) {
-+        return Err(io::Error::other("Copy a PNG, JPEG, WebP or GIF image instead"));
-+    } else if let Some(mime) = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"].iter().find(supported) {
-+        *mime
-+    } else {
-+        return Ok(None);
-+    };
-+    Ok(Some((mime, offer.receive(mime)?.into())))
++/// The identity and MIME names of a selection at paste time. A fallback can
++/// request this offer while it remains valid, never a later selection.
++#[derive(Debug)]
++pub struct ClipboardOffer {
++    source: std::sync::Weak<Offer>,
++    mimes: Vec<String>,
++}
++
++impl ClipboardOffer {
++    /// MIME names as advertised by the source, including parameters.
++    pub fn mime_types(&self) -> &[String] { &self.mimes }
++
++    /// Request a representation. Flush explicitly: a deferred receive may run
++    /// on a worker while the Wayland event loop is asleep.
++    pub fn receive(&self, mime: &str) -> io::Result<std::os::fd::OwnedFd> {
++        let source = self.source.upgrade()
++            .ok_or_else(|| io::Error::other("Clipboard selection expired; copy and paste again"))?;
++        let pipe = source.receive(mime)?;
++        let backend = source.0.backend().upgrade()
++            .ok_or_else(|| io::Error::other("Clipboard connection closed"))?;
++        backend.flush().map_err(io::Error::other)?;
++        Ok(pipe.into())
++    }
++}
++
++/// Snapshot the input seat's current selection without opening any transfer pipes.
++pub fn clipboard_offer() -> Option<ClipboardOffer> {
++    let source = FOCUS.lock().unwrap().as_ref()?.selection.clone()?;
++    let mimes = source.0.data::<Mutex<OfferInfo>>().unwrap().lock().unwrap().mimes.clone();
++    Some(ClipboardOffer { source: Arc::downgrade(&source), mimes })
 +}
 +
 +struct ImageOffer {
@@ -157,6 +170,7 @@ index 0000000..8cab45e
 +        }
 +    }
 +}
++#[derive(Debug)]
 +struct Offer(WlDataOffer);
 +impl Drop for Offer {
 +    fn drop(&mut self) {
@@ -367,7 +381,7 @@ index 0000000..8cab45e
 +                    }
 +                    match offer.receive(URI_MIME) {
 +                        Ok(pipe) => state.read_transfer(pipe, 1024 * 1024, move |result, state| {
-+                            match result.and_then(|bytes| paths(&bytes)) {
++                            match result.and_then(|bytes| local_file_paths(&bytes)) {
 +                                Ok(paths) => {
 +                                    if state.windows.borrow().contains_key(&window) {
 +                                        for path in paths {
@@ -463,21 +477,24 @@ index 0000000..8cab45e
 +}
 diff --git a/src/platform_impl/linux/wayland/data_device/uri_list.rs b/src/platform_impl/linux/wayland/data_device/uri_list.rs
 new file mode 100644
-index 0000000..757759d
+index 0000000..de66cb3
 --- /dev/null
 +++ b/src/platform_impl/linux/wayland/data_device/uri_list.rs
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,33 @@
 +use std::{io, path::PathBuf};
 +
-+pub(super) fn paths(bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
++/// Decode a text/uri-list of local files in source order. Never fetch remote URLs.
++pub fn paths(bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
 +    std::str::from_utf8(bytes)
 +        .map_err(io::Error::other)?
 +        .lines()
 +        .filter(|line| !line.is_empty() && !line.starts_with('#'))
 +        .map(|line| {
-+            url::Url::parse(line)
-+                .map_err(io::Error::other)?
-+                .to_file_path()
++            let url = url::Url::parse(line).map_err(io::Error::other)?;
++            if url.scheme() != "file" {
++                return Err(io::Error::other(format!("Not a file URI: {line}")));
++            }
++            url.to_file_path()
 +                .map_err(|_| io::Error::other(format!("Not a local file URI: {line}")))
 +        })
 +        .collect()
@@ -510,14 +527,14 @@ index 63052b7..91ff932 100644
  mod seat;
  mod state;
 diff --git a/src/platform_impl/linux/wayland/seat/keyboard/mod.rs b/src/platform_impl/linux/wayland/seat/keyboard/mod.rs
-index f84c386..3fb8235 100644
+index f84c386..ff6e159 100644
 --- a/src/platform_impl/linux/wayland/seat/keyboard/mod.rs
 +++ b/src/platform_impl/linux/wayland/seat/keyboard/mod.rs
 @@ -97,6 +97,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                  }
              },
              WlKeyboardEvent::Leave { surface, .. } => {
-+                crate::platform_impl::wayland::data_device::leave(&data.seat.id());
++                crate::platform_impl::wayland::data_device::leave(&mut state.data_devices, &data.seat.id());
                  let window_id = wayland::make_wid(&surface);
  
                  // NOTE: we should drop the repeat regardless whether it was for the present
@@ -532,7 +549,7 @@ index f84c386..3fb8235 100644
  
                  key_input(
 diff --git a/src/platform_impl/linux/wayland/seat/mod.rs b/src/platform_impl/linux/wayland/seat/mod.rs
-index eaecd93..3259179 100644
+index eaecd93..ead69ca 100644
 --- a/src/platform_impl/linux/wayland/seat/mod.rs
 +++ b/src/platform_impl/linux/wayland/seat/mod.rs
 @@ -202,9 +202,10 @@ impl SeatHandler for WinitState {
@@ -559,7 +576,7 @@ index eaecd93..3259179 100644
  
  impl WinitState {
      fn on_keyboard_destroy(&mut self, seat: &ObjectId) {
-+        crate::platform_impl::wayland::data_device::leave(seat);
++        crate::platform_impl::wayland::data_device::leave(&mut self.data_devices, seat);
          for (window_id, window) in self.windows.get_mut() {
              let mut window = window.lock().unwrap();
              let had_focus = window.has_focus();

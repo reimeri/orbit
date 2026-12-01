@@ -4,12 +4,15 @@ use crate::{recent_previews::RecentPreviews, theme};
 use iced::{
     Element, Rectangle, Size, Subscription, Task,
     advanced::image as image_primitive,
-    widget::{column, container, hover, image, mouse_area, text},
+    widget::{column, container, hover, image, mouse_area, row, text},
 };
-use orbit_core::media::{Frame, Media};
+use orbit_core::{
+    chat_attachment::ChatAttachment,
+    media::{Frame, Media},
+};
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -123,6 +126,60 @@ const INFO_DETAIL_SIZE: f32 = 12.;
 const INFO_LINE_SPACING: f32 = 2.;
 const ATTACHMENT_SIDE: f32 = 72.;
 
+/// File drops have a basename; a raw clipboard attachment may only identify its MIME type.
+fn file_icon(name: &str, mime: Option<&str>) -> Icon {
+    let mime = mime
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_ascii_lowercase();
+    let kind = mime.split('/').next().unwrap();
+    match kind {
+        "video" => return Icon::Clapperboard,
+        "audio" => return Icon::Music,
+        "image" => return Icon::Image,
+        _ => {}
+    }
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match crate::attachments::file_extension(&mime).unwrap_or(&ext) {
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "mpeg" | "mpg" | "ogv" => {
+            Icon::Clapperboard
+        }
+        "mp3" | "m4a" | "wav" | "flac" | "aac" | "ogg" | "opus" | "aiff" => Icon::Music,
+        "pdf" | "txt" | "md" | "rtf" | "doc" | "docx" | "odt" | "epub" => Icon::FileText,
+        "csv" | "tsv" | "xls" | "xlsx" | "ods" => Icon::Sheet,
+        "ppt" | "pptx" | "odp" => Icon::Presentation,
+        "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" => Icon::Archive,
+        "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "c" | "cpp" | "h" | "java" | "go" | "sh"
+        | "css" | "html" | "json" | "xml" | "yaml" | "yml" | "toml" => Icon::FileCode,
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "heic" | "avif" | "bmp" | "tif"
+        | "tiff" | "ico" => Icon::Image,
+        _ if kind == "text" => Icon::FileText,
+        _ => Icon::File,
+    }
+}
+
+pub fn file_row(
+    name: &str,
+    mime: Option<&str>,
+    caption: String,
+    muted: iced::Color,
+) -> Element<'static, crate::ui::Message> {
+    row![
+        file_icon(name, mime).colored(14., muted),
+        text(caption).size(11).color(muted)
+    ]
+    .spacing(5)
+    .align_y(iced::Center)
+    .into()
+}
+
 pub enum PendingAttachment {
     Adding,
     Queued,
@@ -228,37 +285,83 @@ impl Viewer {
             None => text("Loading image preview…").size(12).into(),
         }
     }
+    pub fn chat_attachment(
+        &self,
+        attachment: &ChatAttachment,
+        muted: iced::Color,
+    ) -> Element<'_, crate::ui::Message> {
+        match attachment {
+            ChatAttachment::Image(image) => self.thumbnail(image),
+            ChatAttachment::File(file) => file_row(
+                &file.name,
+                file.mime.as_deref(),
+                format!("{} · {} bytes", file.name, file.bytes),
+                muted,
+            ),
+        }
+    }
+
     pub fn attachment(
         &self,
-        media: &Media,
+        attachment: &ChatAttachment,
         remove: crate::ui::Message,
     ) -> Element<'_, crate::ui::Message> {
-        let preview: Element<'_, crate::ui::Message> = match media
-            .thumbnail
-            .as_ref()
-            .and_then(|p| self.thumbnails.get(p))
-        {
-            Some(Ok(handle)) => image(handle.clone())
-                .width(56)
-                .height(56)
-                .content_fit(iced::ContentFit::Contain)
-                .into(),
-            Some(Err(_)) => text("Preview unavailable").size(10).into(),
-            None => text("Loading…").size(10).into(),
-        };
-        let base = theme::button(container(preview).center_x(56).center_y(56))
-            .padding(8)
-            .width(ATTACHMENT_SIDE)
-            .height(ATTACHMENT_SIDE)
-            .style(theme::attachment_button)
-            .on_press(crate::ui::Message::OpenImage(media.clone()));
-        let base: Element<'_, crate::ui::Message> = match media
-            .thumbnail
-            .as_ref()
-            .and_then(|p| self.thumbnails.get(p))
-        {
-            Some(Ok(handle)) => crate::image_transition::preview(base, handle.clone()),
-            _ => base.into(),
+        let base: Element<'_, crate::ui::Message> = match attachment {
+            ChatAttachment::File(file) => {
+                let icon = file_icon(&file.name, file.mime.as_deref());
+                let label =
+                    crate::ellipsized_text::shrinking_ellipsized_text(&file.name, 11., None);
+                // Limit the filename tooltip to its label; the top-right remove
+                // control must be able to show its own overlay independently.
+                let label = iced::widget::tooltip(
+                    label,
+                    text(match &file.mime {
+                        Some(mime) => format!("{} · {mime}", file.name),
+                        None => file.name.clone(),
+                    })
+                    .size(12),
+                    iced::widget::tooltip::Position::Top,
+                )
+                .style(theme::footer_surface);
+                container(
+                    column![icon.view(24.), label]
+                        .spacing(4)
+                        .align_x(iced::Center),
+                )
+                .padding([4, 5])
+                .center(ATTACHMENT_SIDE)
+                .style(theme::card)
+                .into()
+            }
+            ChatAttachment::Image(media) => {
+                let preview: Element<'_, crate::ui::Message> = match media
+                    .thumbnail
+                    .as_ref()
+                    .and_then(|p| self.thumbnails.get(p))
+                {
+                    Some(Ok(handle)) => image(handle.clone())
+                        .width(56)
+                        .height(56)
+                        .content_fit(iced::ContentFit::Contain)
+                        .into(),
+                    Some(Err(_)) => text("Preview unavailable").size(10).into(),
+                    None => text("Loading…").size(10).into(),
+                };
+                let base = theme::button(container(preview).center_x(56).center_y(56))
+                    .padding(8)
+                    .width(ATTACHMENT_SIDE)
+                    .height(ATTACHMENT_SIDE)
+                    .style(theme::attachment_button)
+                    .on_press(crate::ui::Message::OpenImage(media.clone()));
+                match media
+                    .thumbnail
+                    .as_ref()
+                    .and_then(|p| self.thumbnails.get(p))
+                {
+                    Some(Ok(handle)) => crate::image_transition::preview(base, handle.clone()),
+                    _ => base.into(),
+                }
+            }
         };
         let remove = container(icon_tip(
             theme::button(container(Icon::X.view(14.)).center_y(20))
@@ -609,6 +712,28 @@ mod tests {
         advanced::{Layout, Widget, layout, renderer, widget::Tree},
         mouse,
     };
+    #[test]
+    fn typed_clipboard_and_named_files_use_the_same_category_icons() {
+        let icon = |name, mime| std::mem::discriminant(&file_icon(name, mime));
+        let unknown = icon("raw.bin", None);
+        let mut distinct = std::collections::HashSet::new();
+        for (name, mime) in [
+            ("clip.MP4", "video/mp4"),
+            ("brief.pdf", "application/pdf"),
+            ("song.flac", "audio/flac"),
+            ("export.csv", "text/csv; charset=utf-8"),
+            ("main.py", "text/x-python"),
+        ] {
+            let category = icon(name, None);
+            assert_eq!(category, icon("Clipboard attachment", Some(mime)));
+            assert_ne!(category, unknown);
+            assert!(
+                distinct.insert(category),
+                "distinct file categories share an icon"
+            );
+        }
+    }
+
     #[test]
     fn zoom_can_reverse_during_loading_and_ignores_late_decode() {
         let handle = image::Handle::from_rgba(120, 40, vec![255; 120 * 40 * 4]);
@@ -1064,6 +1189,7 @@ mod tests {
             Ok(image::Handle::from_rgba(48, 16, vec![255; 48 * 16 * 4])),
         );
         let mut renderer = crate::test_renderer::new(16.);
+        let media = ChatAttachment::Image(media);
         let mut view = viewer.attachment(&media, crate::ui::Message::RemoveAttachment(3, 17));
         let mut tree = Tree::new(view.as_widget());
         let size = view
@@ -1154,7 +1280,7 @@ mod tests {
                     panic!("{messages:?}")
                 };
                 assert!(
-                    matches!(message.as_ref(), crate::ui::Message::OpenImage(m) if m == &media)
+                    matches!(message.as_ref(), crate::ui::Message::OpenImage(m) if Some(m) == media.image())
                 );
                 assert!((source.bounds.width / source.bounds.height - 3.).abs() < 0.001);
                 assert_eq!(

@@ -167,7 +167,7 @@ impl History {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Draft {
     New,
     Session(String),

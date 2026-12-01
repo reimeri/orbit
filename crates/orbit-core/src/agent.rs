@@ -1043,7 +1043,7 @@ impl Harness {
         settings: Settings,
     ) -> Result<()> {
         if message.is_empty() {
-            bail!("Type a message or attach an image first");
+            bail!("Type a message or attach a file first");
         }
         crate::send_trace::phase("lifecycle lock");
         let (library, family) = self.admit(&session.id);
@@ -1058,7 +1058,7 @@ impl Harness {
         }
         crate::send_trace::phase("prepare submission");
         self.check_workspace(&session.project)?;
-        message.files = crate::file_tags::capture(
+        message.tagged_files = crate::file_tags::capture(
             &session.project,
             &self
                 .store
@@ -1091,7 +1091,7 @@ impl Harness {
         settings: Settings,
     ) -> Result<()> {
         if message.is_empty() {
-            bail!("Type a message or attach an image first");
+            bail!("Type a message or attach a file first");
         }
         self.submit(id, submission, Submission::Composer(message), settings)
     }
@@ -1167,8 +1167,8 @@ impl Harness {
         if !is_answer && snapshot.entries.by_id(submission).is_none() {
             message.skills =
                 crate::skills::capture(&snapshot.project, self.home.as_deref(), &message.text)?;
-            message.files = crate::file_tags::capture_reusing(
-                &snapshot.draft_files,
+            message.tagged_files = crate::file_tags::capture_reusing(
+                &snapshot.draft_tagged_files,
                 &snapshot.project,
                 &self.store.root().join("media").join(id).join("files"),
                 &message.text,

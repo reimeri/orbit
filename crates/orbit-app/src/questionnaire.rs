@@ -14,7 +14,7 @@ use iced::{
     widget::{self, column, container, row, scrollable, text, text_editor},
 };
 use orbit_core::{
-    media::Media,
+    chat_attachment::ChatAttachment,
     questionnaire::{Answer as SubmittedAnswer, Pending, QuestionKind},
 };
 use std::{cell::Cell, rc::Rc};
@@ -33,7 +33,7 @@ pub enum Action {
     Confirm,
     Next,
     Paste { editor: bool },
-    RemoveImage(usize, u64),
+    RemoveAttachment(usize, u64),
     Back,
     Editor(text_editor::Action),
     Scroll(crate::growing_editor::ScrollTo),
@@ -55,8 +55,8 @@ enum EditorChange {
 struct Answer {
     // Edits following each unresolved text paste, in keyboard order.
     after_paste: std::collections::VecDeque<Vec<EditorChange>>,
-    image_epoch: u64,
-    images: Vec<Media>,
+    attachment_epoch: u64,
+    attachments: Vec<ChatAttachment>,
     selected: Option<usize>,
     editor: text_editor::Content,
     history: History,
@@ -120,8 +120,8 @@ impl Draft {
             .iter()
             .map(|_| Answer {
                 after_paste: Default::default(),
-                image_epoch: 0,
-                images: vec![],
+                attachment_epoch: 0,
+                attachments: vec![],
                 selected: None,
                 editor: text_editor::Content::new(),
                 history: History::default(),
@@ -139,12 +139,12 @@ impl Draft {
             error: None,
         }
     }
-    pub fn images(&self) -> &[Media] {
-        &self.answers[self.current].images
+    pub fn attachments(&self) -> &[ChatAttachment] {
+        &self.answers[self.current].attachments
     }
 
-    pub fn image_epoch(&self) -> u64 {
-        self.answers[self.current].image_epoch
+    pub fn attachment_epoch(&self) -> u64 {
+        self.answers[self.current].attachment_epoch
     }
 
     pub fn start_text_paste(&mut self, question: usize) {
@@ -161,9 +161,9 @@ impl Draft {
     pub fn imported(&mut self, question: usize, input: crate::attachments::Input) {
         let answer = &mut self.answers[question];
         match input {
-            crate::attachments::Input::Image(media) => {
-                answer.images.push(media);
-                answer.image_epoch += 1;
+            crate::attachments::Input::Attachment(media) => {
+                answer.attachments.push(media);
+                answer.attachment_epoch += 1;
             }
             crate::attachments::Input::Text(text) => {
                 answer.history.perform(
@@ -252,7 +252,7 @@ impl Draft {
         if self.answers[self.current].replace.is_some()
             && !matches!(
                 message.action,
-                Action::RemoveImage(..)
+                Action::RemoveAttachment(..)
                     | Action::Toggle
                     | Action::Replace(_)
                     | Action::SwitchConfirmation
@@ -347,11 +347,11 @@ impl Draft {
                     reveal = true;
                 }
             }
-            Action::RemoveImage(index, epoch) => {
+            Action::RemoveAttachment(index, epoch) => {
                 let answer = &mut self.answers[self.current];
-                if epoch == answer.image_epoch {
-                    answer.images.remove(index);
-                    answer.image_epoch += 1;
+                if epoch == answer.attachment_epoch {
+                    answer.attachments.remove(index);
+                    answer.attachment_epoch += 1;
                     focus = true;
                 }
             }
@@ -369,7 +369,7 @@ impl Draft {
                         .map(|(i, answer)| {
                             self.value(i).map(|text| SubmittedAnswer {
                                 text,
-                                images: answer.images.clone(),
+                                attachments: answer.attachments.clone(),
                             })
                         })
                         .collect::<Option<Vec<_>>>()
@@ -1564,11 +1564,11 @@ mod tests {
             Resolution::Answer(vec![
                 SubmittedAnswer {
                     text: "A command-line tool".into(),
-                    images: vec![]
+                    attachments: vec![]
                 },
                 SubmittedAnswer {
                     text: long,
-                    images: vec![]
+                    attachments: vec![]
                 }
             ])
         );
@@ -1640,11 +1640,11 @@ mod tests {
             Resolution::Answer(vec![
                 SubmittedAnswer {
                     text: "my platform".into(),
-                    images: vec![]
+                    attachments: vec![]
                 },
                 SubmittedAnswer {
                     text: "offline only".into(),
-                    images: vec![]
+                    attachments: vec![]
                 }
             ])
         );

@@ -976,11 +976,15 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
             vec![
                 crate::questionnaire::Answer {
                     text: answer.into(),
-                    images: vec![first_image.clone()],
+                    attachments: vec![crate::chat_attachment::ChatAttachment::Image(
+                        first_image.clone(),
+                    )],
                 },
                 crate::questionnaire::Answer {
                     text: "français".into(),
-                    images: vec![second_image.clone()],
+                    attachments: vec![crate::chat_attachment::ChatAttachment::Image(
+                        second_image.clone(),
+                    )],
                 },
             ],
             settings.clone(),
@@ -1164,7 +1168,11 @@ fn file_submissions_are_durable_idempotent_and_keep_failed_drafts() {
         std::thread::sleep(Duration::from_millis(2));
     }
     let state = c.snapshot();
-    let EntryKind::User { files, .. } = &state.entries.by_id("files").unwrap().kind else {
+    let EntryKind::User {
+        tagged_files: files,
+        ..
+    } = &state.entries.by_id("files").unwrap().kind
+    else {
         panic!("expected user submission")
     };
     assert_eq!(files.len(), 1);
@@ -1360,8 +1368,8 @@ fn evicting_transcript_keeps_completed_cell_results_and_shared_store() {
         EntryKind::User {
             questionnaire: None,
             skills: vec![],
-            files: vec![],
-            images: vec![],
+            tagged_files: vec![],
+            attachments: vec![],
             sent_at: 1_750_000_123,
             steering: false,
         },

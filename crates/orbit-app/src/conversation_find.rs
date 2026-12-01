@@ -408,8 +408,8 @@ mod tests {
             Entry::new(
                 EntryKind::User {
                     questionnaire: None,
-                    images: vec![],
-                    files: vec![],
+                    attachments: vec![],
+                    tagged_files: vec![],
                     skills: vec![],
                     sent_at: 1_750_000_123,
                     steering: false,

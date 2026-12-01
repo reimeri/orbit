@@ -138,15 +138,17 @@ impl App {
         Task::none()
     }
     pub(super) fn prepare_visible(&mut self) {
-        let mut visible_media = match self
+        let attached = match self
             .active_questionnaire
             .as_ref()
             .and_then(|id| self.questionnaires.get(id))
         {
-            Some(draft) if draft.collapsed => Vec::new(),
-            Some(draft) => draft.images().to_vec(),
-            None => self.attachments.clone(),
+            Some(draft) if draft.collapsed => &[][..],
+            Some(draft) => draft.attachments(),
+            None => &self.attachments,
         };
+        let mut visible_media: Vec<_> =
+            attached.iter().filter_map(|a| a.image().cloned()).collect();
         let mut image_urls = HashMap::new();
         if self.current_session.is_none() {
             self.tool_previews.clear();
@@ -235,8 +237,8 @@ impl App {
                     }));
                 }
                 if let EntryKind::User {
-                    images,
-                    files,
+                    attachments,
+                    tagged_files,
                     questionnaire,
                     ..
                 } = &entry.kind
@@ -263,19 +265,22 @@ impl App {
                                 prompt
                             });
                     }
-                    if questionnaire.is_some() && !images.is_empty() {
+                    if questionnaire.is_some() && !attachments.is_empty() {
                         let paint = self
                             .find
                             .as_ref()
                             .map(|find| find.paint(index, entry))
                             .unwrap_or_default();
                         let prompt = &self.prompt_windows[&entry.id];
-                        visible_media
-                            .extend(prompt.visible_images(&paint).map(|i| images[i].clone()));
+                        visible_media.extend(
+                            prompt
+                                .visible_attachments(&paint)
+                                .filter_map(|i| attachments[i].image().cloned()),
+                        );
                     } else {
-                        visible_media.extend(images.iter().cloned());
+                        visible_media.extend(attachments.iter().filter_map(|a| a.image().cloned()));
                     }
-                    visible_media.extend(files.iter().filter_map(|file| file.image.clone()));
+                    visible_media.extend(tagged_files.iter().filter_map(|file| file.image.clone()));
                 }
                 // User text is literal, including newlines and Markdown syntax.
                 if matches!(entry.kind, EntryKind::Reply { .. } | EntryKind::Reasoning) {
@@ -725,8 +730,8 @@ impl App {
             _ => {
                 let mut content = column![].spacing(8);
                 if let EntryKind::User {
-                    images,
-                    files,
+                    attachments,
+                    tagged_files,
                     steering,
                     questionnaire,
                     ..
@@ -740,16 +745,24 @@ impl App {
                         );
                     }
                     if questionnaire.is_none() {
-                        for media in images {
-                            content = content.push(self.image_view.thumbnail(media));
+                        for media in attachments {
+                            content =
+                                content.push(self.image_view.chat_attachment(media, colors.muted));
                         }
                     }
-                    for file in files {
-                        content = content.push(
-                            text(format!("{} · {} bytes captured", file.name, file.bytes))
-                                .size(11)
-                                .style(theme::muted),
-                        );
+                    for file in tagged_files {
+                        // A quoted workspace tag ends with a syntax delimiter, not a filename byte.
+                        let name = file
+                            .name
+                            .strip_prefix("@\"")
+                            .and_then(|s| s.strip_suffix('"'))
+                            .unwrap_or(&file.name);
+                        content = content.push(crate::image_view::file_row(
+                            name,
+                            None,
+                            format!("{} · {} bytes captured", file.name, file.bytes),
+                            colors.muted,
+                        ));
                         if let Some(image) = &file.image {
                             content = content.push(self.image_view.thumbnail(image));
                         }
@@ -774,11 +787,14 @@ impl App {
                         &viewer,
                     ));
                 } else if let Some(prompt) = self.prompt_windows.get(&entry.id) {
-                    let EntryKind::User { images, .. } = &entry.kind else {
+                    let EntryKind::User { attachments, .. } = &entry.kind else {
                         unreachable!("user prompt")
                     };
                     content = content.push(prompt.view(
-                        |i| self.image_view.thumbnail(&images[i]),
+                        |i| {
+                            self.image_view
+                                .chat_attachment(&attachments[i], colors.muted)
+                        },
                         index,
                         self.catalog.settings.font_size,
                         colors.muted,

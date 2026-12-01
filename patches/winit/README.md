@@ -8,10 +8,12 @@ store, not copied into this repository.
 Upstream 0.30 has no Wayland `wl_data_device` destination; iced's clipboard API
 only exposes text. Orbit's local patch registers an ordinary data device per seat,
 negotiates Copy for local `text/uri-list` drops, and emits the existing
-`WindowEvent::DroppedFile`. `platform::wayland::clipboard_offer` selects the preferred
-image or UTF-8 text MIME on the input seat and returns its pipe immediately.
-Orbit drains that single pipe asynchronously with a ten-second timeout and byte
-limit. No X11, helper executable or clipboard-manager protocol is involved.
+`WindowEvent::DroppedFile`. `platform::wayland::clipboard_offer` snapshots the selection identity on the input
+seat and its original MIME names. Orbit requests one representation at
+keypress. Only if a URI list is empty or nonlocal does it open a fallback pipe
+on that same offer. Expired offers fail with a request to copy and paste again;
+Orbit does not read a replacement selection. Notes selects only images or UTF-8 text. Recognized raw
+file formats stream to disk; image, text and URI-list reads are bounded. No X11, helper executable or clipboard-manager protocol is involved.
 
 For a copy, `copy_clipboard_file` sets the selection during the button action,
 using the seat's input serial and an open file. It does not first read the image
@@ -27,9 +29,9 @@ offers when a new drag enters. Selection follows the latest keyboard, pointer-bu
 or touch input and is cleared on keyboard-focus loss/removal. Transfer pipes
 are close-on-exec so agent subprocesses cannot inherit them.
 
-Cargo uses the application's root lockfile, not the release archive's. App tests
-include the patched URI parser directly so spaces, Unicode and rejection of
-nonlocal URIs are checked against the production code. A missing
+Cargo uses the application's root lockfile, not the release archive's. The public
+`platform::wayland::local_file_paths` parser is shared by drops and clipboard
+imports; app tests exercise this API without including private winit sources. A missing
 `.build-deps/winit` link on a fresh checkout is expected until `nix develop`.
 
 ## Updating the pin or patch

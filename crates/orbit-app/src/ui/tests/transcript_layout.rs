@@ -267,8 +267,8 @@ async fn fitting_chat_expansions_keep_prose_mounted_with_real_viewport_feedback(
         EntryKind::User {
             questionnaire: None,
             skills: vec![],
-            files: vec![],
-            images: vec![],
+            tagged_files: vec![],
+            attachments: vec![],
             sent_at: 1_750_000_123,
             steering: false,
         },
@@ -439,8 +439,8 @@ async fn opening_child_at_bottom_measures_offscreen_mounted_rows_without_scrolli
             EntryKind::User {
                 questionnaire: None,
                 skills: vec![],
-                files: vec![],
-                images: vec![],
+                tagged_files: vec![],
+                attachments: vec![],
                 sent_at: 1_750_000_123,
                 steering: false,
             },
@@ -455,8 +455,8 @@ async fn opening_child_at_bottom_measures_offscreen_mounted_rows_without_scrolli
             EntryKind::User {
                 questionnaire: None,
                 skills: vec![],
-                files: vec![],
-                images: vec![],
+                tagged_files: vec![],
+                attachments: vec![],
                 sent_at: 1_750_000_123,
                 steering: false,
             },

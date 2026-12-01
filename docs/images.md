@@ -3,57 +3,59 @@
 Orbit's built-in image tools use the calling session's workspace, never the currently
 selected UI workspace.
 
-## Attach images to chat
+## Attach files to chat
 
-With the chat text field focused, press **Ctrl+V** (or **Shift+Insert**) to paste
-an image. Drag one or more local image files anywhere into a main conversation
-window to attach them to its current draft. PNG, JPEG, WebP and GIF are supported;
-non-image files produce an error without discarding existing attachments. Text
-clipboard content still pastes normally. Attachments are unavailable in read-only
-child conversations and while a modal is open. In an expanded [questionnaire](questionnaires.md),
-images attach to the current answer instead of the chat draft.
+With the chat field focused, press **Ctrl+V** (or **Shift+Insert**) to paste.
+You can also drag one or more local files onto a main conversation window.
 
-Thumbnails appear in a separate, left-aligned, horizontally scrollable row above
-the text field. Each dropped file gets a tile immediately. An image paste gets
-one as soon as Wayland confirms a supported image format, without waiting for
-the clipboard bytes or decode; text pastes never show a tile. The active tile
-shows only a spinner; later items show **Queued**. Each tile becomes
-a thumbnail in place, or disappears if the import fails. Hover a thumbnail to
-reveal **×**; click its image to open the existing full-size viewer (including
-GIF playback). Removing a thumbnail removes it from the draft, never the original
-file. Multiple images and image-only messages are accepted. Images sent while the
-agent runs are queued as steering, just like text. Sent messages retain clickable
-previews.
+- **Plain text** pastes into the editor. Pasting a path as text does not open it.
+  The editor stays live during transfers; delayed text goes at the current caret
+  without replacing a new selection.
+- **PNG, JPEG, WebP and GIF images** get a thumbnail and are sent as prepared
+  images. The existing per-image limits apply (79 MiB encoded, bounded decoded
+  pixels/animation memory). For a GIF the model sees the first frame; the
+  original animation remains available locally.
+- **Videos and other files** show a file-type icon above the filename, centered
+  together in the tile. Hover over a shortened filename to see the full name.
+  Sent messages show the file-type icon next to the filename and byte count.
+  The model receives the name, exact byte size, absolute snapshot path and
+  clipboard MIME type when available. No binary data is uploaded as a media
+  part, no frames are extracted, and no audio is transcribed. The agent can inspect the file using local tools.
+  For example: “Look at the attached recording around 00:08.”
+- **Copying files in a file manager** imports the files in order, not the text of
+  their paths. Orbit accepts local URI lists (including GNOME copied-file lists).
+  Recognized raw clipboard formats (including video, audio, PDF, CSV, archives
+  and octet-stream) stream to disk without the image byte limit. Internal
+  application tokens and HTML-only offers are not imported as files.
+  Only regular files can be imported; remote URIs aren't downloaded.
 
-Unsent images survive session/project switches and restarts, and remain attached
-when saving or sending fails. You can switch sessions during an import; its tile
-and result belong to the original draft. Sending that draft and shutting down
-wait for pending imports. Images are immutable private snapshots under the Orbit
-configuration directory's `attachments/` folder; moving or deleting the source
-file does not break a draft or sent message.
-Snapshots are content-addressed and shared across drafts/history. They are retained
-rather than removed on draft removal or session deletion, so shared references
-cannot be broken; automatic orphan collection is not implemented.
+The attachment strip above the editor shows pending imports. Hover a tile to
+remove it with **×**; click an image preview to open the full-size viewer. You
+can send attachments without typing a message, or as steering during a run.
+If one file fails to import, the others stay in the draft and a waiting send is
+cancelled. Imports stay with the draft where they started if you switch sessions.
+In an expanded [questionnaire](questionnaires.md), they attach to the current
+answer instead. Read-only child conversations cannot accept attachments.
 
-The existing per-image media limits apply (79 MiB encoded, bounded pixels/animation
-memory). The model receives prepared PNG images, not merely paths; GIF input is
-its first frame, with the original saved path and first-frame limitation reported.
-Attachment references remain in persistent context and fallback context recovery.
+Orbit keeps private snapshots in its configuration directory under `attachments/`.
+Moving or deleting the source does not break a draft or sent message. Images are
+content-addressed; other files are streamed to individual snapshots in `attachments/files/`.
+Removing a tile or deleting a session does not delete snapshots, which may still
+be referenced by another draft or fork. There is no automatic orphan collection,
+so large video attachments continue to use disk space.
 
 ### Native input implementation and acceptance
 
-The pinned iced/winit stack does not implement Wayland file drops or expose image
-clipboard reads. See the [winit patch notes](../patches/winit/README.md).
-It uses ordinary `wl_data_device` on the application's connection, not X11 or
-clipboard-manager/data-control protocols. Transfers are nonblocking and time out
-after ten seconds. File drops negotiate **Copy**, never Move. The app chooses the
-destination when Wayland delivers the filenames. With a slow drag source, wait for
-the tiles to appear before switching drafts or questions.
+Orbit uses ordinary Wayland data offers for paste and Copy-only file drops
+([winit patch notes](../patches/winit/README.md)). A raw binary paste times out
+after ten seconds without input, not after ten seconds of continuous transfer.
+The drop destination is selected when Wayland delivers the filenames.
 
-Check native input on a Wayland desktop: paste both a screenshot and plain text,
-then drop several files (including spaces or Unicode in their paths). Verify
-the images keep their order and survive a restart before sending. Smoke fixtures
-do not exercise transfers from another Wayland client.
+On a Wayland desktop, paste a screenshot, plain text, and a video copied in a
+file manager. Drop a mixed selection including a filename with spaces. Check
+that order and sizes survive reopening the draft, and that removing or moving
+the original video before sending does not break the model's snapshot path.
+Smoke fixtures do not exercise transfers from another Wayland client.
 
 ## Paste images into project notes
 

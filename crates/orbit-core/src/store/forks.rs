@@ -138,11 +138,16 @@ impl Session {
             .get(&index)
             .context("No exact checkpoint exists for this message")?;
         let selected = &self.entries[index];
-        let EntryKind::User { files, images, .. } = &selected.kind else {
+        let EntryKind::User {
+            tagged_files,
+            attachments,
+            ..
+        } = &selected.kind
+        else {
             bail!("Only user messages can be forked");
         };
         let excerpt: String =
-            title_excerpt(&selected.text, 64).unwrap_or_else(|| "Image message".into());
+            title_excerpt(&selected.text, 64).unwrap_or_else(|| "Attachment message".into());
         let mut fork = Session::new(self.project.clone(), settings);
         fork.origin = Some(ForkOrigin {
             family: self.origin.as_ref().map_or(&self.id, |o| &o.family).clone(),
@@ -169,8 +174,8 @@ impl Session {
             .map(|(i, p)| (*i, p.clone()))
             .collect();
         fork.draft.clone_from(&selected.text);
-        fork.draft_images.clone_from(images);
-        fork.draft_files.clone_from(files);
+        fork.draft_attachments.clone_from(attachments);
+        fork.draft_tagged_files.clone_from(tagged_files);
         Ok(fork)
     }
 }
@@ -351,7 +356,7 @@ mod tests {
             source.accept_submission(
                 "first".into(),
                 UserMessage {
-                    files: files.clone(),
+                    tagged_files: files.clone(),
                     ..message
                 },
                 false,
@@ -407,7 +412,7 @@ mod tests {
         fs::remove_file(root.path().join("notes.txt"))?;
         fs::write(root.path().join("extra.txt"), "added")?;
         let reused = crate::file_tags::capture_reusing(
-            &nested.draft_files,
+            &nested.draft_tagged_files,
             root.path(),
             &root.path().join("files"),
             "Compare @extra.txt and @notes.txt",

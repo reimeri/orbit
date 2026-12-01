@@ -16,7 +16,7 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
   - Web search
   - [Integrated Chromium browser](docs/browser.md): one shared user/agent tab per session
 - Subagents
-- File tags and attachements
+- [File tags](docs/file-tags.md) and [pasted or dropped attachments](docs/images.md#attach-files-to-chat)
 - Spell checking
 - Markdown and LaTEX rendering. Image rendering from local and remote files also supported
 - Git worktrees for parallel sessions
@@ -88,6 +88,6 @@ Orbit stores state under `$XDG_CONFIG_HOME/orbit` (default `~/.config/orbit`):
 | `worktrees/`                      | Orbit-managed Git worktrees, grouped by repository; not a disposable cache                 |
 | `sessions.sqlite3`                | Project notes, sessions, drafts, transcripts, provider context, forks and subagent results |
 | `note-images/`                    | Project-owned pasted originals and thumbnails, independent of chat attachments             |
-| `media/`, `attachments/`          | Saved tool media and snapshots of images attached to prompts                               |
+| `media/`, `attachments/`          | Saved tool media and snapshots of files attached to prompts                                |
 | `auth.json`, `image-api-key.json` | OAuth credentials and the optional image API key                                           |
 | `instance.lock`                   | Prevents concurrent writes by two app instances                                            |

@@ -34,7 +34,7 @@ impl App {
             self.tasks.push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
                 let result = h.edit(&id, |s| {
                     s.draft = draft.text;
-                    s.draft_images = draft.images;
+                    s.draft_attachments = draft.attachments;
                 }).map_err(|e| {
                     format!("Could not save draft: {e:#}. Keep Orbit open and retry after fixing storage.")
                 });
@@ -65,11 +65,11 @@ impl App {
         self.editor = editor;
         self.attachment_epoch += 1;
         self.attachments = if self.draft_session.is_some() {
-            self.new_draft.images.clone()
+            self.new_draft.attachments.clone()
         } else {
             self.current_session
                 .as_ref()
-                .map_or_else(Vec::new, |s| s.draft_images.clone())
+                .map_or_else(Vec::new, |s| s.draft_attachments.clone())
         };
         self.draft_dirty = false;
         self.spellcheck.clear();
@@ -93,6 +93,7 @@ impl App {
         }
     }
     pub(super) fn composer_edited(&mut self, before: spellcheck::BeforeEdit, typing: bool) {
+        self.imports.selection_epoch += 1;
         before.retain_untouched(&mut self.spellcheck.marks, &self.editor);
         self.spellcheck.typing_at = typing.then(|| self.editor.cursor().position);
         self.check_draft(true);
@@ -106,15 +107,15 @@ impl App {
     pub(super) fn composer_message(&self) -> UserMessage {
         UserMessage {
             skills: vec![],
-            files: vec![],
+            tagged_files: vec![],
             text: self.editor.text(),
-            images: self.attachments.clone(),
+            attachments: self.attachments.clone(),
         }
     }
     pub(super) fn attachment_changed(&mut self) {
         self.attachment_epoch += 1;
         if self.draft_session.is_some() {
-            self.new_draft.images = self.attachments.clone();
+            self.new_draft.attachments = self.attachments.clone();
             self.new_draft_dirty = true;
         } else {
             self.draft_dirty = true;
@@ -169,7 +170,7 @@ impl App {
         let message = self.composer_message();
         if message.is_empty() {
             self.notice = Some((
-                "Not sent: type a message or attach an image first.".into(),
+                "Not sent: type a message or attach a file first.".into(),
                 std::time::Instant::now(),
             ));
             return;
@@ -183,10 +184,10 @@ impl App {
         let settings = self.catalog.settings.clone();
         self.io_busy = true;
         if message.text == crate::file_completion::COMPACT {
-            if draft.is_some() || !message.images.is_empty() {
+            if draft.is_some() || !message.attachments.is_empty() {
                 self.io_busy = false;
                 self.error = Some(
-                    if !message.images.is_empty() {
+                    if !message.attachments.is_empty() {
                         "Remove the attachments before running /compact."
                     } else {
                         "There is no conversation context to compact yet."
@@ -228,7 +229,7 @@ impl App {
         }));
     }
     pub(super) fn file_completion_enabled(&self) -> bool {
-        !self.imports.holds_paste_cursor()
+        !self.imports.text_paste_pending()
             && !self.io_busy
             && !self.closing
             && !self.close_requested

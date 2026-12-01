@@ -288,7 +288,7 @@ pub struct App {
     histories: DraftHistories,
     spellcheck: spellcheck::State,
     file_completion: crate::file_completion::Completion,
-    attachments: Vec<orbit_core::media::Media>,
+    attachments: Vec<orbit_core::chat_attachment::ChatAttachment>,
     attachment_epoch: u64,
     imports: imports::Imports,
     questionnaires: HashMap<String, questionnaire::Draft>,
@@ -425,6 +425,7 @@ pub enum Message {
     Sent(String, UserMessage, Result<(), String>),
     DraftSaved(String, Result<(), String>),
     Paste,
+    AttachmentPaths(Vec<PathBuf>),
     AttachmentLoaded(Result<crate::attachments::Input, String>),
     AttachmentPublished(Result<(), String>),
     AttachmentSaveFailed(String, Option<crate::attachments::Input>),
@@ -1162,7 +1163,7 @@ impl App {
                 Message::Selected(
                     (|| {
                         if let Some((old, draft)) = draft {
-                            h.edit(&old, |s| { s.draft = draft.text; s.draft_images = draft.images; })?;
+                            h.edit(&old, |s| { s.draft = draft.text; s.draft_attachments = draft.attachments; })?;
                         }
                         mark("outgoing draft");
                         let id = if let Selection::Session(id) = &selection {
@@ -1492,6 +1493,7 @@ impl App {
                 self.notice = Some((error, std::time::Instant::now()));
             }
             Message::Paste => self.import(None),
+            Message::AttachmentPaths(paths) => self.import_paths(paths),
             Message::AttachmentLoaded(result) => self.import_loaded(result),
             Message::AttachmentPublished(released) => self.import_published(released),
             Message::AttachmentSaveFailed(error, pending) => {
@@ -1565,7 +1567,7 @@ impl App {
             }
             Message::SpellingMenu(target, position) => {
                 if self.composer_available()
-                    && !self.imports.holds_paste_cursor()
+                    && !self.imports.text_paste_pending()
                     && self.spellcheck.still_marked(&target)
                 {
                     let task = self.spellcheck.suggest(target.clone(), &self.editor);
@@ -1595,7 +1597,7 @@ impl App {
                 {
                     let replacement = Arc::new(choices[index].clone());
                     self.context_menu = None;
-                    if self.composer_available() && !self.imports.holds_paste_cursor() {
+                    if self.composer_available() && !self.imports.text_paste_pending() {
                         let before = self
                             .histories
                             .active
@@ -2071,7 +2073,7 @@ impl App {
                         }
                         return Task::none();
                     }
-                    let previous = (draft.current, draft.collapsed, draft.images().len());
+                    let previous = (draft.current, draft.collapsed, draft.attachments().len());
                     let update = draft.update(message);
                     if let Some(resolution) = update.resolution {
                         let Some(session) = draft.owner.clone() else {
@@ -2097,7 +2099,7 @@ impl App {
                                 Message::QuestionResolved(id, result.map_err(|e| format!("{e:#}")))
                             });
                     }
-                    if previous != (draft.current, draft.collapsed, draft.images().len()) {
+                    if previous != (draft.current, draft.collapsed, draft.attachments().len()) {
                         self.prepare_visible();
                     }
                     return update
@@ -2176,15 +2178,9 @@ impl App {
                         | Message::DeletePreviousWord
                         | Message::ComposerHistory(_)
                 ) {
-                    let reason = if self.imports.holds_paste_cursor() {
-                        "Pending send cancelled. The paste is still in progress; retry your edit when it finishes."
-                    } else {
-                        "Pending send cancelled because you edited the draft."
-                    };
-                    self.cancel_import_send(reason);
+                    self.cancel_import_send("Pending send cancelled because you edited the draft.");
                 }
                 if self.active_questionnaire.is_some()
-                    || self.imports.holds_paste_cursor()
                     || self.io_busy
                     || self.modal.is_some()
                     || self.context_menu.is_some()
@@ -2203,7 +2199,11 @@ impl App {
                             text_editor::Action::Edit(text_editor::Edit::Insert(c))
                             if matches!(c, '\'' | '’') || (!c.is_whitespace() && !c.is_ascii_punctuation())
                         );
+                        let cursor = self.editor.cursor();
                         self.histories.active.perform(&mut self.editor, action);
+                        if before.is_none() && self.editor.cursor() != cursor {
+                            self.imports.selection_epoch += 1;
+                        }
                         (before, typing)
                     }
                     Message::EditorScroll(scroll) => {
@@ -2246,7 +2246,7 @@ impl App {
                     && self.composer_available()
                     && let Some(action) = self.file_completion.enter()
                 {
-                    if self.imports.holds_paste_cursor()
+                    if self.imports.text_paste_pending()
                         && !matches!(action, crate::file_completion::Message::PendingEnter)
                     {
                         self.notice = Some((
@@ -3393,7 +3393,7 @@ impl App {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     for (project, text) in notes { h.store.save_project_note(&project, &text).with_context(|| format!("Save notes for {}", project.display()))?; }
-                    if let Some((id,draft))=draft {h.edit(&id,|s| { s.draft=draft.text; s.draft_images=draft.images; })?;}
+                    if let Some((id,draft))=draft {h.edit(&id,|s| { s.draft=draft.text; s.draft_attachments=draft.attachments; })?;}
                     h.store.save_new_draft(&new_draft)?;
                     writer.save_state(&h.store, catalog)?;
                     h.flush()?;
@@ -3960,7 +3960,7 @@ impl App {
 
     fn attachment_strip<'a>(
         &'a self,
-        media: &[orbit_core::media::Media],
+        media: &[orbit_core::chat_attachment::ChatAttachment],
         owner: Option<imports::Owner>,
         remove: impl Fn(usize) -> Message,
     ) -> Option<Element<'a, Message>> {
@@ -4223,16 +4223,16 @@ impl App {
             let strip = (!draft.collapsed)
                 .then(|| {
                     self.attachment_strip(
-                        draft.images(),
+                        draft.attachments(),
                         Some(imports::Owner::Answer(id.clone(), draft.current)),
                         |index| {
                             Message::Questionnaire(
                                 id.clone(),
                                 questionnaire::Message {
                                     question: draft.current,
-                                    action: questionnaire::Action::RemoveImage(
+                                    action: questionnaire::Action::RemoveAttachment(
                                         index,
-                                        draft.image_epoch(),
+                                        draft.attachment_epoch(),
                                     ),
                                 },
                             )

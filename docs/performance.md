@@ -72,6 +72,13 @@ is shared across project choices and loaded on restart. The first send commits t
 session and its user message while deleting the shared draft in the same transaction.
 Existing-session composer drafts remain session-local.
 
+Chat imports are stored in `attachments` (or `draft_attachments`), tagged as
+`image` or `file`. Workspace `@file` snapshots are separate `tagged_files`.
+The previous `images`/`draft_images` format is not migrated. To read a draft or
+session written in that format, use the Orbit version that wrote it. To try the
+new version without touching the old state, launch it with a separate absolute
+`XDG_CONFIG_HOME`.
+
 Drafts debounce on a one-second timer. Switching sessions flushes the old draft
 before loading the new session. Composer input/autosave is temporarily suspended
 while a selection/send transition is pending, while the window continues updating.

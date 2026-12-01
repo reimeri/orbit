@@ -523,7 +523,9 @@ async fn image_paste_preserves_tail_following_and_scrolled_up_position() {
         let _ = app.update(Message::Paste);
         dispatch(
             &mut app,
-            Message::AttachmentLoaded(Ok(crate::attachments::Input::Image(image.clone()))),
+            Message::AttachmentLoaded(Ok(crate::attachments::Input::Attachment(
+                orbit_core::chat_attachment::ChatAttachment::Image(image.clone()),
+            ))),
         )
         .await;
         settle(&mut app, &mut renderer, &mut cache, size, None).await;

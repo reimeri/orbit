@@ -475,7 +475,7 @@ async fn message_footers_copy_source_and_only_date_recorded_replies() {
         .image(include_bytes!("../../fixtures/media.png"))
         .unwrap();
     session.accept(orbit_core::store::UserMessage {
-        images: vec![image],
+        attachments: vec![orbit_core::chat_attachment::ChatAttachment::Image(image)],
         ..Default::default()
     });
     let sent_at = chrono::Local

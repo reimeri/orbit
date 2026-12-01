@@ -245,29 +245,29 @@ impl Catalog {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserMessage {
     pub text: String,
-    pub images: Vec<crate::media::Media>,
-    pub files: Vec<crate::file_tags::Attachment>,
+    pub attachments: Vec<crate::chat_attachment::ChatAttachment>,
+    pub tagged_files: Vec<crate::file_tags::Attachment>,
     /// Explicit skill bodies captured at submission, never developer instructions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
 }
 impl UserMessage {
     pub fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.images.is_empty()
+        self.text.trim().is_empty() && self.attachments.is_empty()
     }
     pub fn content(&self) -> Value {
-        if self.images.is_empty() && self.files.is_empty() && self.skills.is_empty() {
+        if self.attachments.is_empty() && self.tagged_files.is_empty() && self.skills.is_empty() {
             return serde_json::json!(self.text);
         }
         let mut parts = Vec::new();
         if !self.text.is_empty() {
             parts.push(serde_json::json!({"type":"input_text","text":self.text}));
         }
-        Self::append_images(&mut parts, &self.images);
+        Self::append_attachments(&mut parts, &self.attachments);
         for skill in &self.skills {
             parts.push(serde_json::json!({"type":"orbit_skill", "text":skill}));
         }
-        for file in &self.files {
+        for file in &self.tagged_files {
             if file.image.is_some() {
                 parts.push(serde_json::json!({"type":"input_text", "text":format!("Attached workspace image {} ({} bytes)", file.name, file.bytes)}));
             }
@@ -275,8 +275,23 @@ impl UserMessage {
         }
         serde_json::json!(parts)
     }
-    pub(crate) fn append_images(parts: &mut Vec<Value>, images: &[crate::media::Media]) {
-        for media in images {
+    pub(crate) fn append_attachments(
+        parts: &mut Vec<Value>,
+        attachments: &[crate::chat_attachment::ChatAttachment],
+    ) {
+        for attachment in attachments {
+            let media = match attachment {
+                crate::chat_attachment::ChatAttachment::Image(media) => media,
+                crate::chat_attachment::ChatAttachment::File(file) => {
+                    let mime = file
+                        .mime
+                        .as_ref()
+                        .map(|m| format!("; MIME: {m}"))
+                        .unwrap_or_default();
+                    parts.push(serde_json::json!({"type":"input_text", "text":format!("Attached file {} ({} bytes{mime}). Complete local snapshot: {}", file.name, file.bytes, file.snapshot.display())}));
+                    continue;
+                }
+            };
             let suffix = if media.mime == "image/gif" {
                 " (model sees the first frame; animation is preserved in the saved file)"
             } else {
@@ -291,9 +306,9 @@ impl From<String> for UserMessage {
     fn from(text: String) -> Self {
         Self {
             text,
-            images: vec![],
+            attachments: vec![],
             skills: vec![],
-            files: vec![],
+            tagged_files: vec![],
         }
     }
 }
@@ -307,7 +322,7 @@ impl From<&str> for UserMessage {
 pub struct NewSessionDraft {
     pub project: Option<PathBuf>,
     pub message: String,
-    pub images: Vec<crate::media::Media>,
+    pub attachments: Vec<crate::chat_attachment::ChatAttachment>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum EntryKind {
@@ -316,8 +331,8 @@ pub enum EntryKind {
         questionnaire: Option<crate::questionnaire::Reply>,
         /// Unix time in seconds when this submission was accepted.
         sent_at: u64,
-        images: Vec<crate::media::Media>,
-        files: Vec<crate::file_tags::Attachment>,
+        attachments: Vec<crate::chat_attachment::ChatAttachment>,
+        tagged_files: Vec<crate::file_tags::Attachment>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skills: Vec<String>,
         /// Submitted during an active turn and not yet consumed at a model boundary.
@@ -359,8 +374,8 @@ impl Record for Entry {
 impl Entry {
     pub(crate) fn user_input(&self) -> Value {
         let EntryKind::User {
-            images,
-            files,
+            attachments,
+            tagged_files,
             skills,
             questionnaire,
             ..
@@ -369,11 +384,11 @@ impl Entry {
             unreachable!("user message")
         };
         let content = match questionnaire {
-            Some(reply) => reply.content(&self.text, images),
+            Some(reply) => reply.content(&self.text, attachments),
             None => UserMessage {
                 text: self.text.clone(),
-                images: images.clone(),
-                files: files.clone(),
+                attachments: attachments.clone(),
+                tagged_files: tagged_files.clone(),
                 skills: skills.clone(),
             }
             .content(),
@@ -449,7 +464,7 @@ pub struct Session {
     pub origin: Option<ForkOrigin>,
     #[serde(skip)]
     pub(crate) points: forks::Points,
-    pub draft_files: Vec<crate::file_tags::Attachment>,
+    pub draft_tagged_files: Vec<crate::file_tags::Attachment>,
     pub id: String,
     pub child: Option<crate::agent::subagents::Child>,
     pub subagent_notices: Vec<String>,
@@ -471,7 +486,7 @@ pub struct Session {
     pub summarized_entries: usize,
     pub usage: Usage,
     pub draft: String,
-    pub draft_images: Vec<crate::media::Media>,
+    pub draft_attachments: Vec<crate::chat_attachment::ChatAttachment>,
     pub pending_submissions: Vec<String>,
     /// Hydrated from the original nested tool inputs after the transcript is loaded.
     #[serde(
@@ -509,7 +524,7 @@ impl Session {
             id: id(),
             origin: None,
             points: Default::default(),
-            draft_files: vec![],
+            draft_tagged_files: vec![],
             child: None,
             subagent_notices: vec![],
             project,
@@ -526,7 +541,7 @@ impl Session {
             summarized_entries: 0,
             usage: Usage::default(),
             draft: String::new(),
-            draft_images: vec![],
+            draft_attachments: vec![],
             pending_submissions: vec![],
             async_questions: vec![],
             pending_tool_outputs: vec![],
@@ -625,7 +640,8 @@ impl Session {
                     .as_ref()
                     .is_some_and(|o| o.inherited == self.entries.len()))
         {
-            self.title = title_excerpt(&message.text, 64).unwrap_or_else(|| "Image message".into());
+            self.title =
+                title_excerpt(&message.text, 64).unwrap_or_else(|| "Attachment message".into());
         }
         self.updated = accepted_at;
         self.unchecked_completion = false;
@@ -635,15 +651,15 @@ impl Session {
             self.async_questions.retain(|q| q.id != reply.request);
         } else {
             self.draft.clear();
-            self.draft_images.clear();
-            self.draft_files.clear();
+            self.draft_attachments.clear();
+            self.draft_tagged_files.clear();
         }
         self.entries.push(Entry {
             id: submission,
             kind: EntryKind::User {
                 questionnaire,
-                images: message.images,
-                files: message.files,
+                attachments: message.attachments,
+                tagged_files: message.tagged_files,
                 skills: message.skills,
                 sent_at: accepted_at,
                 steering,
@@ -743,6 +759,8 @@ impl Store {
             .open(root.join("instance.lock"))?;
         let lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
             .map_err(|(_, error)| anyhow::anyhow!("Another Orbit instance is using {} ({error}). Close it before starting another instance.", root.display()))?;
+        crate::chat_attachment::AttachedFile::initialize(&root.join("attachments"))
+            .context("Initialize the attachment store")?;
         let path = root.join("sessions.sqlite3");
         let db = Connection::open(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
@@ -843,7 +861,9 @@ impl Store {
             "SELECT metadata, coalesce(json_extract(metadata, '$.async_question_ids'), '[]') FROM sessions WHERE id=?1",
             [id], |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional()?.context("Session no longer exists")?;
-        let mut session: Session = serde_json::from_str(&metadata)?;
+        let mut session: Session = serde_json::from_str(&metadata).with_context(|| {
+            format!("Cannot read stored session {id}; its database record is unchanged")
+        })?;
         if session.id != id {
             bail!("Session metadata identity mismatch; database preserved");
         }
@@ -927,7 +947,8 @@ impl Store {
             )
             .optional()?;
         match json {
-            Some(json) => Ok(serde_json::from_str(&json)?),
+            Some(json) => serde_json::from_str(&json)
+                .context("Cannot read the stored new-session draft; the draft is unchanged"),
             None => Ok(NewSessionDraft::default()),
         }
     }
@@ -1323,13 +1344,13 @@ mod tests {
             .unwrap();
         let message = UserMessage {
             skills: vec![],
-            files: vec![],
+            tagged_files: vec![],
             text: String::new(),
-            images: vec![image.clone()],
+            attachments: vec![crate::chat_attachment::ChatAttachment::Image(image.clone())],
         };
         assert!(!message.is_empty());
         let mut session = Session::new(dir.path().into(), &Settings::default());
-        session.draft_images = message.images.clone();
+        session.draft_attachments = message.attachments.clone();
         session.accept_submission_at(
             "image-only".into(),
             message.clone(),
@@ -1337,15 +1358,15 @@ mod tests {
             1_750_000_123,
             None,
         );
-        assert_eq!(session.title, "Image message");
-        assert!(session.draft_images.is_empty());
+        assert_eq!(session.title, "Attachment message");
+        assert!(session.draft_attachments.is_empty());
         session.accept_submission(
             "steering".into(),
             UserMessage {
                 skills: vec![],
-                files: vec![],
+                tagged_files: vec![],
                 text: "Compare this image".into(),
-                images: vec![image.clone()],
+                attachments: vec![crate::chat_attachment::ChatAttachment::Image(image.clone())],
             },
             true,
         );
@@ -1358,7 +1379,7 @@ mod tests {
         let mut saved = store.load_session(&id).unwrap();
         assert_eq!(saved.pending_submissions, ["image-only", "steering"]);
         assert!(
-            matches!(&saved.entries[0].kind, EntryKind::User { images, steering: false, sent_at: 1_750_000_123, .. } if images == &vec![image.clone()])
+            matches!(&saved.entries[0].kind, EntryKind::User { attachments, steering: false, sent_at: 1_750_000_123, .. } if attachments == &vec![crate::chat_attachment::ChatAttachment::Image(image.clone())])
         );
         assert!(matches!(
             saved.entries[1].kind,
@@ -1516,7 +1537,7 @@ mod tests {
     fn shared_draft_survives_reopen_and_is_consumed_atomically_with_first_message() {
         let dir = tempfile::tempdir().unwrap();
         let draft = NewSessionDraft {
-            images: vec![],
+            attachments: vec![],
             project: Some(dir.path().join("second-project")),
             message: "First message λ\nWith another line".into(),
         };

@@ -110,7 +110,7 @@ impl Strip {
         let id = paste.id;
         let (task, reader) = Task::future(async move {
             let result = clipboard
-                .read()
+                .read_image_text()
                 .await
                 .map_err(|e| format!("Could not read clipboard for {}: {e:#}", path.display()));
             Message::Notes(super::Action::Images(path, Action::Read(id, result)))
@@ -252,7 +252,7 @@ impl App {
                             text_editor::Edit::Paste(Arc::new(text)),
                         )));
                     }
-                    Ok(Pasted::Image(bytes)) => {
+                    Ok(Pasted::Attachment(bytes)) => {
                         strip.adding += 1;
                         let store = self.harness.as_ref().unwrap().store.clone();
                         return self.io.run_in([Lane::NoteImages(path.clone())], move || {
@@ -307,14 +307,14 @@ impl App {
                     self.notice = Some(("Two clipboard pastes are pending. Wait for them to finish, then paste again.".into(), Instant::now()));
                     return Task::none();
                 }
-                let clipboard = match Clipboard::capture() {
+                let clipboard = match Clipboard::capture(None, true) {
                     Ok(value) => value,
                     Err(e) => {
                         self.error = Some(format!("Could not paste: {e}"));
                         return Task::none();
                     }
                 };
-                let image = clipboard.image;
+                let image = clipboard.attachment;
                 if image && strip.reloading {
                     self.notice = Some((
                         "Loading note images; paste again when ready.".into(),
@@ -480,7 +480,7 @@ mod tests {
         let bytes = include_bytes!("../../fixtures/media.png").to_vec();
         let write = app.update(action(Action::Read(
             app.notes.paste_id,
-            Ok(Pasted::Image(Arc::new(bytes))),
+            Ok(Pasted::Attachment(Arc::new(bytes))),
         )));
         let placeholder = size(&app).expect("image being published");
         crate::ui::tests::drain(&mut app, write).await;

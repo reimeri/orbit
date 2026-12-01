@@ -15,8 +15,8 @@ async fn deleting_populated_session_then_opening_draft_clears_transcript() {
                 EntryKind::User {
                     questionnaire: None,
                     skills: vec![],
-                    files: vec![],
-                    images: vec![],
+                    tagged_files: vec![],
+                    attachments: vec![],
                     sent_at: 1_750_000_123,
                     steering: false,
                 },
@@ -86,8 +86,8 @@ async fn child_navigation_preserves_parent_draft_scroll_and_disables_child_edits
         EntryKind::User {
             questionnaire: None,
             skills: vec![],
-            files: vec![],
-            images: vec![],
+            tagged_files: vec![],
+            attachments: vec![],
             sent_at: 1_750_000_123,
             steering: false,
         },
