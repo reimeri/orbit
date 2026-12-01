@@ -75,18 +75,8 @@ impl Files {
                 _ => return Err("Unknown Git file status".into()),
             };
             let path = Path::new(OsStr::from_bytes(path));
-            let stamp = match fs::symlink_metadata(self.root.join(path)) {
-                Ok(m) => Some(FileVersion::from(&m)),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    None
-                }
-                Err(e) => return Err(format!("Could not inspect {}: {e}", path.display())),
-            };
+            let stamp = FileVersion::at(&self.root.join(path))
+                .map_err(|e| format!("Could not inspect {}: {e}", path.display()))?;
             self.entries.insert(
                 path.to_owned(),
                 File {

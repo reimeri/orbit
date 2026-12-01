@@ -199,7 +199,10 @@ For state file locations, see [Directories & Configuration](../README.md#directo
   scrolled-up chat, Orbit keeps an in-memory bookmark for the visible row,
   including its offset and any measured item heights. Returning restores
   that reading position; chats left at the bottom still follow new messages.
-  Copy still walks the complete source. A single giant paragraph, code fence or nested structure can still
+  Long top-level code fences mount nearby lines and the few lines that determine
+  the horizontal extent, all in one scrollable. Find and copy still address every
+  source line. Fences with embedded paragraph breaks or many lines of uncertain
+  width keep native layout. A giant paragraph or nested structure can still
   be expensive to lay out; see the [long-reply measurements](benchmarks/session-and-rendering.md#layout-within-a-long-markdown-reply).
 - Large literal user prompts use the same inner viewport, keyed by source byte
   offsets rather than Markdown items. Only nearby hard lines are shaped and wrapped.
@@ -252,6 +255,11 @@ require reparsing that block when text arrives.
 - Git status refreshes on project selection and every five seconds for the
   selected session. Captures coalesce per project, run off the UI thread and
   time out after 15 seconds. Unchanged untracked files reuse cached line counts.
+  For tracked files Git checks membership and object IDs without computing a patch.
+  An unchanged dirty checkout can reuse its last numstat result if file versions,
+  effective attributes and diff settings still match. The full diff remains the
+  fallback for unmerged paths, changed submodules, external filters and large
+  change sets; even a matching dirty result expires after one minute.
 
 ## Measurements
 

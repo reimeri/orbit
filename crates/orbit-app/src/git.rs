@@ -1,4 +1,5 @@
 pub mod changes;
+mod tracked;
 use std::{
     ffi::OsStr,
     fmt,
@@ -68,18 +69,39 @@ impl From<&std::fs::Metadata> for FileVersion {
     }
 }
 
+impl FileVersion {
+    fn at(path: &Path) -> std::io::Result<Option<Self>> {
+        match path.symlink_metadata() {
+            Ok(m) => Ok(Some(Self::from(&m))),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 struct CachedCount {
     lines: u64,
     last_used: Instant,
 }
 
-pub struct LineCounts(Mutex<lru::LruCache<FileVersion, CachedCount>>);
+pub struct LineCounts {
+    untracked: Mutex<lru::LruCache<FileVersion, CachedCount>>,
+    tracked: tracked::Cache,
+}
 
 impl Default for LineCounts {
     fn default() -> Self {
-        Self(Mutex::new(lru::LruCache::new(
-            NonZeroUsize::new(8192).unwrap(),
-        )))
+        Self {
+            untracked: Mutex::new(lru::LruCache::new(NonZeroUsize::new(8192).unwrap())),
+            tracked: tracked::Cache::default(),
+        }
     }
 }
 
@@ -241,19 +263,7 @@ async fn read_info(
         .map_err(|e| e.to_string())?
         .trim_end()
         .to_owned();
-    let mut args = vec![
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-renames",
-        "--numstat",
-        "-z",
-    ];
-    if detailed {
-        args.push("--raw");
-    }
-    args.extend([base.as_str(), "--"]);
-    let diff = successful(git(root, &args).await?)?;
+    let diff = counts.tracked.diff(root, &base, detailed).await?;
     let untracked =
         successful(git(root, &["ls-files", "--others", "--exclude-standard", "-z"]).await?)?;
     let root = root.to_owned();
@@ -262,7 +272,7 @@ async fn read_info(
         let stats = if let Some(files) = files.as_mut() {
             files.read_status(&diff)?
         } else {
-            &diff
+            &diff[..]
         };
         let (mut added, removed) = numstat(stats, files.as_mut())?;
         let (untracked_added, unreadable) =
@@ -336,7 +346,12 @@ fn untracked_lines(
             if !metadata.is_file() {
                 return Ok((0, version));
             }
-            if let Some(hit) = counts.0.lock().expect("line counts").get_mut(&version) {
+            if let Some(hit) = counts
+                .untracked
+                .lock()
+                .expect("line counts")
+                .get_mut(&version)
+            {
                 hit.last_used = Instant::now();
                 return Ok((hit.lines, version));
             }
@@ -345,7 +360,7 @@ fn untracked_lines(
             // Never memoize a partial scan or a file replaced/edited while we
             // read it. Check the open descriptor, not a new lookup by pathname.
             if FileVersion::from(&file.metadata()?) == version {
-                let mut cache = counts.0.lock().expect("line counts");
+                let mut cache = counts.untracked.lock().expect("line counts");
                 // Once even the oldest resident has been used during this scan,
                 // the working set fills the cache. Count overflow without
                 // displacing the entries the next poll is about to need.
@@ -547,6 +562,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tracked_totals_reuse_unchanged_files_and_follow_worktree_index_and_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        command(root, &["init", "--template=", "-b", "main"]);
+        let file = root.join("tracked");
+        std::fs::write(&file, "old\n").unwrap();
+        command(root, &["add", "."]);
+        command(root, &["commit", "-m", "base"]);
+        let counts = Arc::default();
+        let refresh = || async {
+            let (info, files) = capture(root.into(), Arc::clone(&counts), true).await;
+            let Some(Info::Changes { added, removed, .. }) = info else {
+                panic!("{info:?}")
+            };
+            let files = files.unwrap();
+            if let Some(row) = files.entries.get(Path::new("tracked")) {
+                assert_eq!((row.added, row.removed), (added, removed));
+            }
+            (added, removed)
+        };
+        std::fs::write(&file, "one\ntwo\n").unwrap();
+        assert_eq!(refresh().await, (2, 1));
+        let mut watcher = inotify::Inotify::init().unwrap();
+        watcher
+            .watches()
+            .add(&file, inotify::WatchMask::ACCESS)
+            .unwrap();
+        assert_eq!(refresh().await, (2, 1));
+        assert!(
+            matches!(watcher.read_events(&mut [0; 1024]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "unchanged dirty content was reread"
+        );
+
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        let attributes = root.join(".git/info/attributes");
+        std::fs::write(&attributes, "tracked -diff\n").unwrap();
+        assert_eq!(refresh().await, (0, 0));
+        std::fs::remove_file(attributes).unwrap();
+        assert_eq!(refresh().await, (2, 1));
+
+        // Same status, size and mtime, but no longer two lines.
+        let modified = file.metadata().unwrap().modified().unwrap();
+        std::fs::write(&file, "1234567\n").unwrap();
+        std::fs::File::open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(refresh().await, (1, 1));
+        command(root, &["add", "tracked"]);
+        command(root, &["commit", "-m", "edited"]);
+        assert_eq!(refresh().await, (0, 0));
+        command(root, &["switch", "-c", "older", "HEAD~"]);
+        assert_eq!(refresh().await, (0, 0));
+        command(root, &["rm", "--cached", "tracked"]);
+        // Staged deletion and its now-untracked replacement both contribute.
+        assert_eq!(refresh().await, (1, 1));
+    }
+
+    #[tokio::test]
+    async fn index_only_edit_invalidates_counts_when_text_normalization_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        command(root, &["init", "--template=", "-b", "main"]);
+        let file = root.join("tracked");
+        std::fs::write(root.join(".gitattributes"), "tracked text=auto\n").unwrap();
+        std::fs::write(&file, "old\nold\n").unwrap();
+        command(root, &["add", "."]);
+        command(root, &["commit", "-m", "LF base"]);
+        std::fs::write(&file, "old\r\nnew\r\n").unwrap();
+        let counts = Arc::default();
+        let refresh = || info(root.into(), Arc::clone(&counts));
+        assert!(matches!(
+            refresh().await,
+            Some(Info::Changes {
+                added: 1,
+                removed: 1,
+                ..
+            })
+        ));
+        let blob = successful(
+            git(root, &["hash-object", "-w", "--no-filters", "tracked"])
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        command(
+            root,
+            &[
+                "update-index",
+                "--cacheinfo",
+                "100644",
+                std::str::from_utf8(&blob).unwrap().trim(),
+                "tracked",
+            ],
+        );
+        // With CRLF in the index Git no longer strips CR in the worktree.
+        assert!(matches!(
+            refresh().await,
+            Some(Info::Changes {
+                added: 2,
+                removed: 2,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
     async fn unchanged_untracked_files_are_not_read_and_edits_update_the_total() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -629,9 +751,10 @@ mod tests {
         for (name, text) in [("a", "1"), ("b", "1\n2"), ("c", "1\n2\n3"), ("d", "four\n")] {
             std::fs::write(dir.path().join(name), text).unwrap();
         }
-        let counts = LineCounts(Mutex::new(lru::LruCache::new(
-            NonZeroUsize::new(3).unwrap(),
-        )));
+        let counts = LineCounts {
+            untracked: Mutex::new(lru::LruCache::new(NonZeroUsize::new(3).unwrap())),
+            ..Default::default()
+        };
         let mut watcher = Inotify::init().unwrap();
         watcher
             .watches()
@@ -712,6 +835,26 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "manual benchmark in a supplied checkout"]
+    async fn tracked_poll_benchmark() {
+        let path =
+            PathBuf::from(std::env::var_os("ORBIT_GIT_BENCH_REPO").expect("benchmark checkout"));
+        let warm = Arc::new(LineCounts::default());
+        for sample in 0..6 {
+            for cached in [sample % 2 == 0, sample % 2 != 0] {
+                let counts = if cached { warm.clone() } else { Arc::default() };
+                let start = Instant::now();
+                let info = info(path.clone(), counts).await;
+                assert!(matches!(info, Some(Info::Changes { .. })));
+                println!(
+                    "TRACKED sample={sample} cached={cached} ms={:.3}",
+                    start.elapsed().as_secs_f64() * 1000.
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "offline Git polling capacity benchmark; run alone"]
     async fn untracked_poll_benchmark() {
         fn read_chars() -> u64 {
@@ -728,7 +871,7 @@ mod tests {
         command(root, &["init", "--template=", "--initial-branch=main"]);
         command(root, &["commit", "--allow-empty", "-m", "initial"]);
         let counts = Arc::new(LineCounts::default());
-        let capacity = counts.0.lock().unwrap().cap().get();
+        let capacity = counts.untracked.lock().unwrap().cap().get();
         let payload = "abcdefg\n".repeat(1024);
         for n in 0..=capacity {
             std::fs::write(root.join(format!("sample-{n:08}.txt")), &payload).unwrap();

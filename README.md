@@ -21,6 +21,7 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
 - Markdown and LaTEX rendering. Image rendering from local and remote files also supported
 - Git worktrees for parallel sessions
 - Skill support
+- Crashes don't corrupt conversations
 
 ## Install
 

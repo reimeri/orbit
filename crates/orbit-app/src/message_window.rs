@@ -1,5 +1,5 @@
 //! Window long messages inside the existing transcript scrollable.
-//! Lists, tables, quotes and fenced blocks retain their native internal layout.
+//! Top-level code fences also window their unwrapped lines inside one horizontal scrollable.
 use crate::{
     chat_selection::{self, Viewer},
     conversation_find::Paint,
@@ -54,12 +54,53 @@ pub fn visit_leaves(items: &[Item], f: &mut impl FnMut(&Item)) {
     }
 }
 
+/// For printable monospaced text, only the longest line at each leading-tab
+/// indent can determine width. Other tabs and fallback glyphs need real layout.
+/// If that would pin many extra lines, or a logical line can itself contain a
+/// paragraph break, keep the ordinary Markdown renderer rather than guessing.
+fn fence_width_lines(code: &str, count: usize) -> Option<Vec<usize>> {
+    let mut widths = Vec::new();
+    let mut widest = BTreeMap::<usize, (usize, usize)>::new();
+    let mut n = 0;
+    for (i, line) in code.lines().enumerate() {
+        n += 1;
+        let body = line.trim_start_matches('\t');
+        if body.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            let at = widest.entry(line.len() - body.len()).or_insert((0, i));
+            if body.len() > at.0 {
+                *at = (body.len(), i);
+            }
+        } else {
+            if line
+                .chars()
+                .any(|c| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'))
+            {
+                return None;
+            }
+            widths.push(i);
+        }
+        if widest.len() + widths.len() > MIN_ITEMS {
+            return None;
+        }
+    }
+    // The parser builds styled lines per Markdown event; only use source line
+    // ordinals when they correspond to the same rendered lines.
+    if n != count {
+        return None;
+    }
+    widths.extend(widest.into_values().map(|(_, i)| i));
+    Some(widths)
+}
+
 pub type Heights = HashMap<usize, f32>;
 pub struct Window {
     list: List,
     // Logical starts: Markdown block ordinals or literal prompt byte offsets.
     starts: Vec<usize>,
     pub known: Heights,
+    // Keep width-defining lines mounted so vertical scrolling never moves the
+    // horizontal scrollbar. Keys here and in the height index are item ordinals.
+    fences: BTreeMap<usize, Vec<usize>>,
     // The inner and outer probes sample the SAME redraw, inside-out. Publish
     // their measurements together, so only one layer corrects the scroll.
     pending: Cell<Option<Geometry>>,
@@ -80,7 +121,11 @@ impl Geometry {
 
 impl Window {
     pub fn sync(window: &mut Option<Self>, items: &[Item], from: usize, size: f32) {
-        if items.len() < MIN_ITEMS {
+        if items.len() < MIN_ITEMS
+            && !items.iter().any(
+                |item| matches!(item, Item::CodeBlock { lines, .. } if lines.len() >= MIN_ITEMS),
+            )
+        {
             *window = None;
             return;
         }
@@ -88,9 +133,11 @@ impl Window {
             list: List::with_overscan(OVERSCAN),
             starts: vec![0],
             known: Heights::new(),
+            fences: BTreeMap::new(),
             pending: Cell::new(None),
         });
         let from = from.min(window.list.order.len());
+        window.fences.split_off(&from);
         window.starts.truncate(from + 1);
         let mut next = window.starts[from];
         if items.len() < window.list.order.len() {
@@ -99,6 +146,12 @@ impl Window {
         window.list.replace_tail(
             from,
             items[from..].iter().enumerate().map(|(j, item)| {
+                if let Item::CodeBlock { code, lines, .. } = item
+                    && lines.len() >= MIN_ITEMS
+                    && let Some(widths) = fence_width_lines(code, lines.len())
+                {
+                    window.fences.insert(from + j, widths);
+                }
                 let start = next;
                 visit_leaves(std::slice::from_ref(item), &mut |leaf| {
                     next += match leaf {
@@ -150,21 +203,49 @@ impl Window {
         settings: markdown::Settings,
         viewer: &Viewer<'a>,
     ) -> Element<'a, Message> {
-        let range = self.range(
-            viewer
-                .find
-                .reveal
-                .and(viewer.find.active)
-                .map(|hit| hit.block),
-        );
+        let reveal = viewer
+            .find
+            .reveal
+            .and(viewer.find.active)
+            .map(|hit| hit.block);
+        let range = self.range(reveal);
+        let has_fence = self.fences.range(range.clone()).next().is_some();
         viewer.start_block(self.starts[range.start]);
-        self.rows(range, |i| {
+        self.rows(range, has_fence, |i| {
+            let item = if let Item::CodeBlock { lines, .. } = &items[i]
+                && let Some(widths) = self.fences.get(&i)
+            {
+                let pitch = iced::widget::text::LineHeight::default()
+                    .to_absolute(settings.code_size)
+                    .0;
+                let top = self.list.prefix(i) + settings.code_size.0 * 1.25;
+                let height = self.list.viewport_height();
+                let mut offset = self.list.offset - top;
+                if let Some(line) = reveal.and_then(|block| block.checked_sub(self.starts[i]))
+                    && line < lines.len()
+                    && !(offset..offset + height).contains(&(line as f32 * pitch))
+                {
+                    offset = line as f32 * pitch - height / 2.;
+                }
+                let span = ((height + 2. * OVERSCAN) / pitch).ceil() as usize + 1;
+                let first =
+                    (((offset - OVERSCAN) / pitch) as usize).min(lines.len().saturating_sub(span));
+                viewer.windowed_code(
+                    settings,
+                    lines,
+                    first..(first + span).min(lines.len()),
+                    widths,
+                    pitch,
+                )
+            } else {
+                markdown::item(viewer, settings, &items[i], i)
+            };
             let gap = if i + 1 == items.len() {
                 0.
             } else {
                 settings.spacing.0
             };
-            container(markdown::item(viewer, settings, &items[i], i))
+            container(item)
                 .padding(Padding::default().bottom(gap))
                 .into()
         })
@@ -186,6 +267,7 @@ impl Window {
     fn rows<'a>(
         &'a self,
         range: Range<usize>,
+        track_inside_row: bool,
         row: impl Fn(usize) -> Element<'a, Message>,
     ) -> Element<'a, Message> {
         let mut rows = vec![(None, space().height(self.list.prefix(range.start)).into())];
@@ -205,7 +287,11 @@ impl Window {
                 .filter(|(i, height)| (self.list.height(*i) - height).abs() >= 0.5)
                 .collect();
             self.pending.set(
-                (self.list.visible_at(offset, viewport.height) != range || !measured.is_empty())
+                (self.list.visible_at(offset, viewport.height) != range
+                    || !measured.is_empty()
+                    || track_inside_row
+                        && ((self.list.offset - offset).abs() >= 1.
+                            || self.list.viewport != viewport.height))
                     .then_some(Geometry {
                         offset,
                         viewport: viewport.height,
@@ -349,6 +435,7 @@ impl Prompt {
                 list,
                 starts,
                 known: Heights::new(),
+                fences: BTreeMap::new(),
                 pending: Cell::new(None),
             },
             text: Rc::new(chat_selection::PromptText::new(source)),
@@ -432,7 +519,7 @@ impl Prompt {
         selection: chat_selection::Shared,
         find: Paint,
     ) -> Element<'a, Message> {
-        self.window.rows(self.range(&find), |i| {
+        self.window.rows(self.range(&find), false, |i| {
             if let Some(index) = self.attachment_rows.get(&i) {
                 let row = container(attachment_view(*index))
                     .padding(Padding::ZERO.top(8.).left(size + ICON_GAP))

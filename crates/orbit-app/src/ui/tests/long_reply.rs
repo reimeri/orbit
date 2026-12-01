@@ -45,6 +45,35 @@ impl Operation for Viewport {
     }
 }
 
+#[derive(Default)]
+struct Horizontal {
+    ranges: Vec<(iced::Rectangle, f32)>,
+    seek: Option<f32>,
+}
+impl Operation for Horizontal {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+        visit(self)
+    }
+    fn scrollable(
+        &mut self,
+        _: Option<&iced::advanced::widget::Id>,
+        bounds: iced::Rectangle,
+        content: iced::Rectangle,
+        t: iced::Vector,
+        state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if content.width > bounds.width {
+            self.ranges.push((bounds, t.x));
+            if let Some(x) = self.seek {
+                state.snap_to(scrollable::RelativeOffset {
+                    x: Some(x),
+                    y: None,
+                });
+            }
+        }
+    }
+}
+
 async fn settle(
     app: &mut App,
     renderer: &mut iced::Renderer,
@@ -129,6 +158,102 @@ async fn opening_at_bottom_mounts_rendered_markdown_not_an_offset_into_its_sourc
     let rendered = chat_text(&app);
     assert!(rendered.contains("Item 127") && rendered.contains("Item 124"));
     assert!(!rendered.contains("Item 0"));
+}
+
+#[tokio::test]
+async fn a_single_fence_windows_its_lines_but_copies_the_whole_selection() {
+    let mut lines: Vec<_> = (0..2000).map(|i| format!("let line_{i} = {i};")).collect();
+    lines[12] = "one very wide code line ".repeat(120);
+    lines[23] = "a Unicode comment: 界".into();
+    let code = lines.join("\n");
+    let mut app = fixture(&format!("```rust\n{code}\n```"));
+    app.auto_scroll = true;
+    app.transcript.end();
+    app.prepare_visible();
+    let mut cache = Cache::new();
+    let mut renderer = header_renderer();
+    let size = Size::new(700., 540.);
+    let mut top = None;
+    for jump in [0., 1., 0.] {
+        settle(&mut app, &mut renderer, &mut cache, size, Some(jump)).await;
+        let mut ui = UserInterface::build(
+            app.center(),
+            size,
+            std::mem::take(&mut cache),
+            &mut renderer,
+        );
+        let mut horizontal = Horizontal::default();
+        ui.operate(&renderer, &mut horizontal);
+        if top.is_some() {
+            assert!(
+                horizontal.ranges.iter().any(|(_, dx)| *dx > 0.),
+                "lost horizontal position while moving vertically"
+            );
+        }
+        // Return to the left edge to hit a real line in each slice.
+        horizontal.seek = Some(0.);
+        ui.operate(&renderer, &mut horizontal);
+        let mut labels = UiBounds::default();
+        let mut viewport = Viewport::default();
+        ui.operate(&renderer, &mut labels);
+        ui.operate(&renderer, &mut viewport);
+        let (want, absent) = if jump == 0. { (0, 1999) } else { (1999, 0) };
+        let row = labels.label(&lines[want]);
+        assert!(!labels.labels.iter().any(|(s, _)| s == &lines[absent]));
+        let point = iced::Point::new(row.x + 0.2, row.center_y() - viewport.dy);
+        assert!(
+            viewport.bounds.contains(point),
+            "expected line {want} in viewport"
+        );
+        click_at(&mut ui, &mut renderer, point);
+        let hit = app.chat_selection.borrow().anchor.unwrap();
+        assert_eq!((hit.block, hit.byte), (want, 0));
+        horizontal.seek = Some(1.);
+        ui.operate(&renderer, &mut horizontal);
+        cache = ui.into_cache();
+        if jump == 1. {
+            {
+                let mut selection = app.chat_selection.borrow_mut();
+                selection.anchor = top;
+                selection.focus = Some(hit);
+            }
+            assert_eq!(
+                copied_text(app.update_inner(Message::CopySelection)).await,
+                code.strip_suffix(lines.last().unwrap()).unwrap()
+            );
+        } else {
+            top = Some(hit);
+        }
+    }
+}
+
+#[tokio::test]
+async fn embedded_paragraph_breaks_do_not_hide_the_tail_of_a_fence() {
+    // These are one Markdown line but many paragraphs to the text renderer.
+    let source = format!(
+        "```txt\n{}\n{}last line\n```",
+        "first\u{1c}".repeat(200),
+        "ordinary line\n".repeat(300)
+    );
+    let mut app = fixture(&source);
+    app.prepare_visible();
+    let mut cache = Cache::new();
+    let mut renderer = header_renderer();
+    let size = Size::new(700., 540.);
+    settle(&mut app, &mut renderer, &mut cache, size, Some(0.)).await;
+    let extent = app.transcript.total();
+    settle(&mut app, &mut renderer, &mut cache, size, Some(1.)).await;
+    assert!((app.transcript.total() - extent).abs() < 1.);
+    let mut ui = UserInterface::build(app.center(), size, cache, &mut renderer);
+    let mut labels = UiBounds::default();
+    let mut viewport = Viewport::default();
+    ui.operate(&renderer, &mut labels);
+    ui.operate(&renderer, &mut viewport);
+    assert!(
+        viewport
+            .bounds
+            .contains(labels.label("last line").center() - iced::Vector::new(0., viewport.dy))
+    );
 }
 
 #[tokio::test]
@@ -314,7 +439,19 @@ async fn large_reply_reaches_tail_and_copies_across_unmounted_mixed_blocks() {
 #[tokio::test]
 #[ignore = "manual release CPU benchmark; run alone"]
 async fn long_reply_layout_benchmark() {
-    let source: String = (0..2000).map(|i| format!("Section {i}: scrolling **formatted text** with `inline code`, a [link](https://example.com), and Unicode café λ界. This paragraph describes an ordinary document with several words.\n\n")).collect();
+    let source: String = if std::env::var_os("ORBIT_REPLY_BENCH_FENCE").is_some() {
+        format!(
+            "```rust\n{}\n```",
+            (0..2000)
+                .map(|i| format!(
+                    "let value_{i} = compute_value(input_{i}); // an ordinary code line"
+                ))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    } else {
+        (0..2000).map(|i| format!("Section {i}: scrolling **formatted text** with `inline code`, a [link](https://example.com), and Unicode café λ界. This paragraph describes an ordinary document with several words.\n\n")).collect()
+    };
     let mut renderer = header_renderer();
     for sample in 0..4 {
         for eager in [sample % 2 == 0, sample % 2 != 0] {
@@ -329,6 +466,7 @@ async fn long_reply_layout_benchmark() {
             for (phase, width, jump) in [
                 ("mount", 760., Some(0.)),
                 ("middle", 760., Some(0.5)),
+                ("scroll", 760., Some(0.501)),
                 ("reflow", 510., None),
                 ("end", 510., Some(1.)),
             ] {
@@ -680,7 +818,8 @@ async fn find_refresh_keeps_the_selection_without_scrolling_back() {
 async fn find_reveals_offscreen_occurrence_inside_a_virtual_reply_and_wide_code() {
     let filler = "ordinary paragraph with **formatting**.\n\n".repeat(300);
     let wide = format!("{}second NEEDLE", "abcdef".repeat(80));
-    let source = format!("first **needle**\n\n{filler}```txt\n{wide}\n```\n\n{filler}");
+    let code = "ordinary code line\n".repeat(450);
+    let source = format!("first **needle**\n\n{filler}```txt\n{code}{wide}\n{code}```\n\n{filler}");
     let mut app = fixture("a different message");
     let session = app.current_session.as_mut().unwrap();
     for i in 0..250 {
@@ -788,29 +927,10 @@ async fn find_reveals_offscreen_occurrence_inside_a_virtual_reply_and_wide_code(
         );
         if label == wide {
             // The occurrence ends at the last glyph of a line far wider than the viewport.
-            #[derive(Default)]
-            struct Horizontal(Vec<(iced::Rectangle, f32)>);
-            impl Operation for Horizontal {
-                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                    visit(self)
-                }
-                fn scrollable(
-                    &mut self,
-                    _: Option<&iced::advanced::widget::Id>,
-                    bounds: iced::Rectangle,
-                    content: iced::Rectangle,
-                    t: iced::Vector,
-                    _: &mut dyn iced::advanced::widget::operation::Scrollable,
-                ) {
-                    if content.width > bounds.width {
-                        self.0.push((bounds, t.x))
-                    }
-                }
-            }
             let mut horizontal = Horizontal::default();
             ui.operate(&renderer, &mut horizontal);
             assert!(
-                horizontal.0.iter().any(|(b, dx)| *dx > 0.
+                horizontal.ranges.iter().any(|(b, dx)| *dx > 0.
                     && (b.x..=b.x + b.width).contains(&(target.x + target.width - dx))),
                 "end of code line not visible"
             );

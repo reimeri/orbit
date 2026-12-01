@@ -529,7 +529,7 @@ still does not: the full paragraph must still be shaped, wrapped and indexed.
 
 ## Git status: untracked line counts
 
-Git status still polls every five seconds and gets fresh tracked diffs and
+At the time of this untracked-file benchmark, each five-second poll got fresh tracked diffs and
 untracked membership from Git. The worker stats each untracked regular file
 and reuses its line count (including zero for binary files) if its device,
 inode, size, mtime and ctime match. A miss reads the file; the count is cached
@@ -604,8 +604,8 @@ preparation step, median prepare + mount was **68.83 → 10.55 ms**. Both arms
 prepare the production index before choosing a renderer. The audit’s original
 122 ms was a single cold layout with a different fixture/driver warmup; it is
 not the baseline for these ratios. Full-document copy still traverses the
-selected content on demand. A single huge paragraph, table, quote, list or
-code fence remains one layout unit, and composer editing is unaffected.
+selected content on demand. This top-level window alone did not split a single
+huge paragraph, table, quote, list or code fence. See the fence follow-up below.
 
 Reproduce inside `nix develop`:
 
@@ -749,3 +749,27 @@ layout, not storage. To exercise the visible-tail case without private data, run
 `just test long_prompt_opens` in the dev shell. It checks which text mounts and
 then finds and copies offscreen text; it does not assert a machine-specific
 latency.
+
+## Long code fences and unchanged tracked diffs
+
+Paired release measurements on a 2,000-line Rust fence with distinct lines.
+Using the same transcript and renderer as the top-level Markdown probe above,
+median CPU mount after preparation fell from **50.08 ms eager to
+1.67 ms windowed**. A small scroll near the middle took
+0.93 vs 0.12 ms. These timings do not include GPU presentation.
+This change windows eligible top-level code fences, not large prose paragraphs,
+nested Markdown, or the incremental parser.
+
+In a temporary checkout of 32 tracked CSV files (18.8 MB total, one edited
+line per file), a whole background status capture took **115.9 ms with a fresh
+cache vs 9.8 ms on reuse**. In a separate clean checkout with 10,000 files,
+the same arms took 55.8 and 54.8 ms: both use the same clean path and don't run numstat.
+These medians exclude warmup and alternate arm order. A fresh cache includes
+validation work on a miss; it is not a measurement of the previous release.
+
+Reproduce inside `nix develop` (use a stationary checkout for the Git probe):
+
+```sh
+ORBIT_REPLY_BENCH_FENCE=1 scripts/test-renderer.sh cargo test --locked --release -p orbit long_reply_layout_benchmark -- --ignored --nocapture --test-threads=1
+ORBIT_GIT_BENCH_REPO=/path/to/checkout cargo test --locked --release -p orbit git::tests::tracked_poll_benchmark -- --exact --ignored --nocapture --test-threads=1
+```

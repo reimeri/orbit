@@ -379,7 +379,75 @@ impl<'a> Viewer<'a> {
             self.find.clone(),
         )
     }
+
+    pub(crate) fn windowed_code(
+        &self,
+        settings: markdown::Settings,
+        lines: &[markdown::Text],
+        range: Range<usize>,
+        widths: &[usize],
+        pitch: f32,
+    ) -> Element<'a, Message> {
+        let start = self.next.get();
+        let mut mounted: Vec<_> = range.collect();
+        mounted.extend_from_slice(widths);
+        mounted.sort_unstable();
+        mounted.dedup();
+        let mut rows = Vec::with_capacity(mounted.len() + 2);
+        let mut next = 0;
+        for i in mounted {
+            if next < i {
+                rows.push((
+                    (next, false),
+                    iced::widget::space()
+                        .height((i - next) as f32 * pitch)
+                        .into(),
+                ));
+            }
+            self.start_block(start + i);
+            rows.push(((i, true), self.code_line(settings, &lines[i], i)));
+            next = i + 1;
+        }
+        if next < lines.len() {
+            rows.push((
+                (next, false),
+                iced::widget::space()
+                    .height((lines.len() - next) as f32 * pitch)
+                    .into(),
+            ));
+        }
+        self.start_block(start + lines.len());
+        code_frame(settings, crate::keyed_column::keyed_column(rows))
+    }
+
+    fn code_line(
+        &self,
+        settings: markdown::Settings,
+        line: &markdown::Text,
+        i: usize,
+    ) -> Element<'static, Message> {
+        // The span font takes precedence over the paragraph font.
+        let style = markdown::Style {
+            font: settings.style.code_block_font,
+            ..settings.style
+        };
+        self.block(
+            line.spans(style),
+            settings.code_size,
+            settings.style.code_block_font,
+            if i == 0 { "\n\n" } else { "\n" },
+        )
+    }
 }
+fn code_frame(settings: markdown::Settings, body: Element<'_, Message>) -> Element<'_, Message> {
+    let size = settings.code_size;
+    container(horizontal(container(body).padding(size)))
+        .width(Length::Fill)
+        .padding(size / 4)
+        .style(crate::theme::code_block)
+        .into()
+}
+
 impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
     fn on_link_click(url: String) -> Message {
         Message::Link(url)
@@ -446,21 +514,16 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         _code: &'a str,
         lines: &'a [markdown::Text],
     ) -> Element<'a, Message> {
-        container(horizontal(
-            container(column(lines.iter().enumerate().map(|(i, line)| {
-                self.block(
-                    line.spans(settings.style),
-                    settings.code_size,
-                    settings.style.code_block_font,
-                    if i == 0 { "\n\n" } else { "\n" },
-                )
-            })))
-            .padding(settings.code_size),
-        ))
-        .width(Length::Fill)
-        .padding(settings.code_size / 4)
-        .style(crate::theme::code_block)
-        .into()
+        code_frame(
+            settings,
+            column(
+                lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, line)| self.code_line(settings, line, i)),
+            )
+            .into(),
+        )
     }
     fn image(
         &self,
