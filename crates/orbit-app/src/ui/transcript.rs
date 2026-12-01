@@ -371,11 +371,7 @@ impl App {
                 let mut header = row![space().width(12).height(12)]
                     .spacing(8)
                     .align_y(iced::Center);
-                header = header.push(ellipsized_text(
-                    &summary.label(active),
-                    12.,
-                    Some(colors.muted),
-                ));
+                header = header.push(ellipsized_text(&summary.label(active), 12., None));
                 if working && summary.tools > 0 {
                     let progress = if summary.running > 0 {
                         format!(
@@ -419,7 +415,6 @@ impl App {
                                 if wrappers == 1 { "" } else { "s" }
                             ))
                             .size(11)
-                            .style(theme::muted)
                         ]
                         .spacing(8)
                         .align_y(iced::Center),
@@ -443,7 +438,7 @@ impl App {
                     theme::button(
                         row![
                             chevron_icon(self.details.expanded.contains(&entry.id)),
-                            ellipsized_text(&preview, 12., Some(colors.muted))
+                            ellipsized_text(&preview, 12., None)
                         ]
                         .spacing(8)
                         .align_y(iced::Center),
@@ -496,7 +491,7 @@ impl App {
                 row![
                     chevron_icon(open),
                     text("●").size(11).color(color),
-                    ellipsized_text(&label, 12., Some(colors.muted))
+                    ellipsized_text(&label, 12., None)
                 ]
                 .spacing(8)
                 .align_y(iced::Center)
@@ -564,7 +559,7 @@ impl App {
                         row![
                             chevron_icon(open),
                             text("●").size(11).color(status_color),
-                            text(activity::tool_name(name)).size(12).color(colors.text),
+                            text(activity::tool_name(name)).size(12),
                             ellipsized_text(&preview, 12., Some(colors.muted)),
                             text(match status {
                                 CommandStatus::Running => "running",

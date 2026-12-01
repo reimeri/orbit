@@ -141,7 +141,7 @@ reports any that still cannot be saved, without rerunning assignments. Keep Orbi
 
 ## UI
 
-Open **Agents** on the right rail to inspect running and completed assignments.
+Open **Panels → Agents** to inspect running and completed assignments. Pin Agents to keep its running indicator on the right rail.
 Spawn rows link to the child and distinguish a successful spawn from the outcome
 of the assignment. Select a child to read its transcript or stop it; **Back to
 parent** restores the parent's draft and scroll position. Request continuations

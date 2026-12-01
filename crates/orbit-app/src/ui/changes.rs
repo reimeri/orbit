@@ -256,9 +256,7 @@ impl App {
             .unwrap_or(path.as_os_str())
             .to_string_lossy();
         let mut title = row![crate::ellipsized_text::shrinking_ellipsized_text(
-            &name,
-            14.,
-            Some(colors.text)
+            &name, 14., None
         )]
         .width(Fill)
         .spacing(6)
@@ -308,8 +306,8 @@ impl App {
         .padding(inset)
         .spacing(7)
         .align_y(iced::Center);
-        // Hover the entire header, not just the badge. Only its glyph changes;
-        // measurement and the single expand/collapse hit target stay the same.
+        // Hover the entire header, not just the badge. Swapping the badge glyph
+        // does not change measurement or the single expand/collapse hit target.
         let indicator = container(badge(chevron.view(12.)))
             .padding(iced::Padding::ZERO.left(inset))
             .center_y(Fill);

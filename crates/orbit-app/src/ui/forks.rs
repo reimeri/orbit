@@ -174,7 +174,7 @@ impl App {
         let icon_button = |icon: Icon| {
             theme::button(container(icon.view(16.)).center(CONTROLS_HEIGHT))
                 .padding(0)
-                .style(theme::sidebar_control)
+                .style(theme::text_button)
         };
         let copy = || {
             let (icon, label) = if self.copied_messages.contains_key(eid) {

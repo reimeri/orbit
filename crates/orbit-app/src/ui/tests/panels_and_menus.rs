@@ -1,6 +1,108 @@
 use super::*;
 
 #[tokio::test]
+async fn launcher_opens_panels_independently_of_persistent_shortcuts() {
+    let mut app = app();
+    let size = Size::new(app.window_width, app.window_height);
+    let mut renderer = header_renderer();
+    let mut click = |app: &App, point| {
+        let mut ui =
+            iced_runtime::UserInterface::build(app.view(), size, Default::default(), &mut renderer);
+        click_at(&mut ui, &mut renderer, point)
+    };
+    let bounds = ui_bounds(app.view(), size);
+    let launcher = bounds
+        .containers
+        .iter()
+        .filter(|r| r.x >= size.width - RAIL_WIDTH)
+        .max_by(|a, b| a.center_y().total_cmp(&b.center_y()))
+        .unwrap()
+        .center();
+    let [open] = click(&app, launcher).try_into().unwrap();
+    dispatch(&mut app, open).await;
+    let menu = ui_bounds(app.view(), size);
+    let notes = menu.label("Notes").center();
+    let pin = menu.rightmost_control_at(notes.y).center();
+    let [pin_action] = click(&app, pin).try_into().unwrap();
+    dispatch(&mut app, pin_action).await;
+    assert!(matches!(app.context_menu, Some(ContextMenu::Panels(_))));
+    assert!(app.right_panel.is_none());
+    let saved = app.harness.as_ref().unwrap().store.load().unwrap().0;
+    assert_eq!(saved.pinned_panels, [PanelShortcut::Notes].into());
+
+    // Opening a different panel neither pins it nor replaces the Notes shortcut.
+    let agents = menu.label("Agents").center();
+    let [open] = click(&app, agents).try_into().unwrap();
+    dispatch(&mut app, open).await;
+    assert!(app.context_menu.is_none());
+    assert!(app.right_panel == Some(RightPanel::Agents));
+    dispatch(&mut app, Message::CloseRightPanel).await;
+    let bounds = ui_bounds(app.view(), size);
+    let shortcut = bounds
+        .containers
+        .iter()
+        .filter(|r| r.x >= size.width - RAIL_WIDTH && r.center_y() < launcher.y)
+        .max_by(|a, b| a.center_y().total_cmp(&b.center_y()))
+        .unwrap()
+        .center();
+    let [open] = click(&app, shortcut).try_into().unwrap();
+    dispatch(&mut app, open).await;
+    assert!(app.right_panel == Some(RightPanel::Notes));
+
+    let [open] = click(&app, launcher).try_into().unwrap();
+    dispatch(&mut app, open).await;
+    let [unpin] = click(&app, pin).try_into().unwrap();
+    dispatch(&mut app, unpin).await;
+    dispatch(&mut app, footer_key(keyboard::key::Named::Escape)).await;
+    assert!(app.context_menu.is_none());
+    assert!(app.right_panel == Some(RightPanel::Notes));
+    assert!(
+        app.harness
+            .as_ref()
+            .unwrap()
+            .store
+            .load()
+            .unwrap()
+            .0
+            .pinned_panels
+            .is_empty()
+    );
+    assert!(click(&app, shortcut).is_empty());
+    dispatch(&mut app, Message::ShowPanelMenu).await;
+    assert!(matches!(
+        click(&app, launcher).as_slice(),
+        [Message::CloseMenu]
+    ));
+}
+
+#[tokio::test]
+async fn keyboard_launcher_respects_session_availability_and_shutdown() {
+    use keyboard::key::Named;
+    let mut app = app();
+    let dir = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, dir).await;
+    let session = app.selected.clone().unwrap();
+    for key in [Named::F4, Named::Space, Named::ArrowDown, Named::Enter] {
+        dispatch(&mut app, footer_key(key)).await;
+    }
+    assert!(app.right_panel == Some(RightPanel::Notes));
+    assert!(app.catalog.pinned_panels.contains(&PanelShortcut::Browser));
+    dispatch(&mut app, Message::New).await;
+    dispatch(&mut app, footer_key(Named::F4)).await;
+    let menu_labels = |app: &App| displayed_text(app.panel_menu(None), Size::new(300., 400.));
+    assert!(!menu_labels(&app).contains("Browser"));
+    dispatch(&mut app, footer_key(Named::Escape)).await;
+    dispatch(&mut app, Message::Select(session)).await;
+    assert!(menu_labels(&app).contains("Browser"));
+    assert!(app.catalog.pinned_panels.contains(&PanelShortcut::Browser));
+
+    let shutdown = app.quit();
+    dispatch(&mut app, Message::TogglePanelPin(PanelShortcut::Browser)).await;
+    drain(&mut app, shutdown).await;
+    assert!(app.catalog.pinned_panels.contains(&PanelShortcut::Browser));
+}
+
+#[tokio::test]
 async fn context_menu_icons_keep_labels_aligned_and_actions_reachable() {
     let mut app = app();
     let project = PathBuf::from("/icon-menu-project");
@@ -26,7 +128,7 @@ async fn context_menu_icons_keep_labels_aligned_and_actions_reachable() {
                 1 => "Stash",
                 _ => "Restore",
             };
-            app.context_menu = Some(ContextMenu(
+            app.context_menu = Some(ContextMenu::At(
                 target,
                 iced::Point::new(width - 1., height - 1.),
             ));
@@ -196,7 +298,7 @@ async fn context_menu_outside_click_activates_controls_and_retargets_menu() {
         MenuTarget::Project(project.clone()),
     ] {
         // Keep the menu away from the project row and rail close button.
-        app.context_menu = Some(ContextMenu(target, iced::Point::ORIGIN));
+        app.context_menu = Some(ContextMenu::At(target, iced::Point::ORIGIN));
         app.right_panel = Some(RightPanel::Settings);
         let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
         let mut bounds = UiBounds::default();
@@ -244,7 +346,7 @@ async fn context_menu_outside_click_activates_controls_and_retargets_menu() {
             dispatch(&mut app, message).await;
         }
         assert!(matches!(&app.context_menu,
-            Some(ContextMenu(MenuTarget::Project(path), position)) if path == &project && *position == point));
+            Some(ContextMenu::At(MenuTarget::Project(path), position)) if path == &project && *position == point));
     }
 }
 
@@ -450,7 +552,7 @@ async fn spelling_menu_scrolls_after_five_single_line_suggestions() {
             bytes: 0..1,
         },
     };
-    app.context_menu = Some(ContextMenu(
+    app.context_menu = Some(ContextMenu::At(
         MenuTarget::Spelling(target, Some(words.clone())),
         iced::Point::ORIGIN,
     ));

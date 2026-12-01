@@ -547,7 +547,7 @@ impl Completion {
                     Icon::RefreshCw.spinning(12., self.response.phase != SearchPhase::Complete),
                 )
                 .padding(4)
-                .style(theme::sidebar_control)
+                .style(theme::text_button)
                 .on_press(Message::Refresh),
                 if self.picking_skill() {
                     "Refresh skills"

@@ -30,7 +30,7 @@ pub fn control<'a, Message: Clone + 'a>(
     let button = theme::button(label)
         .padding(0)
         .on_press(on_press)
-        .style(theme::sidebar_control);
+        .style(theme::text_button);
     tooltip(button, text(tip).size(12), tooltip::Position::Top)
         .style(theme::footer_surface)
         .into()

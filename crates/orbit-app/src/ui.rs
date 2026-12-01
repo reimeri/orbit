@@ -28,7 +28,7 @@ use crate::editor_history::{Direction, Draft as DraftKey, DraftHistories};
 use crate::io_worker::Lane;
 use crate::scrollbar::scroll;
 use crate::session_wave::Status as SessionStatus;
-use crate::theme::{self, card, footer_surface, panel, right_panel, secondary, sidebar_control};
+use crate::theme::{self, card, footer_surface, panel, right_panel, secondary};
 use crate::transcript_viewport::Geometry as ChatViewport;
 use crate::{
     chat_selection::{self, Position},
@@ -63,8 +63,8 @@ use orbit_core::{
     models::{MODELS, model},
     shell::CommandStatus,
     store::{
-        Catalog, Entry, EntryKind, FilingKind, NewSessionDraft, Project, Session, SessionSummary,
-        Settings, Store, UserMessage,
+        Catalog, Entry, EntryKind, FilingKind, NewSessionDraft, PanelShortcut, Project, Session,
+        SessionSummary, Settings, Store, UserMessage,
     },
 };
 use std::{
@@ -369,7 +369,10 @@ enum FooterControl {
     Effort,
 }
 #[derive(Clone, Debug)]
-struct ContextMenu(MenuTarget, iced::Point);
+enum ContextMenu {
+    At(MenuTarget, iced::Point),
+    Panels(Option<usize>),
+}
 #[derive(Clone, Debug)]
 enum MenuTarget {
     Spelling(spellcheck::Target, Option<Vec<String>>),
@@ -493,6 +496,8 @@ pub enum Message {
     ComposerEnter(String),
     Send(String),
     ToggleSettings,
+    ShowPanelMenu,
+    TogglePanelPin(PanelShortcut),
     CloseRightPanel,
     ToggleAgents,
     Notes(notes::Action),
@@ -1375,12 +1380,15 @@ impl App {
         ) {
             self.image_view.close();
         }
-        if let Some(ContextMenu(MenuTarget::Spelling(target, _), _)) = &self.context_menu
+        if let Some(ContextMenu::At(MenuTarget::Spelling(target, _), _)) = &self.context_menu
             && (!self.spellcheck.still_marked(target)
                 || self.io_busy
                 || self.modal.is_some()
                 || self.active_questionnaire.is_some())
         {
+            self.context_menu = None;
+        }
+        if self.modal.is_some() && matches!(self.context_menu, Some(ContextMenu::Panels(_))) {
             self.context_menu = None;
         }
         if self.modal.is_some() || self.context_menu.is_some() {
@@ -1460,6 +1468,7 @@ impl App {
                     | Message::SessionFast(_)
                     | Message::Favorite(_)
                     | Message::StashProject(_)
+                    | Message::TogglePanelPin(_)
                     | Message::ToggleUsagePanel
                     | Message::ApplySettings
                     | Message::Theme(_)
@@ -1622,13 +1631,15 @@ impl App {
                     && self.spellcheck.still_marked(&target)
                 {
                     let task = self.spellcheck.suggest(target.clone(), &self.editor);
-                    self.context_menu =
-                        Some(ContextMenu(MenuTarget::Spelling(target, None), position));
+                    self.context_menu = Some(ContextMenu::At(
+                        MenuTarget::Spelling(target, None),
+                        position,
+                    ));
                     return task.map(Message::Spellcheck);
                 }
             }
             Message::Spellcheck(spellcheck::Message::Suggested(target, result)) => {
-                if let Some(ContextMenu(MenuTarget::Spelling(active, choices), _)) =
+                if let Some(ContextMenu::At(MenuTarget::Spelling(active, choices), _)) =
                     &mut self.context_menu
                     && *active == target
                 {
@@ -1642,7 +1653,7 @@ impl App {
                 }
             }
             Message::CorrectSpelling(target, index) => {
-                if let Some(ContextMenu(MenuTarget::Spelling(active, Some(choices)), _)) =
+                if let Some(ContextMenu::At(MenuTarget::Spelling(active, Some(choices)), _)) =
                     &self.context_menu
                     && *active == target
                 {
@@ -1986,10 +1997,10 @@ impl App {
                 }
             }
             Message::SessionMenu(id, position) => {
-                self.context_menu = Some(ContextMenu(MenuTarget::Session(id), position));
+                self.context_menu = Some(ContextMenu::At(MenuTarget::Session(id), position));
             }
             Message::ProjectMenu(path, position) => {
-                self.context_menu = Some(ContextMenu(MenuTarget::Project(path), position));
+                self.context_menu = Some(ContextMenu::At(MenuTarget::Project(path), position));
             }
             Message::ToggleStashed => self.stashed_open = !self.stashed_open,
             Message::RenameProject(path) => {
@@ -2343,6 +2354,16 @@ impl App {
             Message::Worktree(action) => return self.worktree_action(action),
             Message::Changes(action) => return self.changes_action(action),
             Message::Browser(a) => return self.browser_action(a),
+            Message::ShowPanelMenu => {
+                self.file_completion.dismiss();
+                self.context_menu = Some(ContextMenu::Panels(None));
+            }
+            Message::TogglePanelPin(panel) => {
+                if !self.catalog.pinned_panels.remove(&panel) {
+                    self.catalog.pinned_panels.insert(panel);
+                }
+                self.save_catalog();
+            }
             Message::CloseRightPanel => self.set_right_panel(None),
             Message::Notes(action) => return self.note_action(action),
             Message::ToggleAgents => self.toggle_right_panel(RightPanel::Agents),
@@ -3064,7 +3085,7 @@ impl App {
                     self.browser.menu = None;
                     if matches!(
                         self.context_menu,
-                        Some(ContextMenu(MenuTarget::Spelling(..), _))
+                        Some(ContextMenu::Panels(_) | ContextMenu::At(MenuTarget::Spelling(..), _))
                     ) {
                         self.context_menu = None;
                     }
@@ -3140,6 +3161,9 @@ impl App {
                     // Holding Escape must not dismiss the next request or stop the agent.
                     if repeat && key == keyboard::Key::Named(keyboard::key::Named::Escape) {
                         return Task::none();
+                    }
+                    if let Some(ContextMenu::Panels(cursor)) = self.context_menu {
+                        return self.panel_menu_key(cursor, key, modifiers, repeat);
                     }
                     if self.browser.menu.is_some() {
                         if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
@@ -3229,6 +3253,14 @@ impl App {
                             }
                             self.acknowledge_selected_attention();
                         }
+                    } else if key == keyboard::Key::Named(keyboard::key::Named::F4)
+                        && modifiers.is_empty()
+                        && !repeat
+                        && self.modal.is_none()
+                        && self.context_menu.is_none()
+                    {
+                        self.file_completion.dismiss();
+                        self.context_menu = Some(ContextMenu::Panels(Some(0)));
                     } else if key.as_ref() == keyboard::Key::Character(",")
                         && modifiers == keyboard::Modifiers::CTRL
                         && self.modal.is_none()
@@ -3583,7 +3615,7 @@ impl App {
                 || self.worktrees.popup.is_some()
                 || matches!(
                     self.context_menu,
-                    Some(ContextMenu(MenuTarget::Spelling(..), _))
+                    Some(ContextMenu::Panels(_) | ContextMenu::At(MenuTarget::Spelling(..), _))
                 ),
             self.chat_selection.clone(),
         )
@@ -3703,49 +3735,31 @@ impl App {
             ));
         }
         controls = controls.push(space().height(Fill));
-        if self.fork_family().is_some() {
-            controls = controls.push(rail_button(
-                Icon::GitFork.view(22.),
-                "Forks",
-                matches!(self.right_panel, Some(RightPanel::Forks(_))),
-                Message::ShowForks(None),
-            ));
+        for panel in self
+            .panel_buttons()
+            .filter(|p| self.catalog.pinned_panels.contains(&p.kind))
+        {
+            let button = match panel.kind {
+                PanelShortcut::Settings => self.settings_control(),
+                PanelShortcut::Agents => rail_button(
+                    crate::agent_icon::agent_icon(self.agent_count() > 0),
+                    panel.label,
+                    panel.open,
+                    panel.toggle,
+                ),
+                _ => rail_button(panel.icon.view(22.), panel.label, panel.open, panel.toggle),
+            };
+            controls = controls.push(button);
         }
-        if self.current_session.is_some() {
-            controls = controls.push(rail_button(
-                Icon::Globe.view(22.),
-                "Browser",
-                self.right_panel == Some(RightPanel::Browser),
-                Message::Browser(browser::Action::Toggle),
-            ));
-        }
+        let menu_open = matches!(self.context_menu, Some(ContextMenu::Panels(_)));
         let rail = container(
             controls
                 .push(rail_button(
-                    Icon::Pencil.view(22.),
-                    "Notes",
-                    self.right_panel == Some(RightPanel::Notes),
-                    Message::Notes(notes::Action::Toggle),
+                    Icon::Panels.view(22.),
+                    "Panels (F4)",
+                    menu_open,
+                    (!menu_open).then_some(Message::ShowPanelMenu),
                 ))
-                .push(rail_button(
-                    Icon::Diff.view(22.),
-                    "Changes",
-                    self.right_panel == Some(RightPanel::Changes),
-                    Message::Changes(changes::Action::Toggle),
-                ))
-                .push(rail_button(
-                    Icon::FolderOpen.view(22.),
-                    "Worktrees",
-                    self.right_panel == Some(RightPanel::Worktrees),
-                    Message::Worktree(worktrees::Action::Panel),
-                ))
-                .push(rail_button(
-                    crate::agent_icon::agent_icon(self.agent_count() > 0),
-                    "Agents",
-                    self.right_panel == Some(RightPanel::Agents),
-                    Message::ToggleAgents,
-                ))
-                .push(self.settings_control())
                 .align_x(iced::Center)
                 .spacing(12)
                 .width(Fill),
@@ -3783,7 +3797,16 @@ impl App {
                         .center_y(Fill),
                 )
                 .into()
-        } else if let Some(ContextMenu(target, position)) = &self.context_menu {
+        } else if let Some(ContextMenu::Panels(cursor)) = self.context_menu {
+            let positioned = container(opaque(self.panel_menu(cursor)))
+                .align_right(Fill)
+                .align_bottom(Fill)
+                .padding(iced::Padding::ZERO.right(RAIL_WIDTH + 6.).bottom(14));
+            layers
+                .push(dismiss_layer(Message::CloseMenu))
+                .push(positioned)
+                .into()
+        } else if let Some(ContextMenu::At(target, position)) = &self.context_menu {
             const VISIBLE_SUGGESTIONS: usize = 5;
             const SUGGESTION_HEIGHT: f32 = 28.;
             const ROW_GAP: f32 = 4.;
@@ -4842,23 +4865,22 @@ impl App {
                 } else {
                     Icon::GitFork.view(branch_icon_size)
                 };
-                let mut content = row![icon, label].spacing(icon_gap).align_y(iced::Center);
+                let content = row![icon, label].spacing(icon_gap).align_y(iced::Center);
                 if draft {
-                    content = content.push(Icon::ChevronDown.view(chevron_size));
-                }
-                let offset = if project { 30. + name_width } else { 0. };
-                let button = theme::button(content)
-                    .padding([2., pill_inset])
-                    .style(if open { secondary } else { sidebar_control })
-                    .on_press_maybe(
-                        (draft && !self.io_busy && !open)
-                            .then_some(Message::Worktree(worktrees::Action::Popup(offset))),
-                    );
-                if draft {
-                    button.into()
+                    let offset = if project { 30. + name_width } else { 0. };
+                    theme::button(content.push(Icon::ChevronDown.view(chevron_size)))
+                        .padding([2., pill_inset])
+                        .style(if open { secondary } else { theme::text_button })
+                        .on_press_maybe(
+                            (!self.io_busy && !open)
+                                .then_some(Message::Worktree(worktrees::Action::Popup(offset))),
+                        )
+                        .into()
                 } else {
                     footer_tip(
-                        button,
+                        container(content)
+                            .padding([2., pill_inset])
+                            .style(move |_| container::Style::default().color(colors.muted)),
                         format!("This chat stays on its original worktree · {git}"),
                     )
                 }
@@ -5286,14 +5308,14 @@ fn rail_button<'a>(
     icon: Element<'a, Message>,
     label: &'static str,
     open: bool,
-    on_press: Message,
+    on_press: impl Into<Option<Message>>,
 ) -> Element<'a, Message> {
     tooltip(
         theme::button(container(icon).center_x(Fill).center_y(34))
             .width(34)
             .padding(0)
             .style(if open { secondary } else { theme::text_button })
-            .on_press(on_press),
+            .on_press_maybe(on_press.into()),
         text(label).size(12),
         tooltip::Position::Left,
     )
@@ -5545,12 +5567,9 @@ fn tool_actions(
 ) -> Element<'static, Message> {
     let mut actions = row![
         theme::button(
-            row![
-                chevron_icon(raw),
-                text("Raw input").size(11).style(theme::muted)
-            ]
-            .spacing(6)
-            .align_y(iced::Center)
+            row![chevron_icon(raw), text("Raw input").size(11)]
+                .spacing(6)
+                .align_y(iced::Center)
         )
         .padding([2, 0])
         .style(theme::text_button)
@@ -5560,17 +5579,13 @@ fn tool_actions(
     if let Some((session, state)) = stop {
         let available = state == ToolStop::Available;
         actions = actions.push(space().width(Fill)).push(
-            theme::button(
-                text(if available { "Stop" } else { "Stopping…" })
-                    .size(11)
-                    .style(theme::muted),
-            )
-            .padding([2, 6])
-            .style(theme::text_button)
-            .on_press_maybe(available.then(|| Message::StopTool {
-                session: session.to_owned(),
-                entry: entry.to_owned(),
-            })),
+            theme::button(text(if available { "Stop" } else { "Stopping…" }).size(11))
+                .padding([2, 6])
+                .style(theme::text_button)
+                .on_press_maybe(available.then(|| Message::StopTool {
+                    session: session.to_owned(),
+                    entry: entry.to_owned(),
+                })),
         );
     }
     actions.into()

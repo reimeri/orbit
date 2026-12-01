@@ -1,6 +1,6 @@
 # Session browser
 
-Open **Browser** (the globe in the right rail) in an existing session. Click the
+In an existing session, open **Panels → Browser**. Pin Browser to keep its globe on the right rail. Click the
 address, enter an HTTP(S) URL or a development server such as `localhost:5173`,
 and press Enter. Back, forward and stop/reload sit to the left of the address;
 the driver menu and **⋯** (browser options) sit to its right. Use **×** at

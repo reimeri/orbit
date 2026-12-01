@@ -9,7 +9,7 @@ notice from Lucide commit `86d323875837015ddf74d044df1f4c09e99c6885`.
 Only the icons used by Orbit are bundled and embedded at compile time; there are
 no runtime downloads. `star-filled.svg` is the upstream `star.svg` with
 `fill="currentColor"` for the selected favorite state. `book-open.svg` and `map.svg`
-use a lighter stroke to match the model glyphs. All other SVGs are unmodified.
+use a lighter stroke to match the model glyphs. The panel launcher and its outline/filled pin pair are Orbit glyphs. All other SVGs are unmodified.
 The animated `loader-circle` uses the upstream arc proportions and round caps,
 drawn as antialiased geometry so rotation does not resample a small bitmap.
 

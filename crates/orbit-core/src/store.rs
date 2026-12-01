@@ -15,7 +15,7 @@ pub use note_images::{NoteImage, PublishedImage};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::{
     fs::{self, File, OpenOptions},
@@ -223,6 +223,19 @@ impl Settings {
         Ok(())
     }
 }
+/// Stable identifiers for the user's pinned right-sidebar shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelShortcut {
+    Browser,
+    Notes,
+    Changes,
+    Worktrees,
+    Agents,
+    Forks,
+    Settings,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Catalog {
     pub projects: Vec<Project>,
@@ -232,6 +245,8 @@ pub struct Catalog {
     pub selected: Option<String>,
     #[serde(default)]
     pub usage_collapsed: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pinned_panels: BTreeSet<PanelShortcut>,
     pub settings: Settings,
 }
 impl Catalog {

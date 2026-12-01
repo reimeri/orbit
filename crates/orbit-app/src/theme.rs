@@ -16,6 +16,8 @@ use std::sync::LazyLock;
 
 pub const SCRIM: Color = Color::from_rgba(0., 0., 0., 0.65);
 pub const IMAGE_TEXT: Color = Color::WHITE;
+const MOONFLY_BUTTON_IDLE: Color = Color::from_rgb8(0xA5, 0xA5, 0xA5);
+const MOONFLY_BUTTON_HOVER: Color = Color::from_rgb8(0xBD, 0xBD, 0xBD);
 
 pub const RADIUS_SMALL: f32 = 4.;
 pub const RADIUS_CONTROL: f32 = 8.;
@@ -39,6 +41,8 @@ pub struct Colors {
     pub danger: Color,
     pub warning: Color,
     pub muted: Color,
+    button_idle: Color,
+    button_hover: Color,
     pub panel: Color,
     pub border: Color,
     pub accent: Color,
@@ -79,6 +83,12 @@ impl Colors {
         let bg = theme.extended_palette().background;
         // Semantic text is also used on cards and controls, not just the window.
         let ink = |color| contrasting_ink(color, bg.weak.color);
+        let muted = ink(mix(p.text, p.background, 0.26));
+        let (button_idle, button_hover) = if matches!(theme, Theme::Moonfly) {
+            (MOONFLY_BUTTON_IDLE, MOONFLY_BUTTON_HOVER)
+        } else {
+            (muted, bg.base.text)
+        };
         Self {
             background: p.background,
             text: bg.base.text,
@@ -86,12 +96,15 @@ impl Colors {
             danger: ink(p.danger),
             warning: ink(p.warning),
             accent: ink(p.primary),
-            muted: ink(mix(p.text, p.background, 0.26)),
+            muted,
+            button_idle,
+            button_hover,
             panel: bg.weaker.color,
             right_panel: bg.weakest.color,
             border: bg.strong.color,
             secondary: bg.weak.color,
-            secondary_hover: bg.strong.color,
+            // Keep the specified foreground and adjust the hover fill if necessary.
+            secondary_hover: contrasting_ink(bg.strong.color, button_hover),
             popover: bg.weaker.color,
             search: bg.weak.color,
             error_surface: mix(p.background, p.danger, 0.12),
@@ -193,10 +206,10 @@ pub fn danger(theme: &Theme, status: button_widget::Status) -> button_widget::St
 pub fn text_button(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
     let mut style = button_widget::text(theme, status);
     style.text_color = match status {
-        button_widget::Status::Active | button_widget::Status::Pressed => {
-            theme.palette().text.scale_alpha(0.8)
+        button_widget::Status::Active => colors(theme).button_idle,
+        button_widget::Status::Hovered | button_widget::Status::Pressed => {
+            colors(theme).button_hover
         }
-        button_widget::Status::Hovered => theme.palette().text,
         button_widget::Status::Disabled => style.text_color,
     };
     style.border.radius = RADIUS_CONTROL.into();
@@ -208,18 +221,10 @@ pub fn completion_item(
     status: button_widget::Status,
     selected: bool,
 ) -> button_widget::Style {
-    let c = colors(theme);
     let mut style = text_button(theme, status);
-    style.text_color = if selected {
-        c.accent
-    } else if matches!(
-        status,
-        button_widget::Status::Hovered | button_widget::Status::Pressed
-    ) {
-        c.accent.scale_alpha(0.85)
-    } else {
-        c.muted
-    };
+    if selected {
+        style.text_color = colors(theme).accent;
+    }
     style
 }
 
@@ -309,7 +314,7 @@ fn pick_list(theme: &Theme, status: pick_list_widget::Status) -> pick_list_widge
         border: iced::border::rounded(RADIUS_CONTROL)
             .width(BORDER_WIDTH)
             .color(if matches!(status, pick_list_widget::Status::Active) {
-                c.secondary_hover
+                c.border
             } else {
                 c.accent
             }),
@@ -321,7 +326,7 @@ pub fn pick_list_menu(theme: &Theme) -> menu::Style {
     let mut style = menu::default(theme);
     style.background = c.popover.into();
     style.border = iced::border::rounded(RADIUS_CONTROL)
-        .color(c.secondary_hover)
+        .color(c.border)
         .width(BORDER_WIDTH);
     style
 }
@@ -336,12 +341,7 @@ pub fn switch<'a, Message>(on: bool) -> widget::Toggler<'a, Message> {
             match status {
                 toggler::Status::Active { is_toggled }
                 | toggler::Status::Hovered { is_toggled } => {
-                    style.background = if is_toggled {
-                        c.accent
-                    } else {
-                        c.secondary_hover
-                    }
-                    .into();
+                    style.background = if is_toggled { c.accent } else { c.border }.into();
                     style.foreground = if is_toggled { c.background } else { c.text }.into();
                     if matches!(status, toggler::Status::Hovered { .. }) {
                         style.background_border_width = BORDER_WIDTH;
@@ -433,23 +433,9 @@ pub fn footer_surface(theme: &Theme) -> container::Style {
     }
 }
 
-pub fn sidebar_control(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
-    let mut style = text_button(theme, status);
-    style.text_color = if matches!(
-        status,
-        button_widget::Status::Hovered | button_widget::Status::Pressed
-    ) {
-        theme.palette().text
-    } else {
-        colors(theme).muted
-    };
-    style
-}
-
 pub fn secondary(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
     let c = colors(theme);
-    let mut style = button_widget::secondary(theme, status);
-    style.border.radius = RADIUS_CONTROL.into();
+    let mut style = text_button(theme, status);
     style.background = Some(
         if matches!(status, button_widget::Status::Hovered) {
             c.secondary_hover
@@ -458,11 +444,9 @@ pub fn secondary(theme: &Theme, status: button_widget::Status) -> button_widget:
         }
         .into(),
     );
-    style.text_color = if matches!(status, button_widget::Status::Disabled) {
-        c.muted
-    } else {
-        theme.palette().text
-    };
+    if matches!(status, button_widget::Status::Disabled) {
+        style.text_color = c.muted;
+    }
     style
 }
 
@@ -557,6 +541,38 @@ pub fn tool_code(theme: &Theme) -> container::Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neutral_controls_share_idle_and_hover_foregrounds() {
+        use button_widget::Status;
+        for theme in Theme::ALL {
+            let c = colors(theme);
+            let (idle, hover) = match theme {
+                Theme::Moonfly => (iced::color!(0xA5A5A5), iced::color!(0xBDBDBD)),
+                _ => (c.muted, c.text),
+            };
+            for (status, foreground) in [
+                (Status::Active, idle),
+                (Status::Hovered, hover),
+                (Status::Pressed, hover),
+            ] {
+                let bare = text_button(theme, status);
+                assert!(bare.background.is_none());
+                assert_eq!(bare.text_color, foreground);
+                assert_eq!(completion_item(theme, status, false).text_color, foreground);
+                assert!(foreground.relative_contrast(c.panel) >= 4.5);
+                let filled = secondary(theme, status);
+                assert_eq!(filled.text_color, foreground);
+                let Some(iced::Background::Color(fill)) = filled.background else {
+                    panic!("expected a solid secondary button surface");
+                };
+                assert!(
+                    foreground.relative_contrast(fill) >= 4.5,
+                    "{theme} {status:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn all_shipped_palettes_have_readable_labels_on_window_and_card_surfaces() {

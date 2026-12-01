@@ -8,7 +8,7 @@ Text and images start in the new session's composer. Keep an original file tag t
 captured bytes, remove it to omit the file, or add a new tag to attach another
 workspace file.
 
-Use the **Forks** button on the right rail to see related conversations. Clicking
+Open **Panels → Forks** to see related conversations. Pin Forks for direct access from the rail. Clicking
 the fork count beneath a prompt opens the same tree and highlights the branches
 that started at that prompt. The panel stays open as you switch within the family
 and closes when you leave it.

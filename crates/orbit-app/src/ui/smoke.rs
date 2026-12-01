@@ -282,10 +282,9 @@ impl App {
                 self.settings_tab = SettingsTab::Account;
                 self.modal = None;
                 self.right_panel = None;
-                self.context_menu = self
-                    .selected
-                    .clone()
-                    .map(|id| ContextMenu(MenuTarget::Session(id), iced::Point::new(160., 260.)));
+                self.context_menu = self.selected.clone().map(|id| {
+                    ContextMenu::At(MenuTarget::Session(id), iced::Point::new(160., 260.))
+                });
             }
             5 => {
                 self.context_menu = None;
@@ -919,7 +918,7 @@ impl App {
             }
             50 => {
                 self.stashed_open = true;
-                self.context_menu = Some(ContextMenu(
+                self.context_menu = Some(ContextMenu::At(
                     MenuTarget::Project(PathBuf::from("/tmp/smoke-project-9")),
                     iced::Point::new(660., 400.),
                 ));

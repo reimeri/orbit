@@ -494,7 +494,7 @@ impl App {
                     finding: s.find.is_some(),
                     disabled: s.menu.is_some()
                         || self.modal.is_some()
-                        || self.context_menu.is_some(),
+                        || matches!(self.context_menu, Some(ContextMenu::At(..))),
                     fixed: state.viewport,
                     dip: state.viewport.unwrap_or_else(|| s.dip()),
                 })

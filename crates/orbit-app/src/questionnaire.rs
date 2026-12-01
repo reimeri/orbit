@@ -537,7 +537,7 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                                     .is_empty()
                                     .then(|| message(Action::Edit(index)))
                             )
-                            .style(theme::sidebar_control),
+                            .style(theme::text_button),
                     ]
                     .align_y(iced::Center);
                     // The row owns the background, including behind Edit. The nested
@@ -630,7 +630,7 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                 let answer_row = row![
                     tip(
                         theme::button(Icon::Pencil.view(14.))
-                            .style(theme::sidebar_control)
+                            .style(theme::text_button)
                             .on_press(message(Action::Select(self.options().len()))),
                         "Write your own response"
                     ),

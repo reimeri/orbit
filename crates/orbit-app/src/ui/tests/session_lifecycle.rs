@@ -108,7 +108,7 @@ async fn escape_dismisses_ui_before_stopping_only_the_selected_running_agent() {
     dispatch(&mut app, Message::ToggleSearch).await;
     dispatch(&mut app, Message::Search("no matches".into())).await;
     app.modal = Some(Modal::AddProject);
-    app.context_menu = Some(ContextMenu(
+    app.context_menu = Some(ContextMenu::At(
         MenuTarget::Session(other.id.clone()),
         iced::Point::ORIGIN,
     ));

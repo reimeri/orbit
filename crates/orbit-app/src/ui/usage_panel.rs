@@ -17,7 +17,7 @@ pub(super) fn toggle(collapsed: bool) -> Element<'static, Message> {
     icon_tip(
         theme::button(container(glyphs).center_x(RAIL_WIDTH).center_y(80))
             .padding(0)
-            .style(sidebar_control)
+            .style(theme::text_button)
             .on_press(Message::ToggleUsagePanel),
         if collapsed {
             "Expand activity"

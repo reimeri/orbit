@@ -246,7 +246,7 @@ impl App {
             .width(18)
             .height(24)
             .on_press(Message::ToggleSearch)
-            .style(sidebar_control);
+            .style(theme::text_button);
         let center: Element<_> = if self.search_active {
             text_input("Search sessions…", &self.search)
                 .id("session-search")
@@ -300,7 +300,7 @@ impl App {
                     .width(18)
                     .height(24)
                     .on_press(Message::New)
-                    .style(sidebar_control),
+                    .style(theme::text_button),
                 text("New session").size(12),
                 tooltip::Position::Bottom,
             )
@@ -567,7 +567,7 @@ impl App {
         )
         .width(Fill)
         .padding(header_padding)
-        .style(sidebar_control)
+        .style(theme::text_button)
         .on_press(Message::ToggleCollapsed(kind));
         let mut section = column![header];
         if visible {

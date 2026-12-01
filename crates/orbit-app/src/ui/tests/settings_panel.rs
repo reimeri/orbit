@@ -768,6 +768,7 @@ fn weekly_limit_app() -> App {
 #[tokio::test]
 async fn typing_a_marked_word_keeps_the_settings_gear_visible() {
     let mut app = weekly_limit_app();
+    app.catalog.pinned_panels.insert(PanelShortcut::Settings);
     let mut session = Session::new("/chat".into(), &app.catalog.settings);
     session.accept("Review this change".into());
     app.selected = Some(session.id.clone());
@@ -798,8 +799,13 @@ async fn typing_a_marked_word_keeps_the_settings_gear_visible() {
             .containers
             .iter()
             .filter(|r| r.x >= size.width - RAIL_WIDTH)
-            .max_by(|a, b| a.center_y().total_cmp(&b.center_y()))
-            .unwrap();
+            .find(|r| {
+                matches!(
+                    click_at(&mut ui, &mut renderer, r.center()).as_slice(),
+                    [Message::ToggleSettings]
+                )
+            })
+            .expect("pinned Settings gear");
         let colors = &app.preset().colors;
         ui.draw(
             &mut renderer,
