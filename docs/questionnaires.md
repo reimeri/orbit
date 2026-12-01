@@ -24,7 +24,8 @@ in-memory UI drafts, not saved answers.
   and complete answers in order. It steers a running agent at the next response
   boundary, or starts a new turn if the agent has finished or stopped. In chat,
   each prompt and answer has its own row, with a muted question bubble for the
-  prompt and a checked bubble for the answer.
+  prompt and a checked bubble for the answer. The prompt takes one line; hover
+  over a shortened prompt to see the full question. Answers wrap without truncation.
   Find and copy use that text; the IDs are only included in the agent message.
 - **Esc** dismisses the current request, even when collapsed, without sending a
   message or starting or stopping agent work. Menus, dialogs, search and side

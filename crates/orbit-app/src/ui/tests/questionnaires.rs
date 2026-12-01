@@ -522,22 +522,37 @@ async fn questionnaire_delayed_text_pastes_keep_edits_in_order_even_on_failure()
     assert_eq!(answers[0].text, "ABC");
 }
 
+async fn answered_prompt(
+    app: &mut App,
+    request: &str,
+    answers: Vec<orbit_core::questionnaire::Answer>,
+) -> (usize, Arc<Entry>) {
+    stored_session(app, app.smoke_dir.clone().unwrap()).await;
+    let id = app.selected.as_ref().unwrap();
+    let h = app.harness.as_ref().unwrap();
+    h.edit(id, |s| smoke::post_fixture_question(s, "fixture", request))
+        .unwrap();
+    h.answer_question(id, "fixture", answers, app.catalog.settings.clone())
+        .unwrap();
+    let session = h.store.load_session(id).unwrap();
+    let index = session
+        .entries
+        .iter()
+        .position(|e| matches!(e.kind, EntryKind::User { .. }))
+        .unwrap();
+    (index, session.entries.shared(index))
+}
+
 #[tokio::test]
 async fn questionnaire_large_gallery_bounds_previews_and_reveals_following_text() {
     use orbit_core::questionnaire::Answer;
     let mut app = app();
     let root = app.smoke_dir.clone().unwrap();
-    stored_session(&mut app, root.clone()).await;
-    let id = app.selected.clone().unwrap();
-    let h = app.harness.as_ref().unwrap().clone();
-    h.edit(&id, |s| smoke::post_fixture_question(s, "photos", r#"{"questions":[{"id":"photos","question":"Examples?","kind":"text"},{"id":"change","question":"Recommendation?","kind":"text"}]}"#)).unwrap();
     let photo = orbit_core::media::MediaStore::new(root.join("attachments"))
         .image(include_bytes!("../../fixtures/media.png"))
         .unwrap();
     let count = 120;
-    h.answer_question(
-        &id,
-        "photos",
+    let (index, entry) = answered_prompt(&mut app, r#"{"questions":[{"id":"photos","question":"Examples?","kind":"text"},{"id":"change","question":"Design notes:\nRecommendation?","kind":"text"}]}"#,
         vec![
             Answer {
                 text: "Examples attached.".into(),
@@ -548,16 +563,7 @@ async fn questionnaire_large_gallery_bounds_previews_and_reveals_following_text(
                 attachments: vec![],
             },
         ],
-        app.catalog.settings.clone(),
-    )
-    .unwrap();
-    let session = h.store.load_session(&id).unwrap();
-    let index = session
-        .entries
-        .iter()
-        .position(|e| matches!(e.kind, EntryKind::User { .. }))
-        .unwrap();
-    let entry = session.entries.shared(index);
+    ).await;
     let prompt = crate::message_window::Prompt::new(entry.clone(), 500., 16.);
     let paint = crate::conversation_find::Paint::default();
     let render = |paint| {
@@ -574,7 +580,7 @@ async fn questionnaire_large_gallery_bounds_previews_and_reveals_following_text(
         )
     };
     let first = render(paint.clone());
-    assert!(first.contains("Examples attached.") && !first.contains("Recommendation?"));
+    assert!(first.contains("Examples attached.") && !first.contains("Design notes:"));
     let tiles = first.matches("photo tile").count();
     assert!(tiles > 0 && tiles < count / 2);
     assert_eq!(tiles, prompt.visible_attachments(&paint).count());
@@ -590,4 +596,91 @@ async fn questionnaire_large_gallery_bounds_previews_and_reveals_following_text(
     };
     let last = render(reveal);
     assert!(last.contains("Recommendation?") && !last.contains("Examples attached."));
+}
+
+#[tokio::test]
+async fn questionnaire_preview_fits_the_lane_without_shortening_the_answer() {
+    use orbit_core::questionnaire::Answer;
+    let mut app = app();
+    let question = "Which colors should we use for the idle and hovered icons?";
+    let request =
+        serde_json::json!({"questions":[{"id":"colors","kind":"text","question":question}]})
+            .to_string();
+    let answer = "Use the theme colors for these icons so that they remain readable.";
+    let (index, entry) = answered_prompt(
+        &mut app,
+        &request,
+        vec![Answer {
+            text: format!("{answer}\nKeep the checked icon."),
+            attachments: vec![],
+        }],
+    )
+    .await;
+    let size = app.catalog.settings.font_size;
+    let prompt = crate::message_window::Prompt::new(entry, 500., size);
+    let view = || {
+        prompt.view(
+            |_| unreachable!(),
+            index,
+            size,
+            app.preset().colors.muted,
+            app.chat_selection.clone(),
+            Default::default(),
+        )
+    };
+    let mut renderer = header_renderer();
+    let mut cache = Default::default();
+    for (width, fits) in [(200., false), (1000., true)] {
+        let bounds = Size::new(width, 420.);
+        let mut ui = iced_runtime::UserInterface::build(view(), bounds, cache, &mut renderer);
+        let mut layout = UiBounds::default();
+        ui.operate(&renderer, &mut layout);
+        let (prefix, preview) = layout
+            .labels
+            .iter()
+            .find(|(s, _)| !s.is_empty() && question.starts_with(s))
+            .unwrap();
+        assert_eq!(prefix == question, fits);
+        if !fits {
+            let dots = layout.label("…");
+            assert!((preview.x + preview.width - dots.x).abs() < 1.);
+            assert_eq!(preview.y, dots.y);
+        }
+        let body = layout.label(answer);
+        assert_eq!(body.height > preview.height + 1., !fits);
+        assert!(layout.label("Keep the checked icon.").y >= body.y + body.height - 1.);
+
+        // Hover adds a tooltip only while the prompt is truncated.
+        let mut frame = |point| {
+            let cursor = mouse::Cursor::Available(point);
+            ui.update(
+                &[iced::Event::Mouse(mouse::Event::CursorMoved {
+                    position: point,
+                })],
+                cursor,
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut vec![],
+            );
+            ui.draw(
+                &mut renderer,
+                &theme::app(),
+                &iced::advanced::renderer::Style {
+                    text_color: app.preset().colors.text,
+                },
+                cursor,
+            );
+            crate::test_renderer::screenshot(
+                &mut renderer,
+                Size::new(width as u32, bounds.height as u32),
+                1.,
+                app.preset().colors.background,
+            )
+        };
+        let answer_frame = frame(body.center());
+        assert_eq!(frame(preview.center()) != answer_frame, !fits);
+        assert!(frame(body.center()) == answer_frame);
+
+        cache = ui.into_cache();
+    }
 }

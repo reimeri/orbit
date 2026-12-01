@@ -137,11 +137,52 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Label {
 
 type Plain = paragraph::Plain<<iced::Renderer as text::Renderer>::Paragraph>;
 
+/// Fit a selectable prefix of the first hard line. The caller renders the
+/// ellipsis separately so it never introduces fictitious source byte offsets.
+pub fn preview_prefix(value: &str, width: f32, size: f32) -> (&str, bool) {
+    let line = &value[crate::chat_selection::hard_lines(value).next().unwrap()];
+    let continued = line.len() < value.len();
+    let mut state = State::default();
+    fit_line(&mut state, line, width, size, continued, |p, content| {
+        p.update(iced::advanced::Text {
+            content,
+            bounds: Size::INFINITE,
+            size: size.into(),
+            font: Font::DEFAULT,
+            line_height: Default::default(),
+            align_x: Default::default(),
+            align_y: iced::alignment::Vertical::Top,
+            shaping: text::Shaping::Advanced,
+            wrapping: text::Wrapping::None,
+        });
+        p.min_width()
+    });
+    let fitted = state.paragraph.content();
+    if !continued && fitted == line {
+        (line, false)
+    } else if let Some(prefix) = fitted.strip_suffix('…') {
+        (&line[..prefix.len()], true)
+    } else {
+        ("", false)
+    }
+}
+
 fn fit(
     state: &mut State,
     value: &str,
     width: f32,
     size: f32,
+    measure: impl FnMut(&mut Plain, &str) -> f32,
+) {
+    fit_line(state, value, width, size, false, measure)
+}
+
+fn fit_line(
+    state: &mut State,
+    value: &str,
+    width: f32,
+    size: f32,
+    continued: bool,
     mut measure: impl FnMut(&mut Plain, &str) -> f32,
 ) {
     if width == 0. {
@@ -168,6 +209,9 @@ fn fit(
             break probe;
         }
         if end == value.len() {
+            if continued {
+                break probe;
+            }
             return;
         }
         count = count.saturating_mul(2);
@@ -205,7 +249,7 @@ fn fit(
     let prefixes: Vec<_> = probe
         .grapheme_indices(true)
         .map(|(byte, _)| byte)
-        .chain((probe.len() < value.len()).then_some(probe.len()))
+        .chain((continued || probe.len() < value.len()).then_some(probe.len()))
         .map(|byte| (byte, advances[byte]))
         .collect();
     let mut index = prefixes

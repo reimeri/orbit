@@ -552,12 +552,16 @@ impl PromptText {
             units: Default::default(),
         }
     }
+    pub fn as_str(&self) -> &str {
+        &self.source.text
+    }
+
     pub fn chunk(
         self: &Rc<Self>,
         bytes: Range<usize>,
         entry: usize,
         size: f32,
-        color: Option<Color>,
+        width: Length,
         selection: Shared,
         find: Paint,
     ) -> Element<'static, Message> {
@@ -567,15 +571,13 @@ impl PromptText {
             byte: bytes.start,
         };
         let line = self.source.text[bytes].trim_end_matches(hard_break);
-        let mut span = Span::new(line.to_owned());
-        span.color = color;
         selectable(
-            Arc::from([span]),
+            Arc::from([Span::new(line.to_owned())]),
             size.into(),
             Font::DEFAULT,
             selection,
             at,
-            SelectableText::Prompt(self.clone()),
+            SelectableText::Prompt(self.clone(), width),
             find,
         )
     }
@@ -618,7 +620,7 @@ pub fn tool_row(
 enum SelectableText {
     Block,
     Plain,
-    Prompt(Rc<PromptText>),
+    Prompt(Rc<PromptText>, Length),
     Row { height: f32, units: Arc<TextUnits> },
 }
 
@@ -639,7 +641,9 @@ fn selectable(
         .map(|h| text::LineHeight::Absolute(h.into()))
         .unwrap_or_default();
     let wrapping = match &kind {
-        SelectableText::Row { .. } => text::Wrapping::None,
+        SelectableText::Row { .. } | SelectableText::Prompt(_, Length::Shrink) => {
+            text::Wrapping::None
+        }
         // Prefer word breaks, but keep unbroken log lines and paths inside the card.
         _ => text::Wrapping::WordOrGlyph,
     };
@@ -793,7 +797,7 @@ impl Selectable {
             return byte..byte;
         }
         let units = match &self.kind {
-            SelectableText::Prompt(text) => text
+            SelectableText::Prompt(text, _) => text
                 .units
                 .get_or_init(|| TextUnits::new(&text.source.text, 0, Paragraphs::BlankLines)),
             _ => &state.units,
@@ -847,8 +851,8 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
         );
     }
     fn size(&self) -> Size<Length> {
-        let width = if matches!(self.kind, SelectableText::Prompt(_)) {
-            Length::Fill
+        let width = if let SelectableText::Prompt(_, width) = self.kind {
+            width
         } else {
             Length::Shrink
         };
@@ -889,7 +893,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
                         state.units_key = Some(key);
                     }
                 }
-                SelectableText::Prompt(_) => (), // Shared and computed on interaction.
+                SelectableText::Prompt(..) => (), // Shared and computed on interaction.
                 SelectableText::Row { units, .. } => {
                     // Tool rows share boundaries for the entire output; a word or
                     // logical line may extend beyond this mounted visual row.

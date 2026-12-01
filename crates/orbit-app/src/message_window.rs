@@ -9,11 +9,11 @@ use crate::{
     virtual_list::List,
 };
 use iced::{
-    Element, Padding,
+    Element, Length, Padding,
     widget::{
         container,
         markdown::{self, Item},
-        row, space,
+        responsive, row, space, text, tooltip,
     },
 };
 use std::{
@@ -300,6 +300,11 @@ impl Prompt {
             if let Some(role) = role {
                 cells.insert(first, (role, bytes.end));
             }
+            if matches!(role, Some(CellRole::Question)) {
+                starts.push(bytes.start);
+                heights.push(line_height + CellRole::Question.top_padding(first));
+                return;
+            }
             let text = &source.text[bytes.clone()];
             for line in chat_selection::hard_lines(text) {
                 if role.is_none() && line.start == text.len() {
@@ -361,6 +366,63 @@ impl Prompt {
             .map(|(_, index)| *index)
     }
 
+    fn question_label(
+        &self,
+        bytes: Range<usize>,
+        entry: usize,
+        size: f32,
+        muted: iced::Color,
+        selection: chat_selection::Shared,
+        paint: Paint,
+    ) -> Element<'_, Message> {
+        let line_height = iced::widget::text::LineHeight::default().to_absolute(size.into());
+        let question = &self.text.as_str()[bytes.clone()];
+        let start = bytes.start;
+        // Find must still reveal and highlight matches in the hidden suffix.
+        let label = if paint.active.is_some_and(|hit| bytes.contains(&hit.start)) {
+            self.text
+                .chunk(bytes, entry, size, Length::Fill, selection, paint)
+        } else {
+            responsive(move |available| {
+                let (prefix, more) =
+                    crate::ellipsized_text::preview_prefix(question, available.width, size);
+                let preview = self.text.chunk(
+                    start..start + prefix.len(),
+                    entry,
+                    size,
+                    Length::Shrink,
+                    selection.clone(),
+                    paint.clone(),
+                );
+                if prefix.len() == question.len() {
+                    return preview;
+                }
+                let preview = if more {
+                    row![preview, text("…").size(size)].into()
+                } else {
+                    preview
+                };
+                tooltip(
+                    preview,
+                    container(
+                        text(question)
+                            .size(12)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    )
+                    .max_width(600),
+                    tooltip::Position::Top,
+                )
+                .style(crate::theme::card)
+                .into()
+            })
+            .height(line_height)
+            .into()
+        };
+        container(label)
+            .style(move |_| container::Style::default().color(muted))
+            .into()
+    }
+
     pub fn view<'a>(
         &'a self,
         attachment_view: impl Fn(usize) -> Element<'a, Message>,
@@ -398,10 +460,12 @@ impl Prompt {
             if paint.active.is_none_or(|h| !bytes.contains(&h.start)) {
                 paint.reveal = None;
             }
-            let color = matches!(cell, Some((_, (CellRole::Question, _)))).then_some(muted);
-            let text = self
-                .text
-                .chunk(bytes, entry, size, color, selection.clone(), paint);
+            let text = if matches!(cell, Some((_, (CellRole::Question, _)))) {
+                self.question_label(bytes, entry, size, muted, selection.clone(), paint)
+            } else {
+                self.text
+                    .chunk(bytes, entry, size, Length::Fill, selection.clone(), paint)
+            };
             let Some((&first, &(role, _))) = cell else {
                 return text;
             };
