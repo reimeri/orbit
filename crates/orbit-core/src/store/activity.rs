@@ -139,7 +139,7 @@ impl Store {
             [at as i64 - WINDOW as i64],
             |r| r.get::<_, bool>(0),
         )? {
-            prune(&self.db.lock().expect("database lock"), at)?;
+            prune(&self.db.background(), at)?;
         }
         Ok(())
     }
@@ -215,7 +215,7 @@ mod tests {
                 stream_seconds: stream,
                 latency_seconds: latency,
             }
-            .insert(&store.db.lock().unwrap())
+            .insert(&store.db.foreground())
             .unwrap();
         };
         // Reads exclude expired rows even before the periodic deletion.

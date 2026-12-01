@@ -332,7 +332,7 @@ impl RunIndex {
     pub fn load(store: &Store) -> Result<(Self, Vec<String>)> {
         let mut index = Self::default();
         let mut warnings = Vec::new();
-        let db = store.db.lock().expect("database lock");
+        let db = store.db.foreground();
         let mut skipped = HashSet::new();
         let mut decode = |row: &rusqlite::Row<'_>| -> Result<Option<RunInfo>> {
             match RunInfo::from_row(row) {
@@ -554,11 +554,12 @@ impl Harness {
         };
         session.accept_submission(run.run_id.clone(), args.task.into(), false);
         if let Some(child) = &existing {
-            let mut saved = child.persisted.lock().expect("persistence lock");
+            let mut saved = child.persisted.background();
             self.store.save_session_transaction(
                 saved.as_ref(),
                 &session,
                 crate::store::Checkpoint::StartRun(&run),
+                Priority::Background,
             )?;
             *child.state.lock().expect("session lock") = session.clone();
             *saved = Some(session);
@@ -570,6 +571,7 @@ impl Harness {
                 None,
                 &session,
                 crate::store::Checkpoint::StartRun(&run),
+                Priority::Background,
             )?;
             self.make_conversation(session, true);
         }
@@ -668,8 +670,8 @@ impl Harness {
         coordinator
             .unsaved
             .insert(run.run_id.clone(), (text, error));
-        self.retry_results(&mut coordinator, &parent)?;
-        self.deliver_notices(&mut coordinator, &run.parent_id)?;
+        self.retry_results(&mut coordinator, &parent, Priority::Background)?;
+        self.deliver_notices(&mut coordinator, &run.parent_id, Priority::Background)?;
         if !coordinator.parent_stopped {
             let parent = self.load(&run.parent_id)?;
             let settings = parent.last_settings.lock().expect("settings lock").clone();
@@ -677,22 +679,36 @@ impl Harness {
         }
         Ok(())
     }
-    pub(super) fn retry_results(&self, coordinator: &mut Coordinator, parent: &str) -> Result<()> {
+    pub(super) fn retry_results(
+        &self,
+        coordinator: &mut Coordinator,
+        parent: &str,
+        priority: Priority,
+    ) -> Result<()> {
         if coordinator.unsaved.is_empty() {
             return Ok(());
         }
-        let mut db = self.store.db.lock().expect("database lock");
+        let prepared: Vec<_> = {
+            let index = self.run_index();
+            coordinator
+                .unsaved
+                .iter()
+                .map(|(id, (text, error))| {
+                    let metadata =
+                        serde_json::to_string(index.run(parent, id).expect("unsaved assignment"))?;
+                    Ok((id.as_str(), metadata, text.as_deref(), error.as_deref()))
+                })
+                .collect::<Result<_>>()?
+        };
+        let mut db = self.store.db.lock(priority);
         let tx = db.transaction()?;
-        for (id, (text, error)) in &coordinator.unsaved {
-            let metadata = serde_json::to_string(
-                self.run_index()
-                    .run(parent, id)
-                    .expect("unsaved assignment"),
-            )?;
-            tx.execute(
+        {
+            let mut update = tx.prepare_cached(
                 "UPDATE subagent_runs SET metadata=?2,result=?3,error=?4 WHERE id=?1",
-                params![id, metadata, text, error],
             )?;
+            for (id, metadata, text, error) in prepared {
+                update.execute(params![id, metadata, text, error])?;
+            }
         }
         tx.commit()?;
         coordinator.unsaved.clear();
@@ -707,8 +723,10 @@ impl Harness {
             let family = self.family(&parent);
             let mut coordinator = family.lock().expect("family lifecycle");
             if let Err(error) = self
-                .retry_results(&mut coordinator, &parent)
-                .and_then(|()| self.deliver_notices(&mut coordinator, &parent))
+                .retry_results(&mut coordinator, &parent, Priority::Foreground)
+                .and_then(|()| {
+                    self.deliver_notices(&mut coordinator, &parent, Priority::Foreground)
+                })
             {
                 failures.push(format!("{parent}: {error:#}"));
             }
@@ -724,8 +742,9 @@ impl Harness {
         &self,
         _coordinator: &mut Coordinator,
         parent: &str,
+        priority: Priority,
     ) -> Result<()> {
-        let runs: Vec<_> = self
+        let mut runs: Vec<_> = self
             .run_index()
             .runs(parent)
             .filter(|r| r.status != RunStatus::Running && !r.notified)
@@ -735,7 +754,7 @@ impl Harness {
             return Ok(());
         }
         let conversation = self.load(parent)?;
-        let mut saved = conversation.persisted.lock().expect("persistence lock");
+        let mut saved = conversation.persisted.lock(priority);
         {
             let mut state = conversation.state.lock().expect("session lock");
             for run in &runs {
@@ -759,17 +778,16 @@ impl Harness {
                 }
             }
         }
-        crate::send_trace::phase("child notice checkpoint");
-        conversation.save_locked(&mut saved)?;
-        crate::send_trace::phase("child notice acknowledgements");
-        for mut run in runs {
+        for run in &mut runs {
             run.notified = true;
-            self.store.db.lock().expect("database lock").execute(
-                "UPDATE subagent_runs SET metadata=?2 WHERE id=?1",
-                params![run.run_id, serde_json::to_string(&run)?],
-            )?;
-            self.run_index().record(run);
         }
+        crate::send_trace::phase("child notice checkpoint");
+        conversation.save_locked_with(&mut saved, priority, &runs)?;
+        let mut index = self.run_index();
+        for run in runs {
+            index.record(run);
+        }
+        drop(index);
         conversation.changed();
         Ok(())
     }

@@ -88,6 +88,7 @@ pub enum Action {
     Control,
     Menu(Option<Menu>),
     Replace,
+    PolicyApplied(String, bool, Result<(), String>),
     Close,
     Expand,
 }
@@ -152,6 +153,18 @@ impl App {
     pub(super) fn browser_action(&mut self, a: Action) -> Task<Message> {
         if matches!(a, Action::Toggle) {
             self.toggle_right_panel(RightPanel::Browser);
+            return Task::none();
+        }
+        if let Action::PolicyApplied(target, replace, result) = a {
+            match result {
+                Ok(()) => {
+                    if replace && self.browser.mounted.as_deref() == Some(target.as_str()) {
+                        self.browser.mounted = None;
+                    }
+                }
+                Err(e) => self.error = Some(e),
+            }
+            self.refresh_browser();
             return Task::none();
         }
         if let Action::Scale(scale) = a {
@@ -272,11 +285,13 @@ impl App {
             }
             Action::Control => {
                 self.browser.menu = None;
-                if let Err(e) = b.control(&id, !self.browser.status.user_control) {
-                    self.error = Some(e.to_string())
-                }
-                self.refresh_browser();
-                return Task::none();
+                let user = !self.browser.status.user_control;
+                let b = b.clone();
+                let lane = Lane::Family(h.family_id(&id));
+                return self.io.run_in([lane], move || {
+                    let result = b.control(&id, user).map_err(|e| e.to_string());
+                    Message::Browser(Action::PolicyApplied(id, false, result))
+                });
             }
             Action::Menu(menu) => {
                 self.browser.menu = menu;
@@ -287,12 +302,13 @@ impl App {
                 return Task::none();
             }
             Action::Replace => {
-                if let Err(e) = b.set_isolated(&id, !self.browser.status.isolated) {
-                    self.error = Some(e.to_string());
-                    return Task::none();
-                }
-                self.browser.mounted = None;
-                return Task::none();
+                let isolated = !self.browser.status.isolated;
+                let b = b.clone();
+                let lane = Lane::Family(h.family_id(&id));
+                return self.io.run_in([lane], move || {
+                    let result = b.set_isolated(&id, isolated).map_err(|e| e.to_string());
+                    Message::Browser(Action::PolicyApplied(id, true, result))
+                });
             }
             Action::Expand => {
                 self.browser.menu = None;

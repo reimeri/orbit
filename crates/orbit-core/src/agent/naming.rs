@@ -26,7 +26,7 @@ impl Harness {
                 Ok(title) => {
                     let worker = Arc::clone(&conversation);
                     tokio::task::spawn_blocking(move || {
-                        let mut saved = worker.persisted.lock().expect("persistence lock");
+                        let mut saved = worker.persisted.background();
                         if worker.deleted.load(Ordering::Acquire) {
                             return;
                         }
@@ -37,7 +37,7 @@ impl Harness {
                             }
                             state.title = title;
                         }
-                        if let Err(error) = worker.save_locked(&mut saved) {
+                        if let Err(error) = worker.save_locked(&mut saved, Priority::Background) {
                             worker.state.lock().expect("session lock").entries.push(Entry::new(
                                 EntryKind::Notice,
                                 format!("Could not save the automatic session title: {error:#}. The title is retained in memory; keep Orbit open, free disk space or fix permissions, then retry saving."),

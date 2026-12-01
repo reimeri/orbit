@@ -15,6 +15,7 @@ pub mod markdown_image;
 pub mod media;
 pub mod models;
 mod output;
+pub(crate) mod priority_mutex;
 mod project_guidance;
 pub mod provider;
 pub mod questionnaire;

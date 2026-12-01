@@ -373,7 +373,7 @@ impl App {
                     let id = id.clone();
                     let h = h.clone();
                     self.tasks.push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
-                        let saved = h.edit(&id, |s| {
+                        let saved = h.edit_background(&id, |s| {
                             if let Some(input) = pending.take() {
                                 append(input, &mut s.draft, &mut s.draft_attachments);
                             }

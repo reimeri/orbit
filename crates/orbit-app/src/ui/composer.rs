@@ -9,37 +9,80 @@ impl App {
         self.draft_dirty = false;
         Some((id, self.composer_message()))
     }
+    pub(super) fn queue_new_draft_save(&mut self, draft: NewSessionDraft) {
+        let Some(h) = &self.harness else {
+            return;
+        };
+        if let Some(previous) = &self.saving_new_draft {
+            previous.cancel.store(true, Ordering::Release);
+        }
+        self.draft_save_serial += 1;
+        let generation = self.draft_save_serial;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.saving_new_draft = Some(DraftSave {
+            generation,
+            cancel: cancel.clone(),
+        });
+        let h = h.clone();
+        self.tasks.push(self.io.run_in([Lane::NewDraft], move || {
+            if cancel.load(Ordering::Acquire) {
+                return Message::NewDraftSaved(generation, Ok(()));
+            }
+            Message::NewDraftSaved(
+                generation,
+                h.store.save_new_draft_background(&draft).map_err(|e| {
+                    format!("Could not save new-session draft: {e:#}. Keep Orbit open and retry after fixing storage.")
+                }),
+            )
+        }));
+    }
+    pub(super) fn queue_session_draft_save(&mut self, id: String, draft: UserMessage) {
+        let Some(h) = &self.harness else {
+            return;
+        };
+        if let Some(previous) = self.saving_session_drafts.get(&id) {
+            previous.cancel.store(true, Ordering::Release);
+        }
+        self.draft_save_serial += 1;
+        let generation = self.draft_save_serial;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.saving_session_drafts.insert(
+            id.clone(),
+            DraftSave {
+                generation,
+                cancel: cancel.clone(),
+            },
+        );
+        let h = h.clone();
+        self.tasks.push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
+            if cancel.load(Ordering::Acquire) {
+                return Message::DraftSaved(id, generation, Ok(()));
+            }
+            let result = h.edit_background(&id, |s| {
+                s.draft = draft.text;
+                s.draft_attachments = draft.attachments;
+            }).map_err(|e| {
+                format!("Could not save draft: {e:#}. Keep Orbit open and retry after fixing storage.")
+            });
+            Message::DraftSaved(id, generation, result)
+        }));
+    }
     pub(super) fn save_draft(&mut self) {
         if self.io_busy {
             return;
         }
-        if self.new_draft_dirty
-            && !self.saving_new_draft
-            && let Some(h) = &self.harness
-        {
-            let h = h.clone();
+        if self.new_draft_dirty && self.saving_new_draft.is_none() {
             let draft = self.new_draft.clone();
             self.new_draft_dirty = false;
-            self.saving_new_draft = true;
-            self.tasks.push(self.io.run_in([Lane::NewDraft], move || Message::NewDraftSaved(
-                h.store.save_new_draft(&draft).map_err(|e| format!("Could not save new-session draft: {e:#}. Keep Orbit open and retry after fixing storage."))
-            )));
+            self.queue_new_draft_save(draft);
         }
-        if self.saving_session_draft.is_none()
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|id| !self.saving_session_drafts.contains_key(id))
             && let Some((id, draft)) = self.take_draft()
-            && let Some(h) = &self.harness
         {
-            let h = h.clone();
-            self.saving_session_draft = Some(id.clone());
-            self.tasks.push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
-                let result = h.edit(&id, |s| {
-                    s.draft = draft.text;
-                    s.draft_attachments = draft.attachments;
-                }).map_err(|e| {
-                    format!("Could not save draft: {e:#}. Keep Orbit open and retry after fixing storage.")
-                });
-                Message::DraftSaved(id, result)
-            }));
+            self.queue_session_draft_save(id, draft);
         }
     }
     pub(super) fn restore_draft(&mut self) {
@@ -213,8 +256,16 @@ impl App {
         }
         let submission = submission.1.clone();
         let queued = orbit_core::send_trace::queued();
+        // Cancel any superseded draft autosave queued on this lane so Send
+        // does not pay for a throwaway draft write it immediately clears.
+        if let Some(save) = self.saving_session_drafts.get(&id) {
+            save.cancel.store(true, Ordering::Release);
+        }
         let mut lanes = vec![Lane::Family(h.family_id(&id))];
         if draft.is_some() {
+            if let Some(save) = &self.saving_new_draft {
+                save.cancel.store(true, Ordering::Release);
+            }
             lanes.push(Lane::NewDraft);
         }
         self.tasks.push(self.io.run_in(lanes, move || {

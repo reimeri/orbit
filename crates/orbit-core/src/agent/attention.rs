@@ -39,10 +39,10 @@ impl Harness {
         let mut skipped = Vec::new();
         if !attention.ranges.is_empty() {
             // Unsaved terminal results must become durable before this query.
-            self.retry_results(&mut coordinator, &attention.parent)?;
+            self.retry_results(&mut coordinator, &attention.parent, Priority::Background)?;
             let mut resident = Vec::new();
             {
-                let mut db = self.store.db.lock().expect("database lock");
+                let mut db = self.store.db.background();
                 let tx = db.transaction()?;
                 let mut query = tx.prepare(&format!(
                     "SELECT {RUN_COLUMNS} FROM subagent_runs
@@ -100,7 +100,7 @@ impl Harness {
             ))
         };
         if let Some((c, generation, _pin)) = attention.conversation {
-            let mut saved = c.persisted.lock().expect("persistence lock");
+            let mut saved = c.persisted.background();
             {
                 let mut state = c.state.lock().expect("session lock");
                 // Selection, deletion and new work may overtake a queued action.
@@ -118,7 +118,7 @@ impl Harness {
                 c.changed();
             }
             // As with edits, retain unsaved changes in memory if storage fails.
-            c.save_locked(&mut saved)?;
+            c.save_locked(&mut saved, Priority::Background)?;
         }
         result
     }

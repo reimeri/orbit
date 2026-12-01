@@ -6,6 +6,7 @@ use crate::{
     agent::subagents::Profile,
     history::{History, Record},
     models::{DEFAULT_MODEL, MODELS, model},
+    priority_mutex::{Priority, PriorityMutex},
 };
 use anyhow::{Context, Result, bail};
 pub use forks::ForkOrigin;
@@ -15,7 +16,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -734,12 +735,16 @@ pub(crate) enum Checkpoint<'a> {
     Save(&'a [activity::Sample]),
     ConsumeDraft,
     StartRun(&'a crate::agent::subagents::RunInfo),
+    DeliverNotices(
+        &'a [activity::Sample],
+        &'a [crate::agent::subagents::RunInfo],
+    ),
 }
 
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
-    pub(crate) db: Arc<Mutex<Connection>>,
+    pub(crate) db: Arc<PriorityMutex<Connection>>,
     activity_changes: tokio::sync::watch::Sender<()>,
     _lock: Arc<nix::fcntl::Flock<File>>,
     #[cfg(test)]
@@ -764,7 +769,7 @@ impl Store {
         let path = root.join("sessions.sqlite3");
         let db = Connection::open(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4000; PRAGMA journal_size_limit=67108864; PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS project_notes (project BLOB PRIMARY KEY NOT NULL, note TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS new_session_draft (singleton INTEGER PRIMARY KEY CHECK(singleton=1), data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, updated INTEGER NOT NULL, summary TEXT NOT NULL, metadata TEXT NOT NULL);
@@ -786,7 +791,7 @@ impl Store {
         "))?;
         Ok(Self {
             root,
-            db: Arc::new(Mutex::new(db)),
+            db: Arc::new(PriorityMutex::new(db)),
             activity_changes: tokio::sync::watch::channel(()).0,
             _lock: Arc::new(lock),
             #[cfg(test)]
@@ -815,7 +820,7 @@ impl Store {
     }
     pub fn load(&self) -> Result<(Catalog, Vec<SessionSummary>, Vec<String>)> {
         let catalog = self.load_catalog()?;
-        let db = self.db.lock().expect("database lock");
+        let db = self.db.foreground();
         let mut query = db.prepare("SELECT id,summary FROM sessions ORDER BY updated DESC,id")?;
         let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut summaries = vec![];
@@ -912,7 +917,7 @@ impl Store {
     }
     /// Private UI notes are keyed by project, independent of conversation history.
     pub fn load_project_note(&self, project: &Path) -> Result<String> {
-        let db = self.db.lock().expect("database lock");
+        let db = self.read_connection()?;
         let note = db
             .query_row(
                 "SELECT note FROM project_notes WHERE project=?1",
@@ -924,7 +929,7 @@ impl Store {
     }
 
     pub fn save_project_note(&self, project: &Path, note: &str) -> Result<()> {
-        let db = self.db.lock().expect("database lock");
+        let db = self.db.background();
         let key = project.as_os_str().as_bytes();
         if note.is_empty() {
             db.execute("DELETE FROM project_notes WHERE project=?1", [key])?;
@@ -938,7 +943,7 @@ impl Store {
     }
 
     pub fn load_new_draft(&self) -> Result<NewSessionDraft> {
-        let db = self.db.lock().expect("database lock");
+        let db = self.read_connection()?;
         let json: Option<String> = db
             .query_row(
                 "SELECT data FROM new_session_draft WHERE singleton=1",
@@ -953,73 +958,109 @@ impl Store {
         }
     }
     pub fn save_new_draft(&self, draft: &NewSessionDraft) -> Result<()> {
-        self.db.lock().expect("database lock").execute(
+        self.save_new_draft_with_priority(draft, Priority::Foreground)
+    }
+    pub fn save_new_draft_background(&self, draft: &NewSessionDraft) -> Result<()> {
+        self.save_new_draft_with_priority(draft, Priority::Background)
+    }
+    fn save_new_draft_with_priority(
+        &self,
+        draft: &NewSessionDraft,
+        priority: Priority,
+    ) -> Result<()> {
+        let json = serde_json::to_string(draft)?;
+        self.db.lock(priority).execute(
             "INSERT INTO new_session_draft VALUES (1,?1) ON CONFLICT(singleton) DO UPDATE SET data=excluded.data",
-            [serde_json::to_string(draft)?],
+            [json],
         )?;
+        Ok(())
+    }
+    /// Passively fold WAL frames into the main database outside interactive writes.
+    pub fn checkpoint_wal(&self) -> Result<()> {
+        self.db
+            .background()
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
         Ok(())
     }
     /// Commit the first message and consume its shared draft in one transaction.
     pub fn commit_new_session(&self, session: &Session) -> Result<()> {
-        self.save_session_transaction(None, session, Checkpoint::ConsumeDraft)
+        self.save_session_transaction(
+            None,
+            session,
+            Checkpoint::ConsumeDraft,
+            Priority::Foreground,
+        )
     }
     pub fn save_session(&self, session: &Session) -> Result<()> {
         self.save_changes(None, session)
     }
     pub fn save_changes(&self, before: Option<&Session>, session: &Session) -> Result<()> {
-        self.save_session_transaction(before, session, Checkpoint::Save(&[]))
+        self.save_session_transaction(before, session, Checkpoint::Save(&[]), Priority::Foreground)
     }
     pub(crate) fn save_session_transaction(
         &self,
         before: Option<&Session>,
         session: &Session,
         checkpoint: Checkpoint<'_>,
+        priority: Priority,
     ) -> Result<()> {
         Uuid::parse_str(&session.id)?;
+        // Serialize all JSON and compute tree/fork diffs before claiming the single writer.
+        let summary_json = serde_json::to_string(&SessionSummary::from(session))?;
+        let metadata_json = serde_json::to_string(session)?;
+        let entries = prepare_history(before.map(|s| &s.entries), &session.entries)?;
+        let context = prepare_history(before.map(|s| &s.input), &session.input)?;
+        let forks = forks::prepare(before, session)?;
+        let start_run = match checkpoint {
+            Checkpoint::StartRun(run) => Some((run, serde_json::to_string(run)?)),
+            _ => None,
+        };
+        let delivered_runs: Vec<(&str, String)> = match checkpoint {
+            Checkpoint::DeliverNotices(_, runs) => runs
+                .iter()
+                .map(|run| Ok((run.run_id.as_str(), serde_json::to_string(run)?)))
+                .collect::<Result<_>>()?,
+            _ => Vec::new(),
+        };
+        let samples = match checkpoint {
+            Checkpoint::Save(samples) | Checkpoint::DeliverNotices(samples, _) => samples,
+            Checkpoint::ConsumeDraft | Checkpoint::StartRun(_) => &[],
+        };
         #[cfg(test)]
         let waiting = std::time::Instant::now();
         crate::send_trace::phase("database mutex");
-        let mut db = self.db.lock().expect("database lock");
+        let mut db = self.db.lock(priority);
         #[cfg(test)]
         let acquired = std::time::Instant::now();
         crate::send_trace::phase("SQLite transaction body");
         let tx = db.transaction()?;
         tx.execute("INSERT INTO sessions VALUES (?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,summary=excluded.summary,metadata=excluded.metadata",
-            params![session.id,session.updated as i64,serde_json::to_string(&SessionSummary::from(session))?,serde_json::to_string(session)?])?;
-        write_history(
-            &tx,
-            "entries",
-            &session.id,
-            before.map(|s| &s.entries),
-            &session.entries,
-        )?;
-        write_history(
-            &tx,
-            "context",
-            &session.id,
-            before.map(|s| &s.input),
-            &session.input,
-        )?;
-        forks::save(&tx, before, session)?;
-        match checkpoint {
-            Checkpoint::StartRun(run) => {
-                tx.execute("INSERT INTO subagent_runs (id,parent,session,request,metadata) VALUES (?1,?2,?3,?4,?5)", params![run.run_id,run.parent_id,run.session_id,run.request_id,serde_json::to_string(run)?])?;
+            params![session.id,session.updated as i64,summary_json,metadata_json])?;
+        write_prepared_history(&tx, "entries", &session.id, &entries)?;
+        write_prepared_history(&tx, "context", &session.id, &context)?;
+        forks::write(&tx, &session.id, &forks)?;
+        if let Some((run, metadata)) = &start_run {
+            tx.execute("INSERT INTO subagent_runs (id,parent,session,request,metadata) VALUES (?1,?2,?3,?4,?5)", params![run.run_id,run.parent_id,run.session_id,run.request_id,metadata])?;
+        }
+        for sample in samples {
+            sample.insert(&tx)?;
+        }
+        if !delivered_runs.is_empty() {
+            let mut update =
+                tx.prepare_cached("UPDATE subagent_runs SET metadata=?2 WHERE id=?1")?;
+            for (run_id, metadata) in &delivered_runs {
+                update.execute(params![run_id, metadata])?;
             }
-            Checkpoint::Save(samples) => {
-                for sample in samples {
-                    sample.insert(&tx)?;
-                }
-            }
-            Checkpoint::ConsumeDraft => {
-                tx.execute("DELETE FROM new_session_draft", [])?;
-            }
+        }
+        if matches!(checkpoint, Checkpoint::ConsumeDraft) {
+            tx.execute("DELETE FROM new_session_draft", [])?;
         }
         #[cfg(test)]
         let committing = std::time::Instant::now();
         crate::send_trace::phase("SQLite commit");
         tx.commit()?;
         crate::send_trace::phase("after commit");
-        if matches!(checkpoint, Checkpoint::Save(samples) if !samples.is_empty()) {
+        if !samples.is_empty() {
             self.activity_changes.send_replace(());
         }
         #[cfg(test)]
@@ -1046,7 +1087,7 @@ impl Store {
         ids: &std::collections::HashSet<String>,
         deleted_project: Option<&Path>,
     ) -> Result<Vec<String>> {
-        let mut db = self.db.lock().expect("database lock");
+        let mut db = self.db.foreground();
         let tx = db.transaction()?;
         let mut candidates = ids.clone();
         for id in ids {
@@ -1167,26 +1208,48 @@ fn read_history<T: Record + serde::de::DeserializeOwned + Send>(
     }
 }
 
-fn write_history<T: Record + Serialize>(
+struct PreparedHistory {
+    replace: bool,
+    changes: Vec<(i64, Option<String>)>,
+}
+
+fn prepare_history<T: Record + Serialize>(
+    before: Option<&History<T>>,
+    next: &History<T>,
+) -> Result<PreparedHistory> {
+    let empty = History::default();
+    let mut changes = Vec::new();
+    for (index, value) in before.unwrap_or(&empty).changes(next) {
+        let json = value.map(serde_json::to_string).transpose()?;
+        changes.push((index as i64, json));
+    }
+    Ok(PreparedHistory {
+        replace: before.is_none(),
+        changes,
+    })
+}
+
+fn write_prepared_history(
     db: &Connection,
     table: &str,
     id: &str,
-    before: Option<&History<T>>,
-    next: &History<T>,
+    prepared: &PreparedHistory,
 ) -> Result<()> {
-    let empty = History::default();
+    if prepared.replace {
+        db.execute(&format!("DELETE FROM {table} WHERE session=?1"), [id])?;
+    }
+    if prepared.changes.is_empty() {
+        return Ok(());
+    }
     let mut upsert = db.prepare_cached(&format!("INSERT INTO {table} VALUES (?1,?2,?3) ON CONFLICT(session,position) DO UPDATE SET data=excluded.data"))?;
     let mut delete = db.prepare_cached(&format!(
         "DELETE FROM {table} WHERE session=?1 AND position=?2"
     ))?;
-    if before.is_none() {
-        db.execute(&format!("DELETE FROM {table} WHERE session=?1"), [id])?;
-    }
-    for (index, value) in before.unwrap_or(&empty).changes(next) {
-        if let Some(value) = value {
-            upsert.execute(params![id, index as i64, serde_json::to_string(value)?])?;
+    for (index, value) in &prepared.changes {
+        if let Some(json) = value {
+            upsert.execute(params![id, index, json])?;
         } else {
-            delete.execute(params![id, index as i64])?;
+            delete.execute(params![id, index])?;
         }
     }
     Ok(())
@@ -1264,7 +1327,7 @@ mod tests {
         let loaded = store.load_session(&session.id)?;
         assert_eq!(loaded.entries, session.entries);
         assert_eq!(loaded.input, session.input);
-        let db = store.db.lock().unwrap();
+        let db = store.db.foreground();
         db.execute(
             "UPDATE entries SET data='{' WHERE session=?1 AND position=90",
             [&session.id],
@@ -1281,19 +1344,29 @@ mod tests {
         let mut session = Session::new(root.path().into(), &Settings::default());
         session.accept("committed".into());
         store.save_session(&session).unwrap();
+        store.save_project_note(root.path(), "saved note").unwrap();
+        store
+            .save_new_draft(&NewSessionDraft {
+                project: Some(root.path().into()),
+                message: "saved draft".into(),
+                attachments: vec![],
+            })
+            .unwrap();
 
         std::thread::scope(|scope| {
-            let mut db = store.db.lock().unwrap();
+            let mut db = store.db.foreground();
             let writer = db.transaction().unwrap();
             writer
                 .execute("DELETE FROM entries WHERE session=?1", [&session.id])
                 .unwrap();
             let (read, result) = std::sync::mpsc::channel();
-            let (store, id) = (&store, &session.id);
+            let (store, id, project) = (&store, &session.id, root.path());
             scope.spawn(move || {
                 let snapshot = (|| -> Result<Session> {
                     assert!(store.contains_session(id)?);
                     assert_eq!(store.activity_summary()?.tokens[0].total(), 0);
+                    assert_eq!(store.load_project_note(project)?, "saved note");
+                    assert_eq!(store.load_new_draft()?.message, "saved draft");
                     store.load_session(id)
                 })();
                 let _ = read.send(snapshot);

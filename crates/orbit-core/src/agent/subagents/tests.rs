@@ -1249,8 +1249,7 @@ fn restart_keeps_history_cold_but_addressable_and_acknowledgeable() {
         };
         store
             .db
-            .lock()
-            .unwrap()
+            .foreground()
             .execute(
                 "INSERT INTO subagent_runs
             (id,parent,session,request,metadata,result) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -1267,8 +1266,7 @@ fn restart_keeps_history_cold_but_addressable_and_acknowledgeable() {
     }
     store
         .db
-        .lock()
-        .unwrap()
+        .foreground()
         .execute(
             "UPDATE subagent_runs SET request='damaged' WHERE id='run-4'",
             [],
@@ -1329,6 +1327,7 @@ fn restart_keeps_history_cold_but_addressable_and_acknowledgeable() {
             Some(&child),
             &child,
             crate::store::Checkpoint::StartRun(&later),
+            Priority::Foreground,
         )
         .unwrap();
     h.run_index().record(later);
@@ -1386,7 +1385,12 @@ fn restart_skips_only_malformed_assignments_and_preserves_their_rows() {
             attention_acknowledged: false,
         };
         store
-            .save_session_transaction(None, &child, crate::store::Checkpoint::StartRun(&run))
+            .save_session_transaction(
+                None,
+                &child,
+                crate::store::Checkpoint::StartRun(&run),
+                Priority::Foreground,
+            )
             .unwrap();
         children.push((child, run));
     }
@@ -1442,8 +1446,7 @@ async fn restart_retains_results_and_interrupts_unfinished_work_without_waking_p
     // left it, with the original accepted task and no terminal result.
     f.h.store
         .db
-        .lock()
-        .unwrap()
+        .foreground()
         .execute(
             "UPDATE subagent_runs SET metadata=?2,result=NULL,error=NULL WHERE id=?1",
             params![run.run_id, serde_json::to_string(&run).unwrap()],

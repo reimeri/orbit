@@ -512,8 +512,7 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
                 // can hide a checkpoint that recorded usage but omitted known output.
                 f.h.store
                     .db
-                    .lock()
-                    .unwrap()
+                    .foreground()
                     .execute_batch(
                         "CREATE TABLE completion_checkpoint(metadata TEXT);
                     CREATE TRIGGER capture_completion AFTER UPDATE ON sessions
@@ -531,8 +530,7 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
                 let metadata: String =
                     f.h.store
                         .db
-                        .lock()
-                        .unwrap()
+                        .foreground()
                         .query_row("SELECT metadata FROM completion_checkpoint", [], |row| {
                             row.get(0)
                         })
@@ -627,7 +625,7 @@ async fn failed_response_checkpoint_retries_activity_once_and_notifies_only_on_c
     let mut changes = f.h.store.subscribe_activity();
     let request = f.request().await;
     sqlite::fail_writes(
-        &f.h.store.db.lock().unwrap(),
+        &f.h.store.db.foreground(),
         "response_activity",
         "activity disk failure",
     );
@@ -637,7 +635,7 @@ async fn failed_response_checkpoint_retries_activity_once_and_notifies_only_on_c
     assert_eq!(f.h.store.activity_summary().unwrap().tokens[0].output, 0);
     assert!(!changes.has_changed().unwrap());
 
-    sqlite::allow_writes(&f.h.store.db.lock().unwrap(), "response_activity");
+    sqlite::allow_writes(&f.h.store.db.foreground(), "response_activity");
     f.h.flush().unwrap();
     assert!(changes.has_changed().unwrap());
     changes.borrow_and_update();
@@ -652,7 +650,7 @@ async fn failed_tool_start_commit_rolls_back_without_dispatch() {
     let stream = f.request().await;
     // The raw call can commit. Writing its transcript entry succeeds too, but
     // the deferred constraint rejects COMMIT (including the terminal save).
-    f.h.store.db.lock().unwrap().execute_batch("
+    f.h.store.db.foreground().execute_batch("
         CREATE TABLE commit_guard (missing TEXT REFERENCES sessions(id) DEFERRABLE INITIALLY DEFERRED);
         CREATE TRIGGER reject_start AFTER INSERT ON entries WHEN json_extract(NEW.data,'$.id')='guarded'
         BEGIN INSERT INTO commit_guard VALUES ('absent'); END;
@@ -668,8 +666,7 @@ async fn failed_tool_start_commit_rolls_back_without_dispatch() {
 
     f.h.store
         .db
-        .lock()
-        .unwrap()
+        .foreground()
         .execute_batch("DROP TRIGGER reject_start")
         .unwrap();
     f.h.flush().unwrap();
@@ -720,7 +717,7 @@ async fn storage_failures_prevent_dispatch_and_retain_completed_results_for_save
             until(|| !f.saved().pending_tool_outputs.is_empty()).await;
         }
         sqlite::fail_writes(
-            &f.h.store.db.lock().unwrap(),
+            &f.h.store.db.foreground(),
             "sessions",
             "injected disk failure",
         );
@@ -745,7 +742,7 @@ async fn storage_failures_prevent_dispatch_and_retain_completed_results_for_save
                 "failed call persistence must precede execution"
             );
         }
-        sqlite::allow_writes(&f.h.store.db.lock().unwrap(), "sessions");
+        sqlite::allow_writes(&f.h.store.db.foreground(), "sessions");
         f.h.flush().unwrap();
         assert!(f.saved().in_progress_response.is_none());
         if fail_after_start {
@@ -763,7 +760,7 @@ async fn failed_transcript_checkpoint_does_not_leave_a_phantom_running_cell() {
     let stream = f.request().await;
     // The raw provider item can be saved; fail only when the tool row is checkpointed.
     sqlite::fail_writes(
-        &f.h.store.db.lock().unwrap(),
+        &f.h.store.db.foreground(),
         "entries",
         "cannot save tool row",
     );
@@ -773,7 +770,7 @@ async fn failed_transcript_checkpoint_does_not_leave_a_phantom_running_cell() {
     );
     stream.reply.send(done(0, &a)).unwrap();
     until(|| !f.c.is_turn_active()).await;
-    sqlite::allow_writes(&f.h.store.db.lock().unwrap(), "entries");
+    sqlite::allow_writes(&f.h.store.db.foreground(), "entries");
     f.h.flush().unwrap();
     assert!(matches!(
         f.saved().entries.by_id("a").unwrap().kind,
@@ -931,7 +928,7 @@ async fn restart_during_stop_does_not_hold_admission_waiting_for_final_save() {
         let mut f = Fixture::new().await;
         let _old_request = f.request().await;
         std::thread::scope(|scope| {
-            let disk = f.c.persisted.lock().unwrap();
+            let disk = f.c.persisted.foreground();
             f.h.stop(&f.c.id);
             let (started, result) = std::sync::mpsc::channel();
             let h = &f.h;

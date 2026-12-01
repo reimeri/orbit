@@ -118,6 +118,16 @@ struct PendingSettings {
     close_on_success: bool,
 }
 
+struct DraftSave {
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+struct Eviction {
+    recheck: bool,
+    cancel: Arc<AtomicBool>,
+}
+
 #[derive(Clone, Debug)]
 pub enum SettingsSave {
     Saved,
@@ -227,8 +237,10 @@ pub struct App {
     draft_session: Option<Session>,
     new_draft: NewSessionDraft,
     new_draft_dirty: bool,
-    saving_new_draft: bool,
-    saving_session_draft: Option<String>,
+    draft_save_serial: u64,
+    saving_new_draft: Option<DraftSave>,
+    saving_session_drafts: HashMap<String, DraftSave>,
+    acknowledging_completion: HashSet<String>,
     pruning_activity: bool,
     usage_summary: Option<Result<Arc<orbit_core::store::activity::Summary>, String>>,
     transcript: crate::virtual_list::List,
@@ -247,13 +259,14 @@ pub struct App {
     sidebar_keys: HashMap<String, usize>,
     next_sidebar_key: usize,
     io: crate::io_worker::Worker,
-    // One pending cleanup per body; the bit records a sweep requested since enqueue.
-    evictions: HashMap<String, bool>,
+    // One pending cleanup per body; `recheck` records a sweep requested since enqueue.
+    evictions: HashMap<String, Eviction>,
     // Present until project deletion is acknowledged: newer snapshots must
     // incorporate its outcome instead of writing the old project list.
     catalog_save_after_delete: Option<bool>,
     tasks: Vec<Task<Message>>,
     io_busy: bool,
+    pending_selection: Option<Selection>,
     switching_session: bool,
     sending_message: bool,
     send_after_import: Option<String>, // Session ID, including the provisional new-session ID.
@@ -421,9 +434,10 @@ pub enum Message {
     ApiKeySaved(Result<bool, String>),
     ApiKeyStatus(Result<bool, String>),
     Selected(Result<(Selection, Option<String>), String>),
-    NewDraftSaved(Result<(), String>),
+    NewDraftSaved(u64, Result<(), String>),
     Sent(String, UserMessage, Result<(), String>),
-    DraftSaved(String, Result<(), String>),
+    DraftSaved(String, u64, Result<(), String>),
+    CompletionAcknowledged(String, Result<(), String>),
     Paste,
     AttachmentPaths(Vec<PathBuf>),
     AttachmentLoaded(Result<crate::attachments::Input, String>),
@@ -623,8 +637,10 @@ impl App {
             draft_session: None,
             new_draft,
             new_draft_dirty: false,
-            saving_new_draft: false,
-            saving_session_draft: None,
+            draft_save_serial: 0,
+            saving_new_draft: None,
+            saving_session_drafts: HashMap::new(),
+            acknowledging_completion: HashSet::new(),
             pruning_activity: false,
             usage_summary: None,
             transcript: crate::virtual_list::List::with_overscan(CHAT_OVERSCAN),
@@ -647,6 +663,7 @@ impl App {
             catalog_save_after_delete: None,
             tasks: vec![],
             io_busy: false,
+            pending_selection: None,
             switching_session: false,
             sending_message: false,
             send_after_import: None,
@@ -1111,25 +1128,29 @@ impl App {
         self.footer_menu_open = false;
         self.worktrees.popup = None;
         if self.io_busy {
+            if fork_entry.is_none() {
+                self.pending_selection = Some(selection);
+            }
             return;
         }
+        self.pending_selection = None;
         self.find = None;
         self.file_completion.dismiss();
+        let settings = self.catalog.settings.clone();
         // A queued autosave can still fail. Keep the current draft until selection
-        // succeeds and flush it here if its last save hasn't been acknowledged.
+        // succeeds, cancel any superseded autosave, and flush once at foreground priority.
         let draft = self
             .selected
             .as_ref()
-            .filter(|id| self.draft_dirty || self.saving_session_draft.as_ref() == Some(id))
+            .filter(|id| self.draft_dirty || self.saving_session_drafts.contains_key(*id))
             .map(|id| (id.clone(), self.composer_message()));
-        let settings = self.catalog.settings.clone();
         let project = match &selection {
             Selection::Picker => None,
             Selection::Draft(path) => Some(path),
             Selection::Session(_) => self.new_draft.project.as_ref(),
         };
         let new_draft = (self.new_draft_dirty
-            || self.saving_new_draft
+            || self.saving_new_draft.is_some()
             || project != self.new_draft.project.as_ref())
         .then(|| NewSessionDraft {
             project: project.cloned(),
@@ -1142,13 +1163,22 @@ impl App {
             let mut timer =
                 std::env::var_os("ORBIT_TRACE_SESSION_SWITCH").map(|_| std::time::Instant::now());
             let mut lanes = Vec::new();
-            if new_draft.is_some() || !matches!(selection, Selection::Session(_)) {
+            if new_draft.is_some() {
+                if let Some(save) = &self.saving_new_draft {
+                    save.cancel.store(true, Ordering::Release);
+                }
                 lanes.push(Lane::NewDraft);
             }
             if let Some((id, _)) = &draft {
+                if let Some(save) = self.saving_session_drafts.get(id) {
+                    save.cancel.store(true, Ordering::Release);
+                }
                 lanes.push(Lane::Family(h.family_id(id)));
             }
             if let Selection::Session(id) = &selection {
+                if let Some(eviction) = self.evictions.get(id) {
+                    eviction.cancel.store(true, Ordering::Release);
+                }
                 lanes.push(Lane::Family(h.family_id(id)));
             }
             self.tasks.push(self.io.run_in(lanes, move || {
@@ -1168,12 +1198,8 @@ impl App {
                         mark("outgoing draft");
                         let id = if let Selection::Session(id) = &selection {
                             if fork_entry.is_none() {
-                                let conversation = h.load(id)?;
+                                let _ = h.load(id)?;
                                 mark("load");
-                                if conversation.state.lock().expect("session lock").unchecked_completion {
-                                    h.edit(id, |s| s.unchecked_completion = false)?;
-                                }
-                                mark("completion acknowledgement");
                             }
                             Some(id.as_str())
                         } else {
@@ -1212,37 +1238,58 @@ impl App {
         }
     }
     fn release_idle_session(&mut self, h: &Arc<Harness>, c: &orbit_core::agent::Conversation) {
-        if self.selected.as_ref() == Some(&c.id) || !c.idle_body() {
+        if self.selected.as_ref() == Some(&c.id)
+            || !c.idle_body()
+            || self.saving_session_drafts.contains_key(&c.id)
+        {
             return;
         }
-        if let Some(recheck) = self.evictions.get_mut(&c.id) {
-            *recheck = true;
+        if let Some(eviction) = self.evictions.get_mut(&c.id) {
+            eviction.recheck = true;
             return;
         }
-        self.evictions.insert(c.id.clone(), false);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.evictions.insert(
+            c.id.clone(),
+            Eviction {
+                recheck: false,
+                cancel: cancel.clone(),
+            },
+        );
         let h = h.clone();
         let id = c.id.clone();
         self.tasks
-            .push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
+            .push(self.io.run_in([Lane::Maintenance], move || {
                 let result = h
-                    .evict_idle(&id)
+                    .evict_idle_if(&id, &cancel)
                     .map_err(|e| format!("Could not release inactive session: {e:#}"));
                 Message::Evicted(id, result)
             }));
     }
-    fn acknowledge_focused_completion(&mut self) {
-        if self.window_focused
-            && !self.closing
-            && let (Some(h), Some(session)) = (&self.harness, &self.current_session)
+    fn acknowledge_completion(&mut self, id: String) {
+        if self.closing || !self.acknowledging_completion.insert(id.clone()) {
+            return;
+        }
+        if let Some(h) = &self.harness {
+            let h = h.clone();
+            self.tasks.push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
+                let result = h.edit_background(&id, |s| s.unchecked_completion = false).map_err(|e| {
+                    format!("Could not save completion acknowledgement: {e:#}. Keep Orbit open, fix storage, then retry saving or revisit the session.")
+                });
+                Message::CompletionAcknowledged(id, result)
+            }));
+        }
+    }
+    fn acknowledge_selected_completion(&mut self) {
+        if let Some(session) = &self.current_session
             && session.unchecked_completion
         {
-            let h = h.clone();
-            let id = session.id.clone();
-            self.tasks.push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
-                Message::Edited(h.edit(&id, |s| s.unchecked_completion = false).map_err(|e| {
-                    format!("Could not save completion acknowledgement: {e:#}. Keep Orbit open, fix storage, then retry saving or revisit the session.")
-                }))
-            }));
+            self.acknowledge_completion(session.id.clone());
+        }
+    }
+    fn acknowledge_focused_completion(&mut self) {
+        if self.window_focused {
+            self.acknowledge_selected_completion();
         }
     }
     fn stop_agent(&mut self, id: String) {
@@ -1310,13 +1357,17 @@ impl App {
             self.notifications
                 .sync(h, self.window_focused, self.selected.as_deref());
         }
-        if !self.io_busy
-            && !self.closing
-            && !self.close_requested
-            && let Some(id) = self.notification_selection.take()
-            && self.sessions.iter().any(|s| s.id == id)
-        {
-            self.select(Selection::Session(id));
+        if !self.io_busy && !self.closing && !self.close_requested {
+            if let Some(selection) = self.pending_selection.take() {
+                if !matches!(&selection, Selection::Session(id) if !self.sessions.iter().any(|s| s.id == *id))
+                {
+                    self.select(selection);
+                }
+            } else if let Some(id) = self.notification_selection.take()
+                && self.sessions.iter().any(|s| s.id == id)
+            {
+                self.select(Selection::Session(id));
+            }
         }
         if !matches!(
             self.modal,
@@ -1731,6 +1782,7 @@ impl App {
                         }
                         self.refresh();
                         self.acknowledge_selected_attention();
+                        self.acknowledge_selected_completion();
                         self.restore_draft();
                         if self
                             .current()
@@ -1788,21 +1840,40 @@ impl App {
                     }
                 }
             }
-            Message::NewDraftSaved(result) => {
-                self.saving_new_draft = false;
+            Message::NewDraftSaved(generation, result) => {
+                if self
+                    .saving_new_draft
+                    .as_ref()
+                    .is_some_and(|save| save.generation == generation)
+                {
+                    self.saving_new_draft = None;
+                }
                 if let Err(error) = result {
                     self.error = Some(error);
                     self.new_draft_dirty = true;
                 }
             }
-            Message::DraftSaved(id, result) => {
-                self.saving_session_draft = None;
+            Message::DraftSaved(id, generation, result) => {
+                if self
+                    .saving_session_drafts
+                    .get(&id)
+                    .is_some_and(|save| save.generation == generation)
+                {
+                    self.saving_session_drafts.remove(&id);
+                }
                 if let Err(error) = result {
                     self.error = Some(error);
                     if self.selected.as_ref() == Some(&id) {
                         self.draft_dirty = true;
                     }
+                } else if self.selected.as_ref() != Some(&id) && !self.io_busy && !self.closing {
+                    self.release_inactive_sessions();
                 }
+            }
+            Message::CompletionAcknowledged(id, result) => {
+                self.acknowledging_completion.remove(&id);
+                self.fail(result);
+                self.refresh();
             }
             Message::Sent(id, text, result) => {
                 self.sending_message = false;
@@ -2085,6 +2156,7 @@ impl App {
                         let h = self.harness.clone().expect("questionnaire harness");
                         let settings = self.catalog.settings.clone();
                         self.io_busy = true;
+                        self.pending_selection = None;
                         return self
                             .io
                             .run_in([Lane::Family(h.family_id(&session))], move || {
@@ -2935,9 +3007,12 @@ impl App {
                     let store = h.store.clone();
                     return self.io.run_in([Lane::Maintenance], move || {
                         Message::ActivityPruned(
-                            store.prune_activity().map_err(|e| {
-                                format!("Could not expire activity measurements: {e:#}")
-                            }),
+                            store
+                                .prune_activity()
+                                .and_then(|()| store.checkpoint_wal())
+                                .map_err(|e| {
+                                    format!("Could not expire activity measurements: {e:#}")
+                                }),
                         )
                     });
                 }
@@ -2947,7 +3022,7 @@ impl App {
                 self.fail(result);
             }
             Message::Evicted(id, result) => {
-                let recheck = self.evictions.remove(&id) == Some(true);
+                let recheck = self.evictions.remove(&id).is_some_and(|e| e.recheck);
                 // It may have been reloaded and left again before this acknowledgement.
                 if recheck
                     && result.is_ok()
@@ -3277,6 +3352,7 @@ impl App {
                         draft.project = None;
                     }
                     self.io_busy = true;
+                    self.pending_selection = None;
                     self.notes.cancel_reads(Some(&path));
                     self.catalog_save_after_delete = Some(false);
                     self.tasks.push(self.io.barrier_catalog(move |writer| {
@@ -3314,6 +3390,7 @@ impl App {
                 if let Some(h) = &self.harness {
                     let h = h.clone();
                     self.io_busy = true;
+                    self.pending_selection = None;
                     self.tasks
                         .push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
                             let result = h.remove(&id).map_err(|e| format!("{e:#}"));
@@ -3363,6 +3440,7 @@ impl App {
             return Task::none();
         }
         self.imports.retry_on_save = false;
+        self.pending_selection = None;
         self.notes.cancel_reads(None);
         if self.io_busy
             || !self.imports.is_empty()

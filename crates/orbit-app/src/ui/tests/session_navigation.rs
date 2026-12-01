@@ -435,3 +435,129 @@ async fn clean_cold_switch_does_not_wait_for_a_database_writer() {
     assert_eq!(app.editor.text(), "destination draft");
     assert!(app.error.is_none(), "{:?}", app.error);
 }
+
+#[tokio::test]
+async fn switching_to_completed_session_and_reopening_during_eviction_do_not_wait_for_db_writer() {
+    use iced::futures::StreamExt;
+    let mut app = app();
+    let store = app.harness.as_ref().unwrap().store.clone();
+    let h = app.harness.as_ref().unwrap().clone();
+    let root = app.smoke_dir.clone().unwrap();
+    let first = Session::new(root.clone(), &app.catalog.settings);
+    let mut completed = Session::new(root, &app.catalog.settings);
+    completed.unchecked_completion = true;
+    store.save_session(&first).unwrap();
+    store.save_session(&completed).unwrap();
+    dispatch(&mut app, Message::Select(first.id.clone())).await;
+
+    // 1. Opening a session with unchecked_completion switches immediately while a
+    //    SQLite writer is held, then persists the cleared badge once released.
+    let writer = rusqlite::Connection::open(store.root().join("sessions.sqlite3")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let pending = app.update(Message::Select(completed.id.clone()));
+    let mut actions = iced_runtime::task::into_stream(pending).unwrap();
+    let mut followups = Vec::new();
+    let mut selected = false;
+    while let Some(action) = tokio::time::timeout(Duration::from_secs(1), actions.next())
+        .await
+        .expect("switch to completed session must not wait for DB writer")
+    {
+        if let iced_runtime::Action::Output(message) = action {
+            selected |= matches!(message, Message::Selected(_));
+            followups.push(app.update(message));
+            if selected {
+                break;
+            }
+        }
+    }
+    assert!(selected);
+    assert_eq!(app.selected.as_ref(), Some(&completed.id));
+    writer.execute_batch("ROLLBACK").unwrap();
+    drain(&mut app, Task::batch(followups)).await;
+    assert!(
+        !store
+            .load_session(&completed.id)
+            .unwrap()
+            .unchecked_completion
+    );
+
+    // 2. Switching away from a dirty completed session queues eviction on the
+    //    maintenance lane; clicking back immediately must not wait for that eviction.
+    {
+        let c = h.get(&completed.id).unwrap();
+        let mut st = c.state.lock().unwrap();
+        st.unchecked_completion = true;
+        st.updated += 1;
+    }
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let to_first = app.update(Message::Select(first.id.clone()));
+    let mut stream = iced_runtime::task::into_stream(to_first).unwrap();
+    let mut first_followups = Vec::new();
+    while let Some(action) = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("clean switch to first")
+    {
+        if let iced_runtime::Action::Output(message) = action {
+            let done = matches!(message, Message::Selected(_));
+            first_followups.push(app.update(message));
+            if done {
+                break;
+            }
+        }
+    }
+    assert_eq!(app.selected.as_ref(), Some(&first.id));
+
+    let back = app.update(Message::Select(completed.id.clone()));
+    let mut back_stream = iced_runtime::task::into_stream(back).unwrap();
+    let mut back_followups = Vec::new();
+    let mut reopened = false;
+    while let Some(action) = tokio::time::timeout(Duration::from_secs(1), back_stream.next())
+        .await
+        .expect("reopening session must not wait behind blocked eviction")
+    {
+        if let iced_runtime::Action::Output(message) = action {
+            reopened |= matches!(message, Message::Selected(_));
+            back_followups.push(app.update(message));
+            if reopened {
+                break;
+            }
+        }
+    }
+    assert!(reopened);
+    assert_eq!(app.selected.as_ref(), Some(&completed.id));
+    writer.execute_batch("ROLLBACK").unwrap();
+    drain(
+        &mut app,
+        Task::batch(first_followups.into_iter().chain(back_followups)),
+    )
+    .await;
+    assert!(app.error.is_none(), "{:?}", app.error);
+}
+
+#[tokio::test]
+async fn sidebar_click_during_send_is_honored_after_send_completes() {
+    let mut app = app();
+    let store = app.harness.as_ref().unwrap().store.clone();
+    let root = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, root.clone()).await;
+    let first = app.selected.clone().unwrap();
+    stored_session(&mut app, root).await;
+    let second = app.selected.clone().unwrap();
+    dispatch(&mut app, Message::Select(first.clone())).await;
+    type_message(&mut app, "send before switching").await;
+
+    let writer = rusqlite::Connection::open(store.root().join("sessions.sqlite3")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let send_task = app.update(Message::Send(first.clone()));
+    assert!(app.io_busy);
+    let click_task = app.update(Message::Select(second.clone()));
+    writer.execute_batch("ROLLBACK").unwrap();
+    drain(&mut app, Task::batch([send_task, click_task])).await;
+
+    assert_eq!(app.selected.as_ref(), Some(&second));
+    assert_eq!(
+        store.load_session(&first).unwrap().entries[0].text,
+        "send before switching"
+    );
+    assert!(app.error.is_none(), "{:?}", app.error);
+}

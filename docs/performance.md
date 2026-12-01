@@ -8,21 +8,35 @@ limits. Execution limits remain per conversation; no global admission cap was ad
 
 - `sessions.sqlite3` is the session store. Metadata, ordered transcript records,
   and ordered provider context commit in one SQLite transaction (WAL mode,
-  `synchronous=FULL`). Persistent tree diffs update only changed records. A draft
-  update does not serialize or rewrite historical entries or provider input.
+  `synchronous=NORMAL`, periodic passive WAL checkpoints on `Lane::Maintenance`
+  and shutdown). JSON serialization and persistent tree/fork diffs run before
+  acquiring the database writer lock. A draft update does not serialize or
+  rewrite historical entries or provider input.
+- `Store.db` and `Conversation.persisted` use two-tier priority locks (foreground
+  interactive sends/edits ahead of background agent/tool saves and housekeeping,
+  FIFO within each tier) so bursts of concurrent `code_mode` tool saves cannot
+  starve message submission or session switching.
 - UI storage jobs are FIFO for the resources they touch: a parent and its
   children form one family; the shared new-session draft and catalog have
-  their own lanes. A switch flushes dirty drafts before opening its target,
-  without reserving a clean outgoing family. Stop waits for a preceding send
+  their own lanes. A switch cancels superseded draft autosaves and flushes dirty
+  drafts at foreground priority before opening its target, without reserving a
+  clean outgoing family; `unchecked_completion` badges clear asynchronously
+  after selection, and sidebar clicks during an in-flight `io_busy` transition
+  are remembered instead of dropped. Stop waits for a preceding send
   or filing in its own family, not for unrelated families. Project deletion
-  and final shutdown still drain all earlier jobs. Periodic pruning has its
-  own lane and never runs as part of a response save or statistics read.
+  and final shutdown still drain all earlier jobs. Periodic activity pruning,
+  passive WAL checkpoints, and idle body eviction run on `Lane::Maintenance`;
+  eviction flushes outside family/load gates and yields immediately if the
+  session is re-selected.
   Core lifecycle operations take family-specific admission locks; cold loads
   and eviction exclude each other by session ID, even during metadata recovery.
   Conversation persistence has its own ordering lock; it snapshots state
   before writing and does not hold the conversation state lock across disk I/O.
   Agent async tasks offload saves to blocking workers. Message acceptance commits
-  before it is published; tool-start boundaries commit before commands launch.
+  before it is published; tool-start boundaries commit before commands launch,
+  while pre-completion `exec`/`exec_command` status updates coalesce into the
+  immediate completion checkpoint. Subagent completion notices commit alongside
+  their `subagent_runs` notification flags in one transaction.
 - Cold session loads use a separate read-only WAL connection. Metadata,
   transcript, provider context and fork points come from a single committed
   snapshot, even during a turn save. Large transcript/context batches decode in

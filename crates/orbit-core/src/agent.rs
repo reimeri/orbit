@@ -8,6 +8,7 @@ pub mod subagents;
 use crate::{
     auth::Auth,
     code_mode::{Calls, CodeMode, Event as CodeEvent},
+    priority_mutex::{Priority, PriorityMutex},
     provider::{Provider, is_tool_call},
     questionnaire::Pending,
     shell::Shell,
@@ -95,7 +96,7 @@ pub struct Conversation {
     code: CodeMode,
     live_calls: Arc<Calls>,
     last_settings: Mutex<Settings>,
-    persisted: Mutex<Option<Session>>,
+    persisted: PriorityMutex<Option<Session>>,
     pending_activity: Mutex<Vec<crate::store::activity::Sample>>,
     submissions: AtomicU64,
     turn_generation: AtomicU64,
@@ -156,11 +157,17 @@ impl Conversation {
     fn commit_change(
         &self,
         saved: &mut Option<Session>,
+        priority: Priority,
         edit: impl Fn(&mut Session),
     ) -> Result<()> {
         let mut candidate = self.snapshot();
         edit(&mut candidate);
-        self.store.save_changes(saved.as_ref(), &candidate)?;
+        self.store.save_session_transaction(
+            saved.as_ref(),
+            &candidate,
+            crate::store::Checkpoint::Save(&[]),
+            priority,
+        )?;
         *saved = Some(candidate);
         edit(&mut self.state.lock().expect("session lock"));
         Ok(())
@@ -192,7 +199,15 @@ impl Conversation {
         self.state.lock().expect("session lock").clone()
     }
     // Lock ordering: persistence -> state. Disk I/O never holds the state lock.
-    fn save_locked(&self, saved: &mut Option<Session>) -> Result<()> {
+    fn save_locked(&self, saved: &mut Option<Session>, priority: Priority) -> Result<()> {
+        self.save_locked_with(saved, priority, &[])
+    }
+    fn save_locked_with(
+        &self,
+        saved: &mut Option<Session>,
+        priority: Priority,
+        delivered_runs: &[subagents::RunInfo],
+    ) -> Result<()> {
         if self.deleted.load(Ordering::Acquire) || !self.loaded.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -202,14 +217,18 @@ impl Conversation {
                 std::mem::take(&mut *self.pending_activity.lock().expect("activity lock"));
             (state.clone(), samples)
         };
-        if samples.is_empty() && saved.as_ref() == Some(&snapshot) {
+        if samples.is_empty() && delivered_runs.is_empty() && saved.as_ref() == Some(&snapshot) {
             return Ok(());
         }
-        if let Err(error) = self.store.save_session_transaction(
-            saved.as_ref(),
-            &snapshot,
-            crate::store::Checkpoint::Save(&samples),
-        ) {
+        let checkpoint = if delivered_runs.is_empty() {
+            crate::store::Checkpoint::Save(&samples)
+        } else {
+            crate::store::Checkpoint::DeliverNotices(&samples, delivered_runs)
+        };
+        if let Err(error) =
+            self.store
+                .save_session_transaction(saved.as_ref(), &snapshot, checkpoint, priority)
+        {
             // A normal save or flush retries the measurements as well as the transcript.
             self.pending_activity
                 .lock()
@@ -221,7 +240,10 @@ impl Conversation {
         Ok(())
     }
     pub fn save(&self) -> Result<()> {
-        self.save_locked(&mut self.persisted.lock().expect("persistence lock"))
+        self.save_with_priority(Priority::Background)
+    }
+    fn save_with_priority(&self, priority: Priority) -> Result<()> {
+        self.save_locked(&mut self.persisted.lock(priority), priority)
     }
     async fn save_async(self: &Arc<Self>) -> Result<()> {
         let conversation = self.clone();
@@ -253,7 +275,7 @@ impl Conversation {
         generation: u64,
         cancel: &CancellationToken,
     ) -> Option<(Result<String>, Result<()>)> {
-        let mut saved = self.persisted.lock().expect("persistence lock");
+        let mut saved = self.persisted.background();
         let text = {
             let mut state = self.state.lock().expect("session lock");
             let cancelled = cancel.is_cancelled();
@@ -295,7 +317,7 @@ impl Conversation {
             self.running.store(false, Ordering::Release);
             text
         };
-        let checkpoint = self.save_locked(&mut saved);
+        let checkpoint = self.save_locked(&mut saved, Priority::Background);
         if let Err(error) = &checkpoint {
             let mut state = self.state.lock().expect("session lock");
             if self.turn_generation.load(Ordering::Acquire) == generation && !cancel.is_cancelled()
@@ -472,7 +494,7 @@ impl Harness {
             let harness = self.weak.clone();
             let observer = Arc::new(move |event: CodeEvent| -> Result<()> {
                 let conversation = target.upgrade().context("Conversation closed")?;
-                let mut saved = conversation.persisted.lock().expect("persistence lock");
+                let mut saved = conversation.persisted.background();
                 if conversation.deleted.load(Ordering::Acquire) {
                     bail!("Session deleted");
                 }
@@ -509,7 +531,7 @@ impl Harness {
                                 request: Arc::new(crate::questionnaire::Request::parse(&input)?),
                             };
                             conversation
-                                .commit_change(&mut saved, |s| {
+                                .commit_change(&mut saved, Priority::Background, |s| {
                                     s.entries.push(entry(None));
                                     s.async_questions.push(q.clone());
                                 })
@@ -554,9 +576,11 @@ impl Harness {
                             unreachable!("execution status belongs to a tool entry");
                         };
                         *command_status = Some(status);
-                        // The invocation checkpoints its current cell status with its
+                        // The invocation checkpoints its current status with its
                         // result. After a yield, exits need their own checkpoint.
-                        if name == "exec" && !*complete {
+                        if matches!(name.as_str(), "exec" | "exec_command") && !*complete {
+                            drop(session);
+                            conversation.changed();
                             return Ok(());
                         }
                     }
@@ -599,7 +623,7 @@ impl Harness {
                         }
                     }
                 }
-                let result = conversation.save_locked(&mut saved);
+                let result = conversation.save_locked(&mut saved, Priority::Background);
                 if let Err(error) = &result {
                     conversation.state.lock().expect("session lock").entries.push(Entry::new(EntryKind::Notice,format!("Could not save tool state: {error:#}. Fix storage and retry saving before quitting.")));
                 }
@@ -693,7 +717,7 @@ impl Harness {
                 turn_usage: Mutex::new(TurnUsage::default()),
                 cancel: Mutex::new(CancellationToken::new()),
                 deleted: AtomicBool::new(false),
-                persisted: Mutex::new(saved),
+                persisted: PriorityMutex::new(saved),
                 pending_activity: Mutex::default(),
                 submissions: AtomicU64::new(0),
                 turn_generation: AtomicU64::new(0),
@@ -769,7 +793,7 @@ impl Harness {
     fn load_locked(&self, id: &str) -> Result<Arc<Conversation>> {
         if let Some(c) = self.get(id) {
             if !c.loaded.load(Ordering::Acquire) {
-                let mut saved = c.persisted.lock().expect("persistence lock");
+                let mut saved = c.persisted.foreground();
                 let session = self.store.load_session(id)?;
                 *saved = Some(session.clone());
                 *c.state.lock().expect("session lock") = session;
@@ -823,21 +847,43 @@ impl Harness {
         Ok(())
     }
     pub fn evict_idle(&self, id: &str) -> Result<()> {
+        self.evict_idle_if(id, &AtomicBool::new(false))
+    }
+    pub fn evict_idle_if(&self, id: &str, cancel: &AtomicBool) -> Result<()> {
+        // Flush any dirty metadata before taking family/load gates so a slow write
+        // cannot block reopening, sending to, or stopping this family.
+        if let Some(c) = self.get(id) {
+            if cancel.load(Ordering::Acquire)
+                || !c.idle_body()
+                || c.code.is_executing()
+                || self.active_children(id) > 0
+            {
+                return Ok(());
+            }
+            c.save_with_priority(Priority::Background)?;
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let (_library, family) = self.admit(id);
         let _coordinator = family.lock().expect("family lifecycle");
         let body = self.load_gate(id);
         let _loading = body.lock().expect("loading lock");
         let Some(c) = self.get(id) else { return Ok(()) };
-        if !c.idle_body() || c.code.is_executing() || self.active_children(id) > 0 {
+        if cancel.load(Ordering::Acquire)
+            || !c.idle_body()
+            || c.code.is_executing()
+            || self.active_children(id) > 0
+        {
             return Ok(());
         }
         // The coordinator/loading guards exclude new starts and eviction.
         // Skip running/finalizing work before waiting on its storage lock,
         // otherwise a slow save would delay Stop and new turns.
-        let mut saved = c.persisted.lock().expect("persistence lock");
-        c.save_locked(&mut saved)?;
+        let mut saved = c.persisted.background();
+        c.save_locked(&mut saved, Priority::Background)?;
         let mut state = c.state.lock().expect("session lock");
-        if Arc::strong_count(&c.attention_pin) > 1 {
+        if cancel.load(Ordering::Acquire) || Arc::strong_count(&c.attention_pin) > 1 {
             return Ok(());
         }
         self.summaries
@@ -864,9 +910,10 @@ impl Harness {
         let _library = self.library.write().expect("library lock");
         let results = self.flush_results();
         for c in self.all() {
-            c.save()?;
+            c.save_with_priority(Priority::Foreground)?;
         }
-        results
+        let checkpoint = self.store.checkpoint_wal();
+        results.and(checkpoint)
     }
     pub fn get(&self, id: &str) -> Option<Arc<Conversation>> {
         self.conversations
@@ -890,7 +937,7 @@ impl Harness {
         if crate::models::model(&conversation.state.lock().expect("session lock").model).is_some() {
             return Ok(false);
         }
-        let mut saved = conversation.persisted.lock().expect("persistence lock");
+        let mut saved = conversation.persisted.foreground();
         drop(loading);
         let mut session = conversation.snapshot();
         if !session.reconcile_model(settings) {
@@ -907,10 +954,21 @@ impl Harness {
         Ok(true)
     }
     pub fn edit(&self, id: &str, edit: impl FnOnce(&mut Session)) -> Result<()> {
+        self.edit_with_priority(id, Priority::Foreground, edit)
+    }
+    pub fn edit_background(&self, id: &str, edit: impl FnOnce(&mut Session)) -> Result<()> {
+        self.edit_with_priority(id, Priority::Background, edit)
+    }
+    fn edit_with_priority(
+        &self,
+        id: &str,
+        priority: Priority,
+        edit: impl FnOnce(&mut Session),
+    ) -> Result<()> {
         let body = self.load_gate(id);
         let loading = body.lock().expect("loading lock");
         let conversation = self.load_locked(id)?;
-        let mut saved = conversation.persisted.lock().expect("persistence lock");
+        let mut saved = conversation.persisted.lock(priority);
         drop(loading);
         let metadata_changed = {
             let mut state = conversation.state.lock().expect("session lock");
@@ -922,7 +980,7 @@ impl Harness {
             before != SessionSummary::from(&*state)
         };
         // Failed writes retain unsaved changes in memory for retry, never discard user work.
-        let result = conversation.save_locked(&mut saved);
+        let result = conversation.save_locked(&mut saved, priority);
         if metadata_changed {
             self.catalog_revision.fetch_add(1, Ordering::Release);
         }
@@ -997,8 +1055,8 @@ impl Harness {
                 // Finish outstanding durable delivery before filing. Stopped turns may
                 // retain queued input/notices; filing preserves them without resuming.
                 if self.run_index().runs(id).any(|r| !r.notified) {
-                    self.retry_results(&mut coordinator, id)
-                        .and_then(|()| self.deliver_notices(&mut coordinator, id))
+                    self.retry_results(&mut coordinator, id, Priority::Foreground)
+                        .and_then(|()| self.deliver_notices(&mut coordinator, id, Priority::Foreground))
                         .context("Could not finish saving child results before filing the session. Keep Orbit open, check disk space and permissions, then retry")?;
                 }
                 Some(kind)
@@ -1115,7 +1173,7 @@ impl Harness {
         let (_library, family) = self.admit(id);
         let _coordinator = family.lock().expect("family lifecycle");
         let c = self.load(id)?;
-        let mut saved = c.persisted.lock().expect("persistence lock");
+        let mut saved = c.persisted.foreground();
         anyhow::ensure!(
             c.state
                 .lock()
@@ -1125,7 +1183,7 @@ impl Harness {
                 .any(|q| q.id == request),
             "This questionnaire is no longer active"
         );
-        c.commit_change(&mut saved, |s| {
+        c.commit_change(&mut saved, Priority::Foreground, |s| {
             s.async_questions.retain(|q| q.id != request)
         })?;
         self.catalog_revision.fetch_add(1, Ordering::Release);
@@ -1183,11 +1241,11 @@ impl Harness {
             "Wait for compaction to finish before sending a message"
         );
         crate::send_trace::phase("pending child notices");
-        self.retry_results(&mut coordinator, id)?;
-        self.deliver_notices(&mut coordinator, id)?;
+        self.retry_results(&mut coordinator, id, Priority::Foreground)?;
+        self.deliver_notices(&mut coordinator, id, Priority::Foreground)?;
         let needs_start = {
             crate::send_trace::phase("persistence lock");
-            let mut saved = conversation.persisted.lock().expect("persistence lock");
+            let mut saved = conversation.persisted.foreground();
             crate::send_trace::phase("prepare checkpoint");
             let idle_boundary = !conversation.is_running();
             let mut candidate = conversation.snapshot();

@@ -212,20 +212,18 @@ fn restore<T: Record + DeserializeOwned>(rows: &mut History<T>, json: &str) -> R
     Ok(())
 }
 
-pub(super) fn save(db: &Connection, before: Option<&Session>, next: &Session) -> Result<()> {
-    if before.is_none() {
-        if let Some(o) = &next.origin {
-            db.execute(
-                "INSERT OR IGNORE INTO fork_media SELECT ?1,owner FROM fork_media WHERE session=?2",
-                params![next.id, o.parent],
-            )?;
-            db.execute(
-                "INSERT OR IGNORE INTO fork_media VALUES (?1,?2)",
-                params![next.id, o.parent],
-            )?;
-        }
-        db.execute("DELETE FROM fork_points WHERE session=?1", [&next.id])?;
-    }
+pub(super) struct Prepared<'a> {
+    replace: bool,
+    parent_media: Option<&'a str>,
+    points: Vec<(
+        i64,
+        String,
+        std::borrow::Cow<'a, str>,
+        std::borrow::Cow<'a, str>,
+    )>,
+}
+
+pub(super) fn prepare<'a>(before: Option<&Session>, next: &'a Session) -> Result<Prepared<'a>> {
     let start = before
         .and_then(|s| s.points.records.get_max())
         .map_or(0, |(i, _)| i + 1);
@@ -236,32 +234,67 @@ pub(super) fn save(db: &Connection, before: Option<&Session>, next: &Session) ->
         .range(..start)
         .next_back()
         .map(|(_, p)| p);
+    let mut points = Vec::new();
     for (index, p) in next.points.records.range(start..) {
-        let encoded;
         let (entries, input) = match &p.history {
-            PointHistory::Stored(d) => (&d.entries, &d.input),
+            PointHistory::Stored(d) => (
+                std::borrow::Cow::Borrowed(d.entries.as_str()),
+                std::borrow::Cow::Borrowed(d.input.as_str()),
+            ),
             PointHistory::Live((entries, input)) => {
                 let base = previous.map_or(&empty, |p| {
                     p.history.decoded().expect("checkpoint baseline")
                 });
-                encoded = (
-                    serde_json::to_string(&delta(&base.0, entries))?,
-                    serde_json::to_string(&delta(&base.1, input))?,
-                );
-                (&encoded.0, &encoded.1)
+                (
+                    std::borrow::Cow::Owned(serde_json::to_string(&delta(&base.0, entries))?),
+                    std::borrow::Cow::Owned(serde_json::to_string(&delta(&base.1, input))?),
+                )
             }
         };
-        db.execute(
-            "INSERT INTO fork_points VALUES (?1,?2,?3,?4,?5)",
-            params![
-                next.id,
-                *index as i64,
-                serde_json::to_string(&p.context)?,
-                entries,
-                input
-            ],
-        )?;
+        points.push((
+            *index as i64,
+            serde_json::to_string(&p.context)?,
+            entries,
+            input,
+        ));
         previous = Some(p);
+    }
+    Ok(Prepared {
+        replace: before.is_none(),
+        parent_media: before
+            .is_none()
+            .then(|| next.origin.as_ref().map(|o| o.parent.as_str()))
+            .flatten(),
+        points,
+    })
+}
+
+pub(super) fn write(db: &Connection, session_id: &str, prepared: &Prepared<'_>) -> Result<()> {
+    if prepared.replace {
+        if let Some(parent) = prepared.parent_media {
+            db.execute(
+                "INSERT OR IGNORE INTO fork_media SELECT ?1,owner FROM fork_media WHERE session=?2",
+                params![session_id, parent],
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO fork_media VALUES (?1,?2)",
+                params![session_id, parent],
+            )?;
+        }
+        db.execute("DELETE FROM fork_points WHERE session=?1", [session_id])?;
+    }
+    if prepared.points.is_empty() {
+        return Ok(());
+    }
+    let mut insert = db.prepare_cached("INSERT INTO fork_points VALUES (?1,?2,?3,?4,?5)")?;
+    for (position, state, entries, input) in &prepared.points {
+        insert.execute(params![
+            session_id,
+            position,
+            state,
+            entries.as_ref(),
+            input.as_ref()
+        ])?;
     }
     Ok(())
 }
@@ -309,7 +342,7 @@ mod tests {
         session.checkpoint()?;
         session.accept("second".into());
         db.save_session(&session)?;
-        db.db.lock().unwrap().execute(
+        db.db.foreground().execute(
             "UPDATE fork_points SET input='{' WHERE session=?1 AND position=1",
             [&session.id],
         )?;

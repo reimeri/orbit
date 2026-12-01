@@ -35,7 +35,7 @@ fn unrelated_send_and_stop_do_not_wait_for_session_persistence() {
     let a = make();
     let b = make();
     std::thread::scope(|scope| {
-        let disk = a.persisted.lock().unwrap();
+        let disk = a.persisted.foreground();
         let send = |id: &str| {
             crate::send_trace::run(crate::send_trace::queued(), || {
                 h.send(id, "request", "Hello".into(), Settings::default())
@@ -1621,8 +1621,7 @@ fn deleting_a_cold_parent_does_not_deserialize_its_transcript() {
     let h = Harness::new(store.clone(), store.load().unwrap().1).unwrap();
     store
         .db
-        .lock()
-        .unwrap()
+        .foreground()
         .execute(
             "UPDATE entries SET data='broken' WHERE session=?1",
             [&session.id],
@@ -1668,4 +1667,113 @@ fn repair_does_not_repeat_successful_calls_and_closes_orphans() {
     );
     repair_calls(&mut s);
     assert_eq!(s.input.len(), 4);
+}
+
+#[test]
+fn foreground_edit_preempts_queued_background_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().into()).unwrap();
+    let h = Harness::new(store.clone(), vec![]).unwrap();
+    let session = Session::new(dir.path().into(), &Settings::default());
+    let id = session.id.clone();
+    store.save_session(&session).unwrap();
+    let c = h.load(&id).unwrap();
+
+    // Record the exact commit order via a SQLite trigger on sessions.
+    store
+        .db
+        .foreground()
+        .execute_batch(
+            "CREATE TABLE commit_order(seq INTEGER PRIMARY KEY AUTOINCREMENT, draft TEXT);
+             CREATE TRIGGER log_commit AFTER UPDATE ON sessions BEGIN
+                 INSERT INTO commit_order(draft) VALUES (json_extract(NEW.metadata, '$.draft'));
+             END;",
+        )
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        let holder = c.persisted.background();
+        let (bg_ready_tx, bg_ready_rx) = std::sync::mpsc::channel();
+        let (fg_ready_tx, fg_ready_rx) = std::sync::mpsc::channel();
+        let c_bg = c.clone();
+        let bg = scope.spawn(move || {
+            c_bg.state.lock().unwrap().draft = "background".into();
+            bg_ready_tx.send(()).unwrap();
+            c_bg.save().unwrap();
+        });
+        bg_ready_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        let h_fg = h.clone();
+        let id_fg = id.clone();
+        let fg = scope.spawn(move || {
+            fg_ready_tx.send(()).unwrap();
+            h_fg.edit(&id_fg, |s| s.draft = "foreground".into())
+                .unwrap();
+        });
+        fg_ready_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        drop(holder);
+        fg.join().unwrap();
+        bg.join().unwrap();
+    });
+
+    let first_draft: String = store
+        .db
+        .foreground()
+        .query_row(
+            "SELECT draft FROM commit_order ORDER BY seq LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(first_draft, "foreground");
+}
+
+#[test]
+fn nested_exec_command_skips_pre_completion_status_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().into()).unwrap();
+    let h = Harness::new(store.clone(), vec![]).unwrap();
+    let session = Session::new(dir.path().into(), &Settings::default());
+    let id = session.id.clone();
+    store.save_session(&session).unwrap();
+    let c = h.load(&id).unwrap();
+
+    store
+        .db
+        .foreground()
+        .execute_batch(
+            "CREATE TABLE save_count(n INTEGER);
+             CREATE TRIGGER count_saves AFTER UPDATE ON sessions BEGIN
+                 INSERT INTO save_count VALUES (1);
+             END;",
+        )
+        .unwrap();
+
+    let script = r#"
+const cmds = Array.from({length: 4}, (_, i) =>
+    tools.exec_command({cmd: "printf 'ok-" + i + "'", shell: "/bin/sh", login: false})
+);
+await Promise.all(cmds);
+text("done");
+"#;
+    let out = c
+        .code
+        .exec_output(script, "outer", &CancellationToken::new())
+        .unwrap();
+    assert!(!out.failed, "{}", out.summary());
+
+    let commits: i64 = store
+        .db
+        .foreground()
+        .query_row("SELECT COUNT(*) FROM save_count", [], |r| r.get(0))
+        .unwrap();
+    // 4 nested commands need at most 2 commits each (start + finish) plus at most 1
+    // late post-completion exit status per command, never 4 commits per fast command.
+    assert!(
+        commits <= 12,
+        "expected redundant pre-completion status commits to be skipped, got {commits}"
+    );
 }

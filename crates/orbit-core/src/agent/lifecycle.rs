@@ -130,10 +130,7 @@ impl Harness {
             .collect();
         let family: Vec<_> = order.into_iter().filter_map(|id| self.get(id)).collect();
         // Exclude late native callbacks: none can recreate a just-deleted row.
-        let _saved: Vec<_> = family
-            .iter()
-            .map(|c| c.persisted.lock().expect("persistence lock"))
-            .collect();
+        let _saved: Vec<_> = family.iter().map(|c| c.persisted.foreground()).collect();
         // Serialize publication with logical deletion, not merely directory cleanup.
         let mut media_leases: Vec<_> = family
             .iter()

@@ -227,7 +227,7 @@ impl Browser {
     pub fn new(store: crate::store::Store) -> Result<Arc<Self>> {
         let mut state = State::default();
         {
-            let db = store.db.lock().unwrap();
+            let db = store.db.foreground();
             let mut query =
                 db.prepare("SELECT session, isolated, user_control FROM browser_policy")?;
             for row in
@@ -254,7 +254,7 @@ impl Browser {
         }))
     }
     fn save_policy(&self, id: &str, isolated: bool, user: bool) -> Result<()> {
-        self.store.db.lock().unwrap().execute("INSERT INTO browser_policy(session,isolated,user_control) VALUES (?1,?2,?3) ON CONFLICT(session) DO UPDATE SET isolated=excluded.isolated,user_control=excluded.user_control",rusqlite::params![id,isolated,user])?;
+        self.store.db.foreground().execute("INSERT INTO browser_policy(session,isolated,user_control) VALUES (?1,?2,?3) ON CONFLICT(session) DO UPDATE SET isolated=excluded.isolated,user_control=excluded.user_control",rusqlite::params![id,isolated,user])?;
         Ok(())
     }
     pub fn subscribe(&self) -> watch::Receiver<()> {
