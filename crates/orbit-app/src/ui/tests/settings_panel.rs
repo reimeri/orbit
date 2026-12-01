@@ -657,13 +657,13 @@ async fn reset_buttons_select_their_credit_and_spent_rows_cannot_return_from_an_
     .await;
     dispatch(&mut app, poll.clone()).await;
     let panel = displayed_text(app.settings_panel(), size);
-    assert!(panel.contains("Reset applied."));
+    assert!(!panel.contains("Reset applied."));
     assert!(!panel.contains("Use reset"));
 
     dispatch(&mut app, Message::Account(Some("second account".into()))).await;
     dispatch(&mut app, poll).await;
     let panel = displayed_text(app.settings_panel(), size);
-    assert!(!panel.contains("Use reset") && !panel.contains("Reset applied."));
+    assert!(!panel.contains("Use reset"));
 }
 
 #[tokio::test]

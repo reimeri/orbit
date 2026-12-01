@@ -109,16 +109,16 @@ impl App {
         if result.is_ok() {
             self.resets.request_ids.remove(&id);
         }
-        self.resets.feedback = Some(match result {
-            Ok(ResetOutcome::Reset | ResetOutcome::AlreadyRedeemed) => "Reset applied.".into(),
-            Ok(ResetOutcome::NoCredit) => "This reset is no longer available.".into(),
+        self.resets.feedback = match result {
+            Ok(ResetOutcome::Reset | ResetOutcome::AlreadyRedeemed) => None,
+            Ok(ResetOutcome::NoCredit) => Some("This reset is no longer available.".into()),
             Ok(ResetOutcome::NothingToReset) => {
-                "No usage limit is eligible for a reset right now.".into()
+                Some("No usage limit is eligible for a reset right now.".into())
             }
-            Err(error) => format!(
+            Err(error) => Some(format!(
                 "Could not confirm the reset: {error}. Check the refreshed list before retrying."
-            ),
-        });
+            )),
+        };
         // Restart both polls. Responses started before redemption must not restore a spent credit.
         self.account_generation += 1;
         self.resets.list = None;
