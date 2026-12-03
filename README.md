@@ -15,17 +15,17 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
   - Image viewing and generation
   - Web search
   - [Integrated browser](docs/browser.md)
-- Subagents
+  - Subagents
 - [File tags](docs/file-tags.md) and [pasted or dropped attachments](docs/images.md#attach-files-to-chat)
 - Spell checking
 - Markdown and LaTEX rendering. Image rendering from local and remote files also supported
 - Git worktrees for parallel sessions
 - Skill support
-- Crashes don't corrupt conversations
+- Durable sessions which allow resuming even after a crash
 
 ## Install
 
-Orbit requires x86_64 Linux, a Wayland desktop.
+Orbit requires x86_64 Linux, and only supports Wayland desktop.
 
 ### AppImage
 
