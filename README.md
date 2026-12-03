@@ -14,7 +14,7 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
   - [Async questionnaires](docs/questionnaires.md)
   - Image viewing and generation
   - Web search
-  - [Integrated Chromium browser](docs/browser.md): one shared user/agent tab per session
+  - [Integrated browser](docs/browser.md)
 - Subagents
 - [File tags](docs/file-tags.md) and [pasted or dropped attachments](docs/images.md#attach-files-to-chat)
 - Spell checking
