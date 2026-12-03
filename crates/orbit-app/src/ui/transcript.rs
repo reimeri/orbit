@@ -373,15 +373,7 @@ impl App {
                     .align_y(iced::Center);
                 header = header.push(ellipsized_text(&summary.label(active), 12., None));
                 if working && summary.tools > 0 {
-                    let progress = if summary.running > 0 {
-                        format!(
-                            "{} completed · {} running",
-                            summary.completed, summary.running
-                        )
-                    } else {
-                        format!("{} completed", summary.completed)
-                    };
-                    header = header.push(text(progress).size(11).style(theme::muted));
+                    header = header.push(text(summary.progress()).size(11).style(theme::muted));
                 }
                 if summary.show_failures() {
                     header = header.push(

@@ -16,7 +16,8 @@ or a logical line in code and tool output. Drag to extend by the same unit.
 - Completed groups summarize actual tool-call counts and delegation counts by
   explicit profile (for example, “1 review · 2 explore”). Live
   groups show the current tool/input or reasoning heading, with completed/running
-  counts kept separate from the ellipsized preview. Completed counts include both
+  counts kept separate from the ellipsized preview. Zero counts are omitted.
+  Completed counts include both
   successful and failed calls. The failed count appears only for groups with more
   than 10 actual tool calls and more than 50% of those calls failed (running calls
   remain in the denominator). Hidden code-mode wrappers and subagent completion

@@ -233,10 +233,21 @@ impl App {
         }
         // Size against the actual transcript lane, including after a panel resize.
         use iced::Length::FillPortion;
+        // A preceding message footer already provides the prompt's leading space.
+        let previous_has_footer = i > 0
+            && matches!(
+                session.entries[i - 1].kind,
+                EntryKind::User { .. } | EntryKind::Reply { final_at: Some(_) }
+            );
+        let top = if previous_has_footer {
+            0.
+        } else {
+            CONTROLS_HEIGHT
+        };
         row![
             space().width(FillPortion(1)),
             container(message)
-                .padding(iced::Padding::ZERO.top(CONTROLS_HEIGHT))
+                .padding(iced::Padding::ZERO.top(top))
                 .align_right(FillPortion(2))
         ]
         .into()

@@ -547,6 +547,52 @@ async fn message_footers_copy_source_and_only_date_recorded_replies() {
 }
 
 #[tokio::test]
+async fn reply_footers_and_image_captions_do_not_add_an_extra_gap_before_the_next_prompt() {
+    let mut app = app();
+    use chrono::TimeZone as _;
+    let recorded = chrono::Local
+        .with_ymd_and_hms(2025, 9, 15, 22, 34, 0)
+        .single()
+        .unwrap()
+        .timestamp() as u64;
+    let mut measure = |final_at, source: &str| {
+        let mut session = Session::new(app.smoke_dir.clone().unwrap(), &app.catalog.settings);
+        session
+            .entries
+            .push(Entry::new(EntryKind::Reply { final_at }, source));
+        session.accept("Check the return leg".into());
+        app.current_session = Some(session);
+        app.rebuild_transcript();
+        app.prepare_visible();
+
+        let bounds = ui_bounds(app.center(), iced::Size::new(900., 1200.));
+        let tail = bounds.label("Route checked");
+        let prompt = bounds.label("Check the return leg");
+        let bottom = tail.y + tail.height;
+        let footer_gap = final_at.map(|_| {
+            let time = bounds.label("Monday 10:34 PM");
+            bounds.rightmost_control_at(time.center_y()).y - bottom
+        });
+        (prompt.y - bottom, footer_gap)
+    };
+    let (ordinary, _) = measure(None, "Route checked");
+    let (with_footer, text_gap) = measure(Some(recorded), "Route checked");
+    let (_, caption_gap) = measure(
+        Some(recorded),
+        "Map preview:\n\n![Route checked](route.png)",
+    );
+    assert!(
+        ordinary > 0. && (ordinary - with_footer).abs() <= 1.,
+        "a footer should not push the next prompt farther away: {ordinary} vs {with_footer}"
+    );
+    let (text_gap, caption_gap) = (text_gap.unwrap(), caption_gap.unwrap());
+    assert!(
+        caption_gap >= 0. && (text_gap - caption_gap).abs() <= 1.,
+        "Copy should sit as close to a caption as to text: {text_gap} vs {caption_gap}"
+    );
+}
+
+#[tokio::test]
 async fn copying_again_keeps_the_check_until_the_new_timeout() {
     use iced::futures::StreamExt as _;
     let mut app = app();

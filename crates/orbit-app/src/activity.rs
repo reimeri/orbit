@@ -88,6 +88,14 @@ impl Summary {
         self.tools > 10 && self.failed > self.tools / 2
     }
 
+    pub fn progress(&self) -> String {
+        match (self.completed, self.running) {
+            (0, running) => format!("{running} running"),
+            (completed, 0) => format!("{completed} completed"),
+            (completed, running) => format!("{completed} completed · {running} running"),
+        }
+    }
+
     pub fn label(&self, active: bool) -> String {
         let mut parts = Vec::new();
         if self.running > 0 || active {
@@ -706,7 +714,9 @@ mod tests {
         .into();
         let mut p = Projection::default();
         p.sync(&source);
-        assert_eq!(p.block(2).summary.as_ref().unwrap().running, 2);
+        let summary = p.block(2).summary.as_ref().unwrap();
+        assert_eq!(summary.running, 2);
+        assert_eq!(summary.progress(), "2 running");
         if let EntryKind::Tool {
             complete, failed, ..
         } = &mut source[2].kind
@@ -720,6 +730,7 @@ mod tests {
             (summary.completed, summary.running, summary.failed),
             (1, 1, 1)
         );
+        assert_eq!(summary.progress(), "1 completed · 1 running");
         assert_eq!(summary.label(true), "cargo test -p core");
         assert!(p.sync(&source).is_none());
         source.push(entry("reason", EntryKind::Reasoning, "**Next step**"));

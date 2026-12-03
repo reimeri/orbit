@@ -38,6 +38,20 @@ impl App {
         );
         harness.insert(waiting);
 
+        let user = |sent_at, text: &str| {
+            Entry::new(
+                EntryKind::User {
+                    questionnaire: None,
+                    skills: vec![],
+                    tagged_files: vec![],
+                    attachments: vec![],
+                    sent_at,
+                    steering: false,
+                },
+                text,
+            )
+        };
+        let reply = |final_at, text: &str| Entry::new(EntryKind::Reply { final_at }, text);
         let command = |cmd: &str, output: &str, complete: bool| {
             Entry::new(
                 EntryKind::Tool {
@@ -55,28 +69,19 @@ impl App {
                 "",
             )
         };
-        let inspect = command(
-            "rg -n 'TileCache' src/map",
-            "src/map/cache.rs:18:pub struct TileCache {",
-            true,
-        );
-        let test = command(
-            "cargo test --test tile_cache",
-            "running 3 tests\ntest evicts_the_oldest_tile ... ok\ntest keeps_visible_tiles ... ok\ntest reuses_tiles_after_pan ... ok",
-            true,
-        );
-        self.details
-            .groups
-            .extend([inspect.id.clone(), test.id.clone()]);
-        self.details.expanded.insert(test.id.clone());
         session.entries = vec![
-            Entry::new(EntryKind::User { questionnaire: None, skills: vec![], tagged_files: vec![], attachments: vec![], sent_at: 1_750_000_123, steering: false }, "Panning back to a trail reloads the same map tiles. Can we reuse them without growing memory usage?"),
-            Entry::new(EntryKind::Reply { final_at: None }, "I’ll trace how tiles leave the viewport, then add a test for panning away and back."),
-            inspect,
-            Entry::new(EntryKind::Reply { final_at: None }, "The renderer was dropping tiles as soon as they left the screen. I’ve added a **bounded tile cache**: visible tiles stay pinned, and the oldest offscreen tile makes room for the next one."),
-            test,
-            command("cargo bench --bench map_pan", "", false),
-        ].into();
+            user(1_750_000_123, "If I pan away from a trail and come straight back, the tiles flash gray. Are we fetching them twice?"),
+            command("rg -n 'retain|remove' src/map", "src/map/viewport.rs:84:        tiles.retain(|id, _| visible.contains(id));", true),
+            command("cargo run --example trace_pan -- ridge-loop", "ridge-loop: 18 unique tiles, 30 fetches", true),
+            reply(Some(1_750_000_188), "Yes. As soon as a tile leaves the viewport, we drop it. On the ridge loop we fetched 30 tiles for just 18 distinct locations."),
+            user(1_750_000_239, "Keep the last few tiles around, but cap the cache at 32 MiB. A long hike shouldn’t keep eating memory."),
+            reply(None, "I’ll count decoded bytes, not tiles: a high-resolution tile takes four times as much room. Only offscreen tiles count toward the cache budget."),
+            command("cargo test --test tile_cache", "test revisit_without_fetch ... ok\ntest evicts_to_byte_budget ... ok", true),
+            command("cargo run --example trace_pan -- ridge-loop", "ridge-loop: 18 unique tiles, 18 fetches", true),
+            reply(None, "Backtracking now reuses all 12 tiles on the return leg. The cache drops the **least recently used** offscreen tiles first. I’ll check peak usage on the longer route, too."),
+            command("cargo bench --bench map_pan -- long-route", "", false),
+        ]
+        .into();
         self.git.insert(
             project,
             crate::git::Info::Changes {

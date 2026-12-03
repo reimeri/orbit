@@ -545,7 +545,10 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             body = body.push(images.view(url));
         }
         body = body.push(caption);
-        let content = container(body).max_width(640).padding(settings.spacing.0);
+        // Let the surrounding Markdown or message footer supply the gap after the caption.
+        let content = container(body)
+            .max_width(640)
+            .padding(iced::Padding::new(settings.spacing.0).bottom(0.));
         if title.is_empty() {
             content.into()
         } else {
