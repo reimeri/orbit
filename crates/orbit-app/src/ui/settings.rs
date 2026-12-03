@@ -361,14 +361,18 @@ impl App {
                     (!self.api_key_draft.trim().is_empty()).then_some(Message::SaveApiKey)
                 )
             ]
+            .push(configured.then(|| {
+                crate::icons::tip(
+                    theme::button(Icon::Trash2.view(16.))
+                        .padding(8)
+                        .style(theme::danger_text)
+                        .on_press(Message::RemoveApiKey),
+                    "Remove saved API key",
+                )
+            }))
             .spacing(8)
             .align_y(Center)
         ]
-        .push(configured.then(|| {
-            theme::action("Remove key")
-                .style(theme::danger_text)
-                .on_press(Message::RemoveApiKey)
-        }))
         .spacing(14)
     }
 

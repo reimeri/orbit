@@ -189,7 +189,8 @@ Restart marks unfinished calls interrupted; it never replays a generation reques
   Each image call snapshots the saved settings; changing settings does not mutate
   a request already underway.
 
-**Settings → Account** has a masked API-key entry, Save key, and Remove key.
+**Settings → Account** has a masked API-key field. Once a key is saved, use the
+trash icon beside **Save key** to remove it.
 Credentials are in private `image-api-key.json` alongside the application's
 existing OAuth storage, not in `settings.json`, transcripts or model prompts.
 There is no environment override. OAuth sign-out does not remove the API key.
