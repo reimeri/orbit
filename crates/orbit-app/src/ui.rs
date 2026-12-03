@@ -4433,7 +4433,7 @@ impl App {
                     .width(TOOLBAR_BUTTON_HEIGHT)
                     .height(TOOLBAR_BUTTON_HEIGHT)
                     .padding(5)
-                    .style(secondary)
+                    .style(theme::primary)
                     .on_press_maybe(
                         (!manual_compaction
                             && !self.io_busy

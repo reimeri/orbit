@@ -300,12 +300,11 @@ impl App {
             .spacing(8)
             .into()
         } else {
-            theme::button(
-                Icon::LogIn.label(theme::primary_label("Sign in with ChatGPT").size(14), 15.),
-            )
-            .padding([8, 12])
-            .on_press_maybe(self.harness.as_ref().map(|_| Message::Login))
-            .into()
+            theme::button(Icon::LogIn.label("Sign in with ChatGPT", 14.))
+                .style(theme::primary)
+                .padding([8, 12])
+                .on_press_maybe(self.harness.as_ref().map(|_| Message::Login))
+                .into()
         };
         let configured = self.api_key_configured;
         let key = text_input(

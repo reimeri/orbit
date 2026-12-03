@@ -3,7 +3,10 @@
 //! Controls/rows use 8 px corners; cards, editors and floating surfaces use 12 px.
 //! Tiny decorations use 4 px. Edge-to-edge panels, dividers, selection rectangles,
 //! and icon geometry intentionally do not use the surface radius.
-use iced::theme::{Base, palette::mix};
+use iced::theme::{
+    Base,
+    palette::{Pair, mix},
+};
 use iced::{
     Color, Element, Theme,
     widget::{
@@ -50,6 +53,7 @@ pub struct Colors {
     pub secondary: Color,
     pub secondary_hover: Color,
     pub popover: Color,
+    menu_highlight: Pair,
     pub search: Color,
     pub error_surface: Color,
     pub selection: Color,
@@ -59,18 +63,22 @@ pub struct Colors {
 /// Keep the hue of a foreground (notably project badges and status text) as
 /// close to its original color as the surface allows.
 pub fn contrasting_ink(ink: Color, surface: Color) -> Color {
+    with_contrast(ink, surface, 4.5)
+}
+
+fn with_contrast(color: Color, surface: Color, minimum: f32) -> Color {
+    if color.relative_contrast(surface) >= minimum {
+        return color;
+    }
     let target =
         if surface.relative_contrast(Color::BLACK) > surface.relative_contrast(Color::WHITE) {
             Color::BLACK
         } else {
             Color::WHITE
         };
-    if ink.relative_contrast(surface) >= 4.5 {
-        return ink;
-    }
     for step in 1..=20 {
-        let candidate = mix(ink, target, step as f32 / 20.);
-        if candidate.relative_contrast(surface) >= 4.5 {
+        let candidate = mix(color, target, step as f32 / 20.);
+        if candidate.relative_contrast(surface) >= minimum {
             return candidate;
         }
     }
@@ -89,6 +97,8 @@ impl Colors {
         } else {
             (muted, bg.base.text)
         };
+        // The highlight is the only selection cue in a native pick-list row.
+        let highlight = with_contrast(mix(bg.strong.color, p.primary, 0.18), bg.weaker.color, 3.);
         Self {
             background: p.background,
             text: bg.base.text,
@@ -106,6 +116,10 @@ impl Colors {
             // Keep the specified foreground and adjust the hover fill if necessary.
             secondary_hover: contrasting_ink(bg.strong.color, button_hover),
             popover: bg.weaker.color,
+            menu_highlight: Pair {
+                color: highlight,
+                text: contrasting_ink(bg.base.text, highlight),
+            },
             search: bg.weak.color,
             error_surface: mix(p.background, p.danger, 0.12),
             selection: p.primary.scale_alpha(0.35),
@@ -152,11 +166,11 @@ pub fn default_colors() -> &'static Colors {
     &preset(DEFAULT_THEME).colors
 }
 
-/// Use this constructor so buttons without an explicit variant get our radius too.
+/// A neutral control by default. Reserve the accent treatment for the main action.
 pub fn button<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> widget::Button<'a, Message> {
-    widget::button(content).style(primary)
+    widget::button(content).style(secondary)
 }
 
 /// Shared sizing for labeled form and dialog actions (not icon buttons or menu rows).
@@ -172,7 +186,7 @@ pub fn primary_label(label: &str) -> widget::Text<'_> {
 }
 
 pub fn primary_action<'a, Message: 'a>(label: &'a str) -> widget::Button<'a, Message> {
-    action(primary_label(label))
+    action(label).style(primary)
 }
 
 pub fn cancel<'a, Message: 'a>(label: &'a str) -> widget::Button<'a, Message> {
@@ -180,27 +194,37 @@ pub fn cancel<'a, Message: 'a>(label: &'a str) -> widget::Button<'a, Message> {
 }
 
 pub fn primary(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
-    let mut style = button_widget::primary(theme, status);
-    style.border.radius = RADIUS_CONTROL.into();
-    style
+    let c = colors(theme);
+    tonal_button(c, c.accent, status)
 }
 
 pub fn danger(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
-    let mut style = button_widget::danger(theme, status);
-    let palette = theme.extended_palette().danger;
-    match status {
-        button_widget::Status::Active | button_widget::Status::Pressed => {
-            style.background = Some(palette.strong.color.into());
-            style.text_color = palette.strong.text;
-        }
-        button_widget::Status::Hovered => {
-            style.background = Some(palette.base.color.into());
-            style.text_color = palette.base.text;
-        }
-        button_widget::Status::Disabled => {}
+    let c = colors(theme);
+    tonal_button(c, c.danger, status)
+}
+
+fn tonal_button(c: &Colors, tint: Color, status: button_widget::Status) -> button_widget::Style {
+    use button_widget::Status;
+
+    // Keep most of the panel color; put the emphasis in the label and keyline.
+    let tinted = |wash, line| {
+        let fill = mix(c.panel, tint, wash);
+        (fill, mix(c.border, tint, line), contrasting_ink(tint, fill))
+    };
+    let (fill, edge, ink) = match status {
+        Status::Active => tinted(0.08, 0.26),
+        Status::Hovered => tinted(0.14, 0.48),
+        Status::Pressed => tinted(0.20, 0.64),
+        Status::Disabled => (c.panel, c.border, c.muted),
+    };
+    button_widget::Style {
+        background: Some(fill.into()),
+        text_color: ink,
+        border: iced::border::rounded(RADIUS_CONTROL)
+            .width(BORDER_WIDTH)
+            .color(edge),
+        ..Default::default()
     }
-    style.border.radius = RADIUS_CONTROL.into();
-    style
 }
 
 pub fn text_button(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
@@ -325,6 +349,9 @@ pub fn pick_list_menu(theme: &Theme) -> menu::Style {
     let c = colors(theme);
     let mut style = menu::default(theme);
     style.background = c.popover.into();
+    style.text_color = c.text;
+    style.selected_background = c.menu_highlight.color.into();
+    style.selected_text_color = c.menu_highlight.text;
     style.border = iced::border::rounded(RADIUS_CONTROL)
         .color(c.border)
         .width(BORDER_WIDTH);
@@ -437,10 +464,10 @@ pub fn secondary(theme: &Theme, status: button_widget::Status) -> button_widget:
     let c = colors(theme);
     let mut style = text_button(theme, status);
     style.background = Some(
-        if matches!(status, button_widget::Status::Hovered) {
-            c.secondary_hover
-        } else {
-            c.secondary
+        match status {
+            button_widget::Status::Hovered => c.secondary_hover,
+            button_widget::Status::Disabled => c.panel,
+            button_widget::Status::Active | button_widget::Status::Pressed => c.secondary,
         }
         .into(),
     );
@@ -547,6 +574,11 @@ mod tests {
         use button_widget::Status;
         for theme in Theme::ALL {
             let c = colors(theme);
+            assert_ne!(
+                secondary(theme, Status::Active),
+                secondary(theme, Status::Disabled),
+                "{theme}: unavailable controls must not look actionable"
+            );
             let (idle, hover) = match theme {
                 Theme::Moonfly => (iced::color!(0xA5A5A5), iced::color!(0xBDBDBD)),
                 _ => (c.muted, c.text),
@@ -570,6 +602,46 @@ mod tests {
                     foreground.relative_contrast(fill) >= 4.5,
                     "{theme} {status:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn dropdown_highlight_distinguishes_the_row_without_obscuring_its_label() {
+        for theme in Theme::ALL {
+            let style = pick_list_menu(theme);
+            let (iced::Background::Color(menu), iced::Background::Color(row)) =
+                (style.background, style.selected_background)
+            else {
+                panic!("expected solid dropdown surfaces");
+            };
+            assert!(row.relative_contrast(menu) >= 3., "{theme}");
+            assert!(
+                style.selected_text_color.relative_contrast(row) >= 4.5,
+                "{theme}"
+            );
+        }
+    }
+
+    #[test]
+    fn tonal_actions_keep_labels_readable_in_every_state() {
+        use button_widget::Status;
+        for theme in Theme::ALL {
+            for status in [
+                Status::Active,
+                Status::Hovered,
+                Status::Pressed,
+                Status::Disabled,
+            ] {
+                for style in [primary(theme, status), danger(theme, status)] {
+                    let Some(iced::Background::Color(fill)) = style.background else {
+                        panic!("expected a solid action surface");
+                    };
+                    assert!(
+                        style.text_color.relative_contrast(fill) >= 4.5,
+                        "{theme} {status:?}"
+                    );
+                }
             }
         }
     }

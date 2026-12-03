@@ -484,6 +484,7 @@ impl App {
         content = content.push(
             container(
                 theme::button(Icon::Plus.label("New worktree", 14.))
+                    .style(theme::primary)
                     .width(Fill)
                     .on_press_maybe(enabled.then_some(msg(Action::Bases))),
             )
