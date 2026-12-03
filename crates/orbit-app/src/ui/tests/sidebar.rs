@@ -539,6 +539,7 @@ async fn hidden_background_turn_animates_only_when_shown_and_returns_when_finish
     stored_session(&mut app, root.clone()).await;
     let mut session = Session::new(root, &app.catalog.settings);
     session.title = "Background task".into();
+    session.updated = orbit_core::store::now() - 5 * 3600;
     let h = app.harness.as_ref().unwrap().clone();
     let other = h.insert(session);
     other.running.store(true, Ordering::Release);
@@ -558,8 +559,9 @@ async fn hidden_background_turn_animates_only_when_shown_and_returns_when_finish
         Message::ToggleCollapsed(CollapsedSection::Working),
     )
     .await;
-    let shown = sidebar(&app);
-    assert!(shown.contains("Background task") && shown.contains("! · "));
+    let shown = ui_bounds(app.sidebar(), Size::new(320., 600.)).labels;
+    assert!(shown.iter().any(|(label, _)| label == "Background task"));
+    assert!(shown.iter().any(|(label, _)| label == "5h"));
     assert_activity_clock(&app, true).await;
 
     dispatch(

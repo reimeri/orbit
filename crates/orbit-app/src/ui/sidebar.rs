@@ -106,7 +106,7 @@ impl App {
             SessionStatus::Idle
         }
     }
-    fn session_age_label(&self, session: &SessionSummary, status: SessionStatus) -> String {
+    fn session_age_label(&self, session: &SessionSummary) -> String {
         let children = self
             .child_statuses
             .get(&session.id)
@@ -115,8 +115,6 @@ impl App {
         let age = age(session.updated);
         if children.running > 0 {
             format!("● {} · {age}", children.running)
-        } else if children.needs_attention || status == SessionStatus::Question {
-            format!("! · {age}")
         } else {
             age
         }
@@ -350,7 +348,7 @@ impl App {
                     }
                     // Age restarts on accepted input and successful completion, not streaming.
                     let status = *status;
-                    let age = self.session_age_label(session, status);
+                    let age = self.session_age_label(session);
                     let project_line = |leading, trailing: Element<'static, Message>| {
                         row![
                             leading,
@@ -581,7 +579,7 @@ impl App {
                 let active = self.parent_id() == Some(session.id.as_str());
                 let (_, badge) = self.session_project_label(&session.project, 16.);
                 let row: Element<'_, Message> = if kind == CollapsedSection::Working {
-                    let age = self.session_age_label(session, SessionStatus::Working);
+                    let age = self.session_age_label(session);
                     mouse_area(
                         theme::button(session_wave::wave(
                             container(
