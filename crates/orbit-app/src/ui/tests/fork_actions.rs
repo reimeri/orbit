@@ -268,7 +268,20 @@ async fn fork_separator_marks_the_inherited_boundary_with_and_without_new_messag
     );
     dispatch(&mut app, Message::ShowForks(None)).await;
     h.remove(&parent).unwrap();
-    dispatch(&mut app, Message::Changed).await;
+    let changed = app.update(Message::Changed);
+    drain(&mut app, changed).await;
     assert!(!matches!(app.right_panel, Some(RightPanel::Forks(_))));
     assert!(chat_text(&app).contains("Parent deleted"));
+    h.remove(&id).unwrap();
+    let changed = app.update(Message::Changed);
+    drain(&mut app, changed).await;
+    let Some(RightPanel::Forks(panel)) = app.presented_panel() else {
+        panic!("exiting fork family")
+    };
+    assert!(
+        displayed_text(app.forks_panel(panel), Size::new(360., 500.))
+            .contains("0 related conversations")
+    );
+    settle_panel(&mut app);
+    assert!(app.presented_panel().is_none());
 }

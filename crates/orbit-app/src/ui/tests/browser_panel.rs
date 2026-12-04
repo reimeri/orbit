@@ -4,7 +4,7 @@ use iced::advanced::Renderer as _;
 use iced_runtime::{UserInterface, user_interface::Cache};
 
 #[tokio::test]
-async fn clicking_a_project_outside_the_browser_blurs_the_page() {
+async fn outside_mouse_and_touch_presses_blur_browser_controls() {
     let mut app = app();
     let project = PathBuf::from("/divider-focus");
     app.catalog.projects.push(Project {
@@ -41,6 +41,29 @@ async fn clicking_a_project_outside_the_browser_blurs_the_page() {
         "{messages:?}"
     );
     assert!(!app.browser.page_focused());
+
+    let address = widget::Id::new("browser-location");
+    ui.operate(
+        &renderer,
+        &mut iced::advanced::widget::operation::focusable::focus::<()>(address.clone()),
+    );
+    let mut bounds = UiBounds::default();
+    ui.operate(&renderer, &mut bounds);
+    assert_eq!(bounds.focused.as_ref(), Some(&address));
+    let position = bounds.label("Focus test project").center();
+    ui.update(
+        &[iced::Event::Touch(iced::touch::Event::FingerPressed {
+            id: iced::touch::Finger(1),
+            position,
+        })],
+        mouse::Cursor::Available(position),
+        &mut renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut vec![],
+    );
+    let mut bounds = UiBounds::default();
+    ui.operate(&renderer, &mut bounds);
+    assert_ne!(bounds.focused.as_ref(), Some(&address));
 }
 
 async fn refresh_frame(app: &mut App) {

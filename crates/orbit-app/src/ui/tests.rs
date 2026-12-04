@@ -45,6 +45,14 @@ async fn stored_session(app: &mut App, path: PathBuf) {
 pub(super) async fn dispatch(app: &mut App, message: Message) {
     let task = app.update(message);
     drain(app, task).await;
+    // Simulate the display reaching idle for tests that interact with settled controls.
+    settle_panel(app);
+}
+
+fn settle_panel(app: &mut App) {
+    if let Some(motion) = &app.panel_motion {
+        let _ = app.update(Message::PanelFrame(motion.last + Duration::from_secs(2)));
+    }
 }
 pub(super) async fn drain(app: &mut App, task: Task<Message>) {
     use iced::futures::StreamExt;

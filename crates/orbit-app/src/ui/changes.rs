@@ -25,6 +25,12 @@ struct Detail {
     result: Option<Result<Arc<Patch>, String>>,
 }
 impl State {
+    pub(super) fn stop_loading(&mut self) {
+        for detail in self.expanded.values_mut() {
+            detail.task = None; // abort_on_drop
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.project = None;
         self.files = None;
@@ -114,7 +120,8 @@ impl App {
                 }
             }
             Action::Patch(path, id, result) => {
-                if let Some(d) = self.changes.expanded.get_mut(&path)
+                if self.right_panel == Some(RightPanel::Changes)
+                    && let Some(d) = self.changes.expanded.get_mut(&path)
                     && d.request == id
                 {
                     if let Ok(patch) = &result

@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 #[derive(PartialEq, Eq)]
 pub(super) enum RightPanel {
@@ -9,6 +10,48 @@ pub(super) enum RightPanel {
     Notes,
     Settings,
     Worktrees,
+}
+
+// Render-only state; logical close still releases the browser and flushes notes immediately.
+pub(super) struct ClosingPanel {
+    pub panel: RightPanel,
+    pub browser: Option<Box<browser::State>>,
+    pub note: Option<PathBuf>,
+}
+
+pub(super) struct Motion {
+    width: f32,
+    velocity: f32,
+    pub last: Instant,
+    closing: Option<ClosingPanel>,
+}
+
+impl Motion {
+    fn new(width: f32, velocity: f32, closing: Option<RightPanel>) -> Self {
+        Self {
+            width,
+            velocity,
+            last: Instant::now(),
+            closing: closing.map(|panel| ClosingPanel {
+                panel,
+                browser: None,
+                note: None,
+            }),
+        }
+    }
+
+    fn advance(&mut self, now: Instant, target: f32) -> bool {
+        // Exact critically damped spring step; independent of the display's refresh rate.
+        const RATE: f32 = 30.;
+        let t = now.saturating_duration_since(self.last).as_secs_f32();
+        self.last = self.last.max(now);
+        let offset = self.width - target;
+        let slope = self.velocity + RATE * offset;
+        let decay = (-RATE * t).exp();
+        self.width = target + (offset + slope * t) * decay;
+        self.velocity = (self.velocity - RATE * slope * t) * decay;
+        (self.width - target).abs() < 0.3 && self.velocity.abs() < 8.
+    }
 }
 
 pub(super) struct PanelButton {
@@ -178,18 +221,81 @@ impl App {
     }
 
     pub(super) fn set_right_panel(&mut self, next: Option<RightPanel>) {
-        match self.right_panel {
-            Some(RightPanel::Settings) => {
-                self.discard_settings_edits();
+        let width = self.revealed_panel_width();
+        let velocity = self.panel_motion.as_ref().map_or(0., |m| m.velocity);
+        let previous = std::mem::replace(&mut self.right_panel, next);
+        if previous == Some(RightPanel::Settings) {
+            self.discard_settings_edits();
+        }
+        if self.right_panel.is_some() {
+            let moving = previous.is_none() || self.panel_motion.is_some();
+            self.finish_panel_motion();
+            self.panel_mount = self.panel_mount.wrapping_add(1);
+            if previous == Some(RightPanel::Changes) {
+                self.changes.clear();
             }
-            Some(RightPanel::Changes) => self.changes.clear(),
-            _ => {}
+            // If the outgoing strip already covers the new panel (e.g. an
+            // expanded browser), it is fully revealed. Don't carry an exit
+            // velocity past that endpoint and briefly pull it closed again.
+            if moving && width < self.panel_width() + DIVIDER_LINE_WIDTH {
+                self.panel_motion = Some(Motion::new(width, velocity, None));
+            }
+        } else if let Some(panel) = previous {
+            if panel == RightPanel::Changes {
+                self.changes.stop_loading();
+            }
+            self.panel_motion = Some(Motion::new(width, velocity, Some(panel)));
         }
         if matches!(self.context_menu, Some(ContextMenu::Panels(_))) {
             self.context_menu = None;
         }
         self.worktrees.popup = None;
-        self.right_panel = next;
         self.view_epoch = self.view_epoch.wrapping_add(1);
+    }
+
+    pub(super) fn presented_panel(&self) -> Option<&RightPanel> {
+        self.right_panel
+            .as_ref()
+            .or_else(|| self.closing_panel().map(|p| &p.panel))
+    }
+
+    pub(super) fn closing_panel(&self) -> Option<&ClosingPanel> {
+        self.panel_motion.as_ref()?.closing.as_ref()
+    }
+
+    pub(super) fn closing_panel_mut(&mut self) -> Option<&mut ClosingPanel> {
+        self.panel_motion.as_mut()?.closing.as_mut()
+    }
+
+    pub(super) fn revealed_panel_width(&self) -> f32 {
+        let full = self.panel_width() + DIVIDER_LINE_WIDTH;
+        self.panel_motion.as_ref().map_or_else(
+            || if self.right_panel.is_some() { full } else { 0. },
+            |m| m.width.clamp(0., full),
+        )
+    }
+
+    fn finish_panel_motion(&mut self) {
+        if let Some(closing) = self.panel_motion.take().and_then(|motion| motion.closing) {
+            if closing.panel == RightPanel::Changes {
+                self.changes.clear();
+            }
+            if let Some(path) = closing.note {
+                self.release_closed_note(&path);
+            }
+        }
+    }
+
+    pub(super) fn advance_panel(&mut self, now: Instant) {
+        let target = if self.right_panel.is_some() {
+            self.panel_width() + DIVIDER_LINE_WIDTH
+        } else {
+            0.
+        };
+        if let Some(motion) = &mut self.panel_motion
+            && motion.advance(now, target)
+        {
+            self.finish_panel_motion();
+        }
     }
 }

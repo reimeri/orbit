@@ -301,7 +301,13 @@ impl App {
         .into()
     }
     pub(super) fn forks_panel<'a>(&'a self, panel: &'a Panel) -> Element<'a, Message> {
-        let rows = &self.forks.families[&panel.family];
+        // The family may disappear while its outgoing drawer is still visible.
+        let rows = self
+            .forks
+            .families
+            .get(&panel.family)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let count = rows.len();
         let mut items = column![].spacing(CARD_GAP);
         let colors = &self.preset().colors;

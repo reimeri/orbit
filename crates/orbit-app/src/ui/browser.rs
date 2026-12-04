@@ -108,19 +108,27 @@ impl App {
         if self.browser.mounted.as_deref() == next.as_ref().map(|x| x.0.as_str()) {
             return;
         }
-        let Some(h) = self.harness.as_ref() else {
+        let Some(h) = self.harness.clone() else {
             return;
         };
-        if let Some(id) = self.browser.mounted.take() {
-            h.browser.hide(&id);
+        if let Some(id) = &self.browser.mounted {
+            h.browser.hide(id);
         }
         let size = self.browser.size;
         let scale = self.browser.scale;
-        self.browser = State {
-            size,
-            scale,
-            ..State::default()
-        };
+        let previous = std::mem::replace(
+            &mut self.browser,
+            State {
+                size,
+                scale,
+                ..State::default()
+            },
+        );
+        if let Some(closing) = self.closing_panel_mut()
+            && closing.panel == RightPanel::Browser
+        {
+            closing.browser = Some(Box::new(previous));
+        }
         if let Some((id, path)) = next {
             self.browser.mounted = Some(id.clone());
             if let Err(e) = h.browser.show(&id, &path) {
@@ -328,8 +336,14 @@ impl App {
         }
         Task::none()
     }
+    pub(super) fn presented_browser(&self) -> &State {
+        self.closing_panel()
+            .and_then(|p| p.browser.as_deref())
+            .unwrap_or(&self.browser)
+    }
+
     pub(super) fn browser_panel(&self) -> Element<'_, Message> {
-        let s = &self.browser;
+        let s = self.presented_browser();
         let state = &s.status;
         let compact = self.panel_width() < COMPACT_WIDTH;
         let button_width = tool_width(self.panel_width());
@@ -506,7 +520,6 @@ impl App {
         container(content)
             .width(self.panel_width())
             .height(Fill)
-            .style(right_panel)
             .into()
     }
 

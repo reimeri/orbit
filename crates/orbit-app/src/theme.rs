@@ -477,12 +477,6 @@ pub fn secondary(theme: &Theme, status: button_widget::Status) -> button_widget:
     style
 }
 
-pub fn right_panel(theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(colors(theme).right_panel.into()),
-        ..Default::default()
-    }
-}
 pub fn panel(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(colors(theme).panel.into()),

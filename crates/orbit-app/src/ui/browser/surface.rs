@@ -235,7 +235,13 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Surface<'_> {
         }
         let bounds = self.preview(layout.bounds());
         let pos = cursor.position_in(bounds);
-        if let Some(p) = cursor.position() {
+        // CEF owns the drag until release, even over clipped-out content.
+        let tracking = if state.buttons != 0 {
+            cursor.land()
+        } else {
+            cursor
+        };
+        if let Some(p) = tracking.position() {
             state.point = Point::new(p.x - bounds.x, p.y - bounds.y);
         }
         let left = state.inside && pos.is_none();

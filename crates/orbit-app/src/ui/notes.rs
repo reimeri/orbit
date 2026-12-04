@@ -139,6 +139,11 @@ impl App {
                 .expect("mounted note")
                 .images
                 .confirm = None;
+            if let Some(closing) = self.closing_panel_mut()
+                && closing.panel == RightPanel::Notes
+            {
+                closing.note = Some(old.clone());
+            }
             self.finish_inactive_note(&old);
         }
         if let Some(path) = next
@@ -178,19 +183,27 @@ impl App {
         }));
     }
 
+    pub(super) fn release_closed_note(&mut self, path: &Path) {
+        if self.notes.active.as_deref() != Some(path)
+            && self.notes.notes.get(path).is_some_and(|note| {
+                !note.saving
+                    && !note.images.busy()
+                    && matches!(
+                        note.status,
+                        Status::Loading | Status::Clean | Status::LoadFailed(_)
+                    )
+            })
+        {
+            self.notes.notes.remove(path);
+        }
+    }
+
     fn finish_inactive_note(&mut self, path: &Path) {
         let note = &self.notes.notes[path];
-        if note.saving {
-            return;
-        }
-        match note.status {
-            Status::Loading | Status::Clean | Status::LoadFailed(_) => {
-                if !note.images.busy() {
-                    self.notes.notes.remove(path);
-                }
-            }
-            Status::Dirty(_) => self.save_note(path),
-            Status::SaveFailed(_) => {}
+        if !note.saving && matches!(note.status, Status::Dirty(_)) {
+            self.save_note(path);
+        } else if self.closing_panel().and_then(|p| p.note.as_deref()) != Some(path) {
+            self.release_closed_note(path);
         }
     }
 
@@ -306,11 +319,16 @@ impl App {
     }
 
     pub(super) fn notes_panel(&self) -> Element<'_, Message> {
-        let Some(path) = &self.notes.active else {
+        let path = self
+            .notes
+            .active
+            .as_ref()
+            .or_else(|| self.closing_panel()?.note.as_ref());
+        let Some((path, note)) = path.and_then(|path| Some((path, self.notes.notes.get(path)?)))
+        else {
             return self
                 .panel_container(column![text("Select a project to write notes.").size(13)]);
         };
-        let note = &self.notes.notes[path];
         let mut editor = text_editor(&note.content)
             .id("project-note")
             .padding(10)
@@ -376,7 +394,6 @@ impl App {
         container(body)
             .width(self.panel_width())
             .height(Fill)
-            .style(right_panel)
             .into()
     }
 }

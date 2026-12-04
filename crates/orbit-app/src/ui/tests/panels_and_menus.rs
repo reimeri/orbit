@@ -368,6 +368,7 @@ async fn right_panels_share_a_close_button_at_the_top_of_the_rail() {
             ("Changes", RightPanel::Changes),
         ] {
             app.set_right_panel(Some(panel));
+            settle_panel(&mut app);
             let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
             let mut bounds = UiBounds::default();
             ui.operate(&renderer, &mut bounds);
@@ -595,5 +596,365 @@ async fn spelling_menu_scrolls_after_five_single_line_suggestions() {
     assert!(matches!(
         click_at(&mut ui, &mut renderer, fifth).as_slice(),
         [Message::CorrectSpelling(_, 6)]
+    ));
+}
+
+#[tokio::test]
+async fn panel_slides_from_the_rail_and_reverses_without_resetting() {
+    let mut app = app();
+    let size = Size::new(app.window_width, app.window_height);
+    let frame = |app: &mut App, elapsed| {
+        let now = app.panel_motion.as_ref().unwrap().last + Duration::from_millis(elapsed);
+        let _ = app.update(Message::PanelFrame(now));
+    };
+    let title = |app: &App| ui_bounds(app.view(), size).label("Agents");
+
+    let _ = app.update(Message::ToggleAgents);
+    let hidden = title(&app);
+    assert!(hidden.x >= size.width - RAIL_WIDTH);
+    frame(&mut app, 60);
+    let entering = title(&app);
+    settle_panel(&mut app);
+    let shown = title(&app);
+    assert!(shown.x < entering.x && entering.x < hidden.x);
+    assert_eq!(
+        entering.width, shown.width,
+        "the panel slides without squeezing its contents"
+    );
+
+    let _ = app.update(Message::ToggleSettings);
+    assert!(app.panel_motion.is_none(), "switch in place");
+    let bounds = ui_bounds(app.view(), size);
+    let account = bounds.label("Account");
+    let title_bounds = bounds.label("Settings");
+    let shown_center = app.center_dimensions().1;
+    let _ = app.update(Message::CloseRightPanel);
+    frame(&mut app, 60);
+    let (_, expanding_chat) = app.center_dimensions();
+    let shift = iced::Vector::new(expanding_chat - shown_center, 0.);
+    let mut renderer = header_renderer();
+    let mut ui =
+        iced_runtime::UserInterface::build(app.view(), size, Default::default(), &mut renderer);
+    let colors = theme::default_colors();
+    ui.draw(
+        &mut renderer,
+        &theme::app(),
+        &iced::advanced::renderer::Style {
+            text_color: colors.text,
+        },
+        mouse::Cursor::Unavailable,
+    );
+    let pixels = crate::test_renderer::screenshot(
+        &mut renderer,
+        Size::new(size.width as u32, size.height as u32),
+        1.,
+        colors.background,
+    );
+    // At a partial reveal, the empty panel and rail form one continuous surface.
+    // Sample the top edge, away from controls, and the moving one-pixel divider.
+    let top = &pixels.as_chunks::<4>().0[..size.width as usize];
+    let edge = (app.center_dimensions().0 + expanding_chat).round() as usize;
+    let surface = top[edge + 1];
+    assert_eq!(surface, top[top.len() - 1]);
+    let background = colors.background.into_rgba8();
+    for (sample, open) in [(surface, colors.right_panel), (top[edge], colors.border)] {
+        let open = open.into_rgba8();
+        assert_ne!(sample, background, "the moving chrome is already invisible");
+        assert_ne!(sample, open, "the moving chrome is still fully opaque");
+        assert!((0..3).all(|i| {
+            (background[i].min(open[i])..=background[i].max(open[i])).contains(&sample[i])
+        }));
+    }
+    let heading = title_bounds + shift;
+    assert!(
+        (heading.y as usize..(heading.y + heading.height) as usize).any(|y| (heading.x as usize
+            ..(heading.x + heading.width) as usize)
+            .any(|x| {
+                let i = (y * size.width as usize + x) * 4;
+                pixels[i..i + 4] == colors.text.into_rgba8()
+            })),
+        "the outgoing panel must still paint its heading at the moving edge"
+    );
+    assert!(
+        click_at(&mut ui, &mut renderer, account.center() + shift).is_empty(),
+        "the outgoing panel is no longer interactive"
+    );
+    drop(ui);
+    let _ = app.update(Message::ToggleAgents);
+    let reversed = title(&app);
+    assert!(shown.x < reversed.x && reversed.x < hidden.x);
+    assert_eq!(app.center_dimensions().1, expanding_chat);
+    settle_panel(&mut app);
+    assert_eq!(title(&app), shown);
+
+    let _ = app.update(Message::CloseRightPanel);
+    settle_panel(&mut app);
+    assert!(app.presented_panel().is_none());
+    assert!(app.center_dimensions().1 > expanding_chat);
+}
+
+#[tokio::test]
+async fn reopening_before_exit_finishes_does_not_restore_dismissed_focus() {
+    let mut app = app();
+    let size = Size::new(app.window_width, app.window_height);
+    let mut renderer = header_renderer();
+    let mut cache = Default::default();
+    let address = iced::advanced::widget::Id::new("browser-location");
+    app.set_right_panel(Some(RightPanel::Browser));
+    settle_panel(&mut app);
+    for first_open in [true, false] {
+        let mut ui = iced_runtime::UserInterface::build(app.view(), size, cache, &mut renderer);
+        if first_open {
+            ui.operate(
+                &renderer,
+                &mut iced::advanced::widget::operation::focusable::focus::<()>(address.clone()),
+            );
+        }
+        let mut bounds = UiBounds::default();
+        ui.operate(&renderer, &mut bounds);
+        assert!(bounds.browser_field.is_some());
+        assert_eq!(bounds.focused.as_ref() == Some(&address), first_open);
+        cache = ui.into_cache();
+        if first_open {
+            app.set_right_panel(None);
+            app.set_right_panel(Some(RightPanel::Browser));
+        }
+    }
+}
+
+#[tokio::test]
+async fn rail_click_survives_the_last_frame_of_a_panel_exit() {
+    use iced_runtime::UserInterface;
+    let mut app = app();
+    app.catalog.pinned_panels.insert(PanelShortcut::Settings);
+    dispatch(&mut app, Message::ToggleSettings).await;
+    let size = Size::new(app.window_width, app.window_height);
+    let mut renderer = header_renderer();
+    let mut ui = UserInterface::build(app.view(), size, Default::default(), &mut renderer);
+    let mut bounds = UiBounds::default();
+    ui.operate(&renderer, &mut bounds);
+    let gear = bounds
+        .containers
+        .iter()
+        .filter(|r| r.x >= size.width - RAIL_WIDTH)
+        .map(|r| r.center())
+        .find(|&p| {
+            matches!(
+                click_at(&mut ui, &mut renderer, p).as_slice(),
+                [Message::ToggleSettings]
+            )
+        })
+        .expect("pinned Settings button");
+
+    let mut cache = ui.into_cache();
+    let _ = app.update(Message::ToggleSettings);
+    let mut messages = vec![];
+    for event in [
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
+        ui.update(
+            &[iced::Event::Mouse(event)],
+            mouse::Cursor::Available(gear),
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        cache = ui.into_cache();
+        // The press lands while the panel is leaving, but release lands after it is gone.
+        settle_panel(&mut app);
+    }
+    assert!(
+        matches!(messages.as_slice(), [Message::ToggleSettings]),
+        "one click must reopen Settings: {messages:?}"
+    );
+}
+
+#[test]
+fn settled_panel_dropdown_works_even_when_the_parent_constrains_its_width() {
+    // The parent can allocate less than the nominal width without the panel
+    // being mid-animation. Choose an option in its actual overlay.
+    let full = 300.;
+    let view = Element::new(panel_slide::Slide {
+        mount: 1,
+        open: true,
+        full,
+        visible: full,
+        content: widget::column![
+            theme::dropdown(["other", "selected"], Some("selected"), |v| {
+                Message::ImageQuality(v.into())
+            }),
+            text("below selector"),
+        ]
+        .into(),
+    });
+    let mut renderer = header_renderer();
+    let mut ui = iced_runtime::UserInterface::build(
+        view,
+        Size::new(full / 2., 240.),
+        Default::default(),
+        &mut renderer,
+    );
+    let mut bounds = UiBounds::default();
+    ui.operate(&renderer, &mut bounds);
+    let below = bounds.label("below selector");
+    let selector = iced::Point::new(below.center_x(), below.y / 2.);
+    click_at(&mut ui, &mut renderer, selector);
+    let first = iced::Point::new(selector.x, below.y + selector.y);
+    let mut messages = vec![];
+    ui.update(
+        &[
+            iced::Event::Mouse(mouse::Event::CursorMoved { position: first }),
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(first),
+        &mut renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut messages,
+    );
+    assert!(matches!(messages.as_slice(), [Message::ImageQuality(v)] if v == "other"));
+}
+
+#[tokio::test]
+async fn narrower_panel_is_already_revealed_when_it_interrupts_an_expanded_browser_exit() {
+    let mut app = app();
+    app.window_width = 1200.;
+    app.catalog.settings.settings_width = 300.;
+    app.right_panel = Some(RightPanel::Browser);
+    app.browser.expanded = true;
+    app.browser.mounted = Some("outgoing-browser".into());
+
+    let _ = app.update(Message::CloseRightPanel);
+    assert!(
+        app.browser.mounted.is_none(),
+        "close detaches the live surface"
+    );
+    app.window_width += 120.;
+    let page = ui_bounds(
+        app.browser_panel(),
+        Size::new(app.window_width, app.window_height),
+    )
+    .browser_page
+    .expect("outgoing surface still drawn");
+    assert_eq!(page.width, app.max_panel_width());
+    let start = app.panel_motion.as_ref().unwrap().last;
+    let _ = app.update(Message::PanelFrame(start + Duration::from_millis(40)));
+    let target = app.catalog.settings.settings_width + DIVIDER_LINE_WIDTH;
+    assert!(app.revealed_panel_width() > target);
+
+    let _ = app.update(Message::ToggleSettings);
+    let reopened = std::time::Instant::now();
+    for elapsed in [0, 60, 160, 600] {
+        let _ = app.update(Message::PanelFrame(
+            reopened + Duration::from_millis(elapsed),
+        ));
+        assert_eq!(
+            app.revealed_panel_width(),
+            target,
+            "the new panel should never retreat"
+        );
+    }
+}
+
+#[test]
+fn sliding_panel_paints_hover_only_in_its_interactive_strip() {
+    let size = Size::new(120., 60.);
+    let visible = size.width / 2.;
+    let mut renderer = header_renderer();
+    let mut render = |open, x| {
+        let view = Element::new(panel_slide::Slide {
+            mount: 1,
+            open,
+            full: size.width,
+            visible,
+            content: widget::hover(
+                container(space().width(Fill).height(Fill))
+                    .style(|_| container::background(Color::from_rgb(1., 0., 0.))),
+                container(space().width(Fill).height(Fill))
+                    .style(|_| container::background(Color::WHITE)),
+            ),
+        });
+        let mut ui =
+            iced_runtime::UserInterface::build(view, size, Default::default(), &mut renderer);
+        ui.draw(
+            &mut renderer,
+            &theme::app(),
+            &Default::default(),
+            mouse::Cursor::Available(iced::Point::new(x, size.height / 2.)),
+        );
+        let pixels = crate::test_renderer::screenshot(
+            &mut renderer,
+            Size::new(size.width as u32, size.height as u32),
+            1.,
+            Color::BLACK,
+        );
+        let row = &pixels.as_chunks::<4>().0[(size.height as usize / 2) * size.width as usize..];
+        [row[visible as usize / 2], row[(visible * 1.5) as usize]]
+    };
+    let clear = Color::BLACK.into_rgba8();
+    let base = Color::from_rgb(1., 0., 0.).into_rgba8();
+    assert_eq!(
+        render(true, visible / 2.),
+        [Color::WHITE.into_rgba8(), clear]
+    );
+    assert_eq!(render(true, visible * 1.5), [base, clear]);
+    assert_eq!(render(false, visible / 2.), [base, clear]);
+}
+
+#[test]
+fn reveal_masks_new_taps_but_preserves_an_editors_existing_drag() {
+    let size = Size::new(240., 80.);
+    let visible = size.width / 2.;
+    let content = text_editor::Content::with_text("Select across the edge of the opening panel");
+    let view = Element::new(panel_slide::Slide {
+        mount: 1,
+        open: true,
+        full: size.width,
+        visible,
+        content: mouse_area(text_editor(&content).on_action(Message::Editor))
+            .on_press(Message::ToggleSettings)
+            .into(),
+    });
+    let mut renderer = header_renderer();
+    let mut ui = iced_runtime::UserInterface::build(view, size, Default::default(), &mut renderer);
+    let mut send = |events: &[iced::Event], at| {
+        let mut messages = vec![];
+        ui.update(
+            events,
+            mouse::Cursor::Available(at),
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        messages
+    };
+    let inside = iced::Point::new(visible / 2., 12.);
+    let behind_rail = iced::Point::new(visible * 1.5, inside.y);
+    let tap = |position| {
+        iced::Event::Touch(iced::touch::Event::FingerPressed {
+            id: iced::touch::Finger(1),
+            position,
+        })
+    };
+    assert!(matches!(
+        send(&[tap(inside)], inside).as_slice(),
+        [Message::ToggleSettings]
+    ));
+    assert!(
+        send(&[tap(behind_rail)], inside).is_empty(),
+        "use the tap location, not the last cursor in the batch"
+    );
+    let down = iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    assert!(matches!(
+        send(&[down], inside).as_slice(),
+        [Message::Editor(text_editor::Action::Click(_))]
+    ));
+    let moved = iced::Event::Mouse(mouse::Event::CursorMoved {
+        position: behind_rail,
+    });
+    assert!(matches!(
+        send(&[moved], behind_rail).as_slice(),
+        [Message::Editor(text_editor::Action::Drag(_))]
     ));
 }

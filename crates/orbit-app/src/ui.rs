@@ -10,6 +10,7 @@ mod imports;
 #[cfg(any(test, feature = "staged-capture"))]
 mod marketing;
 mod notes;
+mod panel_slide;
 mod panels;
 mod transcript;
 use panels::RightPanel;
@@ -28,7 +29,7 @@ use crate::editor_history::{Direction, Draft as DraftKey, DraftHistories};
 use crate::io_worker::Lane;
 use crate::scrollbar::scroll;
 use crate::session_wave::Status as SessionStatus;
-use crate::theme::{self, card, footer_surface, panel, right_panel, secondary};
+use crate::theme::{self, card, footer_surface, panel, secondary};
 use crate::transcript_viewport::Geometry as ChatViewport;
 use crate::{
     chat_selection::{self, Position},
@@ -287,6 +288,8 @@ pub struct App {
     api_key_configured: bool,
     forks: forks::Index,
     right_panel: Option<RightPanel>,
+    panel_mount: u64,
+    panel_motion: Option<panels::Motion>,
     notes: notes::State,
     jump_after_select: Option<(String, String)>,
     context_menu: Option<ContextMenu>,
@@ -499,6 +502,7 @@ pub enum Message {
     ShowPanelMenu,
     TogglePanelPin(PanelShortcut),
     CloseRightPanel,
+    PanelFrame(std::time::Instant),
     ToggleAgents,
     Notes(notes::Action),
     Changes(changes::Action),
@@ -692,6 +696,8 @@ impl App {
             api_key_configured: false,
             forks: Default::default(),
             right_panel: None,
+            panel_mount: 0,
+            panel_motion: None,
             notes: notes::State::default(),
             jump_after_select: None,
             context_menu: None,
@@ -1325,6 +1331,10 @@ impl App {
         }
     }
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if let Message::PanelFrame(now) = message {
+            self.advance_panel(now);
+            return Task::none();
+        }
         if let Message::Browser(action @ browser::Action::Data(..)) = message {
             return self.browser_action(action);
         }
@@ -2367,6 +2377,7 @@ impl App {
                 }
                 self.save_catalog();
             }
+            Message::PanelFrame(_) => unreachable!("handled before app synchronization"),
             Message::CloseRightPanel => self.set_right_panel(None),
             Message::Notes(action) => return self.note_action(action),
             Message::ToggleAgents => self.toggle_right_panel(RightPanel::Agents),
@@ -3527,6 +3538,9 @@ impl App {
             window_events(),
             window::open_events().map(Message::WindowOpened),
         ];
+        if self.panel_motion.is_some() {
+            subscriptions.push(window::frames().map(Message::PanelFrame));
+        }
         let mounted_rows = &self.sidebar_rows[self.sidebar_list.visible()];
         if let Some(harness) = &self.harness {
             subscriptions.push(Subscription::run_with(Updates(harness.clone()), updates));
@@ -3721,7 +3735,12 @@ impl App {
         ]
         .height(Fill);
         let mut controls = column![];
-        if let Some(panel) = &self.right_panel {
+        let full = self.panel_width() + DIVIDER_LINE_WIDTH;
+        let visible = self.revealed_panel_width();
+        let reveal = visible / full;
+        let surface =
+            move |_: &Theme| container::background(colors.right_panel.scale_alpha(reveal));
+        if let Some(panel) = self.presented_panel() {
             let panel = match panel {
                 RightPanel::Browser => self.browser_panel(),
                 RightPanel::Settings => self.settings_panel(),
@@ -3731,9 +3750,22 @@ impl App {
                 RightPanel::Notes => self.notes_panel(),
                 RightPanel::Forks(panel) => self.forks_panel(panel),
             };
-            body = body
-                .push(widget::rule::vertical(DIVIDER_LINE_WIDTH))
-                .push(panel);
+            let divider = widget::rule::vertical(DIVIDER_LINE_WIDTH).style(move |theme| {
+                let style = widget::rule::default(theme);
+                widget::rule::Style {
+                    color: style.color.scale_alpha(reveal),
+                    ..style
+                }
+            });
+            body = body.push(Element::new(panel_slide::Slide {
+                mount: self.panel_mount,
+                content: row![divider, container(panel).style(surface)].into(),
+                full,
+                visible,
+                open: self.right_panel.is_some(),
+            }));
+        }
+        if self.right_panel.is_some() {
             controls = controls.push(rail_button(
                 Icon::X.view(22.),
                 "Close panel",
@@ -3774,14 +3806,12 @@ impl App {
         .padding([14, 4])
         .height(Fill)
         .width(RAIL_WIDTH)
-        .style(if self.right_panel.is_some() {
-            right_panel
-        } else {
-            container::transparent
-        });
+        .style(surface);
         // Keep the main UI at the same tree position when popups open/close,
         // otherwise iced discards its scroll offsets and other widget state.
-        let layers = stack![body.push(rail), self.resize_handles()];
+        // The rail also needs a stable tree position: an exit may finish between
+        // pressing and releasing a shortcut to reopen the panel.
+        let layers = stack![row![body, rail], self.resize_handles()];
         if let Some(modal) = &self.modal {
             let shade = mouse_area(container(space().width(Fill).height(Fill)).style(move |_| {
                 container::Style {
@@ -3951,7 +3981,7 @@ impl App {
             handle(false),
             space().width(Fill)
         ];
-        if self.right_panel.is_some() {
+        if self.right_panel.is_some() && self.panel_motion.is_none() {
             handles = handles
                 .push(handle(true))
                 .push(space().width(RAIL_WIDTH + self.panel_width() - DIVIDER_OVERLAP));
@@ -3976,7 +4006,8 @@ impl App {
     }
 
     fn panel_width(&self) -> f32 {
-        if self.right_panel == Some(RightPanel::Browser) && self.browser.expanded {
+        if self.presented_panel() == Some(&RightPanel::Browser) && self.presented_browser().expanded
+        {
             self.max_panel_width()
         } else {
             self.catalog
@@ -3991,7 +4022,6 @@ impl App {
             .padding(iced::Padding::new(RIGHT_PANEL_PADDING).right(theme::SCROLLBAR_EDGE_INSET))
             .width(self.panel_width())
             .height(Fill)
-            .style(right_panel)
             .into()
     }
 
@@ -4471,12 +4501,7 @@ impl App {
 
     fn center_dimensions(&self) -> (f32, f32) {
         let left = self.sidebar_width() + DIVIDER_LINE_WIDTH;
-        let right = RAIL_WIDTH
-            + if self.right_panel.is_some() {
-                self.panel_width() + DIVIDER_LINE_WIDTH
-            } else {
-                0.
-            };
+        let right = RAIL_WIDTH + self.revealed_panel_width();
         (left, self.window_width - left - right)
     }
 

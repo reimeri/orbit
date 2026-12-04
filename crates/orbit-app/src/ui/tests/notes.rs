@@ -127,7 +127,9 @@ async fn project_notes_survive_a_failed_background_save_and_retry() {
     dispatch(&mut app, paste(&path, "new\ntext")).await;
     let db = rusqlite::Connection::open(path.join("sessions.sqlite3")).unwrap();
     sqlite::fail_writes(&db, "project_notes", "note disk failure");
-    dispatch(&mut app, Message::CloseRightPanel).await;
+    let close = app.update(Message::CloseRightPanel);
+    drain(&mut app, close).await; // Save completes while the outgoing note is still drawn.
+    assert!(displayed_text(app.notes_panel(), Size::new(320., 520.)).contains("Retry"));
     assert!(app.error.as_ref().unwrap().contains("note disk failure"));
     assert_eq!(store.load_project_note(&path).unwrap(), "before");
     let quit = app.quit();
@@ -192,4 +194,38 @@ async fn focused_note_word_deletions_are_dirty_and_individually_undoable() {
     )
     .await;
     assert_eq!(app.notes.unsaved(), [(path, "keep café ".into())]);
+}
+
+#[tokio::test]
+async fn closing_clean_notes_keeps_the_editor_for_exit_but_reloads_on_next_visit() {
+    let mut app = app();
+    let path = app.smoke_dir.clone().unwrap();
+    let store = app.harness.as_ref().unwrap().store.clone();
+    store.save_project_note(&path, "original").unwrap();
+    stored_session(&mut app, path.clone()).await;
+    dispatch(&mut app, Message::Notes(Action::Toggle)).await;
+    let _ = app.update(Message::CloseRightPanel);
+    assert!(
+        ui_bounds(app.notes_panel(), Size::new(360., 500.))
+            .note_editor
+            .is_some()
+    );
+    settle_panel(&mut app);
+
+    store.save_project_note(&path, "updated elsewhere").unwrap();
+    dispatch(&mut app, Message::Notes(Action::Toggle)).await;
+    dispatch(
+        &mut app,
+        Message::Notes(Action::Edit(
+            path.clone(),
+            Input::Editor(text_editor::Action::Move(text_editor::Motion::DocumentEnd)),
+        )),
+    )
+    .await;
+    dispatch(&mut app, paste(&path, "!")).await;
+    dispatch(&mut app, Message::CloseRightPanel).await;
+    assert_eq!(
+        store.load_project_note(&path).unwrap(),
+        "updated elsewhere!"
+    );
 }

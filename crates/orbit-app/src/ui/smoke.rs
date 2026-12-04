@@ -143,8 +143,8 @@ impl App {
         self.prepare_visible();
     }
     pub(super) fn staged_frame(&mut self, screenshot: window::Screenshot) -> Task<Message> {
-        // Advance only on a fresh frame after pending storage work settles.
-        if self.io_busy {
+        // Capture the settled layout. Only real display frames advance a panel slide.
+        if self.io_busy || self.panel_motion.is_some() {
             return next_capture();
         }
         let pixels = &screenshot.rgba;
@@ -459,7 +459,7 @@ impl App {
             18 => {} // Keep the picker open across another redraw.
             19 => {
                 self.footer_menu_open = false;
-                self.right_panel = Some(RightPanel::Settings);
+                self.set_right_panel(Some(RightPanel::Settings));
                 self.settings_tab = SettingsTab::General;
             }
             20 => self.settings_tab = SettingsTab::Models,
@@ -479,7 +479,7 @@ impl App {
                 self.right_panel = Some(RightPanel::Agents);
             }
             23 => {
-                self.right_panel = None;
+                self.set_right_panel(None);
                 let parent = self.selected.clone().expect("smoke parent");
                 let mut child = Session::new(
                     self.smoke_dir.clone().expect("smoke path"),

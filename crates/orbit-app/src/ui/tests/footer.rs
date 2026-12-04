@@ -943,7 +943,39 @@ async fn changes_counts_toggle_panel_and_refresh_expanded_file_after_same_size_e
         panel(&app).contains("other version"),
         "expanded patch must follow edits even with identical counts"
     );
+    // Hold a real patch completion until after close. The file list remains
+    // visible during exit, but a stale result must not repopulate its diff.
+    dispatch(&mut app, Message::Changes(Action::File(path.clone()))).await; // collapse
+    let expand = app.update(Message::Changes(Action::File(path.clone())));
+    let mut stream = iced_runtime::task::into_stream(expand).unwrap();
+    let Some(iced_runtime::Action::Output(late @ Message::Changes(Action::Patch(..)))) =
+        iced::futures::StreamExt::next(&mut stream).await
+    else {
+        panic!("patch completion")
+    };
+    let _ = app.update(Message::CloseRightPanel);
+    let _ = app.update(late);
+    let outgoing = panel(&app);
+    assert!(
+        outgoing.contains("new.txt")
+            && outgoing.contains("Loading diff…")
+            && !outgoing.contains("other version")
+    );
+    dispatch(&mut app, Message::Changes(Action::Toggle)).await;
+    assert!(
+        !panel(&app).contains("Loading diff"),
+        "reopen starts with collapsed files"
+    );
+    let queued = app.update(Message::Changes(Action::File(path.clone())));
+    let _ = app.update(Message::CloseRightPanel);
+    assert!(
+        iced::futures::StreamExt::next(&mut iced_runtime::task::into_stream(queued).unwrap())
+            .await
+            .is_none(),
+        "close cancels outstanding patch work without waiting for the animation"
+    );
     std::fs::remove_file(root.join(path)).unwrap();
+    dispatch(&mut app, Message::Changes(Action::Toggle)).await;
     dispatch(&mut app, Message::GitTick).await;
     assert!(panel(&app).contains("No changed files"));
     dispatch(&mut app, Message::ToggleSettings).await;
