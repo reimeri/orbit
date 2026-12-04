@@ -3772,8 +3772,7 @@ impl App {
         let full = self.panel_width() + DIVIDER_LINE_WIDTH;
         let visible = self.revealed_panel_width();
         let reveal = visible / full;
-        let surface =
-            move |_: &Theme| container::background(colors.right_panel.scale_alpha(reveal));
+        let surface = move |_: &Theme| container::background(colors.panel.scale_alpha(reveal));
         if let Some(panel) = self.presented_panel() {
             let panel = match panel {
                 RightPanel::Browser => self.browser_panel(),
@@ -4123,7 +4122,7 @@ impl App {
                     .on_press(Message::Select(run.session_id))
                     .padding(12)
                     .width(Fill)
-                    .style(theme::card_button),
+                    .style(theme::panel_card_button),
             );
         }
         content = content.push(scroll(cards).height(Fill));
@@ -5370,6 +5369,16 @@ fn footer_tip<'a>(
     .style(footer_surface)
     .into()
 }
+fn panel_tip<'a>(
+    control: impl Into<Element<'a, Message>>,
+    label: &'a str,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    tooltip(control, text(label).size(12), position)
+        .style(card)
+        .into()
+}
+
 fn rail_button<'a>(
     icon: Element<'a, Message>,
     label: &'static str,

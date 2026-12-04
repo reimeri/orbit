@@ -494,9 +494,11 @@ impl App {
             && *origin == s.project
         {
             content = content.push(
-                theme::button(text("Retry starting session")).on_press_maybe(
-                    enabled.then(|| msg(Action::Run(Operation::Open(path.clone())))),
-                ),
+                theme::button(text("Retry starting session"))
+                    .style(theme::panel_secondary)
+                    .on_press_maybe(
+                        enabled.then(|| msg(Action::Run(Operation::Open(path.clone())))),
+                    ),
             );
         }
         self.panel_container(content.push(scroll(rows)))

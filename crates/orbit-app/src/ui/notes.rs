@@ -332,7 +332,10 @@ impl App {
         let mut editor = text_editor(&note.content)
             .id("project-note")
             .padding(10)
-            .style(theme::transparent_editor)
+            .style(|t, status| text_editor::Style {
+                placeholder: theme::colors(t).muted,
+                ..theme::transparent_editor(t, status)
+            })
             .placeholder("Write project notes…")
             .size(self.catalog.settings.font_size)
             .height(Fill);
@@ -364,7 +367,7 @@ impl App {
                             .on_press_maybe((!note.images.busy()).then(|| Message::Notes(
                                 Action::Images(path.clone(), images::Action::Reload)
                             )))
-                            .style(secondary)
+                            .style(theme::panel_secondary)
                     ]
                     .padding(RIGHT_PANEL_PADDING),
                 );

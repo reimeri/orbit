@@ -347,7 +347,7 @@ impl App {
                 .padding([4, 8])
                 .on_press_maybe((!current && !self.io_busy).then(|| Message::Select(s.id.clone())))
                 .style(move |theme, status| {
-                    let mut style = crate::theme::card_button(theme, status);
+                    let mut style = crate::theme::panel_card_button(theme, status);
                     if highlighted {
                         style.border.color = crate::theme::colors(theme).accent;
                     }

@@ -348,7 +348,7 @@ impl App {
         let compact = self.panel_width() < COMPACT_WIDTH;
         let button_width = tool_width(self.panel_width());
         let nav = |icon: Icon, desc: &'static str, a: Action, enabled: bool| {
-            icon_tip(
+            panel_tip(
                 theme::button(
                     container(icon.view(16.))
                         .center_x(button_width)
@@ -358,6 +358,7 @@ impl App {
                 .style(theme::text_button)
                 .on_press_maybe(enabled.then(|| msg(a))),
                 desc,
+                tooltip::Position::Bottom,
             )
         };
         let driver = if state.handoff_pending {
@@ -387,9 +388,10 @@ impl App {
         let mut prefix =
             row![container(widget::rule::vertical(1)).height(16)].align_y(iced::Center);
         if let Some((w, h)) = state.viewport {
-            prefix = prefix.push(icon_tip(
+            prefix = prefix.push(panel_tip(
                 container(text(format!("{w}×{h}")).size(11).style(theme::muted)).padding([0, 3]),
                 "Fixed viewport (CSS pixels)",
+                tooltip::Position::Bottom,
             ));
         } else if !compact {
             prefix = prefix.push(
@@ -454,6 +456,7 @@ impl App {
                     let mut style = theme::input(t, status);
                     let c = theme::colors(t);
                     style.background = Color::TRANSPARENT.into();
+                    style.placeholder = c.muted;
                     style.border.color = match status {
                         text_input::Status::Focused { .. } => c.border,
                         _ => Color::TRANSPARENT,
@@ -465,14 +468,15 @@ impl App {
             bar = bar.push(nav(Icon::X, "Close find", Action::EndFind, true));
         }
         let bar = bar
-            .push(icon_tip(
+            .push(panel_tip(
                 theme::button(container(chip).center_y(TOOL_HEIGHT))
                     .padding([0, 7])
-                    .style(secondary)
+                    .style(theme::panel_secondary)
                     .on_press_maybe(
                         (!state.handoff_pending).then_some(msg(Action::Menu(Some(Menu::Driver)))),
                     ),
                 driver,
+                tooltip::Position::Bottom,
             ))
             .push(nav(
                 Icon::Ellipsis,

@@ -285,14 +285,14 @@ impl App {
             Status::Recreated => ("C", colors.accent),
             Status::Unreadable => ("?", colors.warning),
         };
-        let surface = iced::theme::palette::mix(colors.panel, ink, theme::BADGE_ALPHA);
+        let badge_colors = theme::badge_colors(colors.panel_inset, ink);
         let badge = |glyph: Element<'a, Message>| {
             container(glyph)
                 .center_x(20)
                 .center_y(20)
                 .style(move |_| container::Style {
-                    background: Some(surface.into()),
-                    text_color: Some(theme::contrasting_ink(ink, surface)),
+                    background: Some(badge_colors.color.into()),
+                    text_color: Some(badge_colors.text),
                     border: iced::border::rounded(theme::RADIUS_SMALL),
                     ..Default::default()
                 })
@@ -335,7 +335,7 @@ impl App {
             tooltip::Position::Top,
         )
         .delay(Duration::from_millis(650))
-        .style(theme::footer_surface);
+        .style(card);
         let mut card_rows = column![button];
         if let Some(d) = detail {
             let body: Element<_> = match &d.result {
@@ -356,7 +356,10 @@ impl App {
             };
             card_rows = card_rows.push(container(body).padding(4).width(Fill));
         }
-        container(card_rows).style(card).width(Fill).into()
+        container(card_rows)
+            .style(theme::panel_card)
+            .width(Fill)
+            .into()
     }
     fn patch_rows<'a>(
         &self,

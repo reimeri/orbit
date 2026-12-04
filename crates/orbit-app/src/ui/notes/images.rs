@@ -151,22 +151,28 @@ impl Strip {
                 (Icon::Copy, "Copy image")
             };
             let buttons = row![
-                footer_tip(
+                panel_tip(
                     theme::button(icon.view(16.))
                         .height(ACTION_HEIGHT)
                         .style(secondary)
                         .on_press(msg(Action::Copy(image.clone()))),
-                    tooltip.into()
+                    tooltip,
+                    widget::tooltip::Position::Top
                 ),
-                footer_tip(
+                panel_tip(
                     theme::button(Icon::Trash2.view(16.))
                         .height(ACTION_HEIGHT)
-                        .style(if confirm { theme::danger } else { secondary })
+                        .style(if confirm {
+                            theme::danger
+                        } else {
+                            theme::panel_secondary
+                        })
                         .on_press_maybe(
                             (!self.busy() && self.gallery.errors.is_empty())
                                 .then(|| msg(Action::Delete(image.clone())))
                         ),
-                    if confirm { "Confirm" } else { "Delete image" }.into()
+                    if confirm { "Confirm" } else { "Delete image" },
+                    widget::tooltip::Position::Top
                 ),
             ]
             .spacing(4);
@@ -180,7 +186,7 @@ impl Strip {
                     container(Icon::LoaderCircle.spinning(18., true))
                         .center_x(WIDTH)
                         .center_y(PREVIEW_HEIGHT)
-                        .style(theme::card),
+                        .style(theme::panel_card),
                     space().height(ACTION_HEIGHT),
                 ]
                 .spacing(GAP),

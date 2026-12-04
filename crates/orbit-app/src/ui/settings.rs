@@ -45,7 +45,7 @@ fn section_bar<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Mess
         .width(Fill)
         .padding([6, SECTION_INSET])
         .style(|t| {
-            container::background(theme::colors(t).panel)
+            container::background(theme::colors(t).secondary)
                 .border(iced::border::rounded(theme::RADIUS_SMALL))
         })
         .into()
@@ -71,8 +71,9 @@ fn status(label: &'static str, active: bool) -> Element<'static, Message> {
         .style(move |t| {
             let c = theme::colors(t);
             let color = if active { c.success } else { c.muted };
-            container::background(color.scale_alpha(theme::BADGE_ALPHA))
-                .color(color)
+            let badge = theme::badge_colors(c.panel, color);
+            container::background(badge.color)
+                .color(badge.text)
                 .border(iced::border::rounded(12))
         })
         .into()
@@ -277,7 +278,7 @@ impl App {
                 .width(Fill),
                 theme::button(Icon::LogOut.label(text("Sign out").size(13), 14.))
                     .padding([7, 9])
-                    .style(theme::secondary)
+                    .style(theme::panel_secondary)
                     .on_press_maybe(self.resets.pending.is_none().then_some(Message::Logout)),
             ]
             .spacing(8)
@@ -362,12 +363,13 @@ impl App {
                 )
             ]
             .push(configured.then(|| {
-                crate::icons::tip(
+                super::panel_tip(
                     theme::button(Icon::Trash2.view(16.))
                         .padding(8)
                         .style(theme::danger_text)
                         .on_press(Message::RemoveApiKey),
                     "Remove saved API key",
+                    iced::widget::tooltip::Position::Bottom,
                 )
             }))
             .spacing(8)
@@ -408,7 +410,7 @@ impl App {
                             .width(Fill),
                             theme::action(if pending { "Applying…" } else { "Use reset" })
                                 .padding([6, 9])
-                                .style(theme::secondary)
+                                .style(theme::panel_secondary)
                                 .on_press_maybe(
                                     (self.resets.pending.is_none() && credit.available_at(now))
                                         .then(|| Message::UseReset(
@@ -563,7 +565,7 @@ impl App {
             && *language == self.catalog.settings.spellcheck.language
             && let Some(error) = self.spellcheck.unavailable.as_deref()
         {
-            crate::icons::tip(picker, error)
+            super::panel_tip(picker, error, iced::widget::tooltip::Position::Bottom)
         } else {
             picker.into()
         }
@@ -614,10 +616,10 @@ impl App {
                 })
                 .padding(12)
                 .style(move |t, s| {
-                    let mut style = theme::card_button(t, s);
+                    let mut style = theme::panel_card_button(t, s);
                     if selected {
                         style.border.color = colors.accent;
-                        style.background = Some(colors.accent.scale_alpha(0.13).into());
+                        style.background = Some(colors.secondary.into());
                     }
                     style
                 })

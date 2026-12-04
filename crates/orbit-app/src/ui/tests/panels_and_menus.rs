@@ -657,7 +657,7 @@ async fn panel_slides_from_the_rail_and_reverses_without_resetting() {
     let surface = top[edge + 1];
     assert_eq!(surface, top[top.len() - 1]);
     let background = colors.background.into_rgba8();
-    for (sample, open) in [(surface, colors.right_panel), (top[edge], colors.border)] {
+    for (sample, open) in [(surface, colors.panel), (top[edge], colors.border)] {
         let open = open.into_rgba8();
         assert_ne!(sample, background, "the moving chrome is already invisible");
         assert_ne!(sample, open, "the moving chrome is still fully opaque");

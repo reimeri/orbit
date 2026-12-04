@@ -188,7 +188,7 @@ impl App {
             let expected = if self.smoke_stage == 2 {
                 colors.background
             } else {
-                colors.right_panel
+                colors.panel
             }
             .into_rgba8();
             let width = screenshot.size.width as usize;
