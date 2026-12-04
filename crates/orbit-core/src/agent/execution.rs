@@ -90,6 +90,23 @@ impl Harness {
         let (items, mut received) = tokio::sync::mpsc::unbounded_channel();
         let emit = |delta| match delta {
             Delta::OutputItem { index, item } => {
+                // Text and its completion must update status on the same path:
+                // the item queue may drain after another reply is already streaming.
+                if item["type"] == "message" && item["phase"] == "commentary" {
+                    let session = conversation.state.lock().expect("session lock");
+                    let progress = session
+                        .in_progress_response
+                        .as_ref()
+                        .expect("active response");
+                    let row = item["id"]
+                        .as_str()
+                        .and_then(|id| progress.text_rows.get(id));
+                    let mut status = conversation.status.lock().expect("status lock");
+                    if matches!(&*status, ConversationStatus::Writing(id) if Some(id) == row) {
+                        *status = ConversationStatus::Thinking;
+                        conversation.changed();
+                    }
+                }
                 // The request future is scoped to this receiver; it cannot outlive it.
                 items.send((index, item)).expect("live response consumer");
             }
@@ -102,27 +119,7 @@ impl Harness {
                 text,
                 reasoning,
             } => {
-                conversation.set_status(if reasoning {
-                    ConversationStatus::Thinking
-                } else {
-                    ConversationStatus::Writing
-                });
-                let mut session = conversation.state.lock().expect("session lock");
-                let id = response_row(&mut session, &id);
-                if let Some(entry) = session.entries.by_id_mut(&id) {
-                    entry.text.push_str(&text);
-                } else {
-                    session.entries.push(Entry {
-                        id,
-                        text,
-                        kind: if reasoning {
-                            EntryKind::Reasoning
-                        } else {
-                            EntryKind::Reply { final_at: None }
-                        },
-                    });
-                }
-                conversation.changed();
+                record_text(conversation, &id, text, reasoning);
             }
         };
         let request = async {
@@ -167,6 +164,10 @@ impl Harness {
                             conversation.pending_activity.lock().expect("activity lock")
                                 .push(crate::store::activity::Sample::new(snapshot, &completed));
                             let answer = reconcile_text(&mut session, &completed.output);
+                            // A final answer can arrive without streaming any text deltas.
+                            if let Some(id) = &answer {
+                                conversation.set_status(ConversationStatus::Writing(id.clone()));
+                            }
                             session.record_reasoning_drops(&completed.reasoning_drops);
                             conversation.changed();
                             answer
@@ -323,6 +324,33 @@ impl Harness {
         }
         result
     }
+}
+
+fn record_text(conversation: &Conversation, wire: &str, text: String, reasoning: bool) {
+    if text.is_empty() {
+        return;
+    }
+    let mut session = conversation.state.lock().expect("session lock");
+    let id = response_row(&mut session, wire);
+    conversation.set_status(if reasoning {
+        ConversationStatus::Thinking
+    } else {
+        ConversationStatus::Writing(id.clone())
+    });
+    if let Some(entry) = session.entries.by_id_mut(&id) {
+        entry.text.push_str(&text);
+    } else {
+        session.entries.push(Entry {
+            id,
+            text,
+            kind: if reasoning {
+                EntryKind::Reasoning
+            } else {
+                EntryKind::Reply { final_at: None }
+            },
+        });
+    }
+    conversation.changed();
 }
 
 fn record_item(conversation: &Conversation, index: usize, item: Value) {

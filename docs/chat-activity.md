@@ -8,6 +8,10 @@ Select transcript text and use Ctrl+C to copy, including across messages and
 offscreen tool rows. Double-click selects a word; triple-click selects a paragraph
 or a logical line in code and tool output. Drag to extend by the same unit.
 
+- After a turn starts, a non-interactive **Working…** line follows the prompt
+  until prose, a real activity group, or compaction shows progress. It returns
+  during quiet gaps after commentary and disappears when the turn stops.
+  This is a display row, not a tool call or a saved transcript entry.
 - Groups start collapsed, including during live work. Opening or closing a group
   is a user choice and remains stable as results arrive. While working, the left
   disclosure slot shows the footer's animated status circle, using the same clock;

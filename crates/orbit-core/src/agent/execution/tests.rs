@@ -80,6 +80,74 @@ impl Drop for Fixture {
     }
 }
 #[tokio::test]
+async fn late_streamed_text_during_stop_is_kept_without_resuming_progress() {
+    let mut f = Fixture::new().await;
+    let _stream = f.request().await;
+    {
+        // Hold the final checkpoint to reproduce a callback that was already
+        // in flight when Stop won the session lock.
+        let _checkpoint = f.c.persisted.foreground();
+        f.c.cancel();
+        record_text(&f.c, "partial", "Last words".into(), false);
+        assert_eq!(f.c.status(), ConversationStatus::Stopping);
+    }
+    f.settled().await;
+    assert_eq!(
+        f.saved().entries.by_id("partial").unwrap().text,
+        "Last words"
+    );
+}
+
+#[tokio::test]
+async fn final_prose_replaces_retry_or_tool_progress_without_a_text_delta() {
+    for after_tool in [false, true] {
+        let mut f = Fixture::new().await;
+        let mut request = f.request().await;
+        let mut output = vec![];
+        if after_tool {
+            let item = call("tool", "text('checked')");
+            request.reply.send(done(0, &item)).unwrap();
+            until(f.c.checkpoints.subscribe(), || {
+                result(&f.saved(), "tool").is_some()
+            })
+            .await;
+            output.push(item);
+        } else {
+            request
+                .reply
+                .send(
+                    json!({"type":"response.failed","response":{
+                        "error":{"code":"server_overloaded","message":"Please retry."}
+                    }})
+                    .to_string(),
+                )
+                .unwrap();
+            request = f.request().await;
+            assert!(matches!(f.c.status(), ConversationStatus::Retrying(_)));
+        }
+        output.push(json!({"type":"message","id":"answer","content":[
+            {"type":"output_text","text":"Done"}
+        ]}));
+        // Observe the published reply before checkpointing can advance to
+        // another request or to the terminal status.
+        let checkpoint = f.c.persisted.foreground();
+        request.reply.send(completed(output.into())).unwrap();
+        until(f.h.subscribe(), || {
+            f.c.snapshot().entries.by_id("answer").is_some()
+        })
+        .await;
+        let status = f.c.status();
+        drop(checkpoint);
+        assert_eq!(status, ConversationStatus::Writing("answer".into()));
+        if after_tool {
+            f.finish().await;
+        } else {
+            f.settled().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn provider_text_id_cannot_replace_a_user_entry() {
     let mut f = Fixture::new().await;
     let user = f.c.snapshot().entries[0].clone();

@@ -11,7 +11,7 @@ use std::{
 
 // Synthetic rows occupy separate identity domains; ordinary rows retain their
 // source index, including selection positions and measured-height identities.
-const SHIFT: u32 = usize::BITS - 2;
+const SHIFT: u32 = usize::BITS - 3;
 const INDEX: usize = (1 << SHIFT) - 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
@@ -19,6 +19,7 @@ pub enum Row {
     Activity(usize),
     Execution(usize),
     Thinking(usize),
+    Working(usize),
 }
 impl Row {
     pub fn id(self) -> usize {
@@ -27,6 +28,7 @@ impl Row {
             Self::Activity(i) => i | (1 << SHIFT),
             Self::Execution(i) => i | (2 << SHIFT),
             Self::Thinking(i) => i | (3 << SHIFT),
+            Self::Working(i) => i | (4 << SHIFT),
         }
     }
     pub fn from_id(id: usize) -> Self {
@@ -36,6 +38,7 @@ impl Row {
             1 => Self::Activity(i),
             2 => Self::Execution(i),
             3 => Self::Thinking(i),
+            4 => Self::Working(i),
             _ => unreachable!(),
         }
     }
@@ -45,7 +48,7 @@ impl Row {
     pub fn spacing(self, entries: &History<Entry>) -> f32 {
         match self {
             Self::Entry(i) if !is_activity(&entries[i]) => 8.,
-            Self::Activity(_) => 6.,
+            Self::Activity(_) | Self::Working(_) => 6.,
             _ => 2.,
         }
     }

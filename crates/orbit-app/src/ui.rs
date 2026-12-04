@@ -150,6 +150,7 @@ const FOOTER_MENU_TEXT_SIZE: f32 = 12.;
 const FOOTER_MENU_ROW_HEIGHT: f32 = 30.;
 const FOOTER_MENU_ROW_GAP: f32 = 2.;
 const CHAT_VERTICAL_PADDING: f32 = 20.;
+const CHAT_FOLLOW_DISTANCE: f32 = 40.;
 const CHAT_OVERSCAN: f32 = 120.;
 const COMPOSER_LINE_HEIGHT_FACTOR: f32 = 1.3;
 const COMPOSER_MIN_LINES: usize = 1;
@@ -2740,16 +2741,31 @@ impl App {
                 if epoch != self.view_epoch {
                     return Task::none();
                 }
+                // Shrinking content (for example, removing Working…) can move
+                // the bottom toward a paused reader. Only resume following if
+                // the reader moved toward it, not just because it got closer.
+                // Bookmark restoration and row measurements already set the
+                // indexed offset before asking the widget to correct its scroll.
+                let offset = (view.offset - CHAT_VERTICAL_PADDING).max(0.);
+                let toward_tail = self.chat_scroll.is_none_or(|(last_epoch, old)| {
+                    last_epoch == epoch
+                        && view.offset > old.offset
+                        && (self.transcript.offset == 0. || offset > self.transcript.offset)
+                });
                 self.chat_scroll = Some((epoch, view));
-                let at_bottom = view.offset + view.height >= view.content_height - 40.;
+                let at_bottom =
+                    view.offset + view.height >= view.content_height - CHAT_FOLLOW_DISTANCE;
                 // Composer growth can leave the old absolute offset above the
                 // new bottom without the reader having scrolled away.
                 let follow_resize = self.auto_scroll && view.height < self.transcript.viewport;
                 // A jump to a recent prompt can be clamped to the bottom. That
                 // geometry report isn't a request to follow a growing reply.
                 self.hold_prompt_at_bottom &= at_bottom && !self.auto_scroll;
-                self.auto_scroll = follow_resize || (at_bottom && !self.hold_prompt_at_bottom);
-                self.transcript.offset = (view.offset - CHAT_VERTICAL_PADDING).max(0.);
+                self.auto_scroll = follow_resize
+                    || (at_bottom
+                        && !self.hold_prompt_at_bottom
+                        && (self.auto_scroll || toward_tail));
+                self.transcript.offset = offset;
                 self.transcript.viewport = view.height;
                 self.prepare_visible();
                 if follow_resize {

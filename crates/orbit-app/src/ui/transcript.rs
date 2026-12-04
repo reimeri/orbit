@@ -20,14 +20,24 @@ impl App {
         let Some(session) = &self.current_session else {
             return;
         };
-        let Some(start) = self.activity.sync(&session.entries) else {
-            return;
-        };
-        let position = self
+        let changed = self.activity.sync(&session.entries);
+        let working = self.working_row(session);
+        let previous = self
             .transcript
             .order
-            .partition_point(|&id| ActivityRow::from_id(id).source() < start);
-        let rows = self.transcript_rows(start, session);
+            .last()
+            .copied()
+            .map(ActivityRow::from_id)
+            .filter(|row| matches!(row, ActivityRow::Working(_)));
+        if changed.is_none() && previous == working {
+            return;
+        }
+        let start = changed.unwrap_or(session.entries.len());
+        let position = self.transcript.order.partition_point(|&id| {
+            let row = ActivityRow::from_id(id);
+            !matches!(row, ActivityRow::Working(_)) && row.source() < start
+        });
+        let rows = self.transcript_rows(start, session, working);
         let selection = self.chat_selection.borrow();
         let selected = selection
             .anchor
@@ -56,9 +66,28 @@ impl App {
             return;
         };
         self.activity.sync(&session.entries);
-        self.transcript.reset(self.transcript_rows(0, session));
+        self.transcript
+            .reset(self.transcript_rows(0, session, self.working_row(session)));
     }
-    fn transcript_rows(&self, start: usize, session: &Session) -> Vec<(usize, f32)> {
+    fn working_row(&self, session: &Session) -> Option<ActivityRow> {
+        let index = session.entries.len().checked_sub(1)?;
+        let tail = &session.entries[index];
+        let waiting = match &self.current_status {
+            ConversationStatus::Connecting
+            | ConversationStatus::Thinking
+            | ConversationStatus::RunningTool(_)
+            | ConversationStatus::Retrying(_) => true,
+            ConversationStatus::Writing(id) => id != &tail.id,
+            _ => false,
+        };
+        (waiting && !activity::is_activity(tail)).then_some(ActivityRow::Working(index))
+    }
+    fn transcript_rows(
+        &self,
+        start: usize,
+        session: &Session,
+        working: Option<ActivityRow>,
+    ) -> Vec<(usize, f32)> {
         let settings = &self.catalog.settings;
         let width = (self.center_dimensions().1 - 2. * self.chat_inset()).min(settings.chat_width);
         self.activity
@@ -69,6 +98,7 @@ impl App {
                 &self.details.expanded,
             )
             .into_iter()
+            .chain(working)
             .map(|row| {
                 let id = row.id();
                 let height = self.transcript.position(id).map_or_else(
@@ -377,6 +407,16 @@ impl App {
         let entry = &session.entries[index];
         match projected {
             ActivityRow::Entry(index) => self.entry_view(entry, index),
+            ActivityRow::Working(_) => container(
+                row![
+                    crate::status_circle::status_circle(true, self.tick),
+                    text("Working…").size(12),
+                ]
+                .spacing(8)
+                .align_y(iced::Center),
+            )
+            .padding([6, 2])
+            .into(),
             ActivityRow::Activity(_) => {
                 let block = self.activity.block(index);
                 let summary = block.summary.as_ref().expect("activity summary");

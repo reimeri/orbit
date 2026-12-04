@@ -1,6 +1,81 @@
 use super::*;
 
 #[tokio::test]
+async fn working_line_follows_quiet_turn_gaps_not_streaming_or_real_activity() {
+    let mut app = app();
+    let path = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, path.clone()).await;
+    let id = app.selected.clone().unwrap();
+    let h = app.harness.clone().unwrap();
+    h.edit(&id, |s| s.accept("Review this change".into()))
+        .unwrap();
+    app.refresh();
+
+    // Exercise status-only updates without changing the source history.
+    let update = |app: &mut App, status| {
+        app.current_status = status;
+        app.append_transcript();
+        app.prepare_visible();
+        chat_text(app)
+    };
+    let working = "Working…";
+    let chat = update(&mut app, ConversationStatus::Connecting);
+    assert_eq!(
+        chat.split_once("Review this change")
+            .unwrap()
+            .1
+            .matches(working)
+            .count(),
+        1
+    );
+    for status in [
+        ConversationStatus::Stopping,
+        ConversationStatus::NeedsAttention,
+        ConversationStatus::CompactingContext,
+        ConversationStatus::Completed,
+    ] {
+        assert!(!update(&mut app, status).contains(working));
+    }
+
+    let reply = Entry::new(EntryKind::Reply { final_at: None }, "Checking the tests.");
+    let writing = ConversationStatus::Writing(reply.id.clone());
+    h.edit(&id, |s| s.entries.push(reply)).unwrap();
+    app.refresh();
+    assert!(!update(&mut app, writing).contains(working));
+    let chat = update(&mut app, ConversationStatus::Thinking);
+    assert_eq!(
+        chat.split_once("Checking the tests.")
+            .unwrap()
+            .1
+            .matches(working)
+            .count(),
+        1
+    );
+
+    // A real group replaces the tail even when the changed source starts
+    // *after* the entry that anchored the placeholder.
+    h.edit(&id, |s| {
+        s.entries
+            .push(Entry::new(EntryKind::Reasoning, "Inspecting the fixture"))
+    })
+    .unwrap();
+    app.refresh();
+    let chat = update(&mut app, ConversationStatus::Thinking);
+    assert!(chat.contains("Inspecting the fixture"));
+    assert!(!chat.contains(working));
+
+    h.edit(&id, |s| {
+        s.entries
+            .push(Entry::new(EntryKind::Notice, "Retrying the request"))
+    })
+    .unwrap();
+    app.refresh();
+    assert!(update(&mut app, ConversationStatus::Connecting).contains(working));
+    stored_session(&mut app, path).await;
+    assert!(!chat_text(&app).contains(working));
+}
+
+#[tokio::test]
 async fn compaction_progress_follows_the_chat_tail_until_the_completion_notice() {
     let mut app = app();
     let path = app.smoke_dir.clone().unwrap();

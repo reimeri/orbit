@@ -1288,6 +1288,65 @@ async fn prompt_rail_browses_independently_and_jumps_across_virtualized_history(
 }
 
 #[tokio::test]
+async fn removing_working_line_does_not_resume_a_paused_reader_near_the_tail() {
+    let mut app = fixture("Earlier reply");
+    let session = app.current_session.as_mut().unwrap();
+    for i in 0..50 {
+        session.accept(format!("Prompt {i}").into());
+    }
+    let session_id = session.id.clone();
+    let h = app.harness.as_ref().unwrap().clone();
+    h.store.save_session(session).unwrap();
+    h.insert(session.clone());
+    app.refresh();
+    app.auto_scroll = true;
+    app.current_status = ConversationStatus::Thinking;
+    app.append_transcript();
+    app.prepare_visible();
+    let mut renderer = header_renderer();
+    let mut cache = Cache::new();
+    let size = Size::new(700., 540.);
+    settle(&mut app, &mut renderer, &mut cache, size, Some(1.)).await;
+    assert!(app.auto_scroll);
+    let extent = |app: &App| {
+        let view = app.chat_scroll.unwrap().1;
+        view.content_height - view.height
+    };
+    let row_height = app.transcript.height(app.transcript.order.len() - 1);
+    let near_tail = extent(&app) - CHAT_FOLLOW_DISTANCE - row_height / 2.;
+    move_to(&app, &mut renderer, &mut cache, size, near_tail);
+    settle(&mut app, &mut renderer, &mut cache, size, None).await;
+    assert!(!app.auto_scroll);
+
+    app.current_status = ConversationStatus::Stopped;
+    app.append_transcript();
+    app.prepare_visible();
+    settle(&mut app, &mut renderer, &mut cache, size, None).await;
+    assert!(extent(&app) - app.chat_scroll.unwrap().1.offset < CHAT_FOLLOW_DISTANCE);
+    assert!(!app.auto_scroll, "the tail moved, not the reader");
+    let other = Session::new(app.smoke_dir.clone().unwrap(), &app.catalog.settings);
+    h.store.save_session(&other).unwrap();
+    for id in [other.id, session_id] {
+        drive_messages(
+            &mut app,
+            &mut renderer,
+            &mut cache,
+            size,
+            vec![Message::Select(id)],
+        )
+        .await;
+        settle(&mut app, &mut renderer, &mut cache, size, None).await;
+    }
+    assert!(extent(&app) - app.chat_scroll.unwrap().1.offset < CHAT_FOLLOW_DISTANCE);
+    assert!(
+        !app.auto_scroll,
+        "restoring the bookmark is not a scroll toward the tail"
+    );
+    settle(&mut app, &mut renderer, &mut cache, size, Some(1.)).await;
+    assert!(app.auto_scroll, "scrolling back down resumes following");
+}
+
+#[tokio::test]
 async fn prompt_rail_jump_clamped_to_bottom_stays_put_as_reply_grows() {
     let mut app = app();
     let mut session = Session::new("/chat".into(), &app.catalog.settings);

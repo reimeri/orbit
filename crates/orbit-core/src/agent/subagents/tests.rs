@@ -213,6 +213,8 @@ async fn child_activity_tracks_streamed_reasoning_and_message_text() {
     let child = f.h.get(&run.session_id).unwrap();
     assert_eq!(child.status(), ConversationStatus::Thinking);
 
+    let commentary = json!({"type":"message","phase":"commentary","id":"commentary",
+        "content":[{"type":"output_text","text":"Here is my update"}]});
     for (event, entry_id, text, expected) in [
         (
             "response.reasoning_summary_text.delta",
@@ -224,7 +226,7 @@ async fn child_activity_tracks_streamed_reasoning_and_message_text() {
             "response.output_text.delta",
             "commentary",
             "Here is my update",
-            ConversationStatus::Writing,
+            ConversationStatus::Writing("commentary".into()),
         ),
         (
             "response.reasoning_summary_text.delta",
@@ -236,7 +238,7 @@ async fn child_activity_tracks_streamed_reasoning_and_message_text() {
             "response.refusal.delta",
             "answer",
             "Unable",
-            ConversationStatus::Writing,
+            ConversationStatus::Writing("answer".into()),
         ),
     ] {
         request
@@ -251,10 +253,18 @@ async fn child_activity_tracks_streamed_reasoning_and_message_text() {
         })
         .await;
         assert_eq!(child.status(), expected);
+        if entry_id == "commentary" {
+            request.reply.send(json!({"type":"response.output_item.done", "output_index":0, "item":commentary}).to_string()).unwrap();
+            until(f.h.subscribe(), || {
+                child.status() == ConversationStatus::Thinking
+            })
+            .await;
+            assert_eq!(child.snapshot().entries.by_id(entry_id).unwrap().text, text);
+        }
         assert!(child.is_running());
     }
     let refusal = "Unable to provide that information.";
-    request.reply.send(crate::test_support::completed(json!([{"type":"message","id":"answer","content":[{"type":"refusal","refusal":refusal}]}]))).unwrap();
+    request.reply.send(crate::test_support::completed(json!([commentary, {"type":"message","id":"answer","content":[{"type":"refusal","refusal":refusal}]}]))).unwrap();
     until(f.h.subscribe(), || !child.is_running()).await;
     assert_eq!(child.status(), ConversationStatus::Completed);
     until(f.h.subscribe(), || f.h.active_children(&f.parent) == 0).await;

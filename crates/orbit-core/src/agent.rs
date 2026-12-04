@@ -34,7 +34,8 @@ pub enum ConversationStatus {
     Ready,
     Connecting,
     Thinking,
-    Writing,
+    /// Transcript row receiving assistant prose.
+    Writing(String),
     RunningTool(String),
     Retrying(crate::provider::RetryStatus),
     CompactingContext,
@@ -50,7 +51,7 @@ impl std::fmt::Display for ConversationStatus {
             Self::Ready => "Ready",
             Self::Connecting => "Connecting…",
             Self::Thinking => "Thinking…",
-            Self::Writing => "Writing…",
+            Self::Writing(_) => "Writing…",
             Self::RunningTool(name) => return write!(f, "Running {name}…"),
             Self::Retrying(status) => return status.fmt(f),
             Self::CompactingContext => "Compacting context…",
@@ -144,7 +145,21 @@ impl Conversation {
         self.status.lock().expect("status lock").clone()
     }
     fn set_status(&self, status: ConversationStatus) {
-        *self.status.lock().expect("status lock") = status;
+        let mut current = self.status.lock().expect("status lock");
+        // A provider callback already in flight can publish progress after Stop.
+        // Keep its output, but only allow terminal bookkeeping to leave Stopping.
+        if *current == ConversationStatus::Stopping
+            && !matches!(
+                status,
+                ConversationStatus::Stopped
+                    | ConversationStatus::Completed
+                    | ConversationStatus::NeedsAttention
+                    | ConversationStatus::Ready
+            )
+        {
+            return;
+        }
+        *current = status;
     }
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
