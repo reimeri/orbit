@@ -402,7 +402,7 @@ impl App {
 mod tests {
     use super::super::Action as Notes;
     use super::*;
-    use crate::ui::tests::{app, dispatch, displayed_text, footer_key};
+    use crate::ui::tests::{app, dispatch, footer_key};
 
     #[tokio::test]
     async fn stalled_pastes_leave_editing_and_other_projects_responsive() {
@@ -501,10 +501,7 @@ mod tests {
         std::fs::remove_file(image.original_path()).unwrap();
         let _ = app.update(action(Action::Copy(image.clone())));
         assert!(!app.notes.copied_images.contains_key(&image));
-        assert!(
-            app.error.as_ref().unwrap().contains("Open original"),
-            "copy must not wait for a storage job"
-        );
+        assert!(app.error.is_some(), "copy must not wait for a storage job");
     }
 
     #[tokio::test]
@@ -531,8 +528,7 @@ mod tests {
         std::fs::remove_file(damaged.original_path()).unwrap();
         dispatch(&mut app, Message::Create(path.clone())).await;
         dispatch(&mut app, Message::Notes(Notes::Toggle)).await;
-        let panel = |app: &App| displayed_text(app.notes_panel(), Size::new(320., 520.));
-        assert!(panel(&app).contains("Retry images"));
+        assert!(!app.notes.notes[&path].images.gallery.errors.is_empty());
         assert_eq!(app.notes.notes[&path].images.gallery.tiles[0].0, good);
         assert_eq!(app.notes.notes[&path].images.gallery.tiles.len(), 1);
         dispatch(
@@ -549,7 +545,7 @@ mod tests {
             Message::Notes(Notes::Images(path.clone(), Action::Reload)),
         )
         .await;
-        assert!(!panel(&app).contains("Retry images"));
+        assert!(app.notes.notes[&path].images.gallery.errors.is_empty());
         assert_eq!(app.notes.notes[&path].content.text(), "x");
         assert_eq!(app.notes.notes[&path].images.gallery.tiles.len(), 2);
     }

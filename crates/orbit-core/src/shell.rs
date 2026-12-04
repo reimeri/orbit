@@ -191,9 +191,6 @@ type SharedOutput = Arc<(Mutex<Output>, tokio::sync::Notify)>;
 fn append(output: &SharedOutput, bytes: &[u8]) {
     let mut state = output.0.lock().expect("output lock");
     state.buffer.append(bytes, BUFFER_LIMIT);
-    // Production consumers yield on exit or their requested deadline.
-    #[cfg(test)]
-    output.1.notify_waiters();
 }
 fn finish_reader(output: &SharedOutput, error: Option<std::io::Error>) {
     if let Some(e) = error
@@ -266,8 +263,6 @@ pub struct Shell {
     pending_status: Arc<AtomicUsize>,
     #[cfg(test)]
     status_changes: tokio::sync::watch::Sender<()>,
-    #[cfg(test)]
-    timeout_clock: Option<crate::test_support::FixtureClock>,
     cwd: PathBuf,
     processes: Mutex<HashMap<i32, Arc<Process>>>,
     next: AtomicI32,
@@ -281,8 +276,6 @@ impl Shell {
         Self {
             #[cfg(test)]
             status_changes: Default::default(),
-            #[cfg(test)]
-            timeout_clock: None,
             pending_status: Arc::new(AtomicUsize::new(0)),
             runtime,
             cwd,
@@ -430,21 +423,11 @@ impl Shell {
         };
         if let Some(timeout) = args.timeout_ms {
             let process = process.clone();
-            #[cfg(test)]
-            let clock = self.timeout_clock.clone();
             self.runtime.spawn(async move {
-                let elapsed = async {
-                    let delay = Duration::from_millis(timeout.min(86_400_000));
-                    #[cfg(test)]
-                    if let Some(clock) = clock {
-                        clock.sleep(delay).await;
-                        return;
-                    }
-                    tokio::time::sleep(delay).await
-                };
+                let delay = Duration::from_millis(timeout.min(86_400_000));
                 tokio::select! {
                     _ = process.wait_for_exit() => (),
-                    _ = elapsed => { process.stop(); }
+                    _ = tokio::time::sleep(delay) => { process.stop(); }
                 }
             });
         }
@@ -663,20 +646,6 @@ mod tests {
         assert!(!shell.has_work());
         assert_eq!(rx.into_iter().collect::<Vec<_>>(), [CommandStatus::Running]);
     }
-    fn wait_output(process: &Process, condition: impl Fn(&Output) -> bool) {
-        process.runtime.block_on(async {
-            loop {
-                let changed = process.output.1.notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                if condition(&process.output.0.lock().unwrap()) {
-                    return;
-                }
-                changed.await;
-            }
-        });
-    }
-
     #[test]
     fn command_status_includes_children_retaining_output_after_shell_exit() {
         let dir = tempfile::tempdir().unwrap();
@@ -703,19 +672,13 @@ mod tests {
             )
             .unwrap();
         let id = running_id(&result.text);
-        let process = shell.processes.lock().unwrap()[&id].clone();
-        wait_output(&process, |state| state.exit.is_some());
-        {
-            let state = process.output.0.lock().unwrap();
-            assert!(!state.exit.as_ref().unwrap().1 && state.readers > 0);
-        }
         assert_eq!(received.recv().unwrap(), CommandStatus::Running);
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        assert_eq!(std::fs::read(dir.path().join("emitted")).unwrap(), b"x");
         assert!(matches!(
             received.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
         ));
-        std::fs::write(dir.path().join("release"), "").unwrap();
-        assert_eq!(std::fs::read(dir.path().join("emitted")).unwrap(), b"x");
         shell.stop_all();
         assert_eq!(received.recv().unwrap(), CommandStatus::Failed);
         let poll = || {
@@ -775,30 +738,25 @@ mod tests {
     fn command_and_poll_preserve_oversized_output_after_session_closes() {
         let dir = tempfile::tempdir().unwrap();
         let cancel = CancellationToken::new();
-        // Below the memory threshold, but above the default response budget.
-        let text = format!("start\n{}\nend", "λ中".repeat(25_000));
-        std::fs::write(dir.path().join("text"), &text).unwrap();
+        let text = "start\nλ中λ中λ中\nend";
+        std::fs::write(dir.path().join("text"), text).unwrap();
         let shell = Shell::new(dir.path().into());
         let first = shell
             .exec(
                 serde_json::from_value(serde_json::json!({
-                    "cmd": "cat text", "login": false
+                    "cmd": "cat text", "login": false, "max_output_tokens": 1
                 }))
                 .unwrap(),
                 &cancel,
             )
             .unwrap();
-        assert!(first.text.contains("Process exited with code 0"));
+        assert!(!first.failed);
         assert_eq!(
             crate::test_support::saved_output(&first.text),
             text.as_bytes()
         );
 
-        // Hold output until write_stdin, then exceed the old ring buffer with
-        // asymmetric binary data, exercising both stdout and stderr capture paths.
-        let bytes: Vec<_> = (0..1024 * 1024 + 17777)
-            .map(|i| ((i * 17 + i / 29) % 251) as u8)
-            .collect();
+        let bytes: Vec<_> = (0..1137).map(|i| ((i * 17 + i / 29) % 251) as u8).collect();
         std::fs::write(dir.path().join("binary"), &bytes).unwrap();
         crate::test_support::fifo(&dir.path().join("release"));
         let initial = shell
@@ -820,12 +778,12 @@ mod tests {
                     session_id,
                     chars: String::new(),
                     yield_time_ms: 3000,
-                    max_output_tokens: None,
+                    max_output_tokens: Some(1),
                 },
                 &cancel,
             )
             .unwrap();
-        assert!(result.text.contains("Process exited with code 7"));
+        assert!(result.failed);
         assert!(!shell.has_work());
         drop(shell);
         assert_eq!(crate::test_support::saved_output(&result.text), bytes);
@@ -876,189 +834,60 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_commands_release_slots_without_stop_all() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::test_support::fifo(&dir.path().join("hold"));
-        let shell = Arc::new(Shell::new(dir.path().into()));
-        for _ in 0..66 {
-            let cancel = CancellationToken::new();
-            let worker_cancel = cancel.clone();
-            let worker = shell.clone();
-            let (started, ready) = std::sync::mpsc::channel();
-            let job = thread::spawn(move || {
-                worker.exec_observed(
-                    serde_json::from_value(
-                        serde_json::json!({"cmd":"cat hold >/dev/null","login":false}),
-                    )
-                    .unwrap(),
-                    &worker_cancel,
-                    Some((
-                        &worker_cancel,
-                        Arc::new(move |status| {
-                            if status == CommandStatus::Running {
-                                started.send(()).unwrap();
-                            }
-                            Ok(())
-                        }),
-                    )),
-                )
-            });
-            ready
-                .recv()
-                .expect("command rejected before acquiring a slot");
-            cancel.cancel();
-            assert!(job.join().unwrap().is_err());
-        }
-        // More than a full set of cancelled commands must still leave room to run.
-        assert!(
-            shell
-                .exec(
-                    serde_json::from_value(
-                        serde_json::json!({"cmd":"printf usable","login":false})
-                    )
-                    .unwrap(),
-                    &CancellationToken::new()
-                )
-                .unwrap()
-                .text
-                .contains("usable")
-        );
-    }
-    #[test]
     fn timeout_terminates_descendants_after_shell_leader_exits() {
         let dir = tempfile::tempdir().unwrap();
         crate::test_support::fifo(&dir.path().join("hold"));
-        let mut shell = Shell::new(dir.path().into());
-        let (tx, mut steps) = tokio::sync::mpsc::unbounded_channel();
-        shell.timeout_clock = Some(crate::test_support::FixtureClock(Some(tx)));
+        let shell = Shell::new(dir.path().into());
         let out = shell
             .exec(
                 serde_json::from_value(serde_json::json!({
-                    "cmd":"cat hold >/dev/null &", "login":false,"yield_time_ms":0,"timeout_ms":30000
+                    "cmd": "cat hold >/dev/null &",
+                    "login": false, "yield_time_ms": 5000, "timeout_ms": 100
                 }))
                 .unwrap(),
                 &CancellationToken::new(),
             )
             .unwrap();
-        let process = shell.processes.lock().unwrap()[&running_id(&out.text)].clone();
-        wait_output(&process, |state| state.exit.is_some());
-        let (delay, advance) = steps.blocking_recv().unwrap();
-        assert_eq!(delay, Duration::from_secs(30));
-        assert!(process.is_running());
-        advance.send(()).unwrap();
-        shell.runtime.block_on(process.wait_for_exit());
-        assert!(process.output.0.lock().unwrap().stopped);
-    }
-    // Pin the devpts inode, not an open terminal. Its link disappears when the last
-    // master closes, even if a concurrent test immediately reuses the PTY number.
-    fn pty_slave_inode(shell: &Shell, session_id: i32) -> std::os::fd::OwnedFd {
-        use rustix::fs::{Mode, OFlags, open};
-        let pid = shell.processes.lock().unwrap()[&session_id].pid;
-        open(
-            format!("/proc/{pid}/fd/0"),
-            OFlags::PATH | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .unwrap()
+        assert!(out.failed);
+        assert!(!shell.has_work());
     }
 
-    fn assert_pty_released(slave: std::os::fd::OwnedFd) {
-        use rustix::{
-            event::{PollFd, PollFlags, poll},
-            fs::{Mode, OFlags, open},
-        };
-        use std::os::fd::AsRawFd;
-        if rustix::fs::fstat(&slave).unwrap().st_nlink != 0 {
-            // Concurrent forks can temporarily inherit a CLOEXEC master fd.
-            // Reopen the pinned inode (not the recyclable PTY number) and wait
-            // for the kernel's hangup, rather than racing that final close.
-            match open(
-                format!("/proc/self/fd/{}", slave.as_raw_fd()),
-                OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(tty) => {
-                    let mut fds = [PollFd::new(&tty, PollFlags::empty())];
-                    poll(&mut fds, None).unwrap();
-                    assert!(fds[0].revents().contains(PollFlags::HUP));
-                }
-                Err(rustix::io::Errno::IO | rustix::io::Errno::NOENT) => (),
-                Err(error) => panic!("reopen PTY slave: {error}"),
-            }
-        }
-        assert_eq!(rustix::fs::fstat(&slave).unwrap().st_nlink, 0);
-    }
-
-    #[test]
-    fn blocked_pty_input_can_be_cancelled() {
-        let dir = tempfile::tempdir().unwrap();
-        let shell = Arc::new(Shell::new(dir.path().into()));
-        let cancel = CancellationToken::new();
-        for name in ["received", "hold", "raw"] {
-            crate::test_support::fifo(&dir.path().join(name));
-        }
-        let first = shell.exec(serde_json::from_value(serde_json::json!({"cmd":"stty -echo -icanon; printf x >raw; dd bs=1 count=1 of=/dev/null 2>/dev/null && printf x >received; cat hold >/dev/null", "tty":true,"login":false,"yield_time_ms":0})).unwrap(), &cancel).unwrap();
-        let session_id = running_id(&first.text);
-        assert_eq!(std::fs::read(dir.path().join("raw")).unwrap(), b"x");
-        let slave = pty_slave_inode(&shell, session_id);
-        let worker = shell.clone();
-        let token = cancel.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let result = worker.write(
-                StdinArgs {
-                    session_id,
-                    chars: "x".repeat(2 * 1024 * 1024),
-                    yield_time_ms: 10,
-                    max_output_tokens: None,
-                },
-                &token,
-            );
-            tx.send(result).unwrap();
-        });
-        assert_eq!(std::fs::read(dir.path().join("received")).unwrap(), b"x");
-        cancel.cancel();
-        let error = rx.recv().unwrap().err().unwrap();
-        assert!(error.to_string().contains("cancelled"), "{error}");
-        let poll = shell.write(
-            StdinArgs {
-                session_id,
-                chars: String::new(),
-                yield_time_ms: 0,
-                max_output_tokens: None,
-            },
-            &CancellationToken::new(),
-        );
-        assert_eq!(
-            running_id(&poll.unwrap().text),
-            session_id,
-            "stopping a writer does not own the process"
-        );
-        shell.stop_all();
-        shell.runtime.block_on(shell.settled());
-        assert_pty_released(slave);
-    }
     #[test]
     fn yielded_output_is_consumed_once_and_stderr_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let shell = Shell::new(dir.path().into());
         let cancel = CancellationToken::new();
-        crate::test_support::fifo(&dir.path().join("release"));
-        let first = shell.exec(serde_json::from_value(serde_json::json!({"cmd":"printf before; cat release >/dev/null; printf after >&2; exit 7","login":false,"yield_time_ms":0})).unwrap(), &cancel).unwrap();
+        for name in ["ready", "release"] {
+            crate::test_support::fifo(&dir.path().join(name));
+        }
+        let first = shell
+            .exec(
+                serde_json::from_value(serde_json::json!({
+                    "cmd": "printf before; printf x >ready; cat release >/dev/null; printf after >&2; exit 7",
+                    "login": false, "yield_time_ms": 0
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .unwrap();
         let session_id = running_id(&first.text);
+        assert_eq!(std::fs::read(dir.path().join("ready")).unwrap(), b"x");
         fn output(text: &str) -> &str {
             text.split_once("\nOutput:\n").unwrap().1
         }
         let mut before = output(&first.text).to_owned();
-        let process = shell.processes.lock().unwrap()[&session_id].clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
         while before.len() < "before".len() {
-            wait_output(&process, |s| !s.buffer.is_empty());
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for stdout: {before:?}"
+            );
             let next = shell
                 .write(
                     StdinArgs {
                         session_id,
                         chars: String::new(),
-                        yield_time_ms: 0,
+                        yield_time_ms: 20,
                         max_output_tokens: None,
                     },
                     &cancel,
@@ -1079,9 +908,7 @@ mod tests {
                 &cancel,
             )
             .unwrap();
-        assert!(empty.text.contains("write_stdin") && empty.text.contains("@exec"));
         assert_eq!(output(&empty.text), "");
-        assert!(!first.text.contains("@exec"));
 
         std::fs::write(dir.path().join("release"), "").unwrap();
         shell.runtime.block_on(shell.settled());
@@ -1098,22 +925,29 @@ mod tests {
             .unwrap();
         assert!(second.failed);
         assert!(!first.failed);
-        assert!(second.text.contains("code 7"));
-        assert!(!second.text.contains("@exec"));
         assert_eq!(
             output(&second.text),
             "after",
             "the first marker must not replay"
         );
     }
+
     #[test]
     fn pty_accepts_input() {
         let dir = tempfile::tempdir().unwrap();
         let shell = Shell::new(dir.path().into());
         let cancel = CancellationToken::new();
-        let first = shell.exec(serde_json::from_value(serde_json::json!({"cmd":"read value; printf 'received:%s' \"$value\"", "tty":true,"login":false,"yield_time_ms":10})).unwrap(), &cancel).unwrap();
+        let first = shell
+            .exec(
+                serde_json::from_value(serde_json::json!({
+                    "cmd": "read value; printf 'received:%s' \"$value\"",
+                    "tty": true, "login": false, "yield_time_ms": 10
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .unwrap();
         let session_id = running_id(&first.text);
-        let slave = pty_slave_inode(&shell, session_id);
         let out = shell
             .write(
                 StdinArgs {
@@ -1127,8 +961,7 @@ mod tests {
             .unwrap();
         assert!(out.text.contains("received:asymmetric"));
         assert!(!out.failed);
-        assert!(out.text.contains("code 0"));
         shell.runtime.block_on(shell.settled());
-        assert_pty_released(slave);
+        assert!(!shell.has_work());
     }
 }

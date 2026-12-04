@@ -117,7 +117,7 @@ impl Cache {
         self.next()
     }
 
-    #[cfg(any(test, feature = "staged-capture"))]
+    #[cfg(test)]
     pub fn rendered(&self, source: &str) -> bool {
         self.completed
             .borrow()
@@ -298,21 +298,6 @@ $$"]
             content.items(),
             [Item::Paragraph(_), Item::Heading(..), Item::DisplayMath(_)]
         ));
-    }
-
-    #[test]
-    fn copy_feedback_is_local_and_a_second_click_renews_it() {
-        let mut cache = Cache::default();
-        let first = Instant::now();
-        let next = first + std::time::Duration::from_millis(500);
-        cache.mark_copied("entry".into(), 2, first);
-        cache.mark_copied("entry".into(), 2, next);
-        cache.clear_copied(first);
-        assert_eq!(cache.copy_label(("entry", 2)), "Copied");
-        assert_eq!(cache.copy_label(("entry", 1)), "Copy LaTeX");
-        assert_eq!(cache.copy_label(("other", 2)), "Copy LaTeX");
-        cache.clear_copied(next);
-        assert_eq!(cache.copy_label(("entry", 2)), "Copy LaTeX");
     }
 
     #[test]

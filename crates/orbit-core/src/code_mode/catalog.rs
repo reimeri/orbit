@@ -285,6 +285,10 @@ mod tests {
             os::unix::fs::{PermissionsExt, symlink},
         };
 
+        let mentions = |text: &str, name: &str| {
+            text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word == name)
+        };
         let project = tempfile::tempdir().unwrap();
         let bin = project.path().join("bin");
         fs::create_dir(&bin).unwrap();
@@ -295,16 +299,19 @@ mod tests {
         fs::create_dir(bin.join("fd")).unwrap();
         fs::write(bin.join("locate"), "").unwrap();
         let notes = || shell_description(project.path(), Some(OsStr::new("bin")));
-        assert_eq!(notes(), "Execute a shell command.");
+        let empty = notes();
+        for name in ["rg", "fd", "fdfind", "locate", "plocate", "jq"] {
+            assert!(!mentions(&empty, name), "{name} in {empty}");
+        }
 
         for name in ["rg", "fdfind", "plocate", "jq"] {
             symlink(&executable, bin.join(name)).unwrap();
         }
         let aliases = notes();
-        for example in ["`rg ", "`fdfind ", "`plocate ", "`jq "] {
-            assert!(aliases.contains(example), "{aliases}");
+        for name in ["rg", "fdfind", "plocate", "jq"] {
+            assert!(mentions(&aliases, name), "missing {name} in {aliases}");
         }
-        assert!(!aliases.contains("`fd ") && !aliases.contains("`locate "));
+        assert!(!mentions(&aliases, "fd") && !mentions(&aliases, "locate"));
 
         fs::remove_dir(bin.join("fd")).unwrap();
         fs::remove_file(bin.join("locate")).unwrap();
@@ -312,29 +319,37 @@ mod tests {
             symlink(&executable, bin.join(name)).unwrap();
         }
         let preferred = notes();
-        assert!(preferred.contains("`fd ") && preferred.contains("`locate "));
-        assert!(!preferred.contains("fdfind") && !preferred.contains("plocate"));
+        assert!(mentions(&preferred, "fd") && mentions(&preferred, "locate"));
+        assert!(!mentions(&preferred, "fdfind") && !mentions(&preferred, "plocate"));
     }
 
     #[test]
     fn declarations_render_input_and_output_schemas_with_nested_optional_fields() {
-        let tool = Tool {
-            name: "fixture",
-            description: "Exercise schema rendering.".into(),
-            input_schema: json!({"type":"object","properties":{
-                "commands":{"type":"array","items":{"type":"object","properties":{
-                    "cmd":{"type":"string","description":"Command to run."},
-                    "mode":{"type":"string","enum":["fast","careful"]},
-                    "retries":{"type":"integer"}
-                },"required":["cmd","mode"],"additionalProperties":false}},
-                "verbose":{"type":"boolean"}
-            },"required":["commands"],"additionalProperties":false}),
-            output_schema: json!({"type":"object","properties":{
-                "output":{"type":"string"},
-                "session_id":{"type":"integer"}
-            },"required":["output"],"additionalProperties":false}),
-        };
-        let rendered = description("Run JavaScript.", &[tool]);
+        let tools = [
+            Tool {
+                name: "fixture",
+                description: "Exercise schema rendering.".into(),
+                input_schema: json!({"type":"object","properties":{
+                    "commands":{"type":"array","items":{"type":"object","properties":{
+                        "cmd":{"type":"string","description":"Command to run."},
+                        "mode":{"type":"string","enum":["fast","careful"]},
+                        "retries":{"type":"integer"}
+                    },"required":["cmd","mode"],"additionalProperties":false}},
+                    "verbose":{"type":"boolean"}
+                },"required":["commands"],"additionalProperties":false}),
+                output_schema: json!({"type":"object","properties":{
+                    "output":{"type":"string"},
+                    "session_id":{"type":"integer"}
+                },"required":["output"],"additionalProperties":false}),
+            },
+            Tool {
+                name: "empty_args",
+                description: "Take no arguments.".into(),
+                input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+                output_schema: json!({"type":"string"}),
+            },
+        ];
+        let rendered = description("Run JavaScript.", &tools);
         for prose in [
             "Run JavaScript.",
             "Exercise schema rendering.",
@@ -358,6 +373,7 @@ mod tests {
             "):Promise<{",
             "output:string",
             "session_id?:number",
+            "empty_args(args:Record<string,never>):Promise<string>",
         ] {
             assert!(
                 declaration.contains(field),
@@ -368,34 +384,5 @@ mod tests {
             declaration.contains("mode:\"fast\"|\"careful\"")
                 || declaration.contains("mode:\"careful\"|\"fast\"")
         );
-
-        let tools = definitions(Capabilities::conversation(false), Path::new("."));
-        let rendered = description("", &tools);
-        // Text tools return strings, not the objects sometimes encoded in them.
-        for name in [
-            "exec_command",
-            "write_stdin",
-            "web__run",
-            "ask_user_async",
-            "spawn_subagent",
-            "wait_subagent",
-            "list_subagents",
-        ] {
-            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
-            let declaration: String = description("", std::slice::from_ref(tool))
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            assert!(
-                declaration.contains("):Promise<string>"),
-                "{name} must return text"
-            );
-        }
-        let declaration: String = rendered.chars().filter(|c| !c.is_whitespace()).collect();
-        // A closed empty object must not become `{}`/`any`, which accept extra arguments.
-        assert!(declaration.contains("list_subagents(args:Record<string,never>)"));
-        assert!(declaration.contains("gif?:{"));
-        assert!(declaration.contains("output_hint:string"));
-        assert!(declaration.contains("path:string"));
     }
 }

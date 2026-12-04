@@ -66,6 +66,10 @@ impl History {
     }
 
     pub fn perform(&mut self, content: &mut Content, action: Action) {
+        self.perform_at(content, action, Instant::now());
+    }
+
+    fn perform_at(&mut self, content: &mut Content, action: Action, now: Instant) {
         let Action::Edit(edit) = &action else {
             if !matches!(action, Action::Scroll { .. }) {
                 self.separate();
@@ -79,7 +83,7 @@ impl History {
             Edit::Delete => Some(Group::Delete),
             _ => None,
         };
-        self.record(content, group, |c| c.perform(action));
+        self.record_at(content, group, now, |c| c.perform(action));
     }
 
     /// Capture a compound edit including any preparatory selection changes.
@@ -88,13 +92,14 @@ impl History {
         content: &mut Content,
         edit: impl FnOnce(&mut Content) -> T,
     ) -> T {
-        self.record(content, None, edit)
+        self.record_at(content, None, Instant::now(), edit)
     }
 
-    fn record<T>(
+    fn record_at<T>(
         &mut self,
         content: &mut Content,
         group: Option<Group>,
+        now: Instant,
         edit: impl FnOnce(&mut Content) -> T,
     ) -> T {
         let before = content.with_editor_mut(|e| {
@@ -110,7 +115,6 @@ impl History {
         }
         self.redo.clear();
         let group = group.filter(|_| before.1 == Selection::None && after.1 == Selection::None);
-        let now = Instant::now();
         let bytes = change
             .items
             .iter()
@@ -257,22 +261,32 @@ mod tests {
     fn grouped_edits_branch_only_after_mutation() {
         let mut c = Content::new();
         let mut h = History::default();
+        let mut now = Instant::now();
         for ch in "λ界!".chars() {
-            h.perform(&mut c, Action::Edit(Edit::Insert(ch)));
+            h.perform_at(&mut c, Action::Edit(Edit::Insert(ch)), now);
+            now += Duration::from_millis(50);
         }
         for _ in 0..2 {
-            h.perform(&mut c, Action::Edit(Edit::Backspace));
+            h.perform_at(&mut c, Action::Edit(Edit::Backspace), now);
+            now += Duration::from_millis(50);
         }
         assert_eq!(c.text(), "λ");
         assert!(h.replay(&mut c, Undo));
         assert_eq!(c.text(), "λ界!");
         assert!(h.replay(&mut c, Undo));
         assert_eq!(c.text(), "");
-        h.perform(&mut c, Action::Move(Motion::DocumentStart));
-        h.perform(&mut c, Action::Edit(Edit::Delete));
+        h.perform_at(&mut c, Action::Move(Motion::DocumentStart), now);
+        h.perform_at(&mut c, Action::Edit(Edit::Delete), now);
         assert!(h.replay(&mut c, Redo));
-        h.perform(&mut c, Action::Edit(Edit::Insert('?')));
+        h.perform_at(&mut c, Action::Edit(Edit::Insert('?')), now);
         assert!(!h.replay(&mut c, Redo));
+        assert_eq!(c.text(), "λ界!?");
+
+        // A typing pause starts a new undo group.
+        now += TYPING_PAUSE;
+        h.perform_at(&mut c, Action::Edit(Edit::Insert('!')), now);
+        assert_eq!(c.text(), "λ界!?!");
+        assert!(h.replay(&mut c, Undo));
         assert_eq!(c.text(), "λ界!?");
     }
 

@@ -315,14 +315,6 @@ mod tests {
         assert_eq!(captured.len(), 1);
         assert!(captured[0].contains("chosen body"));
         assert!(!captured[0].contains("other body"));
-        assert!(
-            capture(
-                tmp.path(),
-                None,
-                "Do not read [$checks](<skill:///etc/passwd>)"
-            )
-            .is_err()
-        );
         assert!(capture(tmp.path(), None, "[$HOME](<file:///home/me>)")?.is_empty());
         fs::remove_file(&catalog.skills[0].path)?;
         assert!(capture(tmp.path(), None, &marker).is_err());

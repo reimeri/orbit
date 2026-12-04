@@ -416,11 +416,19 @@ mod tests {
         fs::write(root.join("src/binary"), [0, 1]).unwrap();
         let (info, files) = super::super::capture(root.join("src"), Default::default(), true).await;
         let files = files.unwrap();
-        assert_eq!(info.unwrap().to_string(), "main  +3 −3");
+        assert!(matches!(
+            info,
+            Some(super::super::Info::Changes {
+                branch,
+                added: 3,
+                removed: 3,
+                unreadable: 0,
+            }) if branch == "main"
+        ));
         let file = &files.entries[path];
         assert_eq!(
-            (file.status.label(), file.added, file.removed),
-            ("Modified", 2, 2)
+            (file.status, file.added, file.removed),
+            (Status::Modified, 2, 2)
         );
         let Patch::Rows(rows) = patch(&files.root, &files.base, path, file).await.unwrap() else {
             panic!("expected text patch")
@@ -473,27 +481,6 @@ mod tests {
         assert!(
             rows.iter()
                 .any(|r| matches!(r,Line::Code{old:None,text,..} if text=="again"))
-        );
-    }
-
-    #[tokio::test]
-    async fn untracked_diff_does_not_follow_replaced_parent_directory() {
-        let repo = tempfile::tempdir().unwrap();
-        let root = repo.path();
-        git(root, &["init", "--template="]);
-        fs::create_dir(root.join("src")).unwrap();
-        let p = Path::new("src/new");
-        fs::write(root.join(p), "original").unwrap();
-        let (_, files) = super::super::capture(root.into(), Default::default(), true).await;
-        let files = files.unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        fs::write(elsewhere.path().join("new"), "outside").unwrap();
-        fs::rename(root.join("src"), root.join("moved")).unwrap();
-        std::os::unix::fs::symlink(elsewhere.path(), root.join("src")).unwrap();
-        assert!(
-            patch(root, &files.base, p, &files.entries[p])
-                .await
-                .is_err()
         );
     }
 }

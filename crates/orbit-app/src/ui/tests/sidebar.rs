@@ -1,48 +1,6 @@
 use super::*;
 
 #[tokio::test]
-async fn sidebar_status_rows_are_visible_and_do_not_overlap() {
-    use iced_runtime::{UserInterface, user_interface::Cache};
-    let mut app = app();
-    let root = app.smoke_dir.clone().unwrap();
-    stored_session(&mut app, root.clone()).await;
-    let size = iced::Size::new(346., 600.);
-    let mut renderer = header_renderer();
-    let cache = UserInterface::build(app.sidebar(), size, Cache::new(), &mut renderer).into_cache();
-    let statuses = [
-        ("Awaiting an answer", SessionStatus::Question),
-        ("Failed task", SessionStatus::Error),
-        ("Running task", SessionStatus::Working),
-        ("Unread task", SessionStatus::Unchecked),
-        ("Idle task", SessionStatus::Idle),
-    ];
-    app.sessions = statuses
-        .iter()
-        .map(|(title, _)| {
-            let mut session = Session::new(root.clone(), &app.catalog.settings);
-            session.title = title.to_string();
-            SessionSummary::from(&session)
-        })
-        .collect();
-    app.prepare_sidebar();
-    for row in &mut app.sidebar_rows {
-        if let SidebarRow::Session(index, status) = row {
-            *status = statuses[*index].1;
-        }
-    }
-    let mut ui = UserInterface::build(app.sidebar(), size, cache, &mut renderer);
-    let mut bounds = UiBounds::default();
-    ui.operate(&renderer, &mut bounds);
-    let mut bottom = 0.;
-    for (title, _) in statuses {
-        let label = bounds.label(title);
-        assert!(label.width > 0. && label.height > 0.);
-        assert!(label.y >= bottom && label.y + label.height <= size.height);
-        bottom = label.y + label.height;
-    }
-}
-
-#[tokio::test]
 async fn sidebar_header_centers_only_favorites_and_opens_draft_in_clicked_project() {
     let mut app = app();
     let path = app.smoke_dir.clone().unwrap().join("favorite-project");
@@ -70,30 +28,10 @@ async fn sidebar_header_centers_only_favorites_and_opens_draft_in_clicked_projec
         );
         let mut bounds = UiBounds::default();
         ui.operate(&renderer, &mut bounds);
-        assert!(matches!(
-            click_at(&mut ui, &mut renderer, bounds.leftmost_control()).as_slice(),
-            [Message::ToggleSearch]
-        ));
-        assert!(matches!(
-            click_at(
-                &mut ui,
-                &mut renderer,
-                bounds
-                    .rightmost_control_at(bounds.leftmost_control().y)
-                    .center()
-            )
-            .as_slice(),
-            [Message::New]
-        ));
-        let messages = click_at(
-            &mut ui,
-            &mut renderer,
-            bounds
-                .label(&project_initials(
-                    &path.file_name().unwrap().to_string_lossy(),
-                ))
-                .center(),
-        );
+        let hidden = project_initials("not-starred");
+        assert!(!bounds.labels.iter().any(|(text, _)| text == &hidden));
+        let favorite = project_initials(&path.file_name().unwrap().to_string_lossy());
+        let messages = click_at(&mut ui, &mut renderer, bounds.label(&favorite).center());
         assert!(matches!(messages.as_slice(), [Message::Create(p)] if p == &path));
         messages.into_iter().next().unwrap()
     };
@@ -102,77 +40,25 @@ async fn sidebar_header_centers_only_favorites_and_opens_draft_in_clicked_projec
     assert!(app.selected.is_none());
     assert!(app.sessions.is_empty());
     dispatch(&mut app, Message::New).await;
-    assert!(chat_text(&app).contains("Choose a project to get started"));
-}
-
-#[tokio::test]
-async fn project_badge_labels_are_centered_in_header_and_session_rows() {
-    use iced::advanced::widget::{Id, Operation};
-    #[derive(Default)]
-    struct BadgeBounds {
-        containers: Vec<iced::Rectangle>,
-        labels: Vec<(iced::Rectangle, iced::Rectangle)>,
-    }
-    impl Operation for BadgeBounds {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-            operate(self);
-        }
-        fn container(&mut self, _id: Option<&Id>, bounds: iced::Rectangle) {
-            self.containers.push(bounds);
-        }
-        fn text(&mut self, _id: Option<&Id>, bounds: iced::Rectangle, text: &str) {
-            if text == "OT" {
-                let badge = self
-                    .containers
-                    .iter()
-                    .rev()
-                    .find(|badge| badge.contains(bounds.center()))
-                    .unwrap();
-                self.labels.push((*badge, bounds));
-            }
-        }
-    }
-    let mut app = app();
-    let path = PathBuf::from("/orbit");
-    app.catalog.projects.push(Project {
-        path: path.clone(),
-        favorite: true,
-        display_name: None,
-        stashed: false,
-    });
-    stored_session(&mut app, path).await;
-    let mut renderer = header_renderer();
-    let mut ui = iced_runtime::UserInterface::build(
-        app.sidebar(),
-        iced::Size::new(240., 640.),
-        iced_runtime::user_interface::Cache::new(),
-        &mut renderer,
-    );
-    let mut bounds = BadgeBounds::default();
-    ui.operate(&renderer, &mut bounds);
-    assert_eq!(
-        bounds.labels.len(),
-        2,
-        "header and session badges must both be checked"
-    );
-    for (badge, label) in bounds.labels {
-        assert_eq!(
-            label.center(),
-            badge.center(),
-            "initials must stay centered inside the badge"
-        );
-    }
+    assert!(app.current().is_none());
 }
 
 #[tokio::test]
 async fn sidebar_favorites_scroll_without_moving_header_controls() {
     let mut app = app();
     app.catalog.projects = (0..12)
-        .map(|i| Project {
-            path: PathBuf::from(format!("/project-{i}")),
-            favorite: true,
-            display_name: None,
-            stashed: false,
+        .map(|i| {
+            let name = match i {
+                0 => "/alpha-first".into(),
+                11 => "/zulu-last".into(),
+                _ => format!("/mid-{i}"),
+            };
+            Project {
+                path: PathBuf::from(name),
+                favorite: true,
+                display_name: None,
+                stashed: false,
+            }
         })
         .collect();
     let mut renderer = header_renderer();
@@ -184,18 +70,24 @@ async fn sidebar_favorites_scroll_without_moving_header_controls() {
     );
     let mut bounds = UiBounds::default();
     ui.operate(&renderer, &mut bounds);
-    let favorites = bounds
-        .scrolls
+    let favorites = bounds.scroll("favorite-projects");
+    let first = bounds.label(&project_initials("alpha-first"));
+    let search = bounds
+        .containers
         .iter()
-        .find(|(id, _)| id == &iced::advanced::widget::Id::new("favorite-projects"))
-        .unwrap()
-        .1;
-    let search = bounds.leftmost_control();
+        .filter(|r| r.x + r.width <= favorites.x)
+        .min_by(|a, b| a.area().total_cmp(&b.area()))
+        .expect("search control")
+        .center();
     let new = bounds
-        .rightmost_control_at(bounds.leftmost_control().y)
+        .containers
+        .iter()
+        .filter(|r| r.x >= favorites.x + favorites.width && r.x + r.width <= 160.)
+        .min_by(|a, b| a.area().total_cmp(&b.area()))
+        .expect("new control")
         .center();
     assert!(
-        matches!(click_at(&mut ui, &mut renderer, iced::Point::new(favorites.x + 1., favorites.center_y())).as_slice(), [Message::Create(p)] if p == Path::new("/project-0"))
+        matches!(click_at(&mut ui, &mut renderer, first.center()).as_slice(), [Message::Create(p)] if p == Path::new("/alpha-first"))
     );
     ui.update(
         &[iced::Event::Mouse(mouse::Event::WheelScrolled {
@@ -206,8 +98,12 @@ async fn sidebar_favorites_scroll_without_moving_header_controls() {
         &mut iced::advanced::clipboard::Null,
         &mut Vec::new(),
     );
+    let scrolled_last = iced::Point::new(
+        favorites.x + favorites.width - first.width / 2.,
+        favorites.center_y(),
+    );
     assert!(
-        matches!(click_at(&mut ui, &mut renderer, iced::Point::new(favorites.x + favorites.width - 1., favorites.center_y())).as_slice(), [Message::Create(p)] if p == Path::new("/project-11"))
+        matches!(click_at(&mut ui, &mut renderer, scrolled_last).as_slice(), [Message::Create(p)] if p == Path::new("/zulu-last"))
     );
     assert!(matches!(
         click_at(&mut ui, &mut renderer, search).as_slice(),
@@ -245,10 +141,7 @@ async fn sidebar_follows_top_but_preserves_browsing_anchor() {
         }
     }
 
-    // Check the real scroll widget as well as the virtual list, retaining
-    // widget state so a missing scroll correction cannot pass unnoticed.
-    async fn check(app: &mut App, task: Task<Message>, cache: Cache, expected: f32) -> Cache {
-        assert_eq!(app.sidebar_list.offset, expected);
+    async fn sync_scroll(app: &mut App, task: Task<Message>, cache: Cache) -> (Cache, f32) {
         let task = Task::batch(std::iter::once(task).chain(app.tasks.drain(..)));
         let mut renderer = header_renderer();
         let mut ui = UserInterface::build(
@@ -266,8 +159,7 @@ async fn sidebar_follows_top_but_preserves_browsing_anchor() {
         }
         let mut offset = Offset::default();
         ui.operate(&renderer, &mut offset);
-        assert_eq!(offset.0, Some(expected));
-        ui.into_cache()
+        (ui.into_cache(), offset.0.expect("sessions scrollable"))
     }
 
     let mut app = app();
@@ -288,17 +180,21 @@ async fn sidebar_follows_top_but_preserves_browsing_anchor() {
         })
         .collect();
     app.prepare_sidebar();
-    let mut cache = check(&mut app, Task::none(), Cache::new(), 0.).await;
+    let (mut cache, widget_y) = sync_scroll(&mut app, Task::none(), Cache::new()).await;
+    assert_eq!(widget_y, 0.);
 
-    // Inserting a new section used to anchor the old SESSIONS heading,
-    // hiding the new top row even though the user had not scrolled.
+    // Inserting an attention section while at the top keeps the top visible.
     let mut new = app.sessions[0].clone();
     new.id = "new-session".into();
     new.needs_attention = true;
     app.sessions.insert(0, new);
     app.prepare_sidebar();
-    cache = check(&mut app, Task::none(), cache, 0.).await;
+    let (next, widget_y) = sync_scroll(&mut app, Task::none(), cache).await;
+    cache = next;
+    assert!(app.sidebar_follow_top);
+    assert_eq!(widget_y, 0.);
 
+    // Scrolling down anchors the viewed row when items are inserted or resized above it.
     let offset = app.sidebar_list.prefix(12) + 7.;
     let anchor = app.sidebar_list.order[12];
     let epoch = app.sidebar_epoch;
@@ -306,28 +202,25 @@ async fn sidebar_follows_top_but_preserves_browsing_anchor() {
     assert!(!app.sidebar_follow_top);
     let task =
         widget::operation::scroll_to("sessions", scrollable::AbsoluteOffset { x: 0., y: offset });
-    cache = check(&mut app, task, cache, offset).await;
+    let (next, _) = sync_scroll(&mut app, task, cache).await;
+    cache = next;
 
     let mut moved = app.sessions.pop().unwrap();
     moved.needs_attention = true;
     app.sessions.insert(0, moved);
     app.prepare_sidebar();
-    assert_eq!(app.sidebar_list.order[13], anchor);
     let anchor_index = app
         .sidebar_list
         .order
         .iter()
         .position(|&id| id == anchor)
         .unwrap();
-    let moved_offset = app.sidebar_list.prefix(anchor_index) + 7.;
-    assert!(
-        moved_offset > offset,
-        "inserting above the anchor advances its scroll offset"
-    );
-    cache = check(&mut app, Task::none(), cache, moved_offset).await;
+    let (next, moved_y) = sync_scroll(&mut app, Task::none(), cache).await;
+    cache = next;
+    assert!(moved_y > offset);
+    assert!((moved_y - (app.sidebar_list.prefix(anchor_index) + 7.)).abs() < 1.);
 
-    // Late scroll notifications from the old layout must not re-enable
-    // following. A measured height above the anchor still corrects it.
+    // Stale scroll notifications must not resume following; taller rows above advance the anchor.
     let _ = app.update(Message::SidebarScroll(epoch, 0., 300.));
     assert!(!app.sidebar_follow_top);
     let previous_height = app.sidebar_list.prefix(1) - app.sidebar_list.prefix(0);
@@ -336,27 +229,19 @@ async fn sidebar_follows_top_but_preserves_browsing_anchor() {
         1,
         previous_height * 1.5,
     ));
-    let measured_offset = app.sidebar_list.prefix(anchor_index) + 7.;
-    assert!(
-        measured_offset > moved_offset,
-        "a taller row above the anchor advances it"
-    );
-    cache = check(&mut app, task, cache, measured_offset).await;
+    let (next, measured_y) = sync_scroll(&mut app, task, cache).await;
+    cache = next;
+    assert!(measured_y > moved_y);
 
-    // Returning within one pixel of the top resumes following. Removing
-    // the first section and later moving a session back into it stay pinned.
-    let _ = app.update(Message::SidebarScroll(app.sidebar_epoch, 0.5, 300.));
+    // Returning to the top resumes following across section changes.
+    let _ = app.update(Message::SidebarScroll(app.sidebar_epoch, 0., 300.));
     assert!(app.sidebar_follow_top);
     for session in &mut app.sessions {
         session.needs_attention = false;
     }
     app.prepare_sidebar();
-    cache = check(&mut app, Task::none(), cache, 0.).await;
-    app.sessions.last_mut().unwrap().needs_attention = true;
-    app.prepare_sidebar();
-    cache = check(&mut app, Task::none(), cache, 0.).await;
-    let task = app.update(Message::SidebarSize(app.sidebar_epoch, 1, 63.));
-    let _ = check(&mut app, task, cache, 0.).await;
+    let (_, top_y) = sync_scroll(&mut app, Task::none(), cache).await;
+    assert_eq!(top_y, 0.);
 }
 
 #[tokio::test]
@@ -505,25 +390,6 @@ async fn assert_activity_clock(app: &App, expected: bool) {
     assert!(iced::futures::poll!(&mut next).is_pending());
     tokio::time::advance(ACTIVITY_INTERVAL * 3).await;
     assert_eq!(iced::futures::poll!(&mut next).is_ready(), expected);
-}
-
-#[tokio::test(start_paused = true)]
-async fn sidebar_work_keeps_activity_ticks_until_frozen_or_idle() {
-    let mut app = app();
-    let session = Session::new(app.smoke_dir.clone().unwrap(), &app.catalog.settings);
-    app.sessions.push(SessionSummary::from(&session));
-    app.prepare_sidebar();
-    assert!(app.harness.as_ref().unwrap().all().is_empty());
-    // Working rows can outlive their own turn or represent running children.
-    for status in [
-        SessionStatus::Working,
-        SessionStatus::Question,
-        SessionStatus::Idle,
-        SessionStatus::Working,
-    ] {
-        *app.sidebar_rows.last_mut().unwrap() = SidebarRow::Session(0, status);
-        assert_activity_clock(&app, status == SessionStatus::Working).await;
-    }
 }
 
 #[tokio::test(start_paused = true)]

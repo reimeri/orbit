@@ -486,40 +486,4 @@ mod tests {
         assert_eq!(resolved.len(), 3);
         assert_eq!((resolved.at(1).1.block, resolved.at(1).1.start), (1, 0));
     }
-
-    #[test]
-    #[ignore = "manual long-session search timing probe"]
-    fn find_20k_entries() {
-        let mut entries: History<Entry> = (0..20_000)
-            .map(|i| {
-                Entry::new(
-                    EntryKind::Reply { final_at: None },
-                    format!("Reply {i}: **build** succeeded.\n\n```rust\nlet n = {i};\n```"),
-                )
-            })
-            .collect();
-        let mut index = Index::default();
-        let cancel = CancellationToken::new();
-        for query in ["build succeeded", "let n ="] {
-            let start = std::time::Instant::now();
-            let result = index
-                .search(entries.clone(), None, query, &cancel)
-                .unwrap()
-                .unwrap();
-            assert_eq!(result.len(), entries.len());
-            eprintln!("find 20k, {query}: {:?}", start.elapsed());
-            entries
-                .last_mut()
-                .unwrap()
-                .text
-                .push_str("\nstreaming update");
-            let start = std::time::Instant::now();
-            let updated = index
-                .search(entries.clone(), Some(&result), query, &cancel)
-                .unwrap()
-                .unwrap();
-            assert_eq!(updated.len(), entries.len());
-            eprintln!("find 20k, one modified reply: {:?}", start.elapsed());
-        }
-    }
 }

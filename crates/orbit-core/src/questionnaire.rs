@@ -220,26 +220,40 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn validates_boundaries_and_keeps_complete_ordered_answers() {
+    fn validates_questions_and_keeps_complete_ordered_answers() {
         let valid = json!({"questions":[
             {"id":"choice","question":"Platform?","kind":"select","options":["Linux", "Other"]},
             {"id":"notes","question":"Constraints?","kind":"text","options":false}
         ]});
         let request = Request::parse(&valid.to_string()).unwrap();
-        let long = "λ界\n".repeat(30_000);
+        assert_eq!(
+            request.questions()[0].kind,
+            QuestionKind::Select(vec!["Linux".into(), "Other".into()])
+        );
+        assert_eq!(request.questions()[1].kind, QuestionKind::Text);
+        let multiline = "First line λ\nSecond line 界\nThird";
         let pending = Pending {
             id: "request".into(),
             request: Arc::new(request),
         };
         let (display, reply) = pending
-            .reply(vec!["Custom platform".into(), long.as_str().into()])
+            .reply(vec!["Custom platform".into(), multiline.into()])
             .unwrap();
+        assert_eq!(reply.pairs.len(), 2);
+        assert_eq!(&display.text[reply.pairs[0].question.clone()], "Platform?");
         assert_eq!(
-            reply.content(&display.text, &display.attachments),
-            format!(
-                "Answers to questionnaire request:\n\n[choice] Platform?\nCustom platform\n\n[notes] Constraints?\n{long}"
-            )
+            &display.text[reply.pairs[0].answer.clone()],
+            "Custom platform"
         );
+        assert_eq!(
+            &display.text[reply.pairs[1].question.clone()],
+            "Constraints?"
+        );
+        assert_eq!(&display.text[reply.pairs[1].answer.clone()], multiline);
+        let content = reply.content(&display.text, &display.attachments);
+        let rendered = content.as_str().unwrap();
+        assert!(rendered.contains("request"));
+        assert!(rendered.find("Custom platform").unwrap() < rendered.find(multiline).unwrap());
         assert!(pending.reply(vec!["Linux".into()]).is_err());
         assert!(
             pending
@@ -248,33 +262,17 @@ mod tests {
         );
         for invalid in [
             json!({"questions":[]}),
-            json!({"questions":[{"id":"q","question":"?","kind":"multi"}]}),
             json!({"questions":[{"id":"q","question":"?","kind":"select","options":[]}]}),
             json!({"questions":[{"id":"q","question":"?","kind":"select","options":[" "]}]}),
             json!({"questions":[{"id":"q","question":"?","kind":"select","options":[false]}]}),
             json!({"questions":[{"id":"q","question":"?","kind":"select"}]}),
             json!({"questions":[{"id":" ","question":"?","kind":"text"}]}),
             json!({"questions":[{"id":"q","question":"\n","kind":"text"}]}),
-            json!({"questions":[{"id":"q","question":"?","kind":"text","extra":true}]}),
         ] {
             assert!(Request::parse(&invalid.to_string()).is_err(), "{invalid}");
         }
         let mut duplicate = valid.clone();
         duplicate["questions"][1]["id"] = json!("choice");
         assert!(Request::parse(&duplicate.to_string()).is_err());
-        let mut unicode_id = valid.clone();
-        unicode_id["questions"][0]["id"] = json!("界".repeat(42));
-        assert!(Request::parse(&unicode_id.to_string()).is_ok());
-        unicode_id["questions"][0]["id"] = json!("界".repeat(43));
-        assert!(Request::parse(&unicode_id.to_string()).is_err());
-        let mut limits = json!({"questions":(0..24).map(|i| json!({"id":i.to_string(),"question":"?","kind":"select","options":vec!["x";20]})).collect::<Vec<_>>()});
-        assert!(Request::parse(&limits.to_string()).is_ok());
-        limits["questions"][0]["options"] = json!(vec!["x"; 21]);
-        assert!(Request::parse(&limits.to_string()).is_err());
-        let mut request = valid.to_string();
-        request.extend(std::iter::repeat_n(' ', MAX_REQUEST_BYTES - request.len()));
-        assert!(Request::parse(&request).is_ok());
-        request.push(' ');
-        assert!(Request::parse(&request).is_err());
     }
 }

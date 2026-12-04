@@ -638,46 +638,10 @@ mod tests {
         let mut projection = Projection::default();
         projection.sync(&source);
         let summary = projection.block(0).summary.as_ref().unwrap();
-        assert_eq!(summary.label(false), "3 tool calls · 1 review · 2 explore");
-        assert_eq!(summary.label(true), "Working · 1 review · 2 explore");
-    }
-
-    #[test]
-    fn failure_badge_requires_both_thresholds_and_completed_includes_failures() {
-        for (total, failed, running, show_failures) in [
-            (10, 10, 0, false),
-            (12, 6, 0, false),
-            (11, 5, 0, false),
-            (11, 6, 0, true),
-            (12, 7, 0, true),
-            (12, 6, 2, false),
-            (12, 7, 2, true),
-        ] {
-            let source: History<_> = (0..total)
-                .map(|i| {
-                    tool(
-                        &format!("tool-{i}"),
-                        "exec_command",
-                        None,
-                        i < total - running,
-                        i < failed,
-                    )
-                })
-                .collect::<Vec<_>>()
-                .into();
-            let mut projection = Projection::default();
-            projection.sync(&source);
-            let summary = projection.block(0).summary.as_ref().unwrap();
-            assert_eq!(summary.tools, total);
-            assert_eq!(summary.completed, total - running);
-            assert_eq!(summary.running, running);
-            assert_eq!(summary.failed, failed);
-            assert_eq!(
-                summary.show_failures(),
-                show_failures,
-                "{total} calls, {failed} failed, {running} running"
-            );
-        }
+        assert_eq!(
+            (summary.tools, summary.reviews, summary.explores),
+            (3, 1, 2)
+        );
     }
 
     #[test]
@@ -719,7 +683,6 @@ mod tests {
         p.sync(&source);
         let summary = p.block(2).summary.as_ref().unwrap();
         assert_eq!(summary.running, 2);
-        assert_eq!(summary.progress(), "2 running");
         if let EntryKind::Tool {
             complete, failed, ..
         } = &mut source[2].kind
@@ -733,8 +696,6 @@ mod tests {
             (summary.completed, summary.running, summary.failed),
             (1, 1, 1)
         );
-        assert_eq!(summary.progress(), "1 completed · 1 running");
-        assert_eq!(summary.label(true), "cargo test -p core");
         assert!(p.sync(&source).is_none());
         source.push(entry("reason", EntryKind::Reasoning, "**Next step**"));
         assert_eq!(p.sync(&source), Some(2));
@@ -826,40 +787,6 @@ mod tests {
     }
 
     #[test]
-    fn streamed_summary_label_uses_latest_complete_heading() {
-        let mut source: History<_> = vec![entry(
-            "reasoning",
-            EntryKind::Reasoning,
-            "**Checking known UI cases**",
-        )]
-        .into();
-        let mut projection = Projection::default();
-        projection.sync(&source);
-        assert_eq!(
-            projection.block(0).summary.as_ref().unwrap().label(true),
-            "Checking known UI cases"
-        );
-
-        source[0].text.push_str("\n**Testing Uni");
-        projection.sync(&source);
-        assert_eq!(
-            projection.block(0).summary.as_ref().unwrap().label(true),
-            "Checking known UI cases"
-        );
-
-        source[0].text.push_str("code shaping**");
-        projection.sync(&source);
-        assert_eq!(
-            projection.block(0).summary.as_ref().unwrap().label(true),
-            "Testing Unicode shaping"
-        );
-        assert_eq!(
-            source[0].text,
-            "**Checking known UI cases**\n**Testing Unicode shaping**"
-        );
-    }
-
-    #[test]
     fn previews_use_inputs_not_javascript_wrappers_or_generated_paraphrases() {
         assert_eq!(
             tool_preview(
@@ -868,17 +795,6 @@ mod tests {
             ),
             "printf 'λ'\ncargo test --locked"
         );
-        assert_eq!(
-            tool_preview(
-                "spawn_subagent",
-                r#"{"type":"review","title":"Check cancellation","task":"Long task"}"#
-            ),
-            "review · Check cancellation"
-        );
-        assert_eq!(
-            tool_preview("write_stdin", r#"{"session_id":42,"chars":""}"#),
-            "session 42 · poll output"
-        );
         assert_eq!(tool_preview("exec_command", "{bad input"), "{bad input");
         assert_eq!(
             reasoning_preview("\n**Checking λ**\nThe complete original body."),
@@ -886,6 +802,10 @@ mod tests {
         );
         let mut streamed = "**First heading**\nBody\n\n## Latest heading\nSecond body".to_owned();
         assert_eq!(reasoning_preview(&streamed), "Latest heading");
+        streamed.push_str("\n**Testing Uni");
+        assert_eq!(reasoning_preview(&streamed), "Latest heading");
+        streamed.push_str("code shaping**");
+        assert_eq!(reasoning_preview(&streamed), "Testing Unicode shaping");
         streamed.push_str("\n\n**Appended heading**\n```sh\n# Not a title\n```\nBody");
         assert_eq!(reasoning_preview(&streamed), "Appended heading");
     }

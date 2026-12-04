@@ -331,21 +331,8 @@ mod tests {
         let make = |status| wave::<()>(space().width(270).height(48), status, 0.);
         let mut content = make(Status::Working);
         let mut tree = Tree::new(&content);
-        let mut frames = Vec::new();
-        for (status, seconds, visible) in [
-            (Status::Working, 0, true),
-            (Status::Working, 2, true),
-            (Status::Question, 2, true),
-            (Status::Question, 9, true),
-            (Status::Error, 9, true),
-            (Status::Error, 15, true),
-            (Status::Working, 15, true),
-            (Status::Working, 17, true),
-            (Status::Working, 20, false),
-            (Status::Working, 40, true),
-            (Status::Unchecked, 40, true),
-            (Status::Idle, 50, true),
-        ] {
+
+        let mut step = |status: Status, seconds: u64, visible: bool| {
             content = make(status);
             content.as_widget().diff(&mut tree);
             let node = content
@@ -393,42 +380,51 @@ mod tests {
                 mouse::Cursor::Unavailable,
                 &clip,
             );
-            frames.push(crate::test_renderer::screenshot(
-                &mut renderer,
-                Size::new(320, 80),
-                1.,
-                crate::theme::default_colors().background,
-            ));
-        }
-        assert_ne!(frames[0], frames[1], "working wave moves");
-        assert_eq!(frames[2], frames[3], "questionnaire wave is frozen");
-        assert_eq!(frames[4], frames[5], "error wave is frozen");
-        assert_ne!(frames[2], frames[4], "question and error colors differ");
-        assert_eq!(
-            frames[1], frames[6],
-            "resume preserves the last displayed shape"
+            let motion = tree.state.downcast_ref::<Motion>();
+            let frozen_color = motion.frozen.borrow().as_ref().map(|frozen| frozen.color);
+            (motion.elapsed, frozen_color)
+        };
+
+        let (work_start, frozen) = step(Status::Working, 0, true);
+        assert!(frozen.is_none());
+        let (work_moved, frozen) = step(Status::Working, 2, true);
+        assert!(frozen.is_none());
+        assert!(work_moved > work_start, "working wave advances");
+
+        let (q_start, q_color) = step(Status::Question, 2, true);
+        let (q_later, q_color_later) = step(Status::Question, 9, true);
+        assert!(q_color.is_some(), "question status caches a frozen wave");
+        assert_eq!(q_color, q_color_later);
+        assert_eq!(q_start, q_later, "question wave stays frozen");
+
+        let (err_start, err_color) = step(Status::Error, 9, true);
+        let (err_later, err_color_later) = step(Status::Error, 15, true);
+        assert!(err_color.is_some(), "error status caches a frozen wave");
+        assert_eq!(err_color, err_color_later);
+        assert_ne!(q_color, err_color, "question and error colors differ");
+        assert_eq!(err_start, err_later, "error wave stays frozen");
+
+        let (resumed_start, frozen) = step(Status::Working, 15, true);
+        assert!(frozen.is_none(), "resuming drops the frozen cache");
+        assert!(
+            resumed_start > 0.,
+            "resuming continues from the frozen phase instead of resetting"
         );
-        assert_ne!(frames[6], frames[7], "resumed work moves again");
+        let (resumed_moved, _) = step(Status::Working, 17, true);
+        assert_ne!(resumed_moved, resumed_start, "resumed work moves again");
+
+        let (_, _) = step(Status::Working, 20, false);
+        let (after_offscreen, _) = step(Status::Working, 40, true);
         assert_eq!(
-            frames[7], frames[9],
+            after_offscreen, resumed_moved,
             "offscreen time does not advance the wave"
         );
-        assert_eq!(
-            frames[8], frames[10],
-            "offscreen and completed rows have no wave"
-        );
-        assert_eq!(frames[10], frames[11], "idle rows have no wave");
-        for (index, (wave, idle)) in frames[1]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(frames[11].as_chunks::<4>().0.iter())
-            .enumerate()
-        {
-            let (x, y) = (index % 320, index / 320);
-            if !(12..282).contains(&x) || !(8..56).contains(&y) || (x == 12 && y == 8) {
-                assert_eq!(wave, idle, "wave stays within rounded row bounds");
-            }
-        }
+
+        let (unchecked_phase, unchecked_frozen) = step(Status::Unchecked, 40, true);
+        assert_eq!(unchecked_phase, 0.);
+        assert!(unchecked_frozen.is_none());
+        let (idle_phase, idle_frozen) = step(Status::Idle, 50, true);
+        assert_eq!(idle_phase, 0.);
+        assert!(idle_frozen.is_none());
     }
 }

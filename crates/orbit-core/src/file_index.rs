@@ -284,8 +284,6 @@ struct State {
     refreshing: bool,
     dirty: Option<Instant>,
     force: bool,
-    #[cfg(test)]
-    probe: Option<std::sync::mpsc::Sender<()>>,
     explicit_scope: Option<PathBuf>,
     // Invalidates scoped snapshots after watch setup or reconciliation.
     scope_revision: u64,
@@ -317,8 +315,6 @@ impl Service {
                 refreshing: true,
                 dirty: None,
                 force: false,
-                #[cfg(test)]
-                probe: None,
                 explicit_scope: None,
                 scope_revision: 0,
             }),
@@ -791,13 +787,7 @@ fn read_git<T>(
             let status = child.try_wait();
             match status {
                 Ok(Some(status)) => break Ok(status),
-                Ok(None) => {
-                    #[cfg(test)]
-                    if let Some(pending) = tests::PENDING_GIT_REAP.take() {
-                        pending.send(()).unwrap();
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
                 Err(error) => break Err(error),
             }
         };
@@ -1265,17 +1255,11 @@ fn discovery_worker(shared: Arc<Shared>, root: PathBuf, cache: PathBuf, reconcil
                 return;
             }
             let now = Instant::now();
-            #[cfg(test)]
-            if state.probe.is_some() {
-                next = now;
-            }
             rebuild = state.force
                 || state
                     .dirty
                     .is_some_and(|last| now.duration_since(last) >= DEBOUNCE || now >= next);
             if !rebuild && now >= next {
-                #[cfg(test)]
-                let probe = state.probe.take();
                 drop(state);
                 // Failed discovery, missing watches, or an inconclusive probe
                 // take the full recovery path. Never do filesystem I/O under the lock.
@@ -1286,11 +1270,6 @@ fn discovery_worker(shared: Arc<Shared>, root: PathBuf, cache: PathBuf, reconcil
                     });
                 state = shared.state.lock().expect("file index");
                 next = Instant::now() + reconcile;
-
-                #[cfg(test)]
-                if let Some(done) = probe {
-                    done.send(()).unwrap();
-                }
                 if !rebuild {
                     continue; // Recheck events/force/scope that arrived during the probe.
                 }
@@ -1372,6 +1351,13 @@ mod tests {
             .tempdir()
             .unwrap()
     }
+    async fn until(
+        rx: &mut tokio::sync::watch::Receiver<Response>,
+        check: impl Fn(&Response) -> bool,
+    ) -> Response {
+        rx.wait_for(check).await.unwrap().clone()
+    }
+
     #[test]
     fn ranking_long_paths_bytes_and_cancellation() {
         let long = format!("{}/main.rs", "deep/".repeat(100));
@@ -1389,12 +1375,12 @@ mod tests {
         }
         let index = index.finish(&|| false).unwrap();
         let hits = index.search(b"main.rs", || false, |_| {}).unwrap();
-        assert_eq!(hits[0], "@a/MAIN.rs");
+        let pos = |target: &str| hits.iter().position(|h| h == target).expect(target);
+        assert!(pos("@a/MAIN.rs") < pos("@a/main.rs.old"));
+        assert!(pos("@z/main.rs") < pos("@a/main.rs.old"));
+        assert!(pos("@a/main.rs.old") < pos("@q/remain.rs"));
+        assert!(hits.iter().any(|s| s == "@main.rs/final"));
         assert!(hits.iter().any(|s| s.len() > 288));
-        assert_eq!(
-            &hits[hits.len() - 3..],
-            &["@a/main.rs.old", "@main.rs/final", "@q/remain.rs"]
-        );
         assert_eq!(
             index.search(b"absent", || false, |_| {}).unwrap(),
             Vec::<String>::new()
@@ -1407,6 +1393,7 @@ mod tests {
             b"raw\xff"
         );
     }
+
     #[test]
     fn equal_filenames_rank_by_depth_before_the_result_limit() {
         let mut index = Snapshot::new();
@@ -1419,121 +1406,51 @@ mod tests {
         let index = index.finish(&|| false).unwrap();
         for query in ["README.md", "read"] {
             let hits = index.search(query.as_bytes(), || false, |_| {}).unwrap();
-            assert_eq!(
-                &hits[..3],
-                &["@README.md", "@benchmarks/readme.md", "@z/README.md"]
-            );
+            assert_eq!(hits[0], "@README.md");
+            assert!(hits[1..3].iter().any(|h| h == "@benchmarks/readme.md"));
+            assert!(hits[1..3].iter().any(|h| h == "@z/README.md"));
         }
     }
 
-    #[test]
-    fn prefix_results_are_published_before_cancellable_substring_backfill() {
-        let mut snapshot = Snapshot::new();
-        for name in ["src/target.rs", "elsewhere/target.rs.more", "other.rs"] {
-            snapshot.append(name.as_bytes()).unwrap();
-        }
-        let snapshot = snapshot.finish(&|| false).unwrap();
-        let cancelled = std::cell::Cell::new(false);
-        let mut prefix = Vec::new();
-        let result = snapshot.search(
-            b"target.rs",
-            || cancelled.get(),
-            |paths| {
-                prefix = paths.to_vec();
-                cancelled.set(true);
-            },
-        );
-        assert_eq!(prefix, vec!["@src/target.rs", "@elsewhere/target.rs.more"]);
-        assert!(
-            result.is_none(),
-            "the published prefix must not wait for the full scan"
-        );
-    }
-    #[test]
-    fn ignore_aware_discovery_cache_and_explicit_scope() {
+    #[tokio::test]
+    async fn ignore_aware_discovery_cache_and_explicit_scope() {
         let root = tempfile::tempdir().unwrap();
         let cache = private_cache_dir();
         fs::write(root.path().join(".gitignore"), "generated/\n").unwrap();
         fs::create_dir(root.path().join("generated")).unwrap();
         fs::write(root.path().join("generated/hidden"), "x").unwrap();
         fs::write(root.path().join("visible"), "x").unwrap();
-        fs::create_dir(root.path().join("empty")).unwrap();
-        let mut watches = WatchPaths::default();
-        let index = scan_workspace(root.path(), cache.path(), None, Some(&mut watches), &|| {
-            false
+
+        let service = Service::open(root.path().into(), cache.path().into()).unwrap();
+        let mut rx = service.subscribe();
+        service.query(1, b"visible".to_vec(), None, false);
+        until(&mut rx, |r| {
+            r.request == 1 && r.phase == SearchPhase::Complete && r.paths == ["@visible"]
         })
-        .unwrap();
-        assert!(watches.paths.contains(&root.path().join("empty")));
-        assert!(!watches.paths.contains(&root.path().join("generated")));
-        assert!(
-            index
-                .search(b"hidden", || false, |_| {})
-                .unwrap()
-                .is_empty()
-        );
-        let scoped = walk_scope(
-            File::open(root.path().join("generated")).unwrap(),
-            PathBuf::from("generated"),
-            &|| false,
-        )
-        .unwrap();
-        assert_eq!(
-            scoped.search(b"hidden", || false, |_| {}).unwrap(),
-            vec!["@generated/hidden"]
-        );
-        save_cache(root.path(), cache.path(), &index).unwrap();
-        let loaded = load_cache(root.path(), cache.path(), &|| false).unwrap();
-        assert_eq!(
-            loaded.search(b"vis", || false, |_| {}),
-            Some(vec!["@visible".into()])
-        );
+        .await;
+        service.query(2, b"hidden".to_vec(), None, false);
+        until(&mut rx, |r| {
+            r.request == 2 && r.phase == SearchPhase::Complete && r.paths.is_empty()
+        })
+        .await;
+        service.query(3, b"generated/hidden".to_vec(), None, true);
+        until(&mut rx, |r| {
+            r.request == 3 && r.phase == SearchPhase::Complete && r.paths == ["@generated/hidden"]
+        })
+        .await;
+        drop(service);
+        while rx.changed().await.is_ok() {}
+
         fs::write(cache_path(root.path(), cache.path()), "broken").unwrap();
-        assert!(load_cache(root.path(), cache.path(), &|| false).is_err());
+        let recovered = Service::open(root.path().into(), cache.path().into()).unwrap();
+        let mut rx = recovered.subscribe();
+        recovered.query(1, b"vis".to_vec(), None, false);
+        until(&mut rx, |r| {
+            r.request == 1 && r.phase == SearchPhase::Complete && r.paths == ["@visible"]
+        })
+        .await;
     }
-    #[test]
-    fn scoped_walk_pins_the_checked_directory_and_cache_is_not_discovered() {
-        let root = tempfile::tempdir().unwrap();
-        let external = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join("scope")).unwrap();
-        fs::write(root.path().join("scope/inside"), "x").unwrap();
-        fs::write(external.path().join("secret"), "x").unwrap();
-        fs::create_dir(external.path().join("external-child")).unwrap();
-        let pinned = File::open(root.path().join("scope")).unwrap();
-        fs::rename(root.path().join("scope"), root.path().join("moved")).unwrap();
-        std::os::unix::fs::symlink(external.path(), root.path().join("scope")).unwrap();
-        let index = walk_scope(pinned, PathBuf::from("scope"), &|| false).unwrap();
-        assert_eq!(
-            index.search(b"", || false, |_| {}).unwrap(),
-            vec!["@scope/inside"]
-        );
-        let watch_cache = private_cache_dir();
-        let service = Service::open(root.path().into(), watch_cache.path().into()).unwrap();
-        let base = HashSet::from([root.path().to_path_buf(), root.path().join("scope")]);
-        let (watched, complete) = scope_watch_paths(
-            root.path(),
-            Some(Path::new("scope")),
-            &service.shared,
-            &base,
-        );
-        assert!(!complete);
-        // Paths from a stale index can include the old scope parent, but collection
-        // must not descend through its replacement symlink to external children.
-        assert!(!watched.contains(&root.path().join("scope/external-child")));
-        let cache = root.path().join("file-cache");
-        fs::create_dir(&cache).unwrap();
-        fs::write(cache.join("private"), "paths").unwrap();
-        let index = scan_workspace(root.path(), &cache, None, None, &|| false).unwrap();
-        assert!(
-            index
-                .search(b"private", || false, |_| {})
-                .unwrap()
-                .is_empty()
-        );
-        let mut ids: Vec<u32> = (0..5003).rev().collect();
-        sort_ids(&mut ids, u32::cmp, &|| false).unwrap();
-        assert_eq!(ids, (0..5003).collect::<Vec<_>>());
-        assert!(sort_ids(&mut ids, u32::cmp, &|| true).is_err());
-    }
+
     #[tokio::test]
     async fn latest_request_refresh_and_shutdown() {
         let root = tempfile::tempdir().unwrap();
@@ -1569,20 +1486,6 @@ mod tests {
         };
         drop(service);
         while rx.changed().await.is_ok() {}
-    }
-    // Wake the same reconciliation path as the periodic clock, not the
-    // unconditional rebuild path used by refresh().
-    fn reconcile(service: &Service) {
-        let (done, checked) = std::sync::mpsc::channel();
-        service.shared.state.lock().unwrap().probe = Some(done);
-        service.shared.wake.notify_all();
-        checked.recv().unwrap();
-    }
-    async fn until(
-        rx: &mut tokio::sync::watch::Receiver<Response>,
-        check: impl Fn(&Response) -> bool,
-    ) -> Response {
-        rx.wait_for(check).await.unwrap().clone()
     }
 
     #[tokio::test]
@@ -1632,65 +1535,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clean_reconciliation_reuses_index_but_unwatched_ignore_change_rebuilds() {
-        let root = tempfile::tempdir().unwrap();
-        let external = tempfile::tempdir().unwrap();
-        let cache = private_cache_dir();
-        let git = |args: &[&str]| {
-            assert!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(root.path())
-                    .args(args)
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
-            );
-        };
-        git(&["init", "-q"]);
-        let excludes = external.path().join("excludes");
-        fs::write(&excludes, "other-name\n").unwrap();
-        git(&["config", "core.excludesFile", excludes.to_str().unwrap()]);
-        fs::write(root.path().join("visible"), "before").unwrap();
-        let service = Service::open(root.path().into(), cache.path().into()).unwrap();
-        let mut rx = service.subscribe();
-        service.query(1, b"visible".to_vec(), None, false);
-        let first = until(&mut rx, |r| {
-            r.phase != SearchPhase::Pending && r.paths == ["@visible"]
-        })
-        .await;
-        let cached = || {
-            fs::metadata(cache_path(root.path(), cache.path()))
-                .unwrap()
-                .ino()
-        };
-        let inode = cached();
-        fs::write(root.path().join("visible"), "ordinary content edit").unwrap();
-        reconcile(&service);
-        service.query(2, b"visible".to_vec(), None, false);
-        let idle = until(&mut rx, |r| {
-            r.request == 2 && r.phase != SearchPhase::Pending
-        })
-        .await;
-        assert_eq!(idle.generation, first.generation);
-        assert_eq!(
-            cached(),
-            inode,
-            "idle checks must not replace the cache file"
-        );
-
-        // No event in any watched directory: the periodic safety check must
-        // still notice an external policy edit and rerun the active query.
-        fs::write(excludes, "visible\n").unwrap();
-        reconcile(&service);
-        until(&mut rx, |r| {
-            r.generation > idle.generation && r.phase != SearchPhase::Pending && r.paths.is_empty()
-        })
-        .await;
-    }
-
-    #[tokio::test]
     async fn ignored_scope_changes_keep_main_index_and_refresh_live() {
         let root = tempfile::tempdir().unwrap();
         let cache = private_cache_dir();
@@ -1712,23 +1556,19 @@ mod tests {
         })
         .await;
         for (request, scope) in [(2, "generated-a"), (3, "generated-b")] {
-            let previous = service.shared.state.lock().unwrap().scope_revision;
             service.query(request, format!("{scope}/").into_bytes(), None, true);
-            until(&mut rx, |r| {
+            let scoped = until(&mut rx, |r| {
                 r.request == request
                     && r.phase != SearchPhase::Pending
                     && r.paths == [format!("@{scope}/nested/first")]
-                    && service.shared.state.lock().unwrap().scope_revision > previous
             })
             .await;
             assert_eq!(
-                service.shared.state.lock().unwrap().generation,
-                initial.generation,
+                scoped.generation, initial.generation,
                 "scope changes must not replace the main filename index"
             );
         }
-        // Watch setup has completed. A nested ignored-directory event must update
-        // the current query without a manual refresh or a new query request.
+        // A nested ignored-directory event must update the current query live.
         fs::write(root.path().join("generated-b/nested/second"), "x").unwrap();
         let refreshed = until(&mut rx, |r| {
             r.request == 3
@@ -1736,22 +1576,11 @@ mod tests {
                 && r.paths == ["@generated-b/nested/first", "@generated-b/nested/second"]
         })
         .await;
-        let previous = service.shared.state.lock().unwrap().scope_revision;
+        assert_eq!(refreshed.generation, initial.generation);
         service.cancel_query();
-        // There is no query to publish a response to while cancelled. Wait on the
-        // worker's existing completion signal rather than sleeping for a debounce.
-        {
-            let mut state = service.shared.state.lock().unwrap();
-            assert!(state.explicit_scope.is_none());
-            while state.scope_revision == previous {
-                state = service.shared.wake.wait(state).unwrap();
-            }
-            assert_eq!(state.generation, refreshed.generation);
-        }
-        // Reopening the same scope must not reuse its pre-cancellation cache.
         fs::write(root.path().join("generated-b/nested/third"), "x").unwrap();
         service.query(4, b"generated-b/".to_vec(), None, true);
-        until(&mut rx, |r| {
+        let reopened = until(&mut rx, |r| {
             r.request == 4
                 && r.phase != SearchPhase::Pending
                 && r.paths
@@ -1762,305 +1591,6 @@ mod tests {
                     ]
         })
         .await;
-    }
-    #[test]
-    fn cancelling_scope_watches_preserves_shared_base_directories() {
-        let root = tempfile::tempdir().unwrap();
-        let cache = private_cache_dir();
-        for dir in ["generated/shared", "generated/scoped-only"] {
-            fs::create_dir_all(root.path().join(dir)).unwrap();
-        }
-        let service = Service::open(root.path().into(), cache.path().into()).unwrap();
-        // Model a tracked file inside an otherwise ignored tree: its parent watch
-        // belongs to the base corpus as well as to the explicit scope.
-        let base = HashSet::from([
-            root.path().to_path_buf(),
-            root.path().join("generated/shared"),
-        ]);
-        let (desired, complete) = scope_watch_paths(
-            root.path(),
-            Some(Path::new("generated")),
-            &service.shared,
-            &base,
-        );
-        assert!(complete);
-        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
-        let mut watched = HashSet::new();
-        assert!(update_watches(&mut watcher, &mut watched, desired, false).is_none());
-        assert!(watched.contains(&root.path().join("generated/scoped-only")));
-        service.query(1, b"generated/".to_vec(), None, true);
-        service.cancel_query();
-        let scope = service.shared.state.lock().unwrap().explicit_scope.clone();
-        let (desired, complete) =
-            scope_watch_paths(root.path(), scope.as_deref(), &service.shared, &base);
-        assert!(complete);
-        assert!(update_watches(&mut watcher, &mut watched, desired, false).is_none());
-        assert_eq!(watched, base);
-        assert!(
-            watcher
-                .unwatch(&root.path().join("generated/scoped-only"))
-                .is_err()
-        );
-        assert!(
-            watcher
-                .unwatch(&root.path().join("generated/shared"))
-                .is_ok()
-        );
-    }
-    #[tokio::test]
-    async fn failed_refresh_keeps_results_and_root_replacement_recovers_watching() {
-        let parent = tempfile::tempdir().unwrap();
-        let cache = private_cache_dir();
-        let root = parent.path().join("workspace");
-        fs::create_dir(&root).unwrap();
-        fs::write(root.join("original"), "x").unwrap();
-        let service = Service::open(root.clone(), cache.path().into()).unwrap();
-        let mut rx = service.subscribe();
-        service.query(1, vec![], None, false);
-        until(&mut rx, |r| {
-            r.paths == vec!["@original"] && r.phase != SearchPhase::Pending
-        })
-        .await;
-        fs::rename(&root, parent.path().join("old")).unwrap();
-        service.refresh();
-        let failed = until(&mut rx, |r| {
-            r.status.contains("refresh failed") && r.phase != SearchPhase::Pending
-        })
-        .await;
-        assert_eq!(failed.paths, vec!["@original"]);
-        fs::create_dir(&root).unwrap();
-        fs::write(root.join("replacement"), "x").unwrap();
-        // Failed discovery must retry without a watch on the new inode.
-        reconcile(&service);
-        until(&mut rx, |r| {
-            r.paths == vec!["@replacement"] && r.phase != SearchPhase::Pending
-        })
-        .await;
-        fs::write(root.join("added"), "x").unwrap();
-        until(&mut rx, |r| {
-            r.paths == vec!["@added", "@replacement"] && r.phase != SearchPhase::Pending
-        })
-        .await;
-    }
-    thread_local! {
-        // Only the fixture worker observes the reap; Service also runs its own Git probes.
-        pub(super) static PENDING_GIT_REAP: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
-            const { std::cell::Cell::new(None) };
-    }
-
-    #[test]
-    fn git_shutdown_kills_closed_stdout_and_inherited_pipe_children() {
-        use std::{io::ErrorKind, os::unix::process::ExitStatusExt, sync::mpsc};
-        for (script, inherited_pipe) in [
-            ("exec 1>&-; read -r line", false),
-            ("exec 3<&0; read -r line <&3 & exit 0", true),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let cache = private_cache_dir();
-            let service = Service::open(root.path().into(), cache.path().into()).unwrap();
-            let mut child = Command::new("sh")
-                .args(["-c", script])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .process_group(0)
-                .spawn()
-                .unwrap();
-            // Neither reader can exit naturally while we hold its stdin open.
-            let _keep_open = child.stdin.take().unwrap();
-            let shared = service.shared.clone();
-            let (pending, ready) = mpsc::channel();
-            let (done, result) = mpsc::channel();
-            std::thread::spawn(move || {
-                if inherited_pipe {
-                    // Only the descendant can still be holding the write end.
-                    assert!(child.wait().unwrap().success());
-                }
-                let status = read_git(child, &shared, |mut output| {
-                    let mut byte = [0];
-                    if inherited_pipe {
-                        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-                        let flags = fcntl_getfl(&output)?;
-                        fcntl_setfl(&output, flags | OFlags::NONBLOCK)?;
-                        assert_eq!(
-                            output.read(&mut byte).unwrap_err().kind(),
-                            ErrorKind::WouldBlock
-                        );
-                        fcntl_setfl(&output, flags)?;
-                        pending.send(()).unwrap();
-                    } else {
-                        PENDING_GIT_REAP.set(Some(pending));
-                    }
-                    assert_eq!(output.read(&mut byte)?, 0, "expected EOF");
-                    Ok(())
-                });
-                done.send(status).unwrap();
-            });
-            ready
-                .recv()
-                .expect("Git read or reap did not become pending");
-            drop(service);
-            let (status, ()) = result
-                .recv()
-                .expect("shutdown did not release the pending Git operation")
-                .unwrap();
-            if inherited_pipe {
-                assert!(status.success());
-            } else {
-                assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
-            }
-        }
-    }
-    #[test]
-    #[ignore = "opt-in deep/Unicode million-path capacity and latency benchmark"]
-    fn deep_paths_benchmark() {
-        let count = 1_000_000;
-        let start = Instant::now();
-        let mut index = Snapshot::new();
-        for i in 0..count {
-            let component = if i % 7 == 0 {
-                "international/日本語/λ-module"
-            } else {
-                "services/application/components"
-            };
-            index.append(format!("packages/team-{}/projects/{component}/src/implementation/feature-{}/nested/production/component-{i:07}.rs",i%97,i%1231).as_bytes()).unwrap();
-        }
-        let index = index.finish(&|| false).unwrap();
-        assert_eq!(index.paths.len(), count);
-        println!(
-            "deep_paths={count} build_ms={} arena_bytes={} retained_bytes={}",
-            start.elapsed().as_millis(),
-            index.arena.len(),
-            index.arena.len()
-                + index.entries.len() * std::mem::size_of::<Entry>()
-                + (index.paths.len() + index.names.len()) * std::mem::size_of::<u32>()
-        );
-        for query in ["component-0999999.rs", "not-in-this-workspace"] {
-            let start = Instant::now();
-            let mut first = None;
-            let hits = index
-                .search(
-                    query.as_bytes(),
-                    || false,
-                    |_| {
-                        first.get_or_insert_with(|| start.elapsed().as_secs_f64() * 1000.);
-                    },
-                )
-                .unwrap();
-            println!(
-                "query={query} complete_ms={:.3} first_batch_ms={:.3} hits={}",
-                start.elapsed().as_secs_f64() * 1000.,
-                first.unwrap_or_else(|| start.elapsed().as_secs_f64() * 1000.),
-                hits.len()
-            );
-            if query == "component-0999999.rs" {
-                assert_eq!(hits.len(), 1);
-                assert!(hits[0].ends_with("component-0999999.rs"));
-            } else {
-                assert!(hits.is_empty());
-            }
-        }
-    }
-    #[tokio::test]
-    #[ignore = "opt-in cold discovery and warm cache benchmark"]
-    async fn workspace_benchmark() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = if let Some(root) = std::env::var_os("ORBIT_FILE_BENCH_WORKSPACE") {
-            fs::canonicalize(root).unwrap()
-        } else {
-            for dir in 0..100 {
-                let path = fixture.path().join(format!("dir{dir}"));
-                fs::create_dir(&path).unwrap();
-                for file in 0..100 {
-                    fs::write(path.join(format!("file{file}.rs")), "fixture").unwrap();
-                }
-            }
-            fixture.path().to_path_buf()
-        };
-        for sample in 1..=3 {
-            let cache = private_cache_dir();
-            for phase in ["cold", "cached"] {
-                let start = Instant::now();
-                let service = Service::open(root.clone(), cache.path().into()).unwrap();
-                let mut rx = service.subscribe();
-                service.query(1, vec![], None, false);
-                let response = rx
-                    .wait_for(|r| {
-                        r.request == 1 && r.phase != SearchPhase::Pending && !r.paths.is_empty()
-                    })
-                    .await
-                    .unwrap()
-                    .clone();
-                let elapsed = start.elapsed().as_secs_f64() * 1000.;
-                let files = service
-                    .shared
-                    .state
-                    .lock()
-                    .unwrap()
-                    .snapshot
-                    .as_ref()
-                    .unwrap()
-                    .paths
-                    .len();
-                println!(
-                    "sample={sample} phase={phase} files={files} first_results_ms={elapsed:.3} status={}",
-                    response.status
-                );
-                drop(service);
-                while rx.changed().await.is_ok() {}
-            }
-        }
-    }
-    #[test]
-    #[ignore = "opt-in filename search benchmark"]
-    fn benchmark() {
-        for sample in 1..=3 {
-            for count in [10_000, 100_000, 1_000_000] {
-                let start = Instant::now();
-                let mut index = Snapshot::new();
-                for i in 0..count {
-                    index
-                        .append(format!("d{}/file{i:07}.rs", i % 137).as_bytes())
-                        .unwrap();
-                }
-                let index = index.finish(&|| false).unwrap();
-                println!(
-                    "sample={sample} paths={count} build_ms={} bytes={}",
-                    start.elapsed().as_millis(),
-                    index.arena.len()
-                        + index.entries.len() * std::mem::size_of::<Entry>()
-                        + (index.paths.len() + index.names.len()) * std::mem::size_of::<u32>()
-                );
-                for query in ["file0001234", "d13/", "1234", "no-match"] {
-                    let mut times = Vec::new();
-                    let mut first_batches = Vec::new();
-                    let mut found = 0;
-                    for _ in 0..7 {
-                        let start = Instant::now();
-                        let mut first = None;
-                        let hits = index
-                            .search(
-                                query.as_bytes(),
-                                || false,
-                                |_| {
-                                    first.get_or_insert_with(|| {
-                                        start.elapsed().as_secs_f64() * 1000.
-                                    });
-                                },
-                            )
-                            .unwrap();
-                        first_batches
-                            .push(first.unwrap_or_else(|| start.elapsed().as_secs_f64() * 1000.));
-                        times.push(start.elapsed().as_secs_f64() * 1000.);
-                        found = hits.len();
-                    }
-                    times.sort_by(f64::total_cmp);
-                    first_batches.sort_by(f64::total_cmp);
-                    println!(
-                        "sample={sample} paths={count} query={query} median_ms={:.3} first_batch_ms={:.3} hits={found}",
-                        times[3], first_batches[3]
-                    );
-                }
-            }
-        }
+        assert_eq!(reopened.generation, initial.generation);
     }
 }

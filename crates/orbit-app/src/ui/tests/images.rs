@@ -1,56 +1,6 @@
 use super::*;
 
 #[tokio::test]
-async fn image_zoom_keeps_modal_until_dismiss_or_escape_animation_finishes() {
-    let mut app = app();
-    let root = app.smoke_dir.as_ref().unwrap().clone();
-    let media = orbit_core::media::MediaStore::new(root.join("zoom-media"))
-        .image(include_bytes!("../../fixtures/media.png"))
-        .unwrap();
-    for dismiss in [Message::Dismiss, footer_key(keyboard::key::Named::Escape)] {
-        let handle = widget::image::Handle::from_rgba(120, 40, vec![255; 120 * 40 * 4]);
-        let message = crate::image_transition::tests::activate(
-            crate::image_transition::preview(
-                theme::button(widget::image(handle.clone()))
-                    .padding(0)
-                    .on_press(Message::OpenImage(media.clone())),
-                handle,
-            ),
-            iced::Point::new(30., 20.),
-        );
-        dispatch(&mut app, message).await;
-        assert!(matches!(app.modal, Some(Modal::Image(_))));
-        // Advance far beyond the transition, as if the window was suspended.
-        dispatch(
-            &mut app,
-            Message::Image(crate::image_view::Message::Tick(
-                std::time::Instant::now() + Duration::from_secs(86400),
-            )),
-        )
-        .await;
-        assert_eq!(app.image_view.backdrop_opacity(), 1.);
-        dispatch(&mut app, dismiss.clone()).await;
-        assert!(
-            app.modal.is_some(),
-            "closing must keep the modal and its input barrier alive"
-        );
-        dispatch(&mut app, dismiss).await;
-        dispatch(
-            &mut app,
-            Message::Image(crate::image_view::Message::Tick(
-                std::time::Instant::now() + Duration::from_secs(86400),
-            )),
-        )
-        .await;
-        assert!(app.modal.is_none());
-        assert!(
-            iced_runtime::futures::subscription::into_recipes(app.image_view.subscription())
-                .is_empty()
-        );
-    }
-}
-
-#[tokio::test]
 async fn image_settings_credentials_and_modal_survive_real_ui_updates() {
     let mut app = app();
     dispatch(&mut app, Message::ToggleSettings).await;

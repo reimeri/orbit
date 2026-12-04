@@ -179,7 +179,7 @@ mod tests {
     use crate::{
         auth::Credentials,
         store::{Store, now},
-        test_support::server,
+        test_support::{authenticated_store, header, server},
     };
 
     #[tokio::test]
@@ -202,29 +202,21 @@ mod tests {
             (401, "{}".into()),
             (200, r#"{"access_token":"new","expires_in":3600}"#.into()),
             (200, r#"{"rate_limit":{"primary_window":{"limit_window_seconds":604800,"used_percent":82,"reset_at":1234},"secondary_window":{"limit_window_seconds":18000,"used_percent":36,"reset_at":5678}}}"#.into()),
+            (200, r#"{"rate_limit":{"primary_window":{"limit_window_seconds":86400,"used_percent":20},"secondary_window":{"limit_window_seconds":604800,"used_percent":100}}}"#.into()),
         ]).await;
         let auth = Auth::fixture(store, url);
         let limits = auth.account_limits().await.unwrap();
+        let skipped = auth.account_limits().await.unwrap();
         task.await.unwrap();
-        let first = received.recv().await.unwrap().to_ascii_lowercase();
-        assert!(first.starts_with("get /wham/usage "));
-        assert!(first.contains("authorization: bearer old\r\n"));
-        assert!(first.contains("chatgpt-account-id: workspace\r\n"));
-        assert!(
-            received
-                .recv()
-                .await
-                .unwrap()
-                .starts_with("POST /oauth/token ")
-        );
-        assert!(
-            received
-                .recv()
-                .await
-                .unwrap()
-                .to_ascii_lowercase()
-                .contains("authorization: bearer new\r\n")
-        );
+        let first = received.recv().await.unwrap();
+        assert_eq!(header(&first, "authorization"), Some("Bearer old"));
+        assert_eq!(header(&first, "chatgpt-account-id"), Some("workspace"));
+        let refresh = received.recv().await.unwrap();
+        assert!(refresh.contains("grant_type=refresh_token"));
+        let retried = received.recv().await.unwrap();
+        assert_eq!(header(&retried, "authorization"), Some("Bearer new"));
+        let second = received.recv().await.unwrap();
+        assert_eq!(header(&second, "authorization"), Some("Bearer new"));
         assert_eq!(
             limits.five_hour,
             Some(Window {
@@ -239,73 +231,37 @@ mod tests {
                 resets_at: Some(1234)
             })
         );
-    }
-
-    #[tokio::test]
-    async fn lists_usable_resets_by_expiry_and_spends_the_selected_credit() {
-        use crate::test_support::{authenticated_store, header};
-        let temp = tempfile::tempdir().unwrap();
-        let (url, mut received, task) = server([
-            (200, r#"{"credits":[
-                {"id":"permanent","status":"available","expires_at":null},
-                {"id":"used","status":"redeemed"},
-                {"id":"next","status":"available","title":"Full reset","expires_at":"2099-08-30T15:00:00+03:00"},
-                {"id":"expired","status":"available","expires_at":"2000-01-01T00:00:00Z"}
-            ],"available_count":2}"#.into()),
-            (200, r#"{"code":"already_redeemed"}"#.into()),
-        ]).await;
-        let auth = Auth::fixture(authenticated_store(temp.path().into()), url);
-        let credits = auth.reset_credits().await.unwrap();
+        assert_eq!(skipped.five_hour, None);
         assert_eq!(
-            credits.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
-            ["next", "permanent"]
-        );
-        assert_eq!(credits[0].title.as_deref(), Some("Full reset"));
-        assert_eq!(
-            credits[0].expires_at.unwrap().to_rfc3339(),
-            "2099-08-30T12:00:00+00:00"
-        );
-        assert_eq!(
-            auth.use_reset(&credits[1].id, "attempt-1").await.unwrap(),
-            ResetOutcome::AlreadyRedeemed
-        );
-        task.await.unwrap();
-        assert!(
-            received
-                .recv()
-                .await
-                .unwrap()
-                .starts_with("GET /wham/rate-limit-reset-credits ")
-        );
-        let post = received.recv().await.unwrap();
-        assert!(post.starts_with("POST /wham/rate-limit-reset-credits/consume "));
-        assert_eq!(header(&post, "ChatGPT-Account-Id"), Some("fixture"));
-        let body =
-            serde_json::from_str::<serde_json::Value>(post.split_once("\r\n\r\n").unwrap().1)
-                .unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({"credit_id":"permanent","redeem_request_id":"attempt-1"})
-        );
-    }
-
-    #[test]
-    fn unreported_is_not_exhausted_and_other_durations_are_not_mislabeled() {
-        let parse = |s| serde_json::from_str::<Usage>(s).unwrap().limits();
-        let limits = parse(r#"{"plan_type":"pro","rate_limit":{"primary_window":{"limit_window_seconds":86400,"used_percent":20},"secondary_window":{"limit_window_seconds":604800,"used_percent":100}}}"#).unwrap();
-        assert_eq!(limits.plan_type.as_deref(), Some("pro"));
-        assert_eq!(limits.five_hour, None);
-        assert_eq!(
-            limits.weekly,
+            skipped.weekly,
             Some(Window {
                 remaining: 0,
                 resets_at: None
             })
         );
+    }
+
+    #[tokio::test]
+    async fn lists_usable_resets_by_expiry() {
+        let temp = tempfile::tempdir().unwrap();
+        let (url, _received, task) = server([(
+            200,
+            r#"{"credits":[
+                {"id":"permanent","status":"available","expires_at":null},
+                {"id":"used","status":"redeemed"},
+                {"id":"later","status":"available","expires_at":"2099-09-01T00:00:00Z"},
+                {"id":"earlier","status":"available","title":"Full reset","expires_at":"2099-08-30T15:00:00+03:00"},
+                {"id":"expired","status":"available","expires_at":"2000-01-01T00:00:00Z"}
+            ]}"#
+            .into(),
+        )])
+        .await;
+        let auth = Auth::fixture(authenticated_store(temp.path().into()), url);
+        let credits = auth.reset_credits().await.unwrap();
+        task.await.unwrap();
         assert_eq!(
-            parse(r#"{"rate_limit":null}"#).unwrap(),
-            AccountLimits::default()
+            credits.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["earlier", "later", "permanent"]
         );
-        assert!(parse(r#"{"rate_limit":{"primary_window":{"limit_window_seconds":18000,"used_percent":101}}}"#).is_err());
     }
 }

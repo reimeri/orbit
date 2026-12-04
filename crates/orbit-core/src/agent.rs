@@ -106,8 +106,6 @@ pub struct Conversation {
     attention_pin: Arc<()>,
     loaded: AtomicBool,
     restart_after_stop: AtomicBool,
-    #[cfg(test)]
-    before_idle_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     store: Store,
 }
 impl Conversation {
@@ -267,23 +265,7 @@ impl Conversation {
     }
     async fn save_async(self: &Arc<Self>) -> Result<()> {
         let conversation = self.clone();
-        #[cfg(test)]
-        let queued = std::time::Instant::now();
-        tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            let wait = queued.elapsed();
-            #[cfg(test)]
-            if let Some(trace) = &conversation.store.save_trace {
-                trace
-                    .send((
-                        conversation.id.clone(),
-                        crate::test_support::SaveTiming::WorkerQueue(wait),
-                    ))
-                    .expect("live benchmark receiver");
-            }
-            conversation.save()
-        })
-        .await?
+        tokio::task::spawn_blocking(move || conversation.save()).await?
     }
     /// Serialize the final checkpoint with admission of steering, child notices
     /// and tool notifications. Each takes the persistence lock before publishing
@@ -443,8 +425,6 @@ pub struct Harness {
     // per-ID hydration, conversation persistence, then the short-lived state lock.
     library: RwLock<()>,
     families: Mutex<FamilyRegistry>,
-    #[cfg(test)]
-    load_started: Mutex<Option<(String, std::sync::mpsc::Sender<()>)>>,
     loading: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     run_index: Mutex<subagents::RunIndex>,
     /// Recoverable problems opening individual records, for the startup UI.
@@ -488,8 +468,6 @@ impl Harness {
             weak: weak.clone(),
             library: RwLock::default(),
             families: Mutex::default(),
-            #[cfg(test)]
-            load_started: Mutex::default(),
             loading: Mutex::default(),
             run_index: Mutex::new(run_index),
             startup_warnings,
@@ -750,8 +728,6 @@ impl Harness {
                 attention_pin: Arc::new(()),
                 loaded: AtomicBool::new(true),
                 restart_after_stop: AtomicBool::new(false),
-                #[cfg(test)]
-                before_idle_check: Mutex::default(),
                 store: self.store.clone(),
             }
         });
@@ -813,12 +789,6 @@ impl Harness {
     }
     pub fn load(&self, id: &str) -> Result<Arc<Conversation>> {
         let gate = self.load_gate(id);
-        #[cfg(test)]
-        if let Some((key, tx)) = self.load_started.lock().unwrap().as_ref()
-            && key == id
-        {
-            let _ = tx.send(());
-        }
         let _loading = gate.lock().expect("loading lock");
         self.load_locked(id)
     }
@@ -1442,10 +1412,6 @@ impl Harness {
                     harness.provider.discard_continuation(&conversation.id);
                     recovery.stopped(&conversation, cancel.is_cancelled());
                 }
-                #[cfg(test)]
-                if let Some(steer) = conversation.before_idle_check.lock().expect("fixture lock").take() {
-                    steer();
-                }
                 let c = conversation.clone();
                 let token = cancel.clone();
                 let Some((result, save_result)) = tokio::task::spawn_blocking(move || {
@@ -2048,6 +2014,3 @@ impl Drop for Harness {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod web_acceptance;

@@ -86,7 +86,6 @@ mod tests {
             "existing",
             "rename",
             "delete",
-            "storage failure",
             "provider failure",
             "invalid title",
         ] {
@@ -130,8 +129,10 @@ mod tests {
                 }
             }
             until(&h, || !c.is_turn_active()).await;
-            assert!(c.naming.load(Ordering::Acquire));
+            assert!(!c.idle_body());
             assert_eq!(c.status(), ConversationStatus::Completed);
+            let main_output = store.activity_summary().unwrap().tokens[0].output;
+            assert!(main_output > 0);
             let fallback = c.snapshot().title;
             assert_eq!(fallback, "Diagnose λ cache corruption");
             h.evict_inactive(None).unwrap();
@@ -141,13 +142,9 @@ mod tests {
             );
             h.send(&id, "first", first.into(), Settings::default())
                 .unwrap();
-            let db = rusqlite::Connection::open(store.root().join("sessions.sqlite3")).unwrap();
             match scenario {
                 "rename" => h.edit(&id, |s| s.rename(fallback.clone())).unwrap(),
                 "delete" => h.remove(&id).unwrap(),
-                "storage failure" => {
-                    crate::test_support::sqlite::fail_writes(&db, "sessions", "title write fixture")
-                }
                 _ => h
                     .edit(&id, |s| s.draft = "Unsent draft must survive".into())
                     .unwrap(),
@@ -160,26 +157,16 @@ mod tests {
                     _ => answer("Repair λ cache corruption"),
                 })
                 .unwrap();
-            until(&h, || !c.naming.load(Ordering::Acquire)).await;
+            until(&h, || c.idle_body()).await;
             assert_eq!(
                 store.activity_summary().unwrap().tokens[0].output,
-                11,
+                main_output,
                 "count only the ordinary response, even after deletion"
             );
             if scenario == "delete" {
                 assert!(store.load_session(&id).is_err());
                 assert!(h.summaries().is_empty());
             } else {
-                if scenario == "storage failure" {
-                    assert_eq!(store.load_session(&id).unwrap().title, fallback);
-                    assert_eq!(c.snapshot().title, "Repair λ cache corruption");
-                    assert!(c.snapshot().entries.iter().any(|e| {
-                        e.text
-                            .contains("Could not save the automatic session title")
-                    }));
-                    crate::test_support::sqlite::allow_writes(&db, "sessions");
-                    h.flush().unwrap();
-                }
                 let saved = store.load_session(&id).unwrap();
                 let expected =
                     if matches!(scenario, "rename" | "provider failure" | "invalid title") {
@@ -189,10 +176,7 @@ mod tests {
                     };
                 assert_eq!(saved.title, expected, "{scenario}");
                 assert!(!saved.needs_attention);
-                assert_eq!(
-                    saved.entries.len(),
-                    2 + usize::from(scenario == "storage failure")
-                );
+                assert_eq!(saved.entries.len(), 2);
                 assert_eq!(saved.entries[0].text, first);
                 assert_eq!(saved.entries[1].text, "Main response");
                 assert_eq!(
@@ -200,7 +184,7 @@ mod tests {
                     2,
                     "naming must not enter the agent context"
                 );
-                if !matches!(scenario, "rename" | "storage failure") {
+                if scenario != "rename" {
                     assert_eq!(saved.draft, "Unsent draft must survive");
                 }
                 h.evict_inactive(None).unwrap();

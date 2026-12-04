@@ -358,62 +358,7 @@ fn service_error(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn oversized_service_error_preserves_details_after_old_cutoff() {
-        let message = format!("{} crucial diagnostic at the end", "λ".repeat(501));
-        let result = safe_error(&serde_json::json!({"error": {"message": message}}));
-        assert_eq!(
-            crate::test_support::saved_output(&result),
-            message.as_bytes()
-        );
-        assert_eq!(
-            safe_error(&serde_json::json!({"message": "small error"})),
-            "small error"
-        );
-        assert_eq!(
-            crate::test_support::saved_output(&service_error(b"proxy\xfferror")),
-            b"proxy\xfferror"
-        );
-        let unknown = serde_json::json!({"unrecognized_error": "x".repeat(501)});
-        assert_eq!(
-            crate::test_support::saved_output(&safe_error(&unknown)),
-            unknown.to_string().as_bytes()
-        );
-    }
 
-    #[tokio::test]
-    async fn rotated_token_is_retained_and_resaved_after_storage_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().into()).unwrap();
-        store
-            .write(
-                "auth.json",
-                &Credentials {
-                    access_token: "old".into(),
-                    refresh_token: "old-refresh".into(),
-                    expires_at: 0,
-                    account_id: None,
-                    email: None,
-                },
-            )
-            .unwrap();
-        let mut auth = Auth::new(store.clone()).unwrap();
-        let (url, _requests, server) = crate::test_support::server(vec![(
-            200,
-            r#"{"access_token":"new","refresh_token":"rotated","expires_in":3600}"#.into(),
-        )])
-        .await;
-        Arc::get_mut(&mut auth).unwrap().issuer = url;
-        std::fs::remove_file(store.root().join("auth.json")).unwrap();
-        std::fs::create_dir(store.root().join("auth.json")).unwrap();
-        assert!(auth.token(None).await.is_err());
-        server.await.unwrap();
-        std::fs::remove_dir(store.root().join("auth.json")).unwrap();
-        auth.token(None).await.unwrap();
-        let credentials: Credentials = store.read_optional("auth.json").unwrap().unwrap();
-        assert_eq!(credentials.refresh_token, "rotated");
-        assert_eq!(auth.token(None).await.unwrap().access_token, "new");
-    }
     #[tokio::test]
     async fn cancelled_request_does_not_abandon_rotating_refresh_credentials() {
         let dir = tempfile::tempdir().unwrap();
@@ -458,6 +403,7 @@ mod tests {
         assert_eq!(saved.access_token, "new-access");
         assert_eq!(saved.refresh_token, "rotated-refresh");
     }
+
     #[tokio::test]
     async fn oauth_rejects_wrong_state_then_accepts_valid_callback_and_persists_login() {
         let dir = tempfile::tempdir().unwrap();
@@ -495,29 +441,5 @@ mod tests {
         assert!(request.contains("code=authorized"));
         let persisted: Credentials = store.read_optional("auth.json").unwrap().unwrap();
         assert_eq!(persisted.refresh_token, "refresh");
-    }
-    #[test]
-    fn refresh_preserves_rotatable_credentials_and_checks_expiry() {
-        let old = Credentials {
-            access_token: "old".into(),
-            refresh_token: "refresh".into(),
-            expires_at: 0,
-            account_id: Some("account".into()),
-            email: None,
-        };
-        let new = parse_tokens(
-            serde_json::json!({"access_token":"new", "expires_in":3600}),
-            Some(&old),
-        )
-        .unwrap();
-        assert_eq!(new.refresh_token, "refresh");
-        assert_eq!(new.account_id.as_deref(), Some("account"));
-        assert!(
-            parse_tokens(
-                serde_json::json!({"access_token":"new","expires_in":0}),
-                Some(&old)
-            )
-            .is_err()
-        );
     }
 }

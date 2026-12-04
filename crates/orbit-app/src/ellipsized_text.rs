@@ -438,62 +438,56 @@ mod tests {
     #[test]
     fn retained_layout_reacts_to_content_size_and_width() {
         let renderer = renderer();
-        let mut label = Label {
-            value: "nix develop --command cargo test --locked".into(),
-            size: 12.,
-            color: None,
-            width: Length::Shrink,
-        };
-        let mut tree = Tree::empty();
-        tree.state = tree::State::new(State::default());
-        let limits = layout::Limits::new(Size::ZERO, Size::new(120., 30.));
-        let layout = <Label as Widget<(), iced::Theme, iced::Renderer>>::layout(
-            &mut label, &mut tree, &renderer, &limits,
-        );
-        assert!(layout.size().width <= 120.);
-        <Label as Widget<(), iced::Theme, iced::Renderer>>::layout(
-            &mut label, &mut tree, &renderer, &limits,
-        );
-        assert!(tree.state.downcast_ref::<State>().fitted_width <= 120.);
+        let text = "nix develop --command cargo test --locked";
+        let narrow = layout::Limits::new(Size::ZERO, Size::new(120., 30.));
         let wide = layout::Limits::new(Size::ZERO, Size::new(900., 40.));
-        <Label as Widget<(), iced::Theme, iced::Renderer>>::layout(
-            &mut label, &mut tree, &renderer, &wide,
-        );
-        assert_eq!(
-            tree.state.downcast_ref::<State>().paragraph.content(),
-            label.value
-        );
+
+        let mut label = shrinking_ellipsized_text::<()>(text, 12., None);
+        let mut tree = Tree::new(label.as_widget());
+        let narrow_width = label
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &narrow)
+            .size()
+            .width;
+        assert!(narrow_width > 0. && narrow_width <= 120.);
+
+        let cached_width = label
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &narrow)
+            .size()
+            .width;
+        assert!((cached_width - narrow_width).abs() < 0.5);
+
+        let wide_small = label
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &wide)
+            .size()
+            .width;
+        assert!(wide_small > 120. && wide_small <= 900.);
+
         // Change only size: changing the text too would hide a stale-size cache.
-        let before = tree.state.downcast_ref::<State>().fitted_width;
-        label.size = 18.;
-        <Label as Widget<(), iced::Theme, iced::Renderer>>::layout(
-            &mut label, &mut tree, &renderer, &wide,
-        );
-        let expected = widget::text::layout::<iced::Renderer>(
-            &mut Plain::default(),
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::INFINITE),
-            &label.value,
-            widget::text::Format {
-                size: Some(label.size.into()),
-                wrapping: text::Wrapping::None,
-                ..Default::default()
-            },
-        )
-        .size()
-        .width;
+        let mut bigger = shrinking_ellipsized_text::<()>(text, 18., None);
+        tree.diff(bigger.as_widget());
+        let wide_large = bigger
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &wide)
+            .size()
+            .width;
         assert!(
-            expected > before,
-            "fixture must distinguish the two font sizes"
+            wide_large > wide_small,
+            "larger font size must grow fitted width"
         );
-        assert_eq!(tree.state.downcast_ref::<State>().fitted_width, expected);
-        label.value = "new λ".into();
-        <Label as Widget<(), iced::Theme, iced::Renderer>>::layout(
-            &mut label, &mut tree, &renderer, &limits,
-        );
-        assert_eq!(
-            tree.state.downcast_ref::<State>().paragraph.content(),
-            "new λ"
+
+        let mut shorter = shrinking_ellipsized_text::<()>("new λ", 12., None);
+        tree.diff(shorter.as_widget());
+        let short_width = shorter
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &narrow)
+            .size()
+            .width;
+        assert!(
+            short_width > 0. && short_width < narrow_width,
+            "shorter content must shrink fitted width"
         );
     }
 }

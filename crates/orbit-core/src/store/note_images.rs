@@ -164,29 +164,32 @@ mod tests {
             ..
         } = store.paste_note_image(project, &original)?;
         synced?;
-        fs::write(store.note_image_dir(project).join("stray.txt"), b"ignored")?;
-        assert!(store.paste_note_image(project, b"not an image").is_err());
+        assert_ne!(first, second);
         drop(store);
         let store = Store::open(root.path().into())?;
         assert_eq!(store.note_images(project)?, [first.clone(), second.clone()]);
         assert!(store.note_images(Path::new("/another/project"))?.is_empty());
         assert!(first.thumbnail().is_file());
         first.delete()?;
-        assert!(!first.dir.exists());
+        assert_eq!(store.note_images(project)?, std::slice::from_ref(&second));
         let (mime, mut file) = second.original()?;
-        second.delete()?; // A clipboard offer retains its own open file.
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut bytes)?;
         assert_eq!(mime, "image/png");
         assert_eq!(bytes, original);
+        drop(file);
+        second.delete()?;
         assert!(store.note_images(project)?.is_empty());
         Ok(())
     }
+
     #[test]
-    fn clipboard_formats_preserve_original_bytes_and_produce_png_previews() -> Result<()> {
+    fn supported_formats_roundtrip_through_note_images() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::open(root.path().into())?;
+        let project = Path::new("/p");
         let pixels = image::DynamicImage::new_rgb8(7, 3);
+        let mut saved = Vec::new();
         for (format, mime) in [
             (ImageFormat::Jpeg, "image/jpeg"),
             (ImageFormat::WebP, "image/webp"),
@@ -194,18 +197,18 @@ mod tests {
         ] {
             let mut encoded = std::io::Cursor::new(Vec::new());
             pixels.write_to(&mut encoded, format)?;
-            let PublishedImage {
-                image: saved,
-                synced,
-                ..
-            } = store.paste_note_image(Path::new("/p"), encoded.get_ref())?;
+            let PublishedImage { image, synced, .. } =
+                store.paste_note_image(project, encoded.get_ref())?;
             synced?;
-            assert_eq!(fs::read(saved.original_path())?, encoded.into_inner());
-            assert_eq!(saved.original()?.0, mime);
-            assert_eq!(
-                image::guess_format(&fs::read(saved.thumbnail())?)?,
-                ImageFormat::Png
-            );
+            assert_eq!(fs::read(image.original_path())?, encoded.into_inner());
+            assert_eq!(image.original()?.0, mime);
+            assert!(image.thumbnail().is_file());
+            saved.push(image);
+        }
+        let listed = store.note_images(project)?;
+        assert_eq!(listed.len(), saved.len());
+        for image in &saved {
+            assert!(listed.contains(image));
         }
         Ok(())
     }

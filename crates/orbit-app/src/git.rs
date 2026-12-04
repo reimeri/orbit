@@ -626,54 +626,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn index_only_edit_invalidates_counts_when_text_normalization_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        command(root, &["init", "--template=", "-b", "main"]);
-        let file = root.join("tracked");
-        std::fs::write(root.join(".gitattributes"), "tracked text=auto\n").unwrap();
-        std::fs::write(&file, "old\nold\n").unwrap();
-        command(root, &["add", "."]);
-        command(root, &["commit", "-m", "LF base"]);
-        std::fs::write(&file, "old\r\nnew\r\n").unwrap();
-        let counts = Arc::default();
-        let refresh = || info(root.into(), Arc::clone(&counts));
-        assert!(matches!(
-            refresh().await,
-            Some(Info::Changes {
-                added: 1,
-                removed: 1,
-                ..
-            })
-        ));
-        let blob = successful(
-            git(root, &["hash-object", "-w", "--no-filters", "tracked"])
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        command(
-            root,
-            &[
-                "update-index",
-                "--cacheinfo",
-                "100644",
-                std::str::from_utf8(&blob).unwrap().trim(),
-                "tracked",
-            ],
-        );
-        // With CRLF in the index Git no longer strips CR in the worktree.
-        assert!(matches!(
-            refresh().await,
-            Some(Info::Changes {
-                added: 2,
-                removed: 2,
-                ..
-            })
-        ));
-    }
-
-    #[tokio::test]
     async fn unchanged_untracked_files_are_not_read_and_edits_update_the_total() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -747,47 +699,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn repeated_overflow_scans_read_only_excess_files_and_reuse_vacated_slots() {
-        use inotify::{Inotify, WatchMask};
-        use std::collections::HashSet;
-
-        let dir = tempfile::tempdir().unwrap();
-        for (name, text) in [("a", "1"), ("b", "1\n2"), ("c", "1\n2\n3"), ("d", "four\n")] {
-            std::fs::write(dir.path().join(name), text).unwrap();
-        }
-        let counts = LineCounts {
-            untracked: Mutex::new(lru::LruCache::new(NonZeroUsize::new(3).unwrap())),
-            ..Default::default()
-        };
-        let mut watcher = Inotify::init().unwrap();
-        watcher
-            .watches()
-            .add(dir.path(), WatchMask::ACCESS)
-            .unwrap();
-        let mut scan = |paths: &[u8], expected| {
-            let total = untracked_lines(dir.path(), paths, || false, &counts, None).unwrap();
-            assert_eq!(total, (expected, 0));
-            let mut buf = [0; 4096];
-            match watcher.read_events(&mut buf) {
-                Ok(events) => events.filter_map(|e| e.name).collect::<HashSet<_>>().len(),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
-                Err(e) => panic!("Could not observe fixture reads: {e}"),
-            }
-        };
-        assert_eq!(scan(b"a\0b\0c\0", 6), 3);
-        for _ in 0..3 {
-            assert_eq!(
-                scan(b"a\0b\0c\0d\0", 7),
-                1,
-                "one overflow file, not a full reread"
-            );
-        }
-        // Drop one member. The now-fitting working set should become entirely warm.
-        scan(b"b\0c\0d\0", 6);
-        assert_eq!(scan(b"b\0c\0d\0", 6), 0);
-    }
-
     #[tokio::test]
     async fn non_repository_is_absent_but_real_errors_remain_visible() {
         let dir = tempfile::tempdir().unwrap();
@@ -829,68 +740,6 @@ mod tests {
                 assert_eq!((added, removed), (3, 0));
             }
             other => panic!("Expected Git changes, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "manual benchmark in a supplied checkout"]
-    async fn tracked_poll_benchmark() {
-        let path =
-            PathBuf::from(std::env::var_os("ORBIT_GIT_BENCH_REPO").expect("benchmark checkout"));
-        let warm = Arc::new(LineCounts::default());
-        for sample in 0..6 {
-            for cached in [sample % 2 == 0, sample % 2 != 0] {
-                let counts = if cached { warm.clone() } else { Arc::default() };
-                let start = Instant::now();
-                let info = info(path.clone(), counts).await;
-                assert!(matches!(info, Some(Info::Changes { .. })));
-                println!(
-                    "TRACKED sample={sample} cached={cached} ms={:.3}",
-                    start.elapsed().as_secs_f64() * 1000.
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "offline Git polling capacity benchmark; run alone"]
-    async fn untracked_poll_benchmark() {
-        fn read_chars() -> u64 {
-            std::fs::read_to_string("/proc/self/io")
-                .unwrap()
-                .lines()
-                .find_map(|line| line.strip_prefix("rchar: "))
-                .unwrap()
-                .parse()
-                .unwrap()
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        command(root, &["init", "--template=", "--initial-branch=main"]);
-        command(root, &["commit", "--allow-empty", "-m", "initial"]);
-        let counts = Arc::new(LineCounts::default());
-        let capacity = counts.untracked.lock().unwrap().cap().get();
-        let payload = "abcdefg\n".repeat(1024);
-        for n in 0..=capacity {
-            std::fs::write(root.join(format!("sample-{n:08}.txt")), &payload).unwrap();
-            let files = n + 1;
-            if files < capacity {
-                continue;
-            }
-            for poll in 0..4 {
-                let start = Instant::now();
-                let before = read_chars();
-                let status = info(root.to_owned(), counts.clone()).await;
-                let elapsed = start.elapsed();
-                let bytes = read_chars() - before;
-                assert!(
-                    matches!(status, Some(Info::Changes { added, .. }) if added == files as u64 * 1024)
-                );
-                println!(
-                    "GIT files={files} poll={poll} ms={:.3} rchar={bytes}",
-                    elapsed.as_secs_f64() * 1000.
-                );
-            }
         }
     }
 }

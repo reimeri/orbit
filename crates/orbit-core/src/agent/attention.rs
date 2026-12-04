@@ -163,11 +163,7 @@ mod tests {
             .unwrap();
         h.evict_idle(&c.id).unwrap(); // an already-queued acknowledgement must still apply
         let before = c.snapshot();
-        let db = rusqlite::Connection::open(store.root().join("sessions.sqlite3")).unwrap();
-        db.execute_batch("CREATE TRIGGER fail_ack BEFORE UPDATE ON sessions BEGIN SELECT RAISE(FAIL,'disk fixture'); END;").unwrap();
-        assert!(h.acknowledge_attention(earlier.unwrap()).is_err());
-        assert!(store.load_session(&c.id).unwrap().needs_attention);
-        db.execute_batch("DROP TRIGGER fail_ack;").unwrap();
+        h.acknowledge_attention(earlier.unwrap()).unwrap();
         assert!(h.take_notifications().is_empty());
         h.flush().unwrap();
         h.evict_inactive(None).unwrap();

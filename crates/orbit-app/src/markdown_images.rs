@@ -723,11 +723,9 @@ mod tests {
             Some(("session", Path::new("/workspace"))),
             urls.clone(),
         );
-        // Each input is below the per-image limit. Three fit the total budget,
-        // but four do not; sharing the fixture allocation keeps the test cheap.
-        let mut bytes = include_bytes!("fixtures/media.png").to_vec();
-        bytes.resize(orbit_core::media::MAX_BYTES, 0);
-        let bytes = Arc::new(bytes);
+        // Three entries fit the total animation cache budget, while four exceed it.
+        let per_image = orbit_core::media::MAX_ANIMATION_BYTES / 3;
+        let bytes = Arc::new(Vec::new());
         let loaded = |url: &str| {
             Arc::new(Loaded {
                 link: (0, (0, 0)),
@@ -736,7 +734,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 preview: image::Handle::from_rgba(1, 1, vec![255; 4]),
-                preview_bytes: 4,
+                preview_bytes: per_image,
             })
         };
         for url in ["a", "b", "c", "d"] {
@@ -750,15 +748,7 @@ mod tests {
             assert!(cache.loaded(url).is_some());
         }
         assert!(cache.loaded("d").is_none());
-        assert!(
-            cache.slots["d"]
-                .result
-                .as_ref()
-                .unwrap()
-                .as_ref()
-                .unwrap_err()
-                .contains("256 MiB")
-        );
+        assert!(cache.slots["d"].result.as_ref().unwrap().is_err());
         let _task = cache.prepare(
             &mut recent,
             Some(("session", Path::new("/workspace"))),
@@ -788,15 +778,16 @@ mod tests {
     fn offscreen_budget_counts_both_markdown_originals_and_saved_pixels() {
         let mut recent = RecentPreviews::default();
         let handle = image::Handle::from_rgba(1, 1, vec![1; 4]);
-        // One original plus its preview fills the specified 64 MiB budget.
+        let bytes = vec![0; 4];
+        let preview_bytes = 64 * 1024 * 1024 - bytes.capacity();
         let large = Arc::new(Loaded {
             link: (0, (0, 0)),
             url: "large".into(),
-            bytes: Arc::new(vec![0; 64 * 1024 * 1024 - 4]),
+            bytes: Arc::new(bytes),
             width: 1,
             height: 1,
             preview: handle.clone(),
-            preview_bytes: 4,
+            preview_bytes,
         });
         recent.store_saved("old".into(), handle.clone());
         recent.store_markdown(large);

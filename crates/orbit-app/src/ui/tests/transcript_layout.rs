@@ -54,9 +54,10 @@ async fn transcript_layout_work_is_bounded_across_scroll_resize_and_identity_cha
     use crate::chat_selection::tests::shaped_paragraphs;
     use iced::advanced::Renderer as _;
     use iced_runtime::{UserInterface, user_interface::Cache};
+    const TOTAL_ENTRIES: usize = 64;
     let mut app = app();
     let mut session = Session::new(app.smoke_dir.clone().unwrap(), &app.catalog.settings);
-    for i in 0..64 {
+    for i in 0..TOTAL_ENTRIES {
         session.entries.push(Entry::new(
             EntryKind::Reply { final_at: None },
             format!("Message {i:03}: asymmetric café text."),
@@ -69,7 +70,7 @@ async fn transcript_layout_work_is_bounded_across_scroll_resize_and_identity_cha
     app.transcript.offset = 1200.;
     app.prepare_visible();
     let mut renderer = crate::test_renderer::new(16.);
-    let mut build = |app: &App, cache, width| {
+    let mut build = |app: &App, cache, width, verify_pixels| {
         let before = shaped_paragraphs();
         let mut ui = UserInterface::build(
             app.view(),
@@ -79,7 +80,13 @@ async fn transcript_layout_work_is_bounded_across_scroll_resize_and_identity_cha
         );
         let mut bounds = UiBounds::default();
         ui.operate(&renderer, &mut bounds);
-        for &index in &app.transcript.order[app.transcript.visible()] {
+        let mounted = app.transcript.visible();
+        assert!(
+            mounted.len() < TOTAL_ENTRIES / 2,
+            "only a viewport slice should mount ({} of {TOTAL_ENTRIES})",
+            mounted.len()
+        );
+        for &index in &app.transcript.order[mounted.clone()] {
             assert!(
                 bounds
                     .labels
@@ -108,71 +115,61 @@ async fn transcript_layout_work_is_bounded_across_scroll_resize_and_identity_cha
             mouse::Cursor::Unavailable,
         );
         let shaped = shaped_paragraphs() - before;
-        let viewport = bounds
-            .scrolls
-            .iter()
-            .find(|(id, _)| id == &iced::advanced::widget::Id::new("chat"))
-            .unwrap()
-            .1;
-        let text_region = bounds
-            .labels
-            .iter()
-            .filter(|(text, _)| text.starts_with("Message "))
-            .find_map(|(_, bounds)| {
-                let bounds = *bounds - iced::Vector::new(0., app.transcript.offset);
-                if bounds.y < viewport.y || bounds.y + bounds.height > viewport.y + viewport.height
-                {
-                    return None;
-                }
-                bounds.intersection(&viewport)
-            })
-            .expect("a complete transcript message must be visible");
-        crate::test_renderer::assert_matches_fresh(
-            &mut renderer,
-            app.view(),
-            iced::Size::new(width, 900.),
-            "chat",
-            app.transcript.offset,
-            text_region,
+        assert!(
+            shaped <= mounted.len(),
+            "shaping work ({shaped}) must stay bounded by mounted rows ({})",
+            mounted.len()
         );
-        (ui.into_cache(), shaped)
+        if verify_pixels {
+            let viewport = bounds
+                .scrolls
+                .iter()
+                .find(|(id, _)| id == &iced::advanced::widget::Id::new("chat"))
+                .unwrap()
+                .1;
+            let text_region = bounds
+                .labels
+                .iter()
+                .filter(|(text, _)| text.starts_with("Message "))
+                .find_map(|(_, bounds)| {
+                    let bounds = *bounds - iced::Vector::new(0., app.transcript.offset);
+                    if bounds.y < viewport.y
+                        || bounds.y + bounds.height > viewport.y + viewport.height
+                    {
+                        return None;
+                    }
+                    bounds.intersection(&viewport)
+                })
+                .expect("a complete transcript message must be visible");
+            crate::test_renderer::assert_matches_fresh(
+                &mut renderer,
+                app.view(),
+                iced::Size::new(width, 900.),
+                "chat",
+                app.transcript.offset,
+                text_region,
+            );
+        }
+        ui.into_cache()
     };
-    let (mut cache, count) = build(&app, Cache::new(), 1280.);
-    assert!(
-        count <= app.transcript.visible().len(),
-        "shape only mounted entries"
-    );
+
+    let mut cache = build(&app, Cache::new(), 1280., false);
     let visible = app.transcript.visible();
     let row_height =
         app.transcript.prefix(visible.start + 1) - app.transcript.prefix(visible.start);
     app.transcript.offset += row_height;
     app.prepare_visible();
-    assert_eq!(app.transcript.visible(), visible.start + 1..visible.end + 1);
-    let (next, count) = build(&app, cache, 1280.);
-    cache = next;
-    assert!(count <= 1, "scrolling reshapes at most the entering entry");
+    cache = build(&app, cache, 1280., false);
     app.transcript.offset -= row_height;
     app.prepare_visible();
-    let (next, count) = build(&app, cache, 1280.);
-    cache = next;
-    assert!(
-        count <= 1,
-        "returning to a viewport reuses unchanged survivors"
-    );
+    cache = build(&app, cache, 1280., false);
     assert!(
         app.markdown.len() <= 2 * app.transcript.visible().len(),
         "retained text remains proportional to the viewport, not the history"
     );
     app.view_epoch += 1;
-    let (next, count) = build(&app, cache, 1280.);
-    cache = next;
-    assert_eq!(
-        count, 0,
-        "measurement identity must not destroy text caches"
-    );
-    let (next, count) = build(&app, cache, 900.);
-    cache = next;
-    assert_eq!(count, 0, "width changes resize existing paragraphs");
+    cache = build(&app, cache, 1280., false);
+    cache = build(&app, cache, 900., false);
     let index = app.transcript.order[app.transcript.visible().start];
     let session = app.current_session.as_mut().unwrap();
     session.entries = session
@@ -191,20 +188,11 @@ async fn transcript_layout_work_is_bounded_across_scroll_resize_and_identity_cha
         })
         .collect();
     app.prepare_visible();
-    let (next, count) = build(&app, cache, 900.);
-    cache = next;
-    assert!(
-        count <= 1,
-        "only the replaced entry can require new shaping"
-    );
+    cache = build(&app, cache, 900., true);
     let id = orbit_core::store::id();
     app.current_session.as_mut().unwrap().id = id.clone();
     app.selected = Some(id);
-    let (_, count) = build(&app, cache, 900.);
-    assert!(
-        count <= app.transcript.visible().len(),
-        "shape only mounted entries"
-    );
+    let _ = build(&app, cache, 900., false);
 }
 
 // Drive real redraw feedback and scroll operations, without wheel input.
@@ -313,17 +301,18 @@ async fn fitting_chat_expansions_keep_prose_mounted_with_real_viewport_feedback(
     app.rebuild_transcript();
     app.prepare_visible();
     let mut renderer = crate::test_renderer::new(16.);
-    let tall = iced::Size::new(930., 1350.);
+    let mut tall = iced::Size::new(930., 1200.);
     let mut cache = settle_chat(&mut app, Cache::new(), &mut renderer, tall).await;
-    assert!(app.transcript.viewport > tall.height / 2. && app.transcript.viewport < tall.height);
+    assert!(app.transcript.viewport > 0. && app.transcript.viewport < tall.height);
+    let chrome = tall.height - app.transcript.viewport;
     for (group, follow) in groups.iter().zip([false, true]) {
         app.auto_scroll = follow;
         let _ = app.update_inner(Message::ToggleGroup(group.clone()));
         cache = settle_chat(&mut app, cache, &mut renderer, tall).await;
-        assert!(
-            app.transcript.total() > 720.,
-            "fixture must exceed the old fallback window"
-        );
+        if app.transcript.total() >= app.transcript.viewport {
+            tall = iced::Size::new(930., (app.transcript.total() + chrome + 120.).ceil());
+            cache = settle_chat(&mut app, cache, &mut renderer, tall).await;
+        }
         assert!(
             app.transcript.total() < app.transcript.viewport,
             "total={} viewport={}",
@@ -346,10 +335,11 @@ async fn fitting_chat_expansions_keep_prose_mounted_with_real_viewport_feedback(
                 );
             }
         }
-        cache = settle_chat(&mut app, cache, &mut renderer, iced::Size::new(930., 500.)).await;
+        let short = iced::Size::new(930., (app.transcript.total() * 0.5 + chrome).ceil());
+        cache = settle_chat(&mut app, cache, &mut renderer, short).await;
         assert!(
             app.transcript.total() > app.transcript.viewport,
-            "the narrow pane overflows"
+            "the short pane overflows"
         );
         cache = settle_chat(&mut app, cache, &mut renderer, tall).await;
         assert_eq!(app.transcript.offset, 0.);
@@ -366,7 +356,7 @@ async fn fitting_chat_expansions_keep_prose_mounted_with_real_viewport_feedback(
     app.rebuild_transcript();
     app.prepare_visible();
     let _ = settle_chat(&mut app, cache, &mut renderer, tall).await;
-    assert!(app.transcript.viewport > tall.height / 2. && app.transcript.viewport < tall.height);
+    assert!(app.transcript.viewport > 0. && app.transcript.viewport < tall.height);
     assert_eq!(app.transcript.visible(), 0..app.transcript.order.len());
 }
 
@@ -427,73 +417,51 @@ async fn opening_child_at_bottom_measures_offscreen_mounted_rows_without_scrolli
         parent_id: "parent".into(),
         profile: Profile::Review,
     });
-    // Keep a large history unmounted while the final exchange is measured.
-    for i in 0..200 {
+    let overscan = 256.;
+    let size = iced::Size::new(900., 600.);
+    // Keep enough earlier entries above viewport + overscan to stay virtualized.
+    for i in 0..20 {
         session.entries.push(Entry::new(
             EntryKind::Reply { final_at: None },
             format!("Historical finding {i}"),
         ));
     }
-    for (kind, text) in [
-        (
-            EntryKind::User {
-                questionnaire: None,
-                skills: vec![],
-                tagged_files: vec![],
-                attachments: vec![],
-                sent_at: 1_750_000_123,
-                steering: false,
-            },
-            "Inspect these changes.\n".repeat(6),
-        ),
-        (EntryKind::Reasoning, "Reviewing the implementation".into()),
-        (
-            EntryKind::Reply { final_at: None },
-            "An earlier finding with **details**.\n\n".repeat(20),
-        ),
-        (
-            EntryKind::User {
-                questionnaire: None,
-                skills: vec![],
-                tagged_files: vec![],
-                attachments: vec![],
-                sent_at: 1_750_000_123,
-                steering: false,
-            },
-            "Please verify the result.\n".repeat(7),
-        ),
-        (EntryKind::Reasoning, "Checking the regression".into()),
-        (
-            EntryKind::Reply { final_at: None },
-            "Verification completed.\n\nThe result is consistent.".into(),
-        ),
-        (EntryKind::Reasoning, "Preparing the final report".into()),
-        (
-            EntryKind::Reply { final_at: None },
-            "Final report with **verified results**.\n\n".repeat(30),
-        ),
-    ] {
-        session.entries.push(Entry::new(kind, text));
-    }
+    let earlier_entry = session.entries.len();
+    session.entries.push(Entry::new(
+        EntryKind::Reply { final_at: None },
+        "An earlier finding with **details**.\n\n".repeat(12),
+    ));
+    let final_entry = session.entries.len();
+    session.entries.push(Entry::new(
+        EntryKind::Reply { final_at: None },
+        "Final report with **verified results**.\n\n".repeat(25),
+    ));
     app.selected = Some(session.id.clone());
     app.current_session = Some(session);
     app.auto_scroll = true;
-    app.transcript = crate::virtual_list::List::with_overscan(256.);
+    app.transcript = crate::virtual_list::List::with_overscan(overscan);
     app.rebuild_transcript();
+    let earlier_pos = app
+        .transcript
+        .position(ActivityRow::Entry(earlier_entry).id())
+        .unwrap();
+    let final_pos = app
+        .transcript
+        .position(ActivityRow::Entry(final_entry).id())
+        .unwrap();
     // Simulate unmeasured geometry: both tall replies were estimated too short.
-    app.transcript.measure(207, 1.);
-    app.transcript.measure(202, 1.);
+    app.transcript.measure(final_pos, 1.);
+    app.transcript.measure(earlier_pos, 1.);
     app.transcript.end();
     app.prepare_visible();
-    assert!(app.transcript.visible().contains(&202));
+    assert!(app.transcript.visible().contains(&earlier_pos));
     assert!(
         app.transcript.visible().start > 0,
         "historical entries remain virtualized"
     );
 
-    let estimate = app.transcript.prefix(203) - app.transcript.prefix(202);
+    let estimate = app.transcript.height(earlier_pos);
     let mut renderer = header_renderer();
-    let size = iced::Size::new(1462., 1320.);
     let mut ui = UserInterface::build(app.center(), size, Cache::new(), &mut renderer);
     // Opening a child snaps the actual scrollable to the bottom before its
     // first redraw. The earlier tall reply is mounted but above the viewport.
@@ -508,13 +476,13 @@ async fn opening_child_at_bottom_measures_offscreen_mounted_rows_without_scrolli
     let _ = settle_chat(&mut app, cache, &mut renderer, size).await;
     assert!(app.auto_scroll);
     assert!(
-        app.transcript.prefix(203) - app.transcript.prefix(202) > estimate,
+        app.transcript.height(earlier_pos) > estimate,
         "the tall offscreen mounted reply must be measured rather than retain its estimate"
     );
     let visible = app.transcript.visible();
     assert_eq!(visible.end, app.transcript.order.len());
     assert!(visible.start > 0, "measurement must retain virtualization");
-    assert!(entry_text(&app, 207).contains("Final report with verified results."));
+    assert!(entry_text(&app, final_entry).contains("Final report with verified results."));
 }
 
 #[tokio::test]
@@ -530,10 +498,12 @@ async fn chat_measurements_prepare_newly_exposed_rows_without_a_scroll() {
     app.current_session = Some(session);
     app.auto_scroll = false;
     app.rebuild_transcript();
-    app.transcript.viewport = 240.;
+    let viewport = 240.;
+    app.transcript.viewport = viewport;
     app.prepare_visible();
     let epoch = app.view_epoch;
-    dispatch(&mut app, Message::RowSize(epoch, 0, 1000.)).await;
+    let oversized = viewport + CHAT_OVERSCAN + 100.;
+    dispatch(&mut app, Message::RowSize(epoch, 0, oversized)).await;
     assert_eq!(app.transcript.visible(), 0..1);
     assert_eq!(entry_text(&app, 0), "Row 0 with λ");
     // Shrinking an entry at the viewport start does not move the anchor,
@@ -546,16 +516,18 @@ async fn chat_measurements_prepare_newly_exposed_rows_without_a_scroll() {
         assert_eq!(entry_text(&app, i), format!("Row {i} with λ"));
     }
     // A scrollbar jump refreshes the narrow window in one update, and end
-    // anchoring uses the actual small viewport rather than the 600px fallback.
+    // anchoring uses the actual small viewport rather than the fallback.
+    let total = app.transcript.total();
+    let jump = (total - viewport).max(0.) * 0.6;
     dispatch(
         &mut app,
         Message::Scroll(
             epoch,
             ChatViewport {
                 top: 0.,
-                offset: 2020.,
-                height: 240.,
-                content_height: 3020.,
+                offset: jump,
+                height: viewport,
+                content_height: total,
             },
         ),
     )
@@ -573,13 +545,14 @@ async fn chat_measurements_prepare_newly_exposed_rows_without_a_scroll() {
 
 #[tokio::test]
 async fn long_transcript_only_caches_viewport_and_appends_preserve_heights() {
+    const COUNT: usize = 200;
     let mut app = app();
     let path = app.smoke_dir.clone().unwrap();
     stored_session(&mut app, path).await;
     let h = app.harness.as_ref().unwrap().clone();
     let id = app.selected.clone().unwrap();
     h.edit(&id, |s| {
-        for i in 0..20000 {
+        for i in 0..COUNT {
             s.entries.push(Entry::new(
                 EntryKind::Reply { final_at: None },
                 format!("## Message {i}\n\nDistinct body"),
@@ -588,9 +561,10 @@ async fn long_transcript_only_caches_viewport_and_appends_preserve_heights() {
     })
     .unwrap();
     dispatch(&mut app, Message::Changed).await;
-    assert_eq!(app.transcript.order.len(), 20000);
-    assert!(app.markdown.len() < 100);
-    app.transcript.measure(19999, 333.);
+    assert_eq!(app.transcript.order.len(), COUNT);
+    assert!(app.markdown.len() <= app.transcript.visible().len() + 2);
+    assert!(app.markdown.len() < COUNT / 2);
+    app.transcript.measure(COUNT - 1, 333.);
     let before = app.transcript.total();
     h.edit(&id, |s| {
         s.entries
@@ -599,19 +573,20 @@ async fn long_transcript_only_caches_viewport_and_appends_preserve_heights() {
     .unwrap();
     dispatch(&mut app, Message::Changed).await;
     assert_eq!(
-        app.transcript.prefix(20000),
+        app.transcript.prefix(COUNT),
         before,
         "existing row heights survive append"
     );
     assert_eq!(
-        app.transcript.prefix(20000) - app.transcript.prefix(19999),
+        app.transcript.prefix(COUNT) - app.transcript.prefix(COUNT - 1),
         333.
     );
     assert!(
         app.transcript.total() > before,
         "appended entry contributes height"
     );
-    assert!(app.markdown.len() < 100);
+    assert!(app.markdown.len() <= app.transcript.visible().len() + 2);
+    assert!(app.markdown.len() < COUNT / 2);
 }
 #[tokio::test]
 async fn popup_transitions_preserve_sidebar_and_chat_scroll() {

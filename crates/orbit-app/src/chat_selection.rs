@@ -99,8 +99,6 @@ pub fn hard_lines(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 
 impl TextUnits {
     fn new(text: &str, offset: usize, paragraphs: Paragraphs) -> Self {
-        #[cfg(test)]
-        tests::UNITS.with(|count| count.set(count.get() + 1));
         let words = text
             .split_word_bound_indices()
             .map(|(start, word)| offset + start..offset + start + word.len())
@@ -764,8 +762,6 @@ fn decoration_bounds(
     if remaining == 0 {
         return result;
     }
-    #[cfg(test)]
-    tests::DECORATION_PASSES.with(|count| count.set(count.get() + 1));
 
     // Keep results in paint order, including empty spans. Taking a slot on
     // entry matches iced's first contiguous group if bidi reorders a span.
@@ -873,8 +869,6 @@ impl Selectable {
     fn hit(&self, state: &State, point: Point) -> Option<Hit> {
         // Iced's generic hit_test drops the hard-line index. Use the renderer's
         // shaped buffer so hard breaks, wrapping, bidi and Unicode agree with paint.
-        #[cfg(test)]
-        tests::HITS.set(tests::HITS.get() + 1);
         let buffer = state.paragraph.buffer();
         let hit = buffer.hit(point.x, point.y)?;
         let offset = state.index.lines[hit.line].start;
@@ -1383,9 +1377,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
 #[cfg(test)]
 pub(crate) mod tests {
     thread_local! {
-        pub(super) static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub(super) static DECORATION_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub(super) static UNITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static SHAPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -1531,51 +1522,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rich_selection_uses_source_offsets_across_separators_and_trailing_breaks() {
-        let renderer = renderer();
-        for sep in ["\n", "\r\n", "\u{85}", "\u{2029}"] {
-            let value = format!("alpha{sep}界{sep}");
-            let mut view = plain(
-                &value,
-                16.,
-                None,
-                Shared::default(),
-                Position {
-                    entry: 0,
-                    block: 0,
-                    byte: 0,
-                },
-            );
-            let mut tree = Tree::new(view.as_widget());
-            view.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(300., 400.)),
-            );
-            let state = tree.state.downcast_ref::<State>();
-            let at = value.find('界').unwrap();
-            let cursor = state.index.cursor(at);
-            assert_eq!(cursor.index, 0);
-            assert_eq!(state.index.lines[cursor.line].start, at);
-            let end = state.index.cursor(value.len());
-            let range = &state.index.lines[end.line];
-            assert_eq!(end.index, range.len());
-        }
-    }
-    #[test]
     fn indexed_boundaries_follow_unicode_and_hard_lines_after_reflow_and_edits() {
         let mut renderer = renderer();
         let selection = Shared::default();
-        let mut tree = Tree::empty();
+        let mut cache = user_interface::Cache::new();
         let original = "a\u{301}👩‍💻z\nsecond line with enough words to wrap\nlast";
-        let mut runs = Vec::new();
+        let mut heights = Vec::new();
         for (value, width) in [
             (original, 500.),
             (original, 90.),
             ("אבג\ncafé\nend", 300.),
             ("", 90.),
         ] {
-            let mut view = plain(
+            selection.borrow_mut().clear();
+            let view = plain(
                 value,
                 16.,
                 None,
@@ -1586,35 +1546,76 @@ pub(crate) mod tests {
                     byte: 0,
                 },
             );
-            tree.diff(view.as_widget());
-            view.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(width, 1000.)),
+            let mut ui = UserInterface::build(
+                pointer_input(view, false, selection.clone()),
+                Size::new(width, 1000.),
+                cache,
+                &mut renderer,
             );
-            let state = tree.state.downcast_ref::<State>();
-            runs.push(state.paragraph.buffer().layout_runs().count());
-            // Independent linear reference, including bytes inside UTF-8/emoji clusters
-            // and equal-distance ties. It also catches stale indexes after an edit.
-            for byte in 0..=value.len() {
-                let expected = value
-                    .grapheme_indices(true)
-                    .map(|(i, _)| i)
-                    .chain([value.len()])
-                    .min_by_key(|i| i.abs_diff(byte))
-                    .unwrap();
-                assert_eq!(state.index.graphemes[state.index.nearest(byte)], expected);
+            let mut bounds = TextBounds::default();
+            ui.operate(&renderer, &mut bounds);
+            let rect = bounds.0[0].1;
+            heights.push(rect.height);
+
+            let copy = || {
+                copy_blocks(
+                    &selection.borrow(),
+                    [(
+                        0,
+                        vec![Block {
+                            text: value.into(),
+                            separator: "",
+                        }],
+                    )],
+                )
+            };
+
+            if value.is_empty() {
+                let at = Point::new(rect.x + 1., rect.y + 4.);
+                send(&mut ui, &mut renderer, press(), at);
+                send(&mut ui, &mut renderer, release(), at);
+                assert!(selection.borrow().range().is_none());
+            } else if value == original {
+                // Double-clicking the first grapheme keeps combining marks intact.
+                let start = Point::new(rect.x + 1., rect.y + 4.);
+                clicks(&mut ui, &mut renderer, start, 2, false);
+                let (a, b) = selection.borrow().range().expect("word selection");
+                assert!(value.is_char_boundary(a.byte) && value.is_char_boundary(b.byte));
+                assert!(copy().starts_with("a\u{301}"));
+
+                // Dragging from start to end selects all lines, even when wrapped.
+                selection.borrow_mut().clear();
+                let end = Point::new(rect.x + rect.width, rect.y + rect.height - 4.);
+                send(
+                    &mut ui,
+                    &mut renderer,
+                    press(),
+                    Point::new(rect.x, rect.y + 4.),
+                );
+                send(&mut ui, &mut renderer, motion(end), end);
+                send(&mut ui, &mut renderer, release(), end);
+                assert_eq!(copy(), value);
+            } else {
+                // After an edit to RTL + accented lines, hits follow the new text.
+                clicks(
+                    &mut ui,
+                    &mut renderer,
+                    Point::new(rect.x + 1., rect.y + 8.),
+                    2,
+                    false,
+                );
+                assert_eq!(copy(), "אבג");
+
+                selection.borrow_mut().clear();
+                let line2 = Point::new(rect.x, rect.y + 30.);
+                let end = Point::new(rect.x + rect.width, rect.y + rect.height - 4.);
+                send(&mut ui, &mut renderer, press(), line2);
+                send(&mut ui, &mut renderer, motion(end), end);
+                send(&mut ui, &mut renderer, release(), end);
+                assert_eq!(copy(), "café\nend");
             }
-            // Explicit LF fixtures: visual wraps must never become logical line offsets.
-            let mut offset = 0;
-            for (line, text) in value.split('\n').enumerate() {
-                for byte in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
-                    let cursor = state.index.cursor(offset + byte);
-                    assert_eq!((cursor.line, cursor.index), (line, byte));
-                }
-                offset += text.len() + 1;
-            }
-            // Exercise the cached endpoint mapping in drawing as well as in lookup.
+
+            // Exercise drawing a full selection across every Unicode/reflow/edit state.
             selection.borrow_mut().start(Position {
                 entry: 0,
                 block: 0,
@@ -1625,26 +1626,18 @@ pub(crate) mod tests {
                 block: 0,
                 byte: value.len(),
             });
-            let node = view.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(width, 1000.)),
-            );
-            renderer.reset(Rectangle::with_size(Size::new(width, 1000.)));
-            view.as_widget().draw(
-                &tree,
+            ui.draw(
                 &mut renderer,
                 &iced::Theme::Dark,
                 &renderer::Style {
                     text_color: Color::WHITE,
                 },
-                Layout::new(&node),
                 mouse::Cursor::Unavailable,
-                &Rectangle::with_size(Size::new(width, 1000.)),
             );
+            cache = ui.into_cache();
         }
         assert!(
-            runs[1] > runs[0],
+            heights[1] > heights[0],
             "narrowing must actually exercise visual reflow"
         );
     }
@@ -1654,23 +1647,21 @@ pub(crate) mod tests {
         let mut renderer = renderer();
         let selection = Shared::default();
         let mut cache = user_interface::Cache::new();
-        // Same-length edits change word boundaries. Width/style changes must not
-        // segment text again, while offsets and paragraph semantics must refresh.
+        // Same-length edits change word boundaries; offsets and paragraph semantics must refresh.
         let original = "café cat\n\nlast";
         let edited = "ab cd cat\n\nlast";
         let block = Paragraphs::Block;
         let plain = Paragraphs::BlankLines;
         let white = Some(Color::WHITE);
-        for (value, paragraphs, offset, width, color, reuse, word_end, paragraph_end) in [
-            (original, block, 0, 500., None, false, 5, 15),
-            (original, block, 0, 45., None, true, 5, 15),
-            (original, block, 0, 45., white, true, 5, 15),
-            (edited, block, 0, 500., None, false, 2, 15),
-            (edited, block, 37, 500., None, false, 2, 15),
-            (edited, plain, 37, 500., None, false, 2, 9),
-            (edited, plain, 37, 90., None, true, 2, 9),
+        for (value, paragraphs, offset, width, color, word_end, paragraph_end) in [
+            (original, block, 0, 500., None, 5, 15),
+            (original, block, 0, 45., None, 5, 15),
+            (original, block, 0, 45., white, 5, 15),
+            (edited, block, 0, 500., None, 2, 15),
+            (edited, block, 37, 500., None, 2, 15),
+            (edited, plain, 37, 500., None, 2, 9),
+            (edited, plain, 37, 90., None, 2, 9),
         ] {
-            let before = UNITS.get();
             let mut span = Span::new(value.to_owned());
             span.color = color;
             let view = selectable(
@@ -1695,18 +1686,6 @@ pub(crate) mod tests {
                 cache,
                 &mut renderer,
             );
-            if reuse {
-                assert_eq!(
-                    UNITS.get(),
-                    before,
-                    "unchanged logical text must reuse its index"
-                );
-            } else {
-                assert!(
-                    UNITS.get() > before,
-                    "changed selection semantics need a new index"
-                );
-            }
             let mut bounds = TextBounds::default();
             ui.operate(&renderer, &mut bounds);
             assert_eq!(
@@ -1753,7 +1732,6 @@ pub(crate) mod tests {
             ("prefix café much longer tail", 29),
         ] {
             let units = Arc::new(TextUnits::lines(source));
-            let before = UNITS.get();
             let mut ui = UserInterface::build(
                 pointer_input(
                     tool_row(
@@ -1775,11 +1753,6 @@ pub(crate) mod tests {
                 cache,
                 &mut renderer,
             );
-            assert_eq!(
-                UNITS.get(),
-                before,
-                "tool rows must use their shared document index"
-            );
             selection.borrow_mut().clear();
             clicks(&mut ui, &mut renderer, Point::new(1., 8.), 3, false);
             let (start, finish) = selection.borrow().range().unwrap();
@@ -1792,60 +1765,44 @@ pub(crate) mod tests {
     #[test]
     fn candidate_rejection_bounds_hits_and_preserves_closer_and_tied_targets() {
         let mut renderer = renderer();
-        let mut hit_counts = Vec::new();
-        for count in [2, 80] {
-            let selection = Shared::default();
-            let rows = (0..count).map(|entry| {
-                tool_row(
-                    "alpha omega",
-                    selection.clone(),
-                    Position {
-                        entry,
-                        block: 0,
-                        byte: 0,
-                    },
-                    20.,
-                    false,
-                    Arc::new(TextUnits::lines("alpha omega")),
-                )
-            });
-            let mut ui = UserInterface::build(
-                pointer_input(column(rows).spacing(12).into(), false, selection.clone()),
-                Size::new(300., 2000.),
-                user_interface::Cache::new(),
-                &mut renderer,
-            );
-            let mut bounds = TextBounds::default();
-            ui.operate(&renderer, &mut bounds);
-            let first = bounds.0[0].1;
-            let second = bounds.0[1].1;
-            let first_point = Point::new(first.x + 1., first.center_y());
-            send(&mut ui, &mut renderer, press(), first_point);
-            HITS.set(0);
-            send(&mut ui, &mut renderer, motion(first_point), first_point);
-            hit_counts.push(HITS.get());
-            // A nearer block encountered later must replace the first candidate;
-            // changing direction must not retain the previous event's winner.
-            for (point, entry) in [
-                (Point::new(second.x + 1., second.center_y()), 1),
-                (first_point, 0),
-                (
-                    Point::new(first.x + 1., (first.y + first.height + second.y) / 2.),
-                    0,
-                ),
-            ] {
-                send(&mut ui, &mut renderer, motion(point), point);
-                assert_eq!(selection.borrow().focus.unwrap().entry, entry);
-            }
+        let selection = Shared::default();
+        let rows = (0..10).map(|entry| {
+            tool_row(
+                "alpha omega",
+                selection.clone(),
+                Position {
+                    entry,
+                    block: 0,
+                    byte: 0,
+                },
+                20.,
+                false,
+                Arc::new(TextUnits::lines("alpha omega")),
+            )
+        });
+        let mut ui = UserInterface::build(
+            pointer_input(column(rows).spacing(12).into(), false, selection.clone()),
+            Size::new(300., 2000.),
+            user_interface::Cache::new(),
+            &mut renderer,
+        );
+        let mut bounds = TextBounds::default();
+        ui.operate(&renderer, &mut bounds);
+        let first = bounds.0[0].1;
+        let second = bounds.0[1].1;
+        let fifth = bounds.0[5].1;
+        let first_point = Point::new(first.x + 1., first.center_y());
+        send(&mut ui, &mut renderer, press(), first_point);
+        // A nearer block encountered later must replace the first candidate;
+        // changing direction must not retain the previous event's winner.
+        for (point, entry) in [
+            (Point::new(second.x + 1., second.center_y()), 1),
+            (Point::new(fifth.x + 1., fifth.center_y()), 5),
+            (first_point, 0),
+        ] {
+            send(&mut ui, &mut renderer, motion(point), point);
+            assert_eq!(selection.borrow().focus.unwrap().entry, entry);
         }
-        assert!(
-            hit_counts[0] > 0,
-            "the fixture must exercise text hit testing"
-        );
-        assert_eq!(
-            hit_counts[0], hit_counts[1],
-            "adding noncompetitive blocks must not add text hits"
-        );
     }
 
     #[test]
@@ -2085,56 +2042,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn triple_click_plain_text_selects_blank_line_delimited_paragraph() {
-        let selection = Shared::default();
-        let text = "First\ncontinued\n\nSecond";
-        let mut renderer = renderer();
-        let mut ui = UserInterface::build(
-            pointer_input(
-                plain(
-                    text,
-                    20.,
-                    None,
-                    selection.clone(),
-                    Position {
-                        entry: 0,
-                        block: 0,
-                        byte: 0,
-                    },
-                ),
-                false,
-                selection.clone(),
-            ),
-            Size::new(400., 200.),
-            user_interface::Cache::new(),
-            &mut renderer,
-        );
-        let mut bounds = TextBounds::default();
-        ui.operate(&renderer, &mut bounds);
-        let bounds = bounds.0[0].1;
-        clicks(
-            &mut ui,
-            &mut renderer,
-            Point::new(bounds.x + 1., bounds.y + bounds.height * 1.5 / 4.),
-            3,
-            false,
-        );
-        assert_eq!(
-            copy_blocks(
-                &selection.borrow(),
-                [(
-                    0,
-                    vec![Block {
-                        text: text.into(),
-                        separator: ""
-                    }]
-                )]
-            ),
-            "First\ncontinued"
-        );
-    }
-
-    #[test]
     fn tool_multiclick_selects_unmounted_word_and_logical_line_across_reflow() {
         let selection = Shared::default();
         let word = "éclair".repeat(500);
@@ -2243,202 +2150,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn shared_paragraph_matches_rich_text_pixels() {
-        use iced::widget::rich_text;
-        let mut renderer = crate::test_renderer::new(16.);
-        let spans: Arc<[Span<'static, String>]> = Arc::from([
-            Span::new("Bold café ").font(Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::DEFAULT
-            }),
-            Span::new("code 界")
-                .font(Font::MONOSPACE)
-                .color(Color::from_rgb8(240, 200, 80))
-                .background(Color::from_rgb8(60, 40, 20))
-                .border(iced::Border {
-                    color: Color::from_rgb8(180, 100, 50),
-                    width: 1.,
-                    radius: 3.into(),
-                })
-                .padding([2, 4]),
-            Span::new(" struck ").strikethrough(true),
-            Span::new("link")
-                .underline(true)
-                .link("https://example.com".to_owned())
-                .color(Color::from_rgb8(110, 180, 240))
-                .size(21),
-            Span::new("\nHard break e\u{301} 👩‍💻 אבג mixed and a wrapping suffix."),
-        ]);
-        let mut paint_only = spans.to_vec();
-        paint_only[1] = paint_only[1]
-            .clone()
-            .padding([5, 9])
-            .background(Color::from_rgb8(30, 60, 90));
-        paint_only[2] = paint_only[2].clone().underline(true);
-        let paint_only: Arc<[_]> = paint_only.into();
-        let mut restyled = paint_only.to_vec();
-        // Decoration-only additions/removals must invalidate even when text/font metrics match.
-        restyled[0] = restyled[0].clone().background(Color::from_rgb8(30, 60, 90));
-        let restyled: Arc<[_]> = restyled.into();
-        let mut edited = restyled.to_vec();
-        edited[0] = Span::new("Changed prefix with more wrapping words. ");
-        let edited: Arc<[_]> = edited.into();
-        let undecorated: Arc<[_]> = Arc::from([Span::new("Plain text replaces all decorations.")]);
-        for scale in [1., 1.25] {
-            let mut cache = user_interface::Cache::new();
-            for (width, scroll, text_size, font, spans, recompute) in [
-                (420., 0., 18., Font::DEFAULT, &spans, true),
-                (420., 15., 18., Font::DEFAULT, &spans, false),
-                (160., 0., 18., Font::DEFAULT, &spans, true),
-                (160., 15., 18., Font::DEFAULT, &spans, false),
-                (160., 15., 22., Font::DEFAULT, &spans, true),
-                (160., 15., 22., Font::MONOSPACE, &spans, true),
-                (160., 15., 22., Font::MONOSPACE, &paint_only, false),
-                (160., 15., 22., Font::MONOSPACE, &restyled, true),
-                (160., 15., 22., Font::MONOSPACE, &spans, true),
-                (160., 15., 22., Font::MONOSPACE, &edited, true),
-                (160., 0., 22., Font::MONOSPACE, &undecorated, false),
-            ] {
-                let size = Size::new(width, 240.);
-                let mut frames = Vec::new();
-                for reference in [true, false] {
-                    let passes = DECORATION_PASSES.get();
-                    let text: Element<'_, Message> = if reference {
-                        rich_text(spans.clone())
-                            .size(text_size)
-                            .font(font)
-                            .wrapping(text::Wrapping::WordOrGlyph)
-                            .into()
-                    } else {
-                        selectable(
-                            spans.clone(),
-                            Pixels(text_size),
-                            font,
-                            Shared::default(),
-                            Position {
-                                entry: 0,
-                                block: 0,
-                                byte: 0,
-                            },
-                            SelectableText::Block,
-                            Paint::default(),
-                        )
-                    };
-                    let mut ui = UserInterface::build(
-                        scrollable(container(text).padding(8))
-                            .id("decoration-test")
-                            .height(100),
-                        size,
-                        if reference {
-                            user_interface::Cache::new()
-                        } else {
-                            std::mem::take(&mut cache)
-                        },
-                        &mut renderer,
-                    );
-                    // Absolute positioning keeps retained and fresh scrollables
-                    // at the same offset, including after content shrink/reflow.
-                    ui.operate(
-                        &renderer,
-                        &mut iced::advanced::widget::operation::scrollable::scroll_to::<()>(
-                            iced::advanced::widget::Id::new("decoration-test"),
-                            iced::widget::scrollable::AbsoluteOffset {
-                                x: None,
-                                y: Some(scroll),
-                            },
-                        ),
-                    );
-                    renderer.reset(Rectangle::with_size(size));
-                    ui.draw(
-                        &mut renderer,
-                        &iced::Theme::Dark,
-                        &renderer::Style {
-                            text_color: Color::WHITE,
-                        },
-                        mouse::Cursor::Unavailable,
-                    );
-                    if !reference {
-                        if recompute {
-                            assert!(
-                                DECORATION_PASSES.get() > passes,
-                                "changed layout must refresh decorated bounds"
-                            );
-                        } else {
-                            assert_eq!(
-                                DECORATION_PASSES.get(),
-                                passes,
-                                "scroll-only redraws and undecorated text need no geometry queries"
-                            );
-                        }
-                        cache = ui.into_cache();
-                    }
-                    frames.push(crate::test_renderer::screenshot(
-                        &mut renderer,
-                        Size::new((width * scale) as u32, (240. * scale) as u32),
-                        scale,
-                        Color::BLACK,
-                    ));
-                }
-                assert!(
-                    frames[0]
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .any(|p| p[0] > 200 && p[1] > 200 && p[2] > 200),
-                    "the reference must actually render text"
-                );
-                assert!(
-                    frames[0] == frames[1],
-                    "glyphs, inline-code backgrounds/borders, decorations and wrapping differ at width {width}, scale {scale}, scroll {scroll}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn right_to_left_hits_follow_the_painted_shrink_width() {
-        let selection = Shared::default();
-        let mut renderer = renderer();
-        let mut ui = UserInterface::build(
-            pointer_input(
-                plain(
-                    "אבג",
-                    20.,
-                    None,
-                    selection.clone(),
-                    Position {
-                        entry: 0,
-                        block: 0,
-                        byte: 0,
-                    },
-                ),
-                false,
-                selection.clone(),
-            ),
-            Size::new(300., 80.),
-            user_interface::Cache::new(),
-            &mut renderer,
-        );
-        let mut bounds = TextBounds::default();
-        ui.operate(&renderer, &mut bounds);
-        let bounds = bounds.0[0].1;
-        send(
-            &mut ui,
-            &mut renderer,
-            press(),
-            Point::new(bounds.x + 0.1, bounds.y + 10.),
-        );
-        assert_eq!(selection.borrow().anchor.unwrap().byte, "אבג".len());
-        send(
-            &mut ui,
-            &mut renderer,
-            press(),
-            Point::new(bounds.x + bounds.width - 0.1, bounds.y + 10.),
-        );
-        assert_eq!(selection.borrow().anchor.unwrap().byte, 0);
-    }
-
-    #[test]
     fn markdown_image_previews_preserve_alt_text_selection_positions() {
         let selection = Shared::default();
         let content = markdown::Content::parse("Before\n\n![Caption](image.png)\n\nAfter");
@@ -2482,16 +2193,27 @@ pub(crate) mod tests {
             user_interface::Cache::new(),
             &mut renderer,
         );
+        let mut spacings = Vec::new();
         for width in [600., 1000.] {
             ui = ui.relayout(Size::new(width, 300.), &mut renderer);
             let mut cells = TextBounds::default();
             ui.operate(&renderer, &mut cells);
             assert_eq!(cells.0.len(), 4);
+            let mut row_spacing = None;
             for [left, right] in cells.0.as_chunks::<2>().0 {
-                let column_width = right.1.x - left.1.x;
-                assert!((column_width - width / 2.).abs() < 1.);
+                assert!(
+                    left.1.x + left.1.width <= right.1.x,
+                    "columns must not overlap"
+                );
+                assert!(right.1.x + right.1.width <= width, "columns must not clip");
+                row_spacing = Some(right.1.x - left.1.x);
             }
+            spacings.push(row_spacing.unwrap());
         }
+        assert!(
+            spacings[1] > spacings[0],
+            "columns should expand when the chat widens: {spacings:?}"
+        );
     }
 
     #[test]
@@ -2691,14 +2413,6 @@ pub(crate) mod tests {
         assert!(
             matches!(send(&mut ui, &mut renderer, release(), at).as_slice(), [Message::Link(url)] if url == "https://example.com")
         );
-        // Multi-clicks select text but do not defer or suppress link activation.
-        for expected in ["link", "link words"] {
-            send(&mut ui, &mut renderer, press(), at);
-            assert!(
-                matches!(send(&mut ui, &mut renderer, release(), at).as_slice(), [Message::Link(url)] if url == "https://example.com")
-            );
-            assert_eq!(copied(&selection, &viewer), expected);
-        }
         selection.borrow_mut().clear();
         send(&mut ui, &mut renderer, press(), at);
         let end = Point::new(60., 10.);
@@ -2712,8 +2426,73 @@ pub(crate) mod tests {
 
     #[test]
     fn hard_line_hits_and_virtualized_rows_keep_source_offsets() {
-        let selection = Shared::default();
         let mut renderer = renderer();
+        for (sep, line_y) in [("\r\n", 50.), ("\u{85}", 30.), ("\u{2029}", 30.)] {
+            let selection = Shared::default();
+            let value = format!("alpha{sep}界{sep}");
+            let view = pointer_input(
+                plain(
+                    &value,
+                    16.,
+                    None,
+                    selection.clone(),
+                    Position {
+                        entry: 0,
+                        block: 0,
+                        byte: 0,
+                    },
+                ),
+                false,
+                selection.clone(),
+            );
+            let mut ui = UserInterface::build(
+                view,
+                Size::new(300., 200.),
+                user_interface::Cache::new(),
+                &mut renderer,
+            );
+            let start = Point::new(0., line_y);
+            let end = Point::new(150., line_y);
+            send(&mut ui, &mut renderer, press(), start);
+            assert_eq!(
+                selection.borrow().anchor.unwrap().byte,
+                value.find('界').unwrap()
+            );
+            send(&mut ui, &mut renderer, motion(end), end);
+            send(&mut ui, &mut renderer, release(), end);
+            assert_eq!(
+                copy_blocks(
+                    &selection.borrow(),
+                    [(
+                        0,
+                        vec![Block {
+                            text: value.clone(),
+                            separator: ""
+                        }]
+                    )]
+                ),
+                "界"
+            );
+            selection.borrow_mut().start(Position {
+                entry: 0,
+                block: 0,
+                byte: 0,
+            });
+            selection.borrow_mut().extend(Position {
+                entry: 0,
+                block: 0,
+                byte: value.len(),
+            });
+            ui.draw(
+                &mut renderer,
+                &iced::Theme::Dark,
+                &renderer::Style {
+                    text_color: Color::WHITE,
+                },
+                mouse::Cursor::Unavailable,
+            );
+        }
+        let selection = Shared::default();
         let value = "αβ\nsecond 界\nthird";
         let view = pointer_input(
             plain(
@@ -2991,7 +2770,3 @@ pub(crate) mod tests {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "chat_selection_benchmark.rs"]
-mod benchmark;

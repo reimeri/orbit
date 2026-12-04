@@ -7,7 +7,6 @@ mod filing;
 mod footer;
 mod fork_actions;
 mod images;
-mod import_probe;
 mod long_reply;
 mod notes;
 mod panels_and_menus;
@@ -22,13 +21,6 @@ mod transcript_layout;
 mod worktree_handoff;
 
 use super::*;
-
-mod sqlite {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../orbit-core/src/test_support/sqlite.rs"
-    ));
-}
 
 pub(super) fn app() -> App {
     App::new(crate::Launch::Smoke, Arc::new(AtomicBool::new(false))).0

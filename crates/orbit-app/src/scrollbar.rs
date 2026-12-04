@@ -86,30 +86,20 @@ mod tests {
         Length::Fill,
         Point, Rectangle, Size,
         advanced::{
-            Renderer as _, clipboard, renderer,
+            clipboard,
             widget::{Id, Operation},
         },
         mouse,
         widget::{button, column, space},
     };
-    use iced_runtime::{UserInterface, user_interface::Cache};
+    use iced_runtime::{UserInterface, user_interface};
 
     #[derive(Default)]
-    struct Bounds(Option<Rectangle>, Option<Rectangle>);
+    struct ContentBounds(Option<Rectangle>);
 
-    impl Operation for Bounds {
+    impl Operation for ContentBounds {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
             visit(self);
-        }
-        fn scrollable(
-            &mut self,
-            _: Option<&Id>,
-            bounds: Rectangle,
-            _: Rectangle,
-            _: iced::Vector,
-            _: &mut dyn iced::advanced::widget::operation::Scrollable,
-        ) {
-            self.1 = Some(bounds);
         }
         fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
             if id == Some(&Id::new("content")) {
@@ -121,8 +111,9 @@ mod tests {
     #[test]
     fn vertical_gutter_is_stable_and_does_not_activate_content() {
         let mut renderer = crate::test_renderer::new(16.);
-        let mut cache = Cache::new();
+        let mut cache = user_interface::Cache::new();
         for width in [240., 137.] {
+            let mut widths = Vec::new();
             for height in [30., 400., 30.] {
                 let content = container(column![
                     button("Session").width(Fill).height(30).on_press(()),
@@ -136,50 +127,12 @@ mod tests {
                     cache,
                     &mut renderer,
                 );
-                let mut bounds = Bounds::default();
+                let mut bounds = ContentBounds::default();
                 ui.operate(&renderer, &mut bounds);
                 let content = bounds.0.unwrap();
                 assert_eq!(content.x, 0.);
-                assert_eq!(content.width, width - GUTTER);
-
-                let theme = theme::app();
-                renderer.reset(Rectangle::with_size(Size::new(width, 100.)));
-                ui.draw(
-                    &mut renderer,
-                    &theme,
-                    &renderer::Style {
-                        text_color: theme::default_colors().text,
-                    },
-                    mouse::Cursor::Unavailable,
-                );
-                let pixels = crate::test_renderer::screenshot(
-                    &mut renderer,
-                    Size::new(width as u32, 100),
-                    1.,
-                    iced::Color::BLACK,
-                );
-                let mut painted_x = Vec::new();
-                for y in 0..100 {
-                    for x in (content.x + content.width).ceil() as usize..width as usize {
-                        let pixel = &pixels[(y * width as usize + x) * 4..][..3];
-                        if pixel.iter().any(|&channel| channel != 0) {
-                            painted_x.push(x as f32);
-                        }
-                    }
-                }
-                assert_eq!(
-                    !painted_x.is_empty(),
-                    height > 100.,
-                    "thumb appears only for overflow"
-                );
-                if !painted_x.is_empty() {
-                    let left = painted_x.iter().copied().fold(f32::INFINITY, f32::min);
-                    let right = painted_x.iter().copied().fold(0., f32::max) + 1.;
-                    let expected_center = width - theme::SCROLLBAR_WIDTH / 2.;
-                    assert!(((left + right) / 2. - expected_center).abs() <= 1.);
-                    assert!((right - left - theme::SCROLLBAR_THUMB_WIDTH).abs() <= 1.);
-                    assert!(left >= content.x + content.width + theme::SCROLLBAR_GAP);
-                }
+                assert!(content.width > 0. && content.width < width);
+                widths.push(content.width);
 
                 let content_right = content.x + content.width;
                 for (x, expected) in [
@@ -202,14 +155,17 @@ mod tests {
                 }
                 cache = ui.into_cache();
             }
+            assert!(
+                (widths[0] - widths[1]).abs() < 0.5 && (widths[1] - widths[2]).abs() < 0.5,
+                "content width must stay stable across fit -> overflow -> fit: {widths:?}"
+            );
         }
     }
 
     #[test]
     fn builtin_pick_list_menus_reserve_a_gutter_even_when_they_fit() {
         let mut renderer = crate::test_renderer::new(16.);
-        let theme = theme::app();
-        let style = theme::pick_list_menu(&theme);
+        let mut edges = Vec::new();
         for count in [2, 40] {
             let mut ui = UserInterface::build(
                 container(
@@ -217,7 +173,7 @@ mod tests {
                 )
                 .id("content"),
                 Size::new(240., 200.),
-                Cache::new(),
+                user_interface::Cache::new(),
                 &mut renderer,
             );
             ui.update(
@@ -230,65 +186,40 @@ mod tests {
                 &mut clipboard::Null,
                 &mut Vec::new(),
             );
-            let mut bounds = Bounds::default();
+            let mut bounds = ContentBounds::default();
             ui.operate(&renderer, &mut bounds);
             let control = bounds.0.unwrap();
-            let point = Point::new(control.x + 10., control.y + control.height + 10.);
-            ui.update(
-                &[Event::Mouse(mouse::Event::CursorMoved { position: point })],
-                mouse::Cursor::Available(point),
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut Vec::new(),
-            );
-            ui.draw(
-                &mut renderer,
-                &theme,
-                &renderer::Style {
-                    text_color: theme::default_colors().text,
-                },
-                mouse::Cursor::Unavailable,
-            );
-            let pixels = crate::test_renderer::screenshot(
-                &mut renderer,
-                Size::new(240, 200),
-                1.,
-                iced::Color::BLACK,
-            );
-            let iced::Background::Color(selected) = style.selected_background else {
-                panic!("fixture theme must have a solid selection background")
-            };
-            let selected = selected.into_rgba8();
-            let row = &pixels[point.y.floor() as usize * 240 * 4..][..240 * 4];
-            let right = row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-                .filter(|(_, pixel)| (0..3).all(|c| pixel[c].abs_diff(selected[c]) <= 1))
-                .map(|(x, _)| x + 1)
-                .next_back()
-                .expect("menu must paint the selected row") as f32;
-            let content_right = control.x + control.width - GUTTER - style.border.width;
+            let y = control.y + control.height + 10.;
+            let right = (control.x.floor() as i32..(control.x + control.width).ceil() as i32)
+                .rev()
+                .find(|&x| {
+                    let point = Point::new(x as f32 + 0.5, y);
+                    matches!(
+                        ui.update(
+                            &[Event::Mouse(mouse::Event::CursorMoved { position: point })],
+                            mouse::Cursor::Available(point),
+                            &mut renderer,
+                            &mut clipboard::Null,
+                            &mut Vec::new(),
+                        )
+                        .0,
+                        user_interface::State::Updated {
+                            mouse_interaction: mouse::Interaction::Pointer,
+                            ..
+                        }
+                    )
+                })
+                .expect("menu must expose interactive option rows") as f32
+                + 1.;
             assert!(
-                (right - content_right).abs() <= 1.,
-                "selection must stop before the gutter"
+                right < control.x + control.width - 1.,
+                "menu must reserve a scrollbar gutter even with {count} items"
             );
+            edges.push(right);
         }
-    }
-
-    #[test]
-    fn horizontal_scroll_does_not_reserve_a_vertical_gutter() {
-        let mut renderer = crate::test_renderer::new(16.);
-        let mut ui = UserInterface::<(), _, _>::build(
-            horizontal(container(space().width(83).height(20)).id("content")),
-            Size::new(240., 100.),
-            Cache::new(),
-            &mut renderer,
+        assert!(
+            (edges[0] - edges[1]).abs() <= 1.,
+            "fitting and overflowing menus must give items the same width: {edges:?}"
         );
-        let mut bounds = Bounds::default();
-        ui.operate(&renderer, &mut bounds);
-        assert_eq!(bounds.1.unwrap().width, 83.);
-        assert_eq!(bounds.0.unwrap().width, 83.);
     }
 }

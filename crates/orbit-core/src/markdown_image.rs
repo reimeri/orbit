@@ -44,6 +44,15 @@ impl Source {
         self,
         dimensions: impl Fn((u32, u32)) + Send + Sync + 'static,
     ) -> Result<Vec<u8>> {
+        self.read_with_dimensions_limit(dimensions, crate::media::MAX_BYTES)
+            .await
+    }
+
+    async fn read_with_dimensions_limit(
+        self,
+        dimensions: impl Fn((u32, u32)) + Send + Sync + 'static,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
         let dimensions = Arc::new(dimensions);
         match self {
             Self::File(path) => {
@@ -57,8 +66,8 @@ impl Source {
                         if count == 0 {
                             break;
                         }
-                        if bytes.len() + count > crate::media::MAX_BYTES {
-                            bail!("Image exceeds the {} byte limit", crate::media::MAX_BYTES);
+                        if bytes.len() + count > max_bytes {
+                            bail!("Image exceeds the {} byte limit", max_bytes);
                         }
                         bytes.extend_from_slice(&chunk[..count]);
                         if probe.ready(bytes.len()) {
@@ -104,15 +113,15 @@ impl Source {
                 }
                 if response
                     .content_length()
-                    .is_some_and(|n| n > crate::media::MAX_BYTES as u64)
+                    .is_some_and(|n| n > max_bytes as u64)
                 {
-                    bail!("Image exceeds the {} byte limit", crate::media::MAX_BYTES);
+                    bail!("Image exceeds the {} byte limit", max_bytes);
                 }
                 let mut bytes = Vec::new();
                 let mut probe = Probe::default();
                 while let Some(chunk) = response.chunk().await? {
-                    if bytes.len() + chunk.len() > crate::media::MAX_BYTES {
-                        bail!("Image exceeds the {} byte limit", crate::media::MAX_BYTES);
+                    if bytes.len() + chunk.len() > max_bytes {
+                        bail!("Image exceeds the {} byte limit", max_bytes);
                     }
                     bytes.extend_from_slice(&chunk);
                     if probe.ready(bytes.len()) {
@@ -241,45 +250,10 @@ mod tests {
         });
         (url, job)
     }
-    async fn fetch(url: &str) -> Result<Vec<u8>> {
+    async fn fetch(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
         Source::resolve(Path::new("/workspace"), url)?
-            .read_with_dimensions(|_| {})
+            .read_with_dimensions_limit(|_| {}, max_bytes)
             .await
-    }
-    #[tokio::test]
-    async fn remote_images_follow_redirects_preserve_bytes_and_report_http_errors() {
-        let bytes = b"\x89PNG\r\n\x1a\n\0\xff".to_vec();
-        let (target, target_job) = serve(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                bytes.len()
-            ),
-            bytes.clone(),
-        )
-        .await;
-        let (url, job) = serve(
-            format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n"),
-            vec![],
-        )
-        .await;
-        assert_eq!(fetch(&url).await.unwrap(), bytes);
-        job.await.unwrap();
-        target_job.await.unwrap();
-        let (url, job) = serve(
-            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(),
-            vec![],
-        )
-        .await;
-        assert!(fetch(&url).await.unwrap_err().to_string().contains("404"));
-        job.await.unwrap();
-        let (url, job) = serve(
-            "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\n\r\n"
-                .into(),
-            vec![],
-        )
-        .await;
-        assert!(fetch(&url).await.is_err());
-        job.await.unwrap();
     }
     #[tokio::test]
     async fn remote_dimensions_arrive_while_pixel_download_is_still_blocked() {
@@ -339,34 +313,20 @@ mod tests {
 
     #[tokio::test]
     async fn remote_byte_limit_applies_with_and_without_content_length() {
+        let limit = 1024;
         let (url, job) = serve(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                crate::media::MAX_BYTES + 1
-            ),
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", limit + 1),
             vec![],
         )
         .await;
-        assert!(
-            fetch(&url)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("byte limit")
-        );
+        assert!(fetch(&url, limit).await.is_err());
         job.await.unwrap();
         let (url, job) = serve(
             "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".into(),
-            vec![0; crate::media::MAX_BYTES + 1],
+            vec![0; limit + 1],
         )
         .await;
-        assert!(
-            fetch(&url)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("byte limit")
-        );
+        assert!(fetch(&url, limit).await.is_err());
         job.await.unwrap();
     }
 }

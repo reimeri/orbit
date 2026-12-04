@@ -138,7 +138,7 @@ impl<Key: Clone + Eq + Hash + 'static, Message> Widget<Message, iced::Theme, ice
     }
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<State<Key>>();
-        state.now = Instant::now();
+        state.now = state.now.max(Instant::now());
         let mut previous: HashMap<_, _> = state
             .keys
             .drain(..)
@@ -324,116 +324,213 @@ impl<Key: Clone + Eq + Hash + 'static, Message> Widget<Message, iced::Theme, ice
 mod tests {
     use super::*;
     use iced::{
-        Point,
         advanced::clipboard,
-        widget::{button, mouse_area},
+        widget::{button, mouse_area, space},
     };
 
-    fn targets(rows: &[(usize, bool, f32)]) -> (Vec<(usize, bool)>, layout::Node) {
-        let keys = rows.iter().map(|&(id, animate, _)| (id, animate)).collect();
-        let children = rows
-            .iter()
-            .map(|&(_, _, y)| layout::Node::new(Size::new(200., 40.)).move_to(Point::new(0., y)))
-            .collect();
-        (
-            keys,
-            layout::Node::with_children(Size::new(200., 300.), children),
+    fn column_rows(rows: &[(usize, bool, f32)]) -> Element<'static, usize> {
+        animated_column(
+            rows.iter()
+                .map(|&(id, animate, height)| {
+                    (id, animate, space().width(200).height(height).into())
+                })
+                .collect(),
         )
     }
 
-    fn positions(state: &mut State<usize>, rows: &[(usize, bool, f32)]) -> Vec<f32> {
-        let (keys, node) = targets(rows);
-        state
-            .layout(&keys, node)
-            .children()
+    fn child_ys(node: &layout::Node) -> Vec<f32> {
+        node.children()
             .iter()
-            .map(|node| node.bounds().y)
+            .map(|child| child.bounds().y)
             .collect()
+    }
+
+    fn redraw(
+        content: &mut Element<'static, usize>,
+        tree: &mut Tree,
+        node: &layout::Node,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        now: Instant,
+    ) -> (window::RedrawRequest, bool, Vec<usize>) {
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        content.as_widget_mut().update(
+            tree,
+            &Event::Window(window::Event::RedrawRequested(now)),
+            Layout::new(node),
+            mouse::Cursor::Unavailable,
+            renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            viewport,
+        );
+        (shell.redraw_request(), shell.is_layout_invalid(), messages)
     }
 
     #[test]
     fn filtering_retargeting_and_reordering_follow_session_identity() {
-        let mut state = State::default();
-        let start = state.now;
-        assert_eq!(
-            positions(
-                &mut state,
-                &[
-                    (0, false, 0.),
-                    (11, true, 36.),
-                    (22, true, 100.),
-                    (33, true, 180.)
-                ]
-            ),
-            [0., 36., 100., 180.]
-        );
-        assert!(!state.animating);
+        let renderer = crate::test_renderer::new(16.);
+        let size = Size::new(200., 600.);
+        let limits = layout::Limits::new(Size::ZERO, size);
+        let viewport = Rectangle::with_size(size);
 
-        // Filter out 11. The heading snaps; surviving sessions keep their positions.
-        assert_eq!(
-            positions(
-                &mut state,
-                &[(0, false, 8.), (22, true, 44.), (33, true, 124.)]
-            ),
-            [8., 100., 180.]
-        );
-        state.now = start + DURATION / 2;
-        let halfway = positions(
-            &mut state,
-            &[(0, false, 8.), (22, true, 44.), (33, true, 124.)],
-        );
-        assert_eq!(halfway[0], 8.);
-        assert!(halfway[1] > 44. && halfway[1] < 100.);
-        assert!(halfway[2] > 124. && halfway[2] < 180.);
+        let mut content = column_rows(&[
+            (0, false, 36.),
+            (11, true, 64.),
+            (22, true, 80.),
+            (33, true, 40.),
+        ]);
+        let mut tree = Tree::new(&content);
+        let mut now = Instant::now();
+        let node = content
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(child_ys(&node), [0., 36., 100., 180.]);
+        now += Duration::from_millis(10);
+        let (request, invalid, messages) =
+            redraw(&mut content, &mut tree, &node, &renderer, &viewport, now);
+        assert_eq!(request, window::RedrawRequest::Wait);
+        assert!(!invalid);
+        assert!(messages.is_empty());
+
+        // Filter out 11. The heading snaps; surviving sessions start from their old positions.
+        let filtered = [
+            (99, false, 8.),
+            (0, false, 36.),
+            (22, true, 80.),
+            (33, true, 40.),
+        ];
+        content = column_rows(&filtered);
+        content.as_widget().diff(&mut tree);
+        let node = content
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let initial = child_ys(&node);
+        assert_eq!(initial[1], 8.);
+        assert!((initial[2] - 100.).abs() < 0.5);
+        assert!((initial[3] - 180.).abs() < 0.5);
+
+        now += DURATION / 2;
+        let (request, invalid, messages) =
+            redraw(&mut content, &mut tree, &node, &renderer, &viewport, now);
+        assert_eq!(request, window::RedrawRequest::NextFrame);
+        assert!(invalid);
+        assert!(messages.is_empty());
+        let node = content
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let halfway = child_ys(&node);
+        assert_eq!(halfway[1], 8.);
+        assert!(halfway[2] > 44. && halfway[2] < 100.);
+        assert!(halfway[3] > 124. && halfway[3] < 180.);
 
         // Retarget without jumping. Returning 11 is new, not an animation from stale state.
-        assert_eq!(
-            positions(
-                &mut state,
-                &[(33, true, 36.), (11, true, 100.), (22, true, 180.)]
-            ),
-            [halfway[2], 100., halfway[1]]
-        );
-        state.now = start + DURATION;
-        let retargeted = positions(
-            &mut state,
-            &[(33, true, 36.), (11, true, 100.), (22, true, 180.)],
-        );
-        assert!(retargeted[0] > 36. && retargeted[0] < halfway[2]);
-        assert_eq!(retargeted[1], 100.);
-        assert!(retargeted[2] > halfway[1] && retargeted[2] < 180.);
-        state.now = start + DURATION + DURATION / 2;
-        assert_eq!(
-            positions(
-                &mut state,
-                &[(33, true, 36.), (11, true, 100.), (22, true, 180.)]
-            ),
-            [36., 100., 180.]
-        );
-        assert!(!state.animating);
+        let reordered = [
+            (99, false, 36.),
+            (33, true, 64.),
+            (11, true, 80.),
+            (22, true, 40.),
+        ];
+        content = column_rows(&reordered);
+        content.as_widget().diff(&mut tree);
+        let node = content
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let start_retarget = child_ys(&node);
+        assert!((start_retarget[1] - halfway[3]).abs() < 0.5);
+        assert_eq!(start_retarget[2], 100.);
+        assert!((start_retarget[3] - halfway[2]).abs() < 0.5);
+
+        now += DURATION / 2;
+        let (request, invalid, _) =
+            redraw(&mut content, &mut tree, &node, &renderer, &viewport, now);
+        assert_eq!(request, window::RedrawRequest::NextFrame);
+        assert!(invalid);
+        let node = content
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let retargeted = child_ys(&node);
+        assert!(retargeted[1] > 36. && retargeted[1] < halfway[3]);
+        assert_eq!(retargeted[2], 100.);
+        assert!(retargeted[3] > halfway[2] && retargeted[3] < 180.);
+
+        now += DURATION / 2 + Duration::from_millis(20);
+        let (request, invalid, _) =
+            redraw(&mut content, &mut tree, &node, &renderer, &viewport, now);
+        assert_eq!(request, window::RedrawRequest::Wait);
+        let node = if invalid {
+            content
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits)
+        } else {
+            node
+        };
+        assert_eq!(child_ys(&node), [0., 36., 100., 180.]);
+
+        now += DURATION;
+        let (request, invalid, _) =
+            redraw(&mut content, &mut tree, &node, &renderer, &viewport, now);
+        assert_eq!(request, window::RedrawRequest::Wait);
+        assert!(!invalid);
     }
 
     #[test]
     fn virtual_viewport_changes_do_not_animate_scrolling_or_retain_old_rows() {
-        let mut state = State::default();
+        let renderer = crate::test_renderer::new(16.);
+        let size = Size::new(200., 800.);
+        let limits = layout::Limits::new(Size::ZERO, size);
+        let viewport = Rectangle::with_size(size);
+
         // The top spacer changes but surviving rows' content coordinates do not.
-        positions(
-            &mut state,
-            &[(0, false, 0.), (50, true, 500.), (51, true, 560.)],
+        let mut content = column_rows(&[(0, false, 500.), (50, true, 60.), (51, true, 60.)]);
+        let mut tree = Tree::new(&content);
+        let node = content
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(child_ys(&node), [0., 500., 560.]);
+
+        content = column_rows(&[(0, false, 560.), (51, true, 60.), (52, true, 60.)]);
+        content.as_widget().diff(&mut tree);
+        let node = content
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(child_ys(&node), [0., 560., 620.]);
+        let t1 = Instant::now() + DURATION / 2;
+        let (request, invalid, _) =
+            redraw(&mut content, &mut tree, &node, &renderer, &viewport, t1);
+        assert_eq!(request, window::RedrawRequest::Wait);
+        assert!(!invalid);
+
+        // Unmounted row 50 must not fly in from its stale 500px position if remounted.
+        content = column_rows(&[(0, false, 100.), (50, true, 60.)]);
+        content.as_widget().diff(&mut tree);
+        let node = content
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(child_ys(&node), [0., 100.]);
+        let t2 = t1 + DURATION / 2;
+        let (request, invalid, _) =
+            redraw(&mut content, &mut tree, &node, &renderer, &viewport, t2);
+        assert_eq!(request, window::RedrawRequest::Wait);
+        assert!(!invalid);
+
+        content = column_rows(&[]);
+        content.as_widget().diff(&mut tree);
+        let node = content
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert!(node.children().is_empty());
+        let (request, invalid, _) = redraw(
+            &mut content,
+            &mut tree,
+            &node,
+            &renderer,
+            &viewport,
+            t2 + DURATION,
         );
-        assert_eq!(
-            positions(
-                &mut state,
-                &[(0, false, 0.), (51, true, 560.), (52, true, 620.)]
-            ),
-            [0., 560., 620.]
-        );
-        assert!(!state.animating);
-        assert_eq!(state.rows.len(), 2);
-        assert!(!state.rows.contains_key(&50));
-        positions(&mut state, &[]);
-        assert!(state.rows.is_empty());
-        assert!(!state.animating);
+        assert_eq!(request, window::RedrawRequest::Wait);
+        assert!(!invalid);
     }
 
     fn buttons(rows: &[(usize, f32)]) -> Element<'static, usize> {
@@ -455,7 +552,7 @@ mod tests {
     #[test]
     fn crossing_wave_and_idle_rows_paint_in_hit_test_order() {
         use crate::session_wave::{self, Status};
-        use iced::{Color, widget::space};
+        use iced::Color;
         let idle = Color::from_rgb8(20, 70, 100);
         let rows = |order: &[usize]| {
             animated_column(
@@ -560,110 +657,103 @@ mod tests {
         let viewport = Rectangle::with_size(Size::new(200., 400.));
         let mut content = buttons(&[(1, 80.), (2, 80.), (3, 40.)]);
         let mut tree = Tree::new(&content);
-        let start = tree.state.downcast_ref::<State<usize>>().now;
         content
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
         content = buttons(&[(3, 40.)]);
         content.as_widget().diff(&mut tree);
-        tree.state.downcast_mut::<State<usize>>().now = start;
-        let mut node = content
+        let start = Instant::now();
+        let node = content
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        assert_eq!(node.children()[0].bounds().y, 160.);
+        assert!((node.children()[0].bounds().y - 160.).abs() < 0.5);
         assert_eq!(
             node.size().height,
             40.,
             "scroll extent uses the final layout"
         );
 
-        for (elapsed, redraw) in [
-            (DURATION / 2, true),
-            (DURATION, false),
-            (DURATION * 2, false),
-        ] {
-            let mut messages = Vec::new();
-            let mut shell = Shell::new(&mut messages);
-            content.as_widget_mut().update(
-                &mut tree,
-                &Event::Window(window::Event::RedrawRequested(start + elapsed)),
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &renderer,
-                &mut clipboard::Null,
-                &mut shell,
-                &viewport,
-            );
-            assert_eq!(
-                shell.redraw_request() == window::RedrawRequest::NextFrame,
-                redraw
-            );
-            assert_eq!(shell.is_layout_invalid(), elapsed <= DURATION);
-            if shell.is_layout_invalid() {
-                node = content
-                    .as_widget_mut()
-                    .layout(&mut tree, &renderer, &limits);
-            }
-            let mut shell = Shell::new(&mut messages);
-            content.as_widget_mut().update(
-                &mut tree,
-                &Event::Window(window::Event::RedrawRequested(start + elapsed)),
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &renderer,
-                &mut clipboard::Null,
-                &mut shell,
-                &viewport,
-            );
-            assert!(
-                !shell.is_layout_invalid(),
-                "repeated redraw must converge after relayout"
-            );
-            let row = node.children()[0].bounds();
-            if redraw {
-                assert!(
-                    row.y > 0. && row.y < 160.,
-                    "row moves toward its final position"
-                );
-            } else {
-                assert_eq!(row.y, 0., "row reaches its final position");
-            }
-            assert!(
-                messages.is_empty(),
-                "animation frames must not publish app messages"
-            );
+        let mid = start + DURATION / 2;
+        let (request, invalid, messages) =
+            redraw(&mut content, &mut tree, &node, &renderer, &viewport, mid);
+        assert_eq!(request, window::RedrawRequest::NextFrame);
+        assert!(invalid);
+        assert!(messages.is_empty());
+        let node = content
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let (_, repeat_invalid, messages) =
+            redraw(&mut content, &mut tree, &node, &renderer, &viewport, mid);
+        assert!(
+            !repeat_invalid,
+            "repeated redraw must converge after relayout"
+        );
+        assert!(messages.is_empty());
 
-            if redraw {
-                // Input follows the row's current position, not its old/final layout.
-                let cursor = mouse::Cursor::Available(row.center());
-                for event in [
-                    mouse::Event::ButtonPressed(mouse::Button::Left),
-                    mouse::Event::ButtonReleased(mouse::Button::Left),
-                ] {
-                    content.as_widget_mut().update(
-                        &mut tree,
-                        &Event::Mouse(event),
-                        Layout::new(&node),
-                        cursor,
-                        &renderer,
-                        &mut clipboard::Null,
-                        &mut Shell::new(&mut messages),
-                        &viewport,
-                    );
-                }
-                assert_eq!(messages, [3]);
-                content.as_widget().draw(
-                    &tree,
-                    &mut renderer,
-                    &iced::Theme::Dark,
-                    &renderer::Style {
-                        text_color: iced::Color::WHITE,
-                    },
-                    Layout::new(&node),
-                    cursor,
-                    &viewport,
-                );
-            }
+        let row = node.children()[0].bounds();
+        assert!(
+            row.y > 0. && row.y < 160.,
+            "row moves toward its final position"
+        );
+        // Input follows the row's current position, not its old/final layout.
+        let cursor = mouse::Cursor::Available(row.center());
+        let mut clicked = Vec::new();
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            content.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(event),
+                Layout::new(&node),
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut clicked),
+                &viewport,
+            );
         }
+        assert_eq!(clicked, [3]);
+        content.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Dark,
+            &renderer::Style {
+                text_color: iced::Color::WHITE,
+            },
+            Layout::new(&node),
+            cursor,
+            &viewport,
+        );
+
+        let done = start + DURATION + Duration::from_millis(20);
+        let (request, invalid, messages) =
+            redraw(&mut content, &mut tree, &node, &renderer, &viewport, done);
+        assert_eq!(request, window::RedrawRequest::Wait);
+        assert!(messages.is_empty());
+        let node = if invalid {
+            content
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits)
+        } else {
+            node
+        };
+        assert_eq!(
+            node.children()[0].bounds().y,
+            0.,
+            "row reaches its final position"
+        );
+
+        let (request, invalid, messages) = redraw(
+            &mut content,
+            &mut tree,
+            &node,
+            &renderer,
+            &viewport,
+            done + DURATION,
+        );
+        assert_eq!(request, window::RedrawRequest::Wait);
+        assert!(!invalid);
+        assert!(messages.is_empty());
     }
 }

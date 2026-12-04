@@ -1,5 +1,4 @@
 //! Local-only protocol fixture; no test reads user credentials or calls OpenAI.
-pub mod sqlite;
 
 use crate::store::Store;
 use std::{path::PathBuf, time::Duration};
@@ -22,17 +21,6 @@ impl FixtureClock {
             wait.await.unwrap();
         }
     }
-}
-
-/// Wall-clock stages for the ignored local-turn probe.
-#[derive(Debug)]
-pub enum SaveTiming {
-    WorkerQueue(Duration),
-    Database {
-        wait: Duration,
-        body: Duration,
-        commit: Duration,
-    },
 }
 
 pub fn authenticated_store(root: PathBuf) -> Store {

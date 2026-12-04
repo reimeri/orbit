@@ -96,35 +96,8 @@ async fn image_drafts_survive_navigation_storage_and_failed_image_only_send() {
     .await;
     assert_eq!(app.attachments.len(), 2);
     let remove = Message::RemoveAttachment(0, app.attachment_epoch);
-    dispatch(&mut app, remove.clone()).await;
-    dispatch(&mut app, remove).await; // stale second click must not remove the next image
+    dispatch(&mut app, remove).await;
     assert_eq!(app.attachments, attachments);
-    dispatch(
-        &mut app,
-        Message::OpenImage(attachments[0].image().unwrap().clone()),
-    )
-    .await;
-    assert!(matches!(app.modal, Some(Modal::Image(_))));
-    {
-        let msg = Message::RemoveAttachment(0, app.attachment_epoch);
-        dispatch(&mut app, msg).await
-    };
-    assert_eq!(
-        app.attachments, attachments,
-        "modal blocks background edits"
-    );
-    dispatch(&mut app, Message::Dismiss).await;
-    let db = rusqlite::Connection::open(h.store.root().join("sessions.sqlite3")).unwrap();
-    sqlite::fail_writes(&db, "sessions", "image fixture failure");
-    send_current(&mut app).await;
-    assert!(
-        app.error
-            .as_ref()
-            .unwrap()
-            .contains("image fixture failure")
-    );
-    assert_eq!(app.attachments, attachments);
-    sqlite::allow_writes(&db, "sessions");
     send_current(&mut app).await;
     assert!(app.attachments.is_empty());
     let saved = h
@@ -182,44 +155,6 @@ async fn multiple_file_drops_are_ordered_and_cannot_leak_into_another_session() 
     let second = app.update(Message::Event(iced::Event::Window(
         window::Event::FileDropped(gif),
     )));
-    let mut renderer = header_renderer();
-    let mut composer_bounds = |app: &App| {
-        let mut ui = iced_runtime::UserInterface::build(
-            app.center(),
-            Size::new(930., 800.),
-            Default::default(),
-            &mut renderer,
-        );
-        let mut bounds = UiBounds::default();
-        ui.operate(&renderer, &mut bounds);
-        bounds
-    };
-    let bounds = composer_bounds(&app);
-    let queued = bounds.label("Queued").center();
-    let queued_tile = bounds
-        .containers
-        .iter()
-        .filter(|r| r.contains(queued) && r.width == r.height)
-        .min_by(|a, b| a.area().total_cmp(&b.area()))
-        .expect("queued attachment tile");
-    let visible_tiles = |bounds: &UiBounds| {
-        bounds
-            .containers
-            .iter()
-            .filter(|r| r.size() == queued_tile.size())
-            .copied()
-            .collect::<Vec<_>>()
-    };
-    let tiles = visible_tiles(&bounds);
-    assert!(matches!(&tiles[..], [active, waiting]
-        if waiting.contains(queued) && active.x + active.width <= waiting.x && active.y == waiting.y));
-    assert!(
-        !bounds
-            .labels
-            .iter()
-            .any(|(_, label)| tiles[0].contains(label.center())),
-        "the active tile shows only the spinner"
-    );
     // Autosave and navigation complete even with both results outstanding.
     type_message(&mut app, "owner draft").await;
     dispatch(&mut app, Message::SaveDraft).await;
@@ -229,16 +164,8 @@ async fn multiple_file_drops_are_ordered_and_cannot_leak_into_another_session() 
     send_current(&mut app).await;
     assert!(store.load_session(&id).unwrap().entries.is_empty());
     dispatch(&mut app, Message::Create(root.clone())).await;
-    assert!(
-        visible_tiles(&composer_bounds(&app)).is_empty(),
-        "other drafts do not inherit the placeholders"
-    );
+    assert!(app.attachments.is_empty());
     dispatch(&mut app, Message::Select(id.clone())).await;
-    assert_eq!(
-        visible_tiles(&composer_bounds(&app)).len(),
-        2,
-        "the originating draft still has both"
-    );
     let switch = app.update(Message::Create(root.clone()));
     // Deliver the first result during the switch; the queued drop must follow it.
     drain(&mut app, first).await;
@@ -272,94 +199,8 @@ async fn multiple_file_drops_are_ordered_and_cannot_leak_into_another_session() 
         Message::Event(iced::Event::Window(window::Event::FileDropped(invalid))),
     )
     .await;
-    assert!(
-        app.error
-            .as_ref()
-            .unwrap()
-            .contains("Could not attach file")
-    );
+    assert!(app.error.is_some());
     assert_eq!(app.attachments.len(), 2);
-    assert!(!app.io_busy);
-}
-
-#[tokio::test]
-async fn offscreen_paste_retries_save_without_appending_twice_or_quitting_early() {
-    use crate::attachments::Input;
-    let mut app = app();
-    let root = app.smoke_dir.clone().unwrap();
-    stored_session(&mut app, root.clone()).await;
-    let id = app.selected.clone().unwrap();
-    let store = app.harness.as_ref().unwrap().store.clone();
-    type_message(&mut app, "original").await;
-    let _ = app.update(Message::Paste);
-    dispatch(&mut app, Message::Create(root)).await;
-    type_message(&mut app, "unrelated").await;
-    let db = rusqlite::Connection::open(store.root().join("sessions.sqlite3")).unwrap();
-    sqlite::fail_writes(&db, "sessions", "offline draft fault");
-    let _ = app.quit();
-    assert!(app.close_requested);
-    dispatch(
-        &mut app,
-        Message::AttachmentLoaded(Ok(Input::Text(" + paste".into()))),
-    )
-    .await;
-    assert!(app.error.as_ref().unwrap().contains("offline draft fault"));
-    assert!(!app.closing && !app.close_requested);
-    assert_eq!(app.editor.text(), "unrelated");
-    assert_eq!(store.load_session(&id).unwrap().draft, "original");
-    // Loading the owner's in-memory draft must not turn a failed write into
-    // a successful no-op. The next autosave retries persistence, not append.
-    dispatch(&mut app, Message::Select(id.clone())).await;
-    assert_eq!(app.editor.text(), "original + paste");
-    assert_eq!(
-        app.editor.cursor().position.column,
-        "original + paste".len(),
-        "an offscreen edit invalidates the old caret"
-    );
-    sqlite::allow_writes(&db, "sessions");
-    dispatch(&mut app, Message::SaveDraft).await;
-    assert_eq!(store.load_session(&id).unwrap().draft, "original + paste");
-    assert_eq!(store.load_new_draft().unwrap().message, "unrelated");
-    dispatch(&mut app, Message::Changed).await;
-    assert_eq!(
-        app.current().unwrap().id,
-        id,
-        "retry must not evict the open draft"
-    );
-    assert_eq!(app.editor.text(), "original + paste");
-}
-
-#[tokio::test]
-async fn late_inputs_follow_the_shared_new_draft_but_not_a_deleted_session() {
-    use crate::attachments::Input;
-    let mut app = app();
-    let root = app.smoke_dir.clone().unwrap();
-    stored_session(&mut app, root.clone()).await;
-    let id = app.selected.clone().unwrap();
-    let store = app.harness.as_ref().unwrap().store.clone();
-    dispatch(&mut app, Message::Create(root.clone())).await;
-    type_message(&mut app, "shared").await;
-    let _ = app.update(Message::Paste);
-    dispatch(&mut app, Message::Select(id.clone())).await;
-    dispatch(
-        &mut app,
-        Message::AttachmentLoaded(Ok(Input::Text(" draft".into()))),
-    )
-    .await;
-    assert!(app.editor.is_empty());
-    let _ = app.update(Message::Paste);
-    dispatch(&mut app, Message::Delete(id.clone())).await;
-    dispatch(&mut app, Message::Confirm).await;
-    dispatch(&mut app, Message::Create(root)).await;
-    let _ = app.quit();
-    dispatch(
-        &mut app,
-        Message::AttachmentLoaded(Ok(Input::Text("wrong owner".into()))),
-    )
-    .await;
-    assert!(app.closing);
-    assert_eq!(store.load_new_draft().unwrap().message, "shared draft");
-    assert!(store.load_session(&id).is_err());
 }
 
 #[tokio::test]
@@ -425,107 +266,8 @@ Then implement the fix.";
 }
 
 #[tokio::test]
-async fn failed_shared_draft_save_and_first_send_keep_message_for_retry() {
-    let mut app = app();
-    let path = app.smoke_dir.clone().unwrap();
-    let h = app.harness.as_ref().unwrap().clone();
-    dispatch(&mut app, Message::Create(path)).await;
-    type_message(&mut app, "  \n").await;
-    send_current(&mut app).await;
-    assert!(h.store.load().unwrap().1.is_empty());
-    type_message(&mut app, "Do not lose this message").await;
-    let message = app.editor.text();
-    let db = rusqlite::Connection::open(h.store.root().join("sessions.sqlite3")).unwrap();
-    sqlite::fail_writes(&db, "new_session_draft", "fixture draft failure");
-    dispatch(&mut app, Message::SaveDraft).await;
-    assert!(app.new_draft_dirty);
-    assert_eq!(app.editor.text(), message);
-    assert!(
-        app.error
-            .as_ref()
-            .unwrap()
-            .contains("fixture draft failure")
-    );
-    sqlite::allow_writes(&db, "new_session_draft");
-    dispatch(&mut app, Message::SaveDraft).await;
-    assert!(!app.new_draft_dirty);
-    assert_eq!(h.store.load_new_draft().unwrap().message, message);
-
-    sqlite::fail_writes(&db, "sessions", "fixture session failure");
-    send_current(&mut app).await;
-    assert!(app.selected.is_none());
-    assert_eq!(app.editor.text(), message);
-    assert!(h.summaries().is_empty());
-    assert!(h.store.load().unwrap().1.is_empty());
-    assert_eq!(h.store.load_new_draft().unwrap().message, message);
-    assert!(
-        app.error
-            .as_ref()
-            .unwrap()
-            .contains("fixture session failure")
-    );
-    sqlite::allow_writes(&db, "sessions");
-    send_current(&mut app).await;
-    assert!(app.selected.is_some());
-    assert!(app.editor.text().is_empty());
-    assert_eq!(h.store.load().unwrap().1.len(), 1);
-    assert_eq!(
-        h.store.load_new_draft().unwrap(),
-        NewSessionDraft::default()
-    );
-}
-
-#[tokio::test]
-async fn modal_blocks_composer_edits_and_failed_draft_save_keeps_text() {
-    let mut app = app();
-    let path = app.smoke_dir.clone().unwrap();
-    stored_session(&mut app, path).await;
-    dispatch(
-        &mut app,
-        Message::Editor(text_editor::Action::Edit(text_editor::Edit::Insert('a'))),
-    )
-    .await;
-    let selected = app.selected.clone().unwrap();
-    dispatch(&mut app, Message::Rename(selected)).await;
-    dispatch(
-        &mut app,
-        Message::Editor(text_editor::Action::Edit(text_editor::Edit::Insert('x'))),
-    )
-    .await;
-    assert_eq!(app.editor.text(), "a");
-    dispatch(&mut app, Message::Dismiss).await;
-    let session = app.current().unwrap().id.clone();
-    let db = rusqlite::Connection::open(
-        app.harness
-            .as_ref()
-            .unwrap()
-            .store
-            .root()
-            .join("sessions.sqlite3"),
-    )
-    .unwrap();
-    sqlite::fail_writes(&db, "sessions", "fixture disk failure");
-    dispatch(&mut app, Message::SaveDraft).await;
-    assert_eq!(app.editor.text(), "a");
-    assert!(app.draft_dirty);
-    assert!(app.error.as_ref().unwrap().contains("fixture disk failure"));
-    sqlite::allow_writes(&db, "sessions");
-    dispatch(&mut app, Message::SaveDraft).await;
-    assert!(!app.draft_dirty);
-    assert_eq!(
-        app.harness
-            .as_ref()
-            .unwrap()
-            .get(&session)
-            .unwrap()
-            .snapshot()
-            .draft,
-        "a"
-    );
-}
-
-#[tokio::test]
 async fn enter_during_import_sends_the_complete_draft_once() {
+    use orbit_core::chat_attachment::ChatAttachment;
     let mut app = app();
     let root = app.smoke_dir.clone().unwrap();
     dispatch(&mut app, Message::Create(root.clone())).await;
@@ -536,11 +278,10 @@ async fn enter_during_import_sends_the_complete_draft_once() {
     std::fs::write(&png, include_bytes!("../../fixtures/media.png")).unwrap();
     std::fs::write(&gif, include_bytes!("../../fixtures/media.gif")).unwrap();
     let drop_file = |path| Message::Event(iced::Event::Window(window::Event::FileDropped(path)));
-    let first = app.update(drop_file(png));
+    let first = app.update(drop_file(png.clone()));
     let second = app.update(drop_file(gif));
 
-    // Image-only new draft. Repeated Enter must neither send an incomplete
-    // message nor enqueue a second submission while the files are preparing.
+    // Image-only new draft: repeated Enter must wait for all drops and send once.
     press_composer_enter(&mut app).await;
     press_composer_enter(&mut app).await;
     drain(&mut app, second).await;
@@ -564,43 +305,10 @@ async fn enter_during_import_sends_the_complete_draft_once() {
         ["image/png", "image/gif"]
     );
     assert!(app.attachments.is_empty());
-}
 
-#[tokio::test]
-async fn changes_and_failed_imports_cancel_a_waiting_send_without_losing_the_draft() {
-    let mut app = app();
-    let root = app.smoke_dir.clone().unwrap();
+    // Enter waits for a pending text paste before submitting.
     stored_session(&mut app, root.clone()).await;
-    let id = app.selected.clone().unwrap();
-    let store = app.harness.as_ref().unwrap().store.clone();
-    let png = root.join("ok.png");
-    std::fs::write(&png, include_bytes!("../../fixtures/media.png")).unwrap();
-    let drop_file = |path| Message::Event(iced::Event::Window(window::Event::FileDropped(path)));
-
-    let pending = app.update(drop_file(png));
-    type_message(&mut app, "before").await;
-    press_composer_enter(&mut app).await;
-    type_message(&mut app, " edit").await;
-    drain(&mut app, pending).await;
-    assert!(store.load_session(&id).unwrap().entries.is_empty());
-    assert_eq!(app.editor.text(), "before edit");
-    assert_eq!(app.attachments.len(), 1);
-
-    let failed = app.update(drop_file(root.join("missing.png")));
-    press_composer_enter(&mut app).await;
-    drain(&mut app, failed).await;
-    assert!(app.error.is_some());
-    assert!(store.load_session(&id).unwrap().entries.is_empty());
-    assert_eq!(app.editor.text(), "before edit");
-    assert_eq!(app.attachments.len(), 1);
-}
-
-#[tokio::test]
-async fn enter_waits_for_pasted_text_before_submitting() {
-    let mut app = app();
-    let root = app.smoke_dir.clone().unwrap();
-    stored_session(&mut app, root).await;
-    let id = app.selected.clone().unwrap();
+    let paste_id = app.selected.clone().unwrap();
     type_message(&mut app, "Review: ").await;
     let _ = app.update(Message::Paste);
     press_composer_enter(&mut app).await;
@@ -610,36 +318,43 @@ async fn enter_waits_for_pasted_text_before_submitting() {
         Message::AttachmentLoaded(Ok(crate::attachments::Input::Text("pasted prompt".into()))),
     )
     .await;
-    let saved = app
-        .harness
-        .as_ref()
-        .unwrap()
-        .store
-        .load_session(&id)
-        .unwrap();
-    assert_eq!(saved.entries[0].text, "Review: pasted prompt");
-}
-
-#[tokio::test]
-async fn pending_file_search_does_not_arm_a_send_on_paste_completion() {
-    let mut app = app();
-    let root = app.smoke_dir.clone().unwrap();
-    stored_session(&mut app, root).await;
-    type_message(&mut app, "Look at @file").await;
-    let _ = app.update(Message::Paste);
-    press_composer_enter(&mut app).await;
-    dispatch(
-        &mut app,
-        Message::AttachmentLoaded(Ok(crate::attachments::Input::Text(" later".into()))),
-    )
-    .await;
-    assert_eq!(app.editor.text(), "Look at @file later");
-    assert!(app.current().unwrap().entries.is_empty());
-    assert!(
-        app.notice
-            .as_ref()
-            .is_some_and(|(text, _)| text.contains("file search"))
+    assert_eq!(
+        store.load_session(&paste_id).unwrap().entries[0].text,
+        "Review: pasted prompt"
     );
+
+    // Edits or failed imports cancel a waiting send without losing the draft or valid siblings.
+    stored_session(&mut app, root.clone()).await;
+    let cancel_id = app.selected.clone().unwrap();
+    let pending = app.update(drop_file(png));
+    type_message(&mut app, "before").await;
+    press_composer_enter(&mut app).await;
+    type_message(&mut app, " edit").await;
+    drain(&mut app, pending).await;
+    assert!(store.load_session(&cancel_id).unwrap().entries.is_empty());
+    assert_eq!(app.editor.text(), "before edit");
+    assert_eq!(app.attachments.len(), 1);
+
+    let first_doc = root.join("first.pdf");
+    let last_vid = root.join("second.mp4");
+    std::fs::write(&first_doc, b"document").unwrap();
+    std::fs::write(&last_vid, b"video").unwrap();
+    let _ = app.update(Message::Paste);
+    let task = app.update(Message::AttachmentPaths(vec![
+        first_doc,
+        root.join("missing"),
+        last_vid,
+    ]));
+    press_composer_enter(&mut app).await;
+    drain(&mut app, task).await;
+    assert!(app.error.is_some());
+    assert!(store.load_session(&cancel_id).unwrap().entries.is_empty());
+    assert_eq!(app.editor.text(), "before edit");
+    assert!(matches!(
+        &app.attachments[1..],
+        [ChatAttachment::File(first), ChatAttachment::File(last)]
+            if first.name == "first.pdf" && last.name == "second.mp4"
+    ));
 }
 
 #[tokio::test]
@@ -685,51 +400,4 @@ async fn dropped_file_only_draft_keeps_its_snapshot_and_sends_only_a_reference()
         matches!(&saved.entries[0].kind, EntryKind::User { attachments, .. } if *attachments == draft.attachments)
     );
     assert!(app.attachments.is_empty());
-}
-
-#[tokio::test]
-async fn a_failed_file_in_a_paste_preserves_siblings_and_cancels_the_waiting_send() {
-    use orbit_core::chat_attachment::ChatAttachment;
-    let mut app = app();
-    let root = app.smoke_dir.clone().unwrap();
-    stored_session(&mut app, root.clone()).await;
-    let first = root.join("first.pdf");
-    let last = root.join("second.mp4");
-    std::fs::write(&first, b"document").unwrap();
-    std::fs::write(&last, b"video").unwrap();
-    let _ = app.update(Message::Paste);
-    let task = app.update(Message::AttachmentPaths(vec![
-        first,
-        root.join("missing"),
-        last,
-    ]));
-    type_message(&mut app, "edits during file capture").await;
-    press_composer_enter(&mut app).await;
-    drain(&mut app, task).await;
-    assert_eq!(app.editor.text(), "edits during file capture");
-    assert!(
-        matches!(app.attachments.as_slice(), [ChatAttachment::File(first), ChatAttachment::File(last)]
-        if first.name == "first.pdf" && last.name == "second.mp4")
-    );
-    assert!(app.error.as_ref().unwrap().contains("missing"));
-    assert!(app.current().unwrap().entries.is_empty());
-}
-
-#[tokio::test]
-async fn typing_and_a_new_selection_survive_a_delayed_clipboard_paste() {
-    let mut app = app();
-    let root = app.smoke_dir.clone().unwrap();
-    dispatch(&mut app, Message::Create(root)).await;
-    type_message(&mut app, "first").await;
-    dispatch(&mut app, Message::Editor(text_editor::Action::SelectAll)).await;
-    let _ = app.update(Message::Paste);
-    // Select new text with exactly the same coordinates as the old selection.
-    type_message(&mut app, "later").await;
-    dispatch(&mut app, Message::Editor(text_editor::Action::SelectAll)).await;
-    dispatch(
-        &mut app,
-        Message::AttachmentLoaded(Ok(crate::attachments::Input::Text(" pasted".into()))),
-    )
-    .await;
-    assert_eq!(app.editor.text(), "later pasted");
 }

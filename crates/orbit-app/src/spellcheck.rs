@@ -735,24 +735,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn loads_the_real_nix_dictionary() {
-        let Some(dir) = absolute_env("ORBIT_TEST_DICTIONARY_DIR") else {
-            return;
-        };
-        let result = Backend::default().check(
-            &[dir],
-            Some("en_US".into()),
-            "Working don’t use mispelledd.",
-            || true,
-        );
+    fn curly_apostrophe_falls_back_to_ascii_apostrophe_in_dictionary() {
+        let dir = tempfile::tempdir().unwrap();
+        pair(dir.path(), "en_US", "2\nWorking\ndon't\n");
+        let text = "Working don’t can’t mispelledd.";
+        let result =
+            Backend::default().check(&[dir.path().to_owned()], Some("en_US".into()), text, || {
+                true
+            });
         assert_eq!(result.unavailable, None);
-        assert_eq!(
-            result.marks,
-            [Mark {
-                line: 0,
-                bytes: 20..30
-            }]
-        );
+        let marked: Vec<_> = result
+            .marks
+            .iter()
+            .map(|m| &text[m.bytes.clone()])
+            .collect();
+        assert_eq!(marked, ["can’t", "mispelledd"]);
     }
 
     #[tokio::test]

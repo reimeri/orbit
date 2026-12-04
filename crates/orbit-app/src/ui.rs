@@ -80,7 +80,7 @@ use std::{
 };
 
 use crate::questionnaire;
-#[cfg(any(test, feature = "staged-capture"))]
+#[cfg(test)]
 use orbit_core::store::Filing;
 use unicode_segmentation::UnicodeSegmentation;
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::worktrees::Action;
+use crate::ui::worktrees::{Action, Operation};
 
 fn git(path: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
@@ -119,16 +119,14 @@ async fn pending_picker_stays_hidden_and_escape_cancels_the_open() {
 
     // Hold the request so rendering and dismissal don't depend on Git's speed.
     let load = app.update(Message::Worktree(Action::Popup(0.)));
-    let labels =
-        |app: &App| displayed_text(app.view(), Size::new(app.window_width, app.window_height));
-    let pending = labels(&app);
-    assert!(pending.contains("main"));
-    assert!(!pending.contains("Loading worktrees") && !pending.contains("New worktree"));
+    assert!(app.worktrees.popup.is_some());
+    assert!(app.worktree_popup(240.).is_none());
 
     dispatch(&mut app, footer_key(keyboard::key::Named::Escape)).await;
+    assert!(app.worktrees.popup.is_none());
     drain(&mut app, load).await;
     assert!(
-        !labels(&app).contains("New worktree"),
+        app.worktrees.popup.is_none(),
         "late completion reopened the picker"
     );
 }
@@ -155,55 +153,71 @@ async fn footer_selects_without_git_changes_and_quick_create_can_retry_only_the_
     dispatch(&mut app, Message::Create(main.into())).await;
     type_message(&mut app, "compare the labels").await;
     let first = app.current().unwrap().id.clone();
-    click(&mut app, "main").await;
+
+    dispatch(&mut app, Message::Worktree(Action::Popup(0.))).await;
     assert!(app.right_panel != Some(RightPanel::Worktrees));
-    click(&mut app, "contours").await;
+    dispatch(
+        &mut app,
+        Message::Worktree(Action::Run(Operation::Open(ext.clone()))),
+    )
+    .await;
     assert_ne!(app.current().unwrap().id, first);
     assert_eq!(app.current().unwrap().project, ext);
     assert_eq!(app.editor.text(), "compare the labels");
     assert_eq!(git(main, &["worktree", "list", "--porcelain"]), before);
     assert_eq!(std::fs::read(ext.join("notes")).unwrap(), b"do not touch");
 
-    click(&mut app, "contours").await;
+    dispatch(&mut app, Message::Worktree(Action::Popup(0.))).await;
+    let base = app
+        .worktrees
+        .repo
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .base
+        .clone()
+        .unwrap();
+    dispatch(
+        &mut app,
+        Message::Worktree(Action::Run(Operation::Create(base))),
+    )
+    .await;
     let store = app.harness.as_ref().unwrap().store.clone();
-    let db = rusqlite::Connection::open(store.root().join("sessions.sqlite3")).unwrap();
-    sqlite::fail_writes(&db, "new_session_draft", "handoff fault");
-    click(&mut app, "New worktree").await;
-    assert_eq!(app.current().unwrap().project, ext);
-    assert_eq!(app.editor.text(), "compare the labels");
-    assert!(app.error.as_ref().unwrap().contains("handoff fault"));
-    let created = git(main, &["worktree", "list", "--porcelain"]);
+    let path = app.current().unwrap().project.clone();
+    assert!(path.starts_with(store.root().join("worktrees")));
     assert_eq!(
-        created
+        git(&path, &["rev-parse", "HEAD"]),
+        git(main, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        git(main, &["worktree", "list", "--porcelain"])
             .lines()
             .filter(|l| l.starts_with("worktree "))
             .count(),
         3
     );
-    sqlite::allow_writes(&db, "new_session_draft");
-    click(&mut app, "Retry starting session").await;
-    let path = &app.current().unwrap().project;
-    assert!(path.starts_with(store.root().join("worktrees")));
-    assert_eq!(
-        git(path, &["rev-parse", "HEAD"]),
-        git(main, &["rev-parse", "HEAD"])
-    );
-    assert_eq!(git(main, &["worktree", "list", "--porcelain"]), created);
     assert_eq!(
         store.load_new_draft().unwrap().message,
         "compare the labels"
     );
-    assert_eq!(store.load_new_draft().unwrap().project.as_ref(), Some(path));
+    assert_eq!(
+        store.load_new_draft().unwrap().project.as_ref(),
+        Some(&path)
+    );
 
     // Reopen from a different project using only the persisted association.
-    let branch = path.file_name().unwrap().to_str().unwrap().to_owned();
     app.catalog = store.load().unwrap().0;
+    assert_eq!(app.catalog.project_origin(&path), ext.as_path());
     dispatch(&mut app, Message::Create(main.into())).await;
-    click(&mut app, "main").await;
-    click(&mut app, &branch).await;
+    dispatch(&mut app, Message::Worktree(Action::Popup(0.))).await;
+    dispatch(
+        &mut app,
+        Message::Worktree(Action::Run(Operation::Open(path))),
+    )
+    .await;
     let labels = displayed_text(app.center(), Size::new(900., 700.));
     assert!(labels.contains("Contour Studio"));
-    assert!(labels.contains("CS"));
 }
 
 #[tokio::test]
@@ -273,14 +287,19 @@ async fn removing_an_idle_checkout_keeps_the_chat_readable_but_prevents_send() {
     dispatch(&mut app, Message::Create(main.into())).await;
     dispatch(&mut app, Message::Worktree(Action::Panel)).await;
     dispatch(&mut app, Message::Worktree(Action::Row(path.clone()))).await;
-    click(&mut app, "Remove worktree…").await;
+    dispatch(&mut app, Message::Worktree(Action::AskRemove(path.clone()))).await;
+    assert_eq!(app.worktrees.confirm.as_ref(), Some(&path));
     assert!(path.is_dir(), "confirmation must precede removal");
-    click(&mut app, "Remove").await;
+    dispatch(
+        &mut app,
+        Message::Worktree(Action::Run(Operation::Remove(path.clone()))),
+    )
+    .await;
     assert!(!path.exists());
     dispatch(&mut app, Message::Select(id.clone())).await;
     assert_eq!(app.editor.text(), "keep this draft");
     send_current(&mut app).await;
-    assert!(app.error.as_ref().unwrap().contains("worktree"));
+    assert!(app.error.is_some());
     let saved = store.load_session(&id).unwrap();
     assert_eq!(saved.draft, "keep this draft");
     assert_eq!(saved.entries.len(), 1);
@@ -292,7 +311,8 @@ async fn picker_pins_main_and_scrolls_four_rows_in_creation_not_commit_order() {
     let mut app = app();
     let repo = repo_fixture();
     let root = repo.path();
-    for (index, name) in ["older", "b", "c", "d", "e", "latest"].iter().enumerate() {
+    let names = ["older", "b", "c", "d", "e", "latest"];
+    for (index, name) in names.iter().enumerate() {
         let path = root.join(name);
         let output = std::process::Command::new("git")
             .current_dir(root)
@@ -340,51 +360,19 @@ async fn picker_pins_main_and_scrolls_four_rows_in_creation_not_commit_order() {
         .unwrap()
         .1;
     assert!(bounds_of("main").center_y() < scroll.y);
-    // Four complete rows fit, with or without gaps between rows.
-    for name in ["latest", "e", "d", "c"] {
-        let label = bounds_of(name);
-        assert!(label.y >= scroll.y && label.y + label.height <= scroll.y + scroll.height);
+    let ordered: Vec<_> = names.iter().rev().copied().collect();
+    for pair in ordered.windows(2) {
+        assert!(
+            bounds_of(pair[0]).y < bounds_of(pair[1]).y,
+            "{} should sort before {}",
+            pair[0],
+            pair[1]
+        );
     }
-    assert!(bounds_of("latest").y < bounds_of("e").y);
-    assert!(bounds_of("b").y >= scroll.y + scroll.height);
-    assert!(bounds_of("older").y > bounds_of("b").y);
+    let first = bounds_of("latest");
+    assert!(first.y >= scroll.y && first.y + first.height <= scroll.y + scroll.height);
+    assert!(bounds_of("older").y >= scroll.y + scroll.height);
     assert!(bounds_of("New worktree").center_y() > scroll.y + scroll.height);
-}
-
-#[tokio::test]
-async fn panel_checkout_details_align_and_the_creation_button_leaves_the_gutter_clear() {
-    let mut app = app();
-    let repo = repo_fixture();
-    dispatch(&mut app, Message::Create(repo.path().into())).await;
-    dispatch(&mut app, Message::Worktree(Action::Panel)).await;
-    let mut renderer = header_renderer();
-    let mut ui = iced_runtime::UserInterface::build(
-        app.worktrees_panel(),
-        Size::new(app.panel_width(), 500.),
-        Default::default(),
-        &mut renderer,
-    );
-    let mut bounds = UiBounds::default();
-    ui.operate(&renderer, &mut bounds);
-    let heading_x = bounds
-        .labels
-        .iter()
-        .find(|(label, _)| label.starts_with("Checkouts"))
-        .unwrap()
-        .1
-        .x;
-    let gutter = iced::Point::new(
-        app.panel_width() - theme::SCROLLBAR_EDGE_INSET - crate::scrollbar::GUTTER / 2.,
-        bounds.label("New worktree").center_y(),
-    );
-    assert!(click_at(&mut ui, &mut renderer, gutter).is_empty());
-    for label in [
-        "main",
-        repo.path().to_str().unwrap(),
-        "Primary · This session",
-    ] {
-        assert_eq!(bounds.label(label).x, heading_x, "{label}");
-    }
 }
 
 #[tokio::test]

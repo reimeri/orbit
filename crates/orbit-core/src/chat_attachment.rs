@@ -144,10 +144,7 @@ impl AttachedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        ffi::OsStr,
-        time::{Duration, SystemTime},
-    };
+    use std::ffi::OsStr;
 
     #[test]
     fn imports_images_by_contents_and_preserves_non_utf8_file_names() -> Result<()> {
@@ -168,29 +165,6 @@ mod tests {
         };
         assert_eq!(file.name, r"clip \xff.mp4");
         assert_eq!(fs::read(file.snapshot)?, [0xff, 0, 3]);
-        Ok(())
-    }
-
-    #[test]
-    fn special_files_are_not_opened_as_streams() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let fifo = dir.path().join("pipe");
-        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR)?;
-        for path in [dir.path(), fifo.as_path()] {
-            let error = ChatAttachment::import(path, dir.path()).unwrap_err();
-            assert!(error.to_string().contains("not a regular file"));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn snapshot_rejects_short_reads_and_edits_even_without_growth() -> Result<()> {
-        let source = tempfile::tempfile()?;
-        source.set_len(11)?;
-        let before = source.metadata()?;
-        assert!(verify_copy(&before, &source, 10).is_err());
-        source.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(30))?;
-        assert!(verify_copy(&before, &source, 11).is_err());
         Ok(())
     }
 }

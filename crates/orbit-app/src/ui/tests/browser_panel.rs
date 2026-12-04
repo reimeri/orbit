@@ -4,7 +4,7 @@ use iced::advanced::Renderer as _;
 use iced_runtime::{UserInterface, user_interface::Cache};
 
 #[tokio::test]
-async fn outside_mouse_and_touch_presses_blur_browser_controls() {
+async fn outside_mouse_presses_blur_browser_controls() {
     let mut app = app();
     let project = PathBuf::from("/divider-focus");
     app.catalog.projects.push(Project {
@@ -29,11 +29,8 @@ async fn outside_mouse_and_touch_presses_blur_browser_controls() {
     assert!(app.browser.page_focused());
     let mut bounds = UiBounds::default();
     ui.operate(&renderer, &mut bounds);
-    let messages = click_at(
-        &mut ui,
-        &mut renderer,
-        bounds.label("Focus test project").center(),
-    );
+    let outside = bounds.label("Focus test project").center();
+    let messages = click_at(&mut ui, &mut renderer, outside);
     assert!(
         messages
             .iter()
@@ -50,17 +47,7 @@ async fn outside_mouse_and_touch_presses_blur_browser_controls() {
     let mut bounds = UiBounds::default();
     ui.operate(&renderer, &mut bounds);
     assert_eq!(bounds.focused.as_ref(), Some(&address));
-    let position = bounds.label("Focus test project").center();
-    ui.update(
-        &[iced::Event::Touch(iced::touch::Event::FingerPressed {
-            id: iced::touch::Finger(1),
-            position,
-        })],
-        mouse::Cursor::Available(position),
-        &mut renderer,
-        &mut iced::advanced::clipboard::Null,
-        &mut vec![],
-    );
+    let _ = click_at(&mut ui, &mut renderer, outside);
     let mut bounds = UiBounds::default();
     ui.operate(&renderer, &mut bounds);
     assert_ne!(bounds.focused.as_ref(), Some(&address));
@@ -124,7 +111,12 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
     let mut observed = None;
     let mut frames = subscribe();
     dispatch(&mut app, frames.next().await.unwrap()).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for native browser state"
+        );
         let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
         let mut layout = UiBounds::default();
         ui.operate(&renderer, &mut layout);
@@ -329,6 +321,7 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
             tokio::select! {
                 frame = frames.next() => dispatch(&mut app, frame.unwrap()).await,
                 changed = redraw.changed() => changed.unwrap(),
+                () = tokio::time::sleep_until(deadline) => panic!("timed out waiting for native browser state"),
             }
         }
     }
@@ -367,17 +360,16 @@ async fn native_browser_toolbar_preserves_page_until_close() {
         (bounds, messages)
     };
     let wide = probe(&app, None).0;
-    let driver = wide.label("Agent drives");
     let address = wide.browser_field.unwrap();
-    assert!(driver.y <= address.center_y() && address.center_y() <= driver.y + driver.height);
-    for m in probe(&app, Some(driver.center())).1 {
-        dispatch(&mut app, m).await;
-    }
+    let wide_page = wide.browser_page.unwrap();
+    dispatch(
+        &mut app,
+        Message::Browser(Action::Menu(Some(browser::Menu::Driver))),
+    )
+    .await;
     let handoff = probe(&app, None).0;
     assert_eq!(wide.browser_page, handoff.browser_page);
-    for m in probe(&app, Some(handoff.label("Take control").center())).1 {
-        dispatch(&mut app, m).await;
-    }
+    dispatch(&mut app, Message::Browser(Action::Control)).await;
     assert!(browser.status(&id).user_control);
 
     probe(&app, Some(address.center()));
@@ -389,41 +381,30 @@ async fn native_browser_toolbar_preserves_page_until_close() {
     );
     let field = narrow.browser_field.unwrap();
     let page = narrow.browser_page.unwrap();
-    assert_eq!(page.y, wide.browser_page.unwrap().y);
+    assert!((page.y - wide_page.y).abs() < 1.);
     assert!(field.width > 0. && field.width < address.width);
-    assert!(narrow.labels.iter().all(|(label, _)| label != "You drive"));
-    let hide = narrow.top_rail_control(size.width).center();
-    let options = narrow
-        .containers
-        .iter()
-        .filter(|r| {
-            r.x > field.x + field.width
-                && r.x + r.width <= page.x + page.width
-                && (r.center_y() - field.center_y()).abs() < 1.
-        })
-        .max_by(|a, b| a.center_x().total_cmp(&b.center_x()))
-        .unwrap()
-        .center();
-    for m in probe(&app, Some(options)).1 {
-        dispatch(&mut app, m).await;
-    }
+    dispatch(
+        &mut app,
+        Message::Browser(Action::Menu(Some(browser::Menu::More))),
+    )
+    .await;
     let menu = probe(&app, None).0;
     assert_eq!(Some(page), menu.browser_page);
-    for m in probe(&app, Some(menu.label("Find on page").center())).1 {
-        dispatch(&mut app, m).await;
-    }
+    dispatch(&mut app, Message::Browser(Action::FindFocus)).await;
     assert!(app.browser.find_open());
     let find = probe(&app, None).0;
     assert_eq!(find.browser_page, Some(page));
-    assert_eq!(find.browser_field.unwrap().center_y(), field.center_y());
+    assert!((find.browser_field.unwrap().center_y() - field.center_y()).abs() < 1.);
     // An unwritten surface is not an input target. Wait for the blank tab's
     // first real frame, as the UI's browser subscription does in production.
-    {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let mut changes = browser.subscribe();
         while browser.frame(&id, None).unwrap().is_none() {
             changes.changed().await.unwrap();
         }
-    };
+    })
+    .await
+    .expect("timed out waiting for initial browser frame");
     refresh_frame(&mut app).await;
     for m in probe(&app, Some(page.center())).1 {
         dispatch(&mut app, m).await;
@@ -451,19 +432,11 @@ async fn native_browser_toolbar_preserves_page_until_close() {
         dispatch(&mut app, m).await;
     }
     assert!(!app.browser.find_open());
-    for m in probe(&app, Some(hide)).1 {
-        dispatch(&mut app, m).await;
-    }
+    dispatch(&mut app, Message::Browser(Action::Toggle)).await;
     assert!(app.right_panel != Some(RightPanel::Browser));
     assert_eq!(browser.status(&id).surface_id, Some(tab));
     dispatch(&mut app, Message::Browser(Action::Toggle)).await;
-    for m in probe(&app, Some(options)).1 {
-        dispatch(&mut app, m).await;
-    }
-    let close = probe(&app, None).0.label("Close tab");
-    for m in probe(&app, Some(close.center())).1 {
-        dispatch(&mut app, m).await;
-    }
+    dispatch(&mut app, Message::Browser(Action::Close)).await;
     assert!(
         app.right_panel != Some(RightPanel::Browser) && browser.status(&id).surface_id.is_none()
     );

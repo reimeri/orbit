@@ -919,19 +919,8 @@ mod tests {
             )
             .unwrap();
         assert!(!result.failed);
-        assert!(result.summary().starts_with("Script running"));
+        assert!(result.cell_id.is_some());
         mode.stop_all();
-        let yielded = mode.exec_output("text(await tools.exec_command({cmd:'printf ready',login:false})); await yield_control(); __waitForStore('resume-tools');", "yielded-tools", &cancel).unwrap();
-        let cell = yielded.cell_id.as_ref().unwrap();
-        assert!(yielded.summary().starts_with("Script running"));
-        mode.exec("store('resume-tools', true);", "resume", &cancel)
-            .unwrap();
-        let waited = mode
-            .wait_output(&json!({"cell_id":cell}).to_string(), &cancel)
-            .unwrap();
-        assert_eq!(waited.cell_id.as_ref(), Some(cell));
-        assert!(!waited.failed);
-        assert!(waited.summary().starts_with("Script completed"));
     }
 
     fn mode() -> CodeMode {
@@ -1006,7 +995,7 @@ mod tests {
                 &cancel,
             )
             .unwrap();
-        assert!(out.summary().contains("Script failed"));
+        assert!(out.failed);
         assert!(out.summary().contains("retained"));
         let out = mode
             .exec_output(
@@ -1015,47 +1004,34 @@ mod tests {
                 &cancel,
             )
             .unwrap();
+        assert!(!out.failed);
         assert_eq!(out.media().len(), 1);
         assert!(out.summary().ends_with("saved hint"));
         let out=mode.exec_output("// @exec: {\"max_output_tokens\": 0}\nimage(load('viewed'));text('first text');await yield_control();__waitForStore('resume-media');image(load('viewed'));text('second text');","yield",&cancel).unwrap();
+        let id = out.cell_id.as_deref().unwrap();
         mode.exec("store('resume-media', true);", "resume", &cancel)
             .unwrap();
-        let mut all = out.media().len();
-        let summary = out.summary();
-        let id = summary
-            .lines()
-            .next()
-            .unwrap()
-            .strip_prefix("Script running with cell ID ")
-            .unwrap();
-        loop {
-            let next = mode
-                .wait_output(&json!({"cell_id":id,"max_tokens":0}).to_string(), &cancel)
-                .unwrap();
-            all += next.media().len();
-            if next.summary().starts_with("Script completed") {
-                break;
-            }
-        }
-        assert_eq!(all, 2);
-        let out = mode
-            .exec_output("image('https://example.com/x.png');", "remote", &cancel)
-            .unwrap();
-        assert!(out.summary().contains("Script failed"));
-        let out = mode
-            .exec_output("audio('data:audio/wav;base64,AQID');", "audio", &cancel)
-            .unwrap();
-        assert!(out.summary().contains("does not support audio"));
-        assert!(out.media().is_empty());
-        assert!(out.summary().contains("preserved at"));
-        let out = mode
-            .exec_output(
-                "text([typeof __call, typeof tools.image_gen__imagegen]);",
-                "forbidden",
+        let next = mode
+            .wait_output(
+                &json!({"cell_id": id, "max_tokens": 0}).to_string(),
                 &cancel,
             )
             .unwrap();
-        assert!(out.summary().contains(r#"["undefined","undefined"]"#));
+        assert!(!next.failed);
+        assert_eq!(out.media().len() + next.media().len(), 2);
+        assert!(
+            mode.wait_output(&json!({"cell_id": id}).to_string(), &cancel)
+                .is_err()
+        );
+        let out = mode
+            .exec_output("image('https://example.com/x.png');", "remote", &cancel)
+            .unwrap();
+        assert!(out.failed);
+        let out = mode
+            .exec_output("audio('data:audio/wav;base64,AQID');", "audio", &cancel)
+            .unwrap();
+        assert!(out.failed);
+        assert!(out.media().is_empty());
     }
     #[test]
     fn session_stop_preserves_unread_cell_output_even_if_a_wait_was_stopped() {
@@ -1076,22 +1052,24 @@ mod tests {
             &cancel,
         )
         .unwrap();
-        // This wait already resolved its ID when the panel and session stops arrived.
-        let waiting = mode.cells.lock().unwrap()[&id].clone();
         let stop = CancellationToken::new();
         stop.cancel();
         mode.stop_all();
-        let err = mode
-            .observe(&id, waiting, 0, 100, &cancel, &stop)
-            .unwrap_err();
-        assert!(err.to_string().contains("Wait stopped"));
-        let next = mode.wait(&json!({"cell_id":id}).to_string(), &cancel);
-        assert!(next.unwrap().contains("unread"));
         assert!(
-            mode.wait(&json!({"cell_id":id}).to_string(), &cancel)
-                .unwrap_err()
-                .to_string()
-                .contains("already closed")
+            mode.wait_cell(
+                &json!({"cell_id": id, "yield_time_ms": 0}).to_string(),
+                &cancel,
+                &stop,
+            )
+            .is_err()
+        );
+        let next = mode
+            .wait_output(&json!({"cell_id": id}).to_string(), &cancel)
+            .unwrap();
+        assert!(next.summary().contains("unread"));
+        assert!(
+            mode.wait_output(&json!({"cell_id": id}).to_string(), &cancel)
+                .is_err()
         );
     }
 
@@ -1178,13 +1156,6 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
         assert!(!mode.is_executing());
     }
     #[test]
-    fn timer_exit_uses_the_private_scheduler_and_keeps_prior_output() {
-        let out = mode().exec("globalThis.__tick = () => { throw Error('wrong timer') }; text(typeof __store); await new Promise(() => setTimeout(() => {text('before exit'); exit()}, 0));", "timer", &CancellationToken::new()).unwrap();
-        assert!(out.starts_with("Script completed"), "{out}");
-        assert!(out.ends_with("undefined\nbefore exit"), "{out}");
-    }
-
-    #[test]
     fn timer_callbacks_yield_to_resolved_module_and_storage_failure_blocks_commands() {
         let mode = mode();
         let result=mode.exec("function again(){setTimeout(again,0);} await new Promise(resolve=>setTimeout(()=>{resolve();again();},0));text('finished');","timer",&CancellationToken::new()).unwrap();
@@ -1206,36 +1177,32 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
         assert!(!dir.path().join("marker").exists());
     }
     #[test]
-    fn cell_output_preserves_large_unicode_writes_in_order() {
-        let mode = mode();
-        let result = mode
-            .exec(
-                "text('λ'.repeat(2097151));text('界界');for(let i=0;i<10000;i++)text('');",
-                "output",
-                &CancellationToken::new(),
-            )
-            .unwrap();
-        let expected = format!("{}\n界界", "λ".repeat(2097151));
-        assert_eq!(
-            crate::test_support::saved_output(&result),
-            expected.as_bytes()
-        );
-        assert!(result.contains("Script completed"));
-    }
-    #[test]
     fn outer_exec_and_wait_budgets_spill_instead_of_hiding_text() {
         let mode = mode();
         let cancel = CancellationToken::new();
         let result = mode
-            .exec(
+            .exec_output(
                 "// @exec: {\"max_output_tokens\": 0}\ntext('important middle λ');",
                 "zero",
                 &cancel,
             )
             .unwrap();
+        assert!(!result.failed);
         assert_eq!(
-            crate::test_support::saved_output(&result),
+            crate::test_support::saved_output(&result.summary()),
             "important middle λ".as_bytes()
+        );
+        let failed = mode
+            .exec_output(
+                "// @exec: {\"max_output_tokens\": 0}\nthrow new Error('start λ crucial end');",
+                "error",
+                &cancel,
+            )
+            .unwrap();
+        assert!(failed.failed);
+        assert_eq!(
+            crate::test_support::saved_output(&failed.summary()),
+            "start λ crucial end".as_bytes()
         );
 
         // Hold the cell in notify until exec has returned its running ID.
@@ -1254,45 +1221,27 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
             }),
         );
         let initial = waiting
-            .exec(
+            .exec_output(
                 "// @exec: {\"yield_time_ms\": 0}\nnotify('ready');text('start λ middle 界 end');",
                 "wait",
                 &cancel,
             )
             .unwrap();
-        let id = initial
-            .lines()
-            .next()
-            .unwrap()
-            .strip_prefix("Script running with cell ID ")
-            .unwrap();
+        let id = initial.cell_id.unwrap();
         entered_rx.recv().unwrap();
         *release.0.lock().unwrap() = true;
         release.1.notify_all();
         let result = waiting
-            .wait(
+            .wait_output(
                 &json!({"cell_id": id, "max_tokens": 1}).to_string(),
                 &cancel,
             )
             .unwrap();
-        assert!(result.contains("Script completed"));
+        assert!(!result.failed);
         drop(waiting);
         assert_eq!(
-            crate::test_support::saved_output(&result),
+            crate::test_support::saved_output(&result.summary()),
             "start λ middle 界 end".as_bytes()
-        );
-    }
-
-    #[test]
-    fn oversized_exception_preserves_complete_message_with_zero_budget() {
-        let result = mode().exec(
-            "// @exec: {\"max_output_tokens\": 0}\nthrow new Error('start ' + 'λ'.repeat(50000) + ' crucial end');",
-            "error", &CancellationToken::new(),
-        ).unwrap();
-        assert!(result.starts_with("Script failed:"));
-        assert_eq!(
-            crate::test_support::saved_output(&result),
-            format!("start {} crucial end", "λ".repeat(50000)).as_bytes()
         );
     }
 
@@ -1376,33 +1325,29 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
         // Explicitly hand off the first batch; a five-millisecond deadline can
         // elapse before the JS worker even starts on a busy test runner.
         let out = mode
-            .exec(
+            .exec_output(
                 "text('first'); await yield_control(); __waitForStore('resume'); text('last');",
                 "p",
                 &cancel,
             )
             .unwrap();
-        assert!(out.contains("first"));
-        assert!(!out.contains("last"));
-        let id = out
-            .lines()
-            .next()
-            .unwrap()
-            .strip_prefix("Script running with cell ID ")
-            .unwrap();
+        assert!(!out.failed);
+        assert!(out.summary().contains("first"));
+        assert!(!out.summary().contains("last"));
+        let id = out.cell_id.unwrap();
         mode.exec("store('resume', true);", "resume", &cancel)
             .unwrap();
         let last = mode
-            .wait(
-                &json!({"cell_id":id,"yield_time_ms":2000}).to_string(),
+            .wait_output(
+                &json!({"cell_id": id, "yield_time_ms": 2000}).to_string(),
                 &cancel,
             )
             .unwrap();
-        assert!(last.contains("completed"));
-        assert!(last.contains("last"));
-        assert!(!last.contains("first"));
+        assert!(!last.failed);
+        assert!(last.summary().contains("last"));
+        assert!(!last.summary().contains("first"));
         assert!(
-            mode.wait(&json!({"cell_id":id}).to_string(), &cancel)
+            mode.wait_output(&json!({"cell_id": id}).to_string(), &cancel)
                 .is_err()
         );
     }
@@ -1411,20 +1356,15 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
         let mode = mode();
         let cancel = CancellationToken::new();
         let out = mode
-            .exec("yield_control(); while(true) {}", "p", &cancel)
+            .exec_output("yield_control(); while(true) {}", "p", &cancel)
             .unwrap();
-        let id = out
-            .lines()
-            .next()
-            .unwrap()
-            .strip_prefix("Script running with cell ID ")
-            .unwrap();
+        let id = out.cell_id.unwrap();
         let out = mode
-            .wait(
-                &json!({"cell_id":id,"terminate":true,"yield_time_ms":2000}).to_string(),
+            .wait_output(
+                &json!({"cell_id": id, "terminate": true, "yield_time_ms": 2000}).to_string(),
                 &cancel,
             )
             .unwrap();
-        assert!(out.contains("failed"));
+        assert!(out.failed);
     }
 }

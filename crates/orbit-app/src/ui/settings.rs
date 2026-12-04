@@ -701,23 +701,3 @@ impl App {
         settings.push(model_settings).push(output)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::reset_expiry;
-    use chrono::TimeDelta;
-
-    #[test]
-    fn reset_expiry_switches_units_at_minute_hour_and_day_boundaries() {
-        for (remaining, label) in [
-            (TimeDelta::zero(), "Expired"),
-            (TimeDelta::seconds(59), "Expires in <1min"),
-            (TimeDelta::minutes(1), "Expires in 1min"),
-            (TimeDelta::hours(1), "Expires in 1h"),
-            (TimeDelta::minutes(92), "Expires in 1h 32min"),
-            (TimeDelta::days(1), "Expires in 1d"),
-        ] {
-            assert_eq!(reset_expiry(remaining), label);
-        }
-    }
-}

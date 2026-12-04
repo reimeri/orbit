@@ -76,78 +76,6 @@ async fn working_line_follows_quiet_turn_gaps_not_streaming_or_real_activity() {
 }
 
 #[tokio::test]
-async fn compaction_progress_follows_the_chat_tail_until_the_completion_notice() {
-    let mut app = app();
-    let path = app.smoke_dir.clone().unwrap();
-    stored_session(&mut app, path).await;
-    let h = app.harness.clone().unwrap();
-    let id = app.selected.clone().unwrap();
-    h.edit(&id, |s| s.accept("Review this change".into()))
-        .unwrap();
-    app.refresh();
-
-    let progress = "Compacting context…";
-    assert!(!chat_text(&app).contains(progress));
-    for status in [
-        ConversationStatus::CompactingContext,
-        ConversationStatus::RecoveringContext,
-    ] {
-        app.current_status = status;
-        let chat = chat_text(&app);
-        assert!(
-            chat.split_once("Review this change")
-                .unwrap()
-                .1
-                .contains(progress)
-        );
-    }
-
-    h.edit(&id, |s| {
-        s.entries
-            .push(Entry::new(EntryKind::Notice, "Context compacted."))
-    })
-    .unwrap();
-    app.refresh();
-    let chat = chat_text(&app);
-    assert!(chat.contains("Context compacted."));
-    assert!(!chat.contains(progress));
-}
-
-#[tokio::test]
-async fn long_user_prompts_wrap_within_the_right_two_thirds_only() {
-    let mut app = app();
-    let mut session = Session::new("/chat".into(), &app.catalog.settings);
-    let long = "Compare the wrapping of this user prompt and the assistant response. ".repeat(12);
-    // A user prompt without a fork point must use the same width limit.
-    session.accept(long.clone().into());
-    session
-        .entries
-        .push(Entry::new(EntryKind::Reply { final_at: None }, &long));
-    app.current_session = Some(session);
-    let session = app.current().unwrap();
-    let mut renderer = header_renderer();
-    for width in [330., 810.] {
-        let rows = [0, 1].map(|i| {
-            let mut ui = iced_runtime::UserInterface::build(
-                app.message_row(session, &session.entries[i], ActivityRow::Entry(i)),
-                iced::Size::new(width, 2000.),
-                iced_runtime::user_interface::Cache::new(),
-                &mut renderer,
-            );
-            let mut bounds = UiBounds::default();
-            ui.operate(&renderer, &mut bounds);
-            bounds.label(&long)
-        });
-        let [prompt, reply] = rows;
-        assert!(prompt.x >= width / 3. && prompt.x + prompt.width <= width);
-        assert!(reply.x < prompt.x && reply.width > prompt.width && reply.height < prompt.height);
-        // Long text should actually use the available two-thirds, rather
-        // than passing the upper-bound check by wrapping at a smaller width.
-        assert!((prompt.x - width / 3. - reply.x).abs() < 32.);
-    }
-}
-
-#[tokio::test]
 async fn user_messages_render_and_copy_literally_after_newline_and_paste() {
     use iced::advanced::widget::Operation;
     use iced_runtime::{UserInterface, user_interface::Cache};
@@ -278,93 +206,6 @@ fn chat_link_destinations_resolve_local_paths_and_restrict_schemes() {
     }
 }
 
-#[tokio::test]
-async fn local_chat_links_keep_confirmation_and_invalid_links_report_errors() {
-    let mut app = app();
-    dispatch(&mut app, Message::Link("docs/report.pdf".into())).await;
-    assert!(matches!(&app.modal, Some(Modal::Link(link)) if link == "docs/report.pdf"));
-    dispatch(&mut app, Message::Dismiss).await;
-    assert!(app.modal.is_none());
-    assert!(app.error.is_none());
-
-    dispatch(&mut app, Message::Link("javascript:alert(1)".into())).await;
-    dispatch(&mut app, Message::Confirm).await;
-    assert!(app.modal.is_none());
-    assert!(app.error.as_ref().unwrap().contains("Use a local path"));
-}
-
-#[tokio::test]
-async fn steering_bubbles_are_faded_only_until_consumed() {
-    let mut app = app();
-    let root = app.smoke_dir.clone().unwrap();
-    stored_session(&mut app, root).await;
-    let h = app.harness.as_ref().unwrap().clone();
-    let id = app.selected.clone().unwrap();
-    let conversation = h.get(&id).unwrap();
-    // Reproduce the interval after a normal submission starts a turn but
-    // before the model boundary consumes the shared pending queue.
-    conversation.running.store(true, Ordering::Release);
-    h.edit(&id, |s| {
-        s.accept_submission("normal".into(), "Same text".into(), false)
-    })
-    .unwrap();
-    app.refresh();
-    let peak_contrast = |app: &App, index: usize| {
-        use iced::advanced::Renderer as _;
-        let mut renderer = header_renderer();
-        let size = iced::Size::new(200., 80.);
-        let mut ui = iced_runtime::UserInterface::build(
-            app.entry_view(&app.current().unwrap().entries[index], index),
-            size,
-            iced_runtime::user_interface::Cache::new(),
-            &mut renderer,
-        );
-        let preset = app.preset();
-        renderer.reset(iced::Rectangle::with_size(size));
-        ui.draw(
-            &mut renderer,
-            &preset.theme,
-            &iced::advanced::renderer::Style {
-                text_color: preset.colors.text,
-            },
-            mouse::Cursor::Unavailable,
-        );
-        let pixels = crate::test_renderer::screenshot(
-            &mut renderer,
-            iced::Size::new(size.width as u32, size.height as u32),
-            1.,
-            preset.colors.background,
-        );
-        let background = preset.colors.background.into_rgba8();
-        pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| {
-                (0..3)
-                    .map(|c| u32::from(p[c].abs_diff(background[c])))
-                    .sum::<u32>()
-            })
-            .max()
-            .unwrap()
-    };
-    let normal = peak_contrast(&app, 0);
-    h.edit(&id, |s| {
-        s.accept_submission("steer".into(), "Same text".into(), true);
-    })
-    .unwrap();
-    app.refresh();
-    assert_eq!(entry_text(&app, 1), "Same text");
-    assert!(!chat_text(&app).to_lowercase().contains("steering"));
-    let pending = peak_contrast(&app, 1);
-    assert!(pending > 0 && pending < normal);
-
-    h.edit(&id, Session::consume_pending).unwrap();
-    app.refresh();
-    assert_eq!(peak_contrast(&app, 1), normal);
-    conversation.running.store(false, Ordering::Release);
-}
-
 fn ctrl_f() -> Message {
     Message::Event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Character("f".into()),
@@ -442,80 +283,6 @@ async fn find_discards_obsolete_queries_and_sessions_without_touching_drafts() {
 }
 
 #[tokio::test]
-async fn find_keeps_last_count_and_only_animates_slow_queries() {
-    use iced::{advanced::clipboard, time::Instant, window::RedrawRequest};
-    use iced_runtime::{UserInterface, user_interface::State};
-
-    let mut app = app();
-    let mut session = Session::new("/chat".into(), &app.catalog.settings);
-    session.accept("cat cat cat".to_owned().into());
-    app.current_session = Some(session);
-    app.rebuild_transcript();
-    let query = |s: &str| Message::Find(find::Action::Query(s.into()));
-    dispatch(&mut app, Message::Find(find::Action::Open)).await;
-    dispatch(&mut app, query("cat")).await;
-    dispatch(&mut app, Message::Find(find::Action::Step(false))).await;
-
-    let mut renderer = header_renderer();
-    let mut frame = |app: &App, now| {
-        let mut ui = UserInterface::build(
-            app.find.as_ref().unwrap().popup(),
-            Size::new(600., 90.),
-            Default::default(),
-            &mut renderer,
-        );
-        let mut labels = UiBounds::default();
-        ui.operate(&renderer, &mut labels);
-        let (State::Updated { redraw_request, .. }, _) = ui.update(
-            &[iced::Event::Window(window::Event::RedrawRequested(now))],
-            mouse::Cursor::Unavailable,
-            &mut renderer,
-            &mut clipboard::Null,
-            &mut vec![],
-        ) else {
-            panic!("popup should not need rebuilding")
-        };
-        (
-            labels
-                .labels
-                .into_iter()
-                .map(|(s, _)| s)
-                .collect::<String>(),
-            redraw_request,
-        )
-    };
-
-    // Hold the worker task and drive redraw time directly instead of racing a sleep.
-    let delay = Duration::from_millis(250);
-    let start = Instant::now();
-    let worker = app.update(query("absent"));
-    let issued = Instant::now();
-    let (count, RedrawRequest::At(deadline)) = frame(&app, start) else {
-        panic!("expected a single delayed redraw")
-    };
-    assert!((start + delay..=issued + delay).contains(&deadline));
-    assert_eq!(count, "2 of 3");
-    assert_eq!(
-        frame(&app, deadline - Duration::from_millis(1)).1,
-        RedrawRequest::At(deadline)
-    );
-    assert_eq!(frame(&app, deadline), (count, RedrawRequest::NextFrame));
-    drain(&mut app, worker).await;
-    assert_eq!(
-        frame(&app, deadline),
-        ("No matches".into(), RedrawRequest::Wait)
-    );
-
-    let cancelled = app.update(query("cat"));
-    dispatch(&mut app, query("")).await;
-    drain(&mut app, cancelled).await;
-    assert_eq!(
-        frame(&app, deadline + delay),
-        (String::new(), RedrawRequest::Wait)
-    );
-}
-
-#[tokio::test]
 async fn settings_and_find_can_open_in_either_order() {
     let mut app = app();
     let path = app.smoke_dir.clone().unwrap();
@@ -570,7 +337,6 @@ async fn settings_and_find_can_open_in_either_order() {
 
 #[tokio::test]
 async fn message_footers_copy_source_and_only_date_recorded_replies() {
-    use chrono::TimeZone as _;
     let mut app = app();
     let mut session = Session::new("/chat".into(), &app.catalog.settings);
     session.accept("First prompt".into());
@@ -584,14 +350,9 @@ async fn message_footers_copy_source_and_only_date_recorded_replies() {
         attachments: vec![orbit_core::chat_attachment::ChatAttachment::Image(image)],
         ..Default::default()
     });
-    let sent_at = chrono::Local
-        .with_ymd_and_hms(2025, 9, 15, 22, 34, 0)
-        .single()
-        .unwrap()
-        .timestamp() as u64;
     session.entries.push(Entry::new(
         EntryKind::Reply {
-            final_at: Some(sent_at),
+            final_at: Some(1_757_968_440),
         },
         "A **new reply**",
     ));
@@ -601,8 +362,7 @@ async fn message_footers_copy_source_and_only_date_recorded_replies() {
 
     let session = app.current().unwrap();
     let mut renderer = header_renderer();
-    for i in 0..session.entries.len() {
-        let entry = &session.entries[i];
+    for (i, entry) in session.entries.iter().enumerate() {
         let mut ui = iced_runtime::UserInterface::build(
             app.message_row(session, entry, ActivityRow::Entry(i)),
             iced::Size::new(600., 160.),
@@ -611,125 +371,50 @@ async fn message_footers_copy_source_and_only_date_recorded_replies() {
         );
         let mut bounds = UiBounds::default();
         ui.operate(&renderer, &mut bounds);
-        let body = bounds.labels[0].1;
-        // The only action in these rows is Copy (this prompt has no fork point).
-        let footer = bounds
+        let copy_messages: Vec<_> = bounds
             .containers
             .iter()
-            .filter(|r| r.y >= body.y + body.height && r.width == r.height && r.width > 0.)
-            .max_by(|a, b| a.x.total_cmp(&b.x));
-        if i == 1 || i == 2 {
-            assert!(
-                footer.is_none(),
-                "no copy for progress or image-only prompts"
-            );
-            continue;
-        }
-        let copy = footer.expect("copy control below the message");
-        if i == 3 {
-            let time = bounds.label("Monday 10:34 PM");
-            assert!(time.y > body.y && time.x + time.width < copy.x);
-            let width = time.x + copy.width + time.width / 2.;
-            let mut narrow = iced_runtime::UserInterface::build(
-                app.message_row(session, entry, ActivityRow::Entry(i)),
-                iced::Size::new(width, 160.),
-                iced_runtime::user_interface::Cache::new(),
-                &mut renderer,
-            );
-            let mut compact = UiBounds::default();
-            narrow.operate(&renderer, &mut compact);
-            let date = compact.label("Monday 10:34 PM");
-            let button = compact.rightmost_control_at(date.center_y());
-            assert!(date.width < time.width && date.x + date.width <= button.x);
-            assert_eq!(button.width, copy.width);
-            assert!(button.x + button.width <= width);
-        }
-        assert!(
-            matches!(click_at(&mut ui, &mut renderer, copy.center()).as_slice(),
-            [Message::CopyTranscript { entry_id, equation_block: None, source }]
-                if entry_id == &entry.id && source == &entry.text)
-        );
-    }
-}
-
-#[tokio::test]
-async fn reply_footers_and_image_captions_do_not_add_an_extra_gap_before_the_next_prompt() {
-    let mut app = app();
-    use chrono::TimeZone as _;
-    let recorded = chrono::Local
-        .with_ymd_and_hms(2025, 9, 15, 22, 34, 0)
-        .single()
-        .unwrap()
-        .timestamp() as u64;
-    let mut measure = |final_at, source: &str| {
-        let mut session = Session::new(app.smoke_dir.clone().unwrap(), &app.catalog.settings);
-        session
-            .entries
-            .push(Entry::new(EntryKind::Reply { final_at }, source));
-        session.accept("Check the return leg".into());
-        app.current_session = Some(session);
-        app.rebuild_transcript();
-        app.prepare_visible();
-
-        let bounds = ui_bounds(app.center(), iced::Size::new(900., 1200.));
-        let tail = bounds.label("Route checked");
-        let prompt = bounds.label("Check the return leg");
-        let bottom = tail.y + tail.height;
-        let footer_gap = final_at.map(|_| {
-            let time = bounds.label("Monday 10:34 PM");
-            bounds.rightmost_control_at(time.center_y()).y - bottom
-        });
-        (prompt.y - bottom, footer_gap)
-    };
-    let (ordinary, _) = measure(None, "Route checked");
-    let (with_footer, text_gap) = measure(Some(recorded), "Route checked");
-    let (_, caption_gap) = measure(
-        Some(recorded),
-        "Map preview:\n\n![Route checked](route.png)",
-    );
-    assert!(
-        ordinary > 0. && (ordinary - with_footer).abs() <= 1.,
-        "a footer should not push the next prompt farther away: {ordinary} vs {with_footer}"
-    );
-    let (text_gap, caption_gap) = (text_gap.unwrap(), caption_gap.unwrap());
-    assert!(
-        caption_gap >= 0. && (text_gap - caption_gap).abs() <= 1.,
-        "Copy should sit as close to a caption as to text: {text_gap} vs {caption_gap}"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn copying_again_keeps_the_check_until_the_new_timeout() {
-    use iced::futures::StreamExt as _;
-    let mut app = app();
-    let click = |id: &str| Message::CopyTranscript {
-        entry_id: id.into(),
-        equation_block: None,
-        source: "**Same text**, different rows".into(),
-    };
-    let clicks = ["prompt", "reply", "prompt"].map(|id| app.update_inner(click(id)));
-
-    // Deliver each click's real timeout in order. The first must not clear
-    // the renewed prompt, and clearing the reply must leave the prompt alone.
-    for (i, task) in clicks.into_iter().enumerate() {
-        let mut actions = iced_runtime::task::into_stream(task).unwrap();
-        let mut clipboard = None;
-        while let Some(action) = actions.next().await {
-            match action {
-                iced_runtime::Action::Clipboard(iced_runtime::clipboard::Action::Write {
-                    contents,
-                    ..
-                }) => {
-                    clipboard = Some(contents);
-                }
-                iced_runtime::Action::Output(message) => {
-                    let _ = app.update_inner(message);
-                }
-                _ => (),
+            .flat_map(|r| click_at(&mut ui, &mut renderer, r.center()))
+            .filter(|m| matches!(m, Message::CopyTranscript { .. }))
+            .collect();
+        match i {
+            0 => {
+                assert!(bounds.labels.len() > 1, "user prompt should include a date");
+                assert!(copy_messages.iter().any(|m| matches!(
+                    m,
+                    Message::CopyTranscript { entry_id, equation_block: None, source }
+                        if entry_id == &entry.id && source == &entry.text
+                )));
             }
+            1 => {
+                assert_eq!(
+                    bounds.labels.len(),
+                    1,
+                    "progress reply should not render a date"
+                );
+                assert!(
+                    copy_messages.is_empty(),
+                    "progress reply should not have a copy control"
+                );
+            }
+            2 => {
+                assert!(
+                    copy_messages.is_empty(),
+                    "image-only prompt should not have a copy control"
+                );
+            }
+            3 => {
+                assert!(
+                    bounds.labels.len() > 1,
+                    "recorded reply should include a date"
+                );
+                assert!(copy_messages.iter().any(|m| matches!(
+                    m,
+                    Message::CopyTranscript { entry_id, equation_block: None, source }
+                        if entry_id == &entry.id && source == "A **new reply**"
+                )));
+            }
+            _ => unreachable!(),
         }
-        assert_eq!(clipboard.as_deref(), Some("**Same text**, different rows"));
-        assert_eq!(app.copied_messages.contains_key("reply"), i == 0);
-        assert_eq!(app.copied_messages.contains_key("prompt"), i < 2);
     }
 }

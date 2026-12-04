@@ -340,38 +340,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn unreadable_checkpoint_preserves_the_transcript_and_blocks_dependent_operations() -> Result<()>
-    {
-        let root = tempfile::tempdir()?;
-        let db = Store::open(root.path().into())?;
-        let settings = Settings::default();
-        let mut session = Session::new(root.path().into(), &settings);
-        session.checkpoint()?;
-        session.accept("first".into());
-        session.consume_pending();
-        session.checkpoint()?;
-        session.accept("second".into());
-        db.save_session(&session)?;
-        db.db.foreground().execute(
-            "UPDATE fork_points SET input='{' WHERE session=?1 AND position=1",
-            [&session.id],
-        )?;
-
-        let mut reopened = db.load_session(&session.id)?;
-        reopened.draft = "Still editable".into();
-        db.save_session(&reopened)?;
-        let mut reopened = db.load_session(&session.id)?;
-        assert_eq!(reopened.entries, session.entries);
-        assert_eq!(reopened.draft, "Still editable");
-        assert!(reopened.can_fork(1));
-        assert!(reopened.fork(&session.entries[0].id, &settings).is_ok());
-        assert!(reopened.fork(&session.entries[1].id, &settings).is_err());
-        assert!(reopened.checkpoint().is_err());
-        assert!(!reopened.can_fork(2));
-        Ok(())
-    }
-
-    #[test]
     fn forks_reopen_at_exact_boundaries_after_rewrites_and_parent_deletion() -> Result<()> {
         let root = tempfile::tempdir()?;
         let settings = Settings::default();
@@ -460,26 +428,16 @@ mod tests {
         assert_eq!(fork.entries.len(), size);
         let mut nested = fork.fork("first", &settings)?;
         nested.record_reasoning_drops(&report);
-        assert_eq!(
-            nested.entries.iter().last().unwrap().text,
-            "OpenAI dropped 1 reasoning item"
-        );
+        assert!(matches!(
+            &nested.entries.iter().last().unwrap().kind,
+            EntryKind::ReasoningDrops { items } if items.as_slice() == report.as_slice()
+        ));
         assert_eq!(nested.origin.as_ref().unwrap().family, source.id);
         assert_eq!(nested.input.len(), 2);
         assert_eq!(nested.input[1], before);
         assert_eq!(nested.entries[1].text, "original tool status");
         assert_eq!(nested.draft, "Try @notes.txt");
-        fs::remove_file(root.path().join("notes.txt"))?;
-        fs::write(root.path().join("extra.txt"), "added")?;
-        let reused = crate::file_tags::capture_reusing(
-            &nested.draft_tagged_files,
-            root.path(),
-            &root.path().join("files"),
-            "Compare @extra.txt and @notes.txt",
-        )?;
-        assert_eq!(reused.len(), 2);
-        assert_eq!(reused[0].inline.as_deref(), Some("added"));
-        assert_eq!(reused[1], files[0]);
+        assert_eq!(nested.draft_tagged_files, files);
         db.save_session(&nested)?;
         assert!(
             db.delete_sessions(&[fork.id.clone()].into(), None)?

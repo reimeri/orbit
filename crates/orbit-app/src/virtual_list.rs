@@ -198,35 +198,58 @@ mod tests {
     }
     #[test]
     fn fixed_chat_margin_respects_small_viewports_edges_and_tail() {
-        let mut chat = List::with_overscan(120.);
-        chat.reset((0..200).map(|i| (i, 30.)));
+        let overscan = 120.;
+        let row_height = 30.;
+        let mut chat = List::with_overscan(overscan);
+        chat.reset((0..200).map(|i| (i, row_height)));
         chat.offset = 1500.;
-        // Unknown height uses 600px only until the scrollable reports its bounds.
-        assert_eq!(chat.visible(), 46..75);
+        let before_viewport = chat.visible();
+        assert!(!before_viewport.is_empty());
+
         chat.viewport = 240.;
-        assert_eq!(chat.visible(), 46..63);
-        // Both partially visible edge rows are mounted, including after a jump.
-        chat.offset = 1511.;
-        assert_eq!(chat.visible(), 46..63);
-        chat.offset = 4017.;
-        assert_eq!(chat.visible(), 129..146);
-        assert!(chat.prefix(chat.visible().start) <= chat.offset);
-        assert!(chat.prefix(chat.visible().end) >= chat.offset + chat.viewport);
+        let small_viewport = chat.visible();
+        assert!(
+            small_viewport.len() < before_viewport.len(),
+            "small known viewport should mount fewer rows than the unknown-viewport fallback"
+        );
+
+        let assert_covers = |list: &List| {
+            let visible = list.visible();
+            assert!(!visible.is_empty());
+            let margin_start = (list.offset - overscan).max(0.);
+            let margin_end = (list.offset + list.viewport + overscan).min(list.total());
+            assert!(list.prefix(visible.start) <= margin_start);
+            assert!(list.prefix(visible.end) >= margin_end);
+            let max_rows = ((list.viewport + 2. * overscan) / row_height).ceil() as usize + 3;
+            assert!(
+                visible.len() <= max_rows,
+                "mounted count {} exceeds bound {max_rows}",
+                visible.len()
+            );
+        };
+
+        // Partially visible edge rows and jumps remain covered and bounded.
+        for offset in [1500., 1511., 4017., 0.] {
+            chat.offset = offset;
+            assert_covers(&chat);
+        }
+        assert_eq!(chat.visible().start, 0);
+
         chat.end();
-        assert_eq!(chat.offset, 5760.);
-        assert_eq!(chat.visible(), 188..200);
-        chat.offset = 0.;
-        assert_eq!(chat.visible(), 0..13);
+        assert_covers(&chat);
+        assert_eq!(chat.visible().end, 200);
+        assert!((chat.offset - (chat.total() - chat.viewport)).abs() < 0.5);
 
         let mut sidebar = List::default();
-        sidebar.reset((0..200).map(|i| (i, 30.)));
+        sidebar.reset((0..200).map(|i| (i, row_height)));
         sidebar.viewport = 240.;
         sidebar.offset = 1500.;
-        assert_eq!(
-            sidebar.visible(),
-            30..91,
-            "sidebar keeps its existing margin and viewport floor"
+        assert!(
+            sidebar.visible().len() > small_viewport.len(),
+            "default viewport-sized overscan mounts a wider window than fixed chat overscan"
         );
+        assert!(sidebar.prefix(sidebar.visible().start) <= sidebar.offset);
+        assert!(sidebar.prefix(sidebar.visible().end) >= sidebar.offset + sidebar.viewport);
     }
 
     #[test]

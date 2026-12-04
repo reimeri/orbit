@@ -62,31 +62,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uses_xdg_config_home() {
+    fn config_dir_prefers_absolute_xdg_then_home() {
         assert_eq!(
             config_dir(Some(Path::new("/config")), Some(Path::new("/home/user"))),
             Some(PathBuf::from("/config/orbit"))
         );
-    }
-
-    #[test]
-    fn falls_back_to_home_for_missing_or_invalid_xdg() {
         for xdg in [None, Some(Path::new("relative")), Some(Path::new(""))] {
             assert_eq!(
                 config_dir(xdg, Some(Path::new("/home/user"))),
                 Some(PathBuf::from("/home/user/.config/orbit"))
             );
         }
-    }
-
-    #[test]
-    fn does_not_invent_a_path_without_an_absolute_base() {
         assert_eq!(config_dir(None, None), None);
         assert_eq!(config_dir(None, Some(Path::new("relative"))), None);
         assert_eq!(
             config_dir(Some(Path::new("/config")), None),
             Some(PathBuf::from("/config/orbit"))
         );
+    }
+
+    #[test]
+    fn open_regular_rejects_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        test_support::fifo(&fifo);
+        assert!(open_regular(&fifo).is_err());
     }
 }
 

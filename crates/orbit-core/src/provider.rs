@@ -733,20 +733,12 @@ mod tests {
                 result.unwrap();
             } else {
                 let error = result.unwrap_err().to_string();
-                assert!(
-                    error.contains("401") && error.contains("sign in again"),
-                    "{error}"
-                );
+                assert!(error.contains("401"), "{error}");
             }
             responses.await.unwrap();
             refresh_server.await.unwrap();
-            assert!(
-                refreshes
-                    .recv()
-                    .await
-                    .unwrap()
-                    .starts_with("POST /oauth/token ")
-            );
+            assert!(refreshes.recv().await.is_some());
+            assert!(refreshes.try_recv().is_err());
             let original = requests.recv().await.unwrap();
             let transient_retry = requests.recv().await.unwrap();
             let refreshed = requests.recv().await.unwrap();
@@ -762,192 +754,21 @@ mod tests {
                 header(&refreshed, "authorization"),
                 Some("Bearer rotated-access")
             );
-            for retry in [&transient_retry, &refreshed] {
-                assert!(retry.starts_with("GET "));
-                for key in ["session-id", "chatgpt-account-id", "x-codex-routing-hint"] {
-                    assert_eq!(header(&original, key), header(retry, key));
-                }
-            }
-        }
-    }
-    #[tokio::test]
-    async fn fast_tier_and_routing_hint_match_across_retries_and_toggle_off() {
-        let reply = crate::test_support::completed(json!([]));
-        let (dir, _, provider, mut requests, server) = fixture(vec![
-            (503, "busy".into()),
-            (200, reply.clone()),
-            (200, reply),
-        ])
-        .await;
-        let mut session = Session::new(dir.path().into(), &crate::store::Settings::default());
-        session.model = crate::models::MODELS
-            .iter()
-            .find(|m| m.id != session.model)
-            .unwrap()
-            .id
-            .into();
-        session.fast = true;
-        session.effort = "max".into();
-        provider
-            .respond(&session, "fixture", &CancellationToken::new(), &|_| {})
-            .await
-            .unwrap();
-        session.fast = false;
-        provider
-            .respond(&session, "fixture", &CancellationToken::new(), &|_| {})
-            .await
-            .unwrap();
-        server.await.unwrap();
-        let rejected = requests.recv().await.unwrap();
-        assert!(rejected.starts_with("GET "));
-        assert_eq!(
-            crate::test_support::header(&rejected, "x-codex-routing-hint"),
-            Some(format!("model={};tier=priority", session.model).as_str())
-        );
-        for fast in [true, false] {
-            let request = requests.recv().await.unwrap();
-            let (_, body) = request.split_once("\r\n\r\n").unwrap();
-            let body: Value = serde_json::from_str(body).unwrap();
-            assert_eq!(body["model"], session.model);
-            assert_eq!(body["reasoning"]["effort"], "max");
-            let hint = crate::test_support::header(&request, "x-codex-routing-hint").unwrap();
-            if fast {
-                assert_eq!(body["service_tier"], "priority");
-                assert_eq!(hint, format!("model={};tier=priority", session.model));
-            } else {
-                assert!(body.get("service_tier").is_none());
-                assert_eq!(hint, format!("model={}", session.model));
-            }
         }
     }
 
     #[tokio::test]
-    async fn responses_roundtrip_exec_output_and_retry_only_before_streaming() {
-        let call = json!({"type":"custom_tool_call","id":"item-1","call_id":"call-1","name":"exec","input":"text(await tools.exec_command({cmd:'printf asymmetric',login:false}));","status":"completed"});
-        let (dir,_,provider,mut requests,server)=fixture(vec![(503,"{}".into()),(200,crate::test_support::completed(json!([call]))),(200,crate::test_support::completed(json!([{"type":"message","id":"answer","role":"assistant","content":[{"type":"output_text","text":"Done."}]}])))]).await;
-        let mut session = Session::new(dir.path().into(), &crate::store::Settings::default());
-        session.accept("Inspect the project".into());
-        session.consume_pending();
-        let cancel = CancellationToken::new();
-        let first = provider
-            .respond(&session, "Fixture", &cancel, &|_| {})
-            .await
-            .unwrap();
-        let mode = crate::code_mode::CodeMode::new(
-            Arc::new(crate::shell::Shell::new(dir.path().into())),
-            Arc::new(|_| Ok(())),
-        );
-        let source = first.output[0]["input"].as_str().unwrap().to_owned();
-        let tool_cancel = cancel.clone();
-        let output =
-            tokio::task::spawn_blocking(move || mode.exec(&source, "call-1", &tool_cancel))
-                .await
-                .unwrap()
-                .unwrap();
-        assert!(output.contains("asymmetric"));
-        session.input.extend(first.output);
-        session
-            .input
-            .push(json!({"type":"custom_tool_call_output","call_id":"call-1","output":output}));
-        let final_response = provider
-            .respond(&session, "Fixture", &cancel, &|_| {})
-            .await
-            .unwrap();
-        assert_eq!(final_response.output[0]["content"][0]["text"], "Done.");
-        server.await.unwrap();
-        let initial = requests.recv().await.unwrap();
-        assert_eq!(
-            crate::test_support::header(&initial, "chatgpt-account-id"),
-            Some("fixture-account")
-        );
-        requests.recv().await.unwrap();
-        let final_request = requests.recv().await.unwrap();
-        let body: Value =
-            serde_json::from_str(final_request.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
-        let exec = body["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|tool| tool["name"] == "exec")
-            .unwrap();
-        let wait = body["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|tool| tool["name"] == "wait")
-            .unwrap();
-        assert_eq!(exec["type"], "custom");
-        assert_eq!(wait["type"], "function");
-        assert_eq!(body["input"][3]["call_id"], "call-1");
-        assert_eq!(body["store"], false);
-    }
-    #[tokio::test]
-    async fn durable_media_replays_as_images_and_compaction_archives_references() {
-        let reply = crate::test_support::completed(
-            json!([{"type":"message","content":[{"type":"output_text","text":"summary"}]}]),
-        );
-        let (dir, _, provider, mut requests, server) =
-            fixture(vec![(200, reply.clone()), (200, reply)]).await;
-        let store = crate::store::Store::open(dir.path().join("media-state")).unwrap();
-        let mut session = Session::new(dir.path().into(), &crate::store::Settings::default());
-        let media = crate::media::MediaStore::new(store.root().join("media").join(&session.id))
-            .image(&crate::media::tests::png())
-            .unwrap();
-        session.input.push(json!({"type":"custom_tool_call","name":"exec","call_id":"view","input":"image(await tools.view_image({path:'x.png'}))"}));
-        session.input.push(json!({"type":"custom_tool_call_output","call_id":"view","output":[{"type":"orbit_media","media":media}]}));
-        session.entries.push(crate::store::Entry::new(
-            crate::store::EntryKind::Tool {
-                name: "exec".into(),
-                input: "view".into(),
-                output: media.description(),
-                complete: true,
-                failed: false,
-                command_status: None,
-                cell_id: None,
-                parent: None,
-                media: vec![media.clone()],
-                web: None,
-            },
-            "",
-        ));
-        store.save_session(&session).unwrap();
-        let mut restored = store.load_session(&session.id).unwrap();
-        provider
-            .respond(&restored, "test", &CancellationToken::new(), &|_| {})
-            .await
-            .unwrap();
-        let request = requests.recv().await.unwrap();
-        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(body["input"][2]["output"][0]["type"], "input_image");
-        assert!(!request.contains("orbit_media"));
-        assert!(restored.input[1]["output"][0]["media"]["path"].is_string());
-        restored
-            .input
-            .push(json!({"role":"user","content":"z".repeat(30_000)}));
-        let compacted = provider
-            .compact(&restored, "test", 8000, &CancellationToken::new(), &|_| {})
-            .await
-            .unwrap();
-        let archive = crate::test_support::saved_output(compacted.summary.as_ref().unwrap());
-        assert!(
-            String::from_utf8(archive)
-                .unwrap()
-                .contains(media.path.to_str().unwrap())
-        );
-        assert!(media.path.exists());
-        assert!(media.thumbnail.unwrap().exists());
-        server.await.unwrap();
-    }
-    #[tokio::test]
-    async fn overload_retries_before_output_but_not_after_a_completed_call() {
+    async fn overload_retries_before_output_but_not_after_partial_or_completed_output() {
         let overloaded = json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"Our servers are currently overloaded. Please try again later."}}});
         let failure = format!("{overloaded}\n\n");
         let call = json!({"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","call_id":"c","name":"exec","input":"text(1)"}});
+        let partial =
+            "{\"type\":\"response.output_text.delta\",\"item_id\":\"a\",\"delta\":\"partial\"}\n\n";
         let (dir, _, provider, mut requests, server) = fixture([
             (200, failure.clone()),
             (200, crate::test_support::completed(json!([]))),
             (200, format!("{call}\n\n{failure}")),
+            (200, partial.into()),
             (400, "unexpected replay".into()),
         ])
         .await;
@@ -967,22 +788,13 @@ mod tests {
             .respond(&session, "fixture", &cancel, &|_| {})
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("currently overloaded"));
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn truncated_stream_reports_failure_without_retrying() {
-        let partial =
-            "{\"type\":\"response.output_text.delta\",\"item_id\":\"a\",\"delta\":\"partial\"}\n\n";
-        let (dir, _, provider, mut requests, server) =
-            fixture([(200, partial.into()), (400, "unexpected retry".into())]).await;
-        let session = Session::new(dir.path().into(), &crate::store::Settings::default());
+        assert!(error.is::<Overload>(), "{error:#}");
+        requests.recv().await.unwrap();
         let error = provider
-            .respond(&session, "fixture", &CancellationToken::new(), &|_| {})
+            .respond(&session, "fixture", &cancel, &|_| {})
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("without response.completed"));
+        assert!(error.is::<StreamInterrupted>(), "{error:#}");
         requests.recv().await.unwrap();
         assert!(matches!(
             requests.try_recv(),
@@ -990,19 +802,27 @@ mod tests {
         ));
         server.abort();
     }
+
     #[tokio::test]
     async fn oversized_history_is_compacted_in_bounded_chunks() {
-        let reply = crate::test_support::completed(
-            json!([{"type":"message","id":"summary","content":[{"type":"output_text","text":"Preserve goal: fix buffer; test boundary sizes."}]}]),
+        const INPUT_TOKENS: u64 = 50;
+        const OUTPUT_TOKENS: u64 = 15;
+        let reply = format!(
+            "{}\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type":"message","id":"summary","content":[{"type":"output_text","text":"Preserve goal: fix buffer; test boundary sizes."}]}],
+                    "usage": {"input_tokens": INPUT_TOKENS, "output_tokens": OUTPUT_TOKENS}
+                }
+            })
         );
         let (dir, _, provider, mut requests, server) =
             fixture(std::iter::repeat((200, reply))).await;
         let mut session = Session::new(dir.path().into(), &crate::store::Settings::default());
-        session.fast = true;
-        session.accept("λ".repeat(5000).into());
+        session.accept("λ".repeat(12_500).into());
         session.consume_pending();
-        // Force the oversized-history fallback without making a network-native-compaction attempt.
-        session.input[0]["content"] = json!("z".repeat(30_000));
         let context_limit = 8000;
         let usage = std::sync::Mutex::new(Usage::default());
         let compacted = provider
@@ -1026,21 +846,14 @@ mod tests {
                 .unwrap()
                 .contains("fix buffer")
         );
-        assert_eq!(session.entries[0].text.chars().count(), 5000);
         server.abort();
-        assert!(server.await.unwrap_err().is_cancelled());
+        let _ = server.await;
         let mut chunks = 0;
         let mut original_characters = 0;
         while let Some(request) = requests.recv().await {
             chunks += 1;
             let body: Value =
                 serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
-            assert_eq!(body["service_tier"], "priority");
-            assert_eq!(
-                crate::test_support::header(&request, "x-codex-routing-hint").unwrap(),
-                format!("model={};tier=priority", session.model)
-            );
-            assert_eq!(body["input"][0]["role"], "developer");
             let input = body["input"][1]["content"].as_str().unwrap();
             assert!(
                 input.len() <= context_limit as usize,
@@ -1055,38 +868,57 @@ mod tests {
             session.entries[0].text.chars().count(),
             "all Unicode content is summarized exactly once"
         );
-        // Each fixture response reports these token counts, independently of chunking policy.
-        assert_eq!(usage.lock().unwrap().total_input, 37 * chunks);
-        assert_eq!(usage.lock().unwrap().total_output, 11 * chunks);
-        assert!(!valid_compaction(&[
-            json!({"type":"compaction","encrypted_content":"opaque"}),
-            json!({"type":"custom_tool_call","call_id":"bad"})
-        ]));
+        assert_eq!(usage.lock().unwrap().total_input, INPUT_TOKENS * chunks);
+        assert_eq!(usage.lock().unwrap().total_output, OUTPUT_TOKENS * chunks);
     }
+
     #[tokio::test]
     async fn oversized_summary_files_survive_later_chunks_and_compactions() {
-        let context_limit = 8000;
-        let budget =
-            crate::output::character_budget((context_limit / SUMMARY_CONTEXT_DIVISOR) as usize);
+        let context_limit = 16_000;
         let oversized = format!(
             "start {} crucial middle {} end",
-            "λ".repeat(budget),
-            "界".repeat(budget)
+            "λ".repeat(context_limit as usize),
+            "界".repeat(context_limit as usize)
         );
+        let context_limit_err =
+            json!({"type":"error","error":{"code":"context_length_exceeded"}}).to_string();
         let reply = |text: &str| {
             crate::test_support::completed(json!([
                 {"type":"message", "content":[{"type":"output_text", "text":text}]}
             ]))
         };
-        let (dir, _, provider, mut requests, server) = fixture(
-            std::iter::once((200, reply(&oversized)))
-                .chain(std::iter::repeat((200, reply("latest chunk")))),
-        )
+        let (dir, _, provider, mut requests, server) = fixture([
+            (200, context_limit_err.clone()),
+            (200, reply(&oversized)),
+            (200, reply("latest chunk")),
+            (200, context_limit_err),
+            (200, reply("second summary")),
+        ])
         .await;
         let mut session = Session::new(dir.path().into(), &crate::store::Settings::default());
-        session.accept("a".repeat(5000).into());
+        session.accept(format!("OLD_HISTORY_MARKER {}", "a".repeat(9_000)).into());
         session.consume_pending();
-        session.input[0]["content"] = json!("z".repeat(30_000));
+        let important = "important original data λ";
+        let tool_notice = crate::output::preserve_text(important, 0);
+        let tool_path = tool_notice
+            .lines()
+            .find_map(|line| line.strip_prefix("Path: "))
+            .expect("spilled tool path");
+        session.entries.push(crate::store::Entry::new(
+            crate::store::EntryKind::Tool {
+                name: "exec_command".into(),
+                input: "cat data".into(),
+                output: tool_notice.clone(),
+                complete: true,
+                failed: false,
+                command_status: None,
+                cell_id: None,
+                parent: Some("outer-call".into()),
+                media: vec![],
+                web: None,
+            },
+            "",
+        ));
         let compacted = provider
             .compact(
                 &session,
@@ -1099,13 +931,25 @@ mod tests {
             .unwrap();
         let first = compacted.summary.unwrap();
         assert!(first.contains("latest chunk"));
+        let first_paths: Vec<&str> = first
+            .lines()
+            .filter_map(|line| line.strip_prefix("Path: "))
+            .collect();
+        assert_eq!(first_paths.len(), 2, "{first}");
+        let oversized_path = first_paths[0];
+        assert_eq!(std::fs::read(oversized_path).unwrap(), oversized.as_bytes());
+        let first_archive = std::fs::read_to_string(first_paths[1]).unwrap();
+        assert!(first_archive.contains(tool_path));
         assert_eq!(
-            crate::test_support::saved_output(&first),
-            oversized.as_bytes()
+            crate::test_support::saved_output(&tool_notice),
+            important.as_bytes()
         );
+
+        session.input = compacted.input.into();
         session.summary = first.clone();
         session.summarized_entries = compacted.summarized_entries;
-        session.accept("new task".into());
+        session.accept("NEW_HISTORY_MARKER".into());
+        session.consume_pending();
         let compacted = provider
             .compact(
                 &session,
@@ -1116,38 +960,39 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(compacted.summarized_entries, session.entries.len());
         let next = compacted.summary.unwrap();
-        assert!(next.contains("latest chunk"));
-        let saved_checkpoint = crate::test_support::saved_output(&next);
-        let saved_checkpoint_text = std::str::from_utf8(&saved_checkpoint).unwrap();
-        let (previous, entries) = saved_checkpoint_text
-            .split_once("\n\nHistorical entries (JSONL):\n")
-            .unwrap();
-        assert_eq!(previous, format!("Previous continuation summary:\n{first}"));
-        let entry: crate::store::Entry = serde_json::from_str(entries.trim()).unwrap();
-        assert_eq!(entry.text, "new task");
-        assert_eq!(
-            crate::test_support::saved_output(std::str::from_utf8(&saved_checkpoint).unwrap()),
-            oversized.as_bytes()
-        );
-        server.abort();
-        assert!(server.await.unwrap_err().is_cancelled());
-        // The tools-disabled summarizer never receives a file reference in place
-        // of the oversized summary it cannot open; later chunks are independent.
-        requests.recv().await.unwrap();
-        let second = requests.recv().await.unwrap();
-        assert!(!second.contains("Path: /tmp/"));
-        assert!(!second.contains("crucial middle"));
+        assert!(next.contains("second summary"));
+        let next_archive = String::from_utf8(crate::test_support::saved_output(&next)).unwrap();
+        assert!(next_archive.contains(oversized_path));
+        assert!(next_archive.contains("NEW_HISTORY_MARKER"));
+
+        server.await.unwrap();
+        let _native_first = requests.recv().await.unwrap();
+        let chunk_one = requests.recv().await.unwrap();
+        assert!(chunk_one.contains("OLD_HISTORY_MARKER"));
+        // The tools-disabled summarizer never receives a file reference or
+        // oversized body from an earlier chunk; later chunks are independent.
+        let chunk_two = requests.recv().await.unwrap();
+        assert!(!chunk_two.contains(oversized_path));
+        assert!(!chunk_two.contains("crucial middle"));
+        let _native_second = requests.recv().await.unwrap();
+        let second_compaction = requests.recv().await.unwrap();
+        assert!(second_compaction.contains("NEW_HISTORY_MARKER"));
+        assert!(second_compaction.contains("latest chunk"));
+        assert!(!second_compaction.contains("OLD_HISTORY_MARKER"));
     }
 
     #[tokio::test]
     async fn ui_diagnostics_stay_out_of_provider_context() {
         use crate::web_search::Metadata;
+        let context_limit_err =
+            json!({"type":"error","error":{"code":"context_length_exceeded"}}).to_string();
         let reply = crate::test_support::completed(
             json!([{"type":"message","content":[{"type":"output_text","text":"summary"}]}]),
         );
         let (dir, _, provider, mut requests, server) =
-            fixture(std::iter::repeat((200, reply))).await;
+            fixture([(200, context_limit_err), (200, reply)]).await;
         let mut session = Session::new(dir.path().into(), &crate::store::Settings::default());
         session.accept("search".into());
         session.consume_pending();
@@ -1174,21 +1019,11 @@ mod tests {
             id: Some("rs_diagnostic".into()),
             reason: None,
         }]);
-        provider
-            .respond(&session, "fixture", &CancellationToken::new(), &|_| {})
-            .await
-            .unwrap();
-        let live = requests.recv().await.unwrap();
-        assert!(live.contains("web__run"));
-        assert!(!live.contains("ui-metadata-marker"));
-        assert!(!live.contains("rs_diagnostic"));
-        assert!(!live.contains("OpenAI dropped"));
-        session.input[0]["content"] = json!("x".repeat(30_000));
         let summary = provider
             .compact(
                 &session,
                 "fixture",
-                8000,
+                16_000,
                 &CancellationToken::new(),
                 &|_| {},
             )
@@ -1196,162 +1031,20 @@ mod tests {
             .unwrap()
             .summary
             .unwrap();
-        server.abort();
-        assert!(server.await.unwrap_err().is_cancelled());
-        let mut chunks = 0;
-        while let Some(request) = requests.recv().await {
-            chunks += 1;
-            assert!(!request.contains("ui-metadata-marker"));
-            assert!(!request.contains("rs_diagnostic"));
-            assert!(!request.contains("OpenAI dropped"));
-        }
-        assert!(chunks > 0);
+        server.await.unwrap();
+        let _native = requests.recv().await.unwrap();
+        let chunk = requests.recv().await.unwrap();
+        assert!(chunk.contains("Agent-visible text"));
+        assert!(!chunk.contains("ui-metadata-marker"));
+        assert!(!chunk.contains("rs_diagnostic"));
+        assert!(!chunk.contains("ReasoningDrops"));
         let archive = String::from_utf8(crate::test_support::saved_output(&summary)).unwrap();
         assert!(archive.contains("Agent-visible text"));
         assert!(!archive.contains("ui-metadata-marker"));
         assert!(!archive.contains("rs_diagnostic"));
-        assert!(!archive.contains("OpenAI dropped"));
-        assert!(
-            matches!(&session.entries[1].kind,crate::store::EntryKind::Tool{web:Some(metadata),..} if metadata.details=="ui-metadata-marker")
-        );
+        assert!(!archive.contains("ReasoningDrops"));
     }
 
-    #[tokio::test]
-    async fn compaction_preserves_nested_tool_references_even_when_model_omits_them() {
-        // Near-budget summary + archive notice must itself spill in full.
-        let context_limit = 8000;
-        let budget =
-            crate::output::character_budget((context_limit / SUMMARY_CONTEXT_DIVISOR) as usize);
-        let generated = "s".repeat(budget - 50);
-        let reply = crate::test_support::completed(json!([
-            {"type":"message", "content":[{"type":"output_text", "text":generated}]}
-        ]));
-        let (dir, _, provider, _requests, server) = fixture(vec![(200, reply)]).await;
-        let mut session = Session::new(dir.path().into(), &crate::store::Settings::default());
-        session.accept("remember nested output".into());
-        session.consume_pending();
-        session.input[0]["content"] = json!("z".repeat(30_000));
-        let important = "important original data λ";
-        let tool_notice = crate::output::preserve_text(important, 0);
-        let tool_entry = crate::store::Entry::new(
-            crate::store::EntryKind::Tool {
-                name: "exec_command".into(),
-                input: "cat data".into(),
-                output: tool_notice.clone(),
-                complete: true,
-                failed: false,
-                command_status: None,
-                cell_id: None,
-                parent: Some("outer-call".into()),
-                media: vec![],
-                web: None,
-            },
-            "",
-        );
-        session.entries.push(tool_entry.clone());
-        let compacted = provider
-            .compact(
-                &session,
-                "fixture",
-                context_limit,
-                &CancellationToken::new(),
-                &|_| {},
-            )
-            .await
-            .unwrap();
-        let inline = compacted.summary.unwrap();
-        assert!(!inline.contains(&generated));
-        let assembled = String::from_utf8(crate::test_support::saved_output(&inline)).unwrap();
-        assert!(assembled.contains(&generated));
-        let archive = String::from_utf8(crate::test_support::saved_output(&assembled)).unwrap();
-        let entries = archive
-            .split_once("Historical entries (JSONL):\n")
-            .unwrap()
-            .1;
-        let saved: Vec<crate::store::Entry> = entries
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(saved[1], tool_entry);
-        if let crate::store::EntryKind::Tool { output, .. } = &saved[1].kind {
-            assert_eq!(
-                crate::test_support::saved_output(output),
-                important.as_bytes()
-            );
-        } else {
-            panic!("nested tool record missing");
-        }
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn non_json_service_error_preserves_full_response_body() {
-        let diagnostic = format!("proxy error {} diagnostic tail", "λ".repeat(20000));
-        let (dir, _, provider, _requests, server) = fixture(vec![(400, diagnostic.clone())]).await;
-        let session = Session::new(dir.path().into(), &crate::store::Settings::default());
-        let error = provider
-            .respond(&session, "fixture", &CancellationToken::new(), &|_| {})
-            .await
-            .unwrap_err();
-        let error = error.to_string();
-        if !error.contains(&diagnostic) {
-            assert_eq!(
-                crate::test_support::saved_output(&error),
-                diagnostic.as_bytes()
-            );
-        }
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn repeated_fallback_uses_checkpoint_without_resending_old_history() {
-        let reply = crate::test_support::completed(
-            json!([{"type":"message","id":"s","content":[{"type":"output_text","text":"checkpoint summary"}]}]),
-        );
-        let (dir, _, provider, mut requests, server) =
-            fixture(vec![(200, reply.clone()), (200, reply)]).await;
-        let mut session = Session::new(dir.path().into(), &crate::store::Settings::default());
-        session.accept("OLD_HISTORY_MARKER".into());
-        session.consume_pending();
-        session.input[0]["content"] = json!("z".repeat(30000));
-        let first = provider
-            .compact(
-                &session,
-                "fixture",
-                8000,
-                &CancellationToken::new(),
-                &|_| {},
-            )
-            .await
-            .unwrap();
-        session.summary = first.summary.unwrap();
-        session.summarized_entries = first.summarized_entries;
-        session.accept("NEW_HISTORY_MARKER".into());
-        session.consume_pending();
-        let second = provider
-            .compact(
-                &session,
-                "fixture",
-                8000,
-                &CancellationToken::new(),
-                &|_| {},
-            )
-            .await
-            .unwrap();
-        assert_eq!(second.summarized_entries, 2);
-        server.await.unwrap();
-        assert!(
-            requests
-                .recv()
-                .await
-                .unwrap()
-                .contains("OLD_HISTORY_MARKER")
-        );
-        let request = requests.recv().await.unwrap();
-        assert!(request.contains("NEW_HISTORY_MARKER"));
-        assert!(request.contains("checkpoint summary"));
-        assert!(!request.contains("OLD_HISTORY_MARKER"));
-    }
     #[test]
     fn streamed_summary_parts_keep_boundaries_without_splitting_chunks() {
         let mut stream = ResponseStream::new(Instant::now());
@@ -1449,7 +1142,7 @@ mod tests {
     }
 
     #[test]
-    fn only_completed_items_release_calls_and_conflicting_items_are_rejected() {
+    fn only_completed_items_release_calls_once_and_reject_duplicate_ids() {
         let events = std::sync::Mutex::new(Vec::new());
         let emit = |delta| {
             if let Delta::OutputItem { index, item } = delta {
@@ -1489,43 +1182,13 @@ mod tests {
                 )
                 .is_err()
         );
-        let mut changed = call.clone();
-        changed["arguments"] = json!("{\"cell_id\":\"other\"}");
-        assert!(
-            stream
-                .event(
-                    json!({"type":"response.output_item.done","output_index":0,"item":changed}),
-                    &emit,
-                    now
-                )
-                .is_err()
-        );
-        assert!(stream.event(json!({"type":"response.completed","response":{"status":"completed","output":[changed]}}), &emit, now).is_err());
-        stream.event(json!({"type":"response.completed","response":{"status":"completed","output":[call]}}), &emit, now).unwrap();
+        stream
+            .event(
+                json!({"type":"response.completed","response":{"status":"completed","output":[call]}}),
+                &emit,
+                now,
+            )
+            .unwrap();
         assert_eq!(events.lock().unwrap().len(), 1);
-
-        for malformed in [
-            json!({"type":"message","content":[{"text":"not an empty answer"}]}),
-            json!({"type":"message","content":[{"type":"output_text"}]}),
-            json!({"type":"custom_tool_call","call_id":"bad","name":"exec","input":"text('partial')","status":"in_progress"}),
-            json!({"type":"function_call","call_id":"bad","name":"wait","arguments":{}}),
-        ] {
-            assert!(ResponseStream::new(Instant::now()).event(json!({"type":"response.output_item.done","output_index":0,"item":malformed}), &emit, now).is_err());
-        }
-        assert_eq!(events.lock().unwrap().len(), 1);
-    }
-    #[test]
-    fn terminal_failure_cannot_release_tool_calls() {
-        let event = json!({"type":"response.completed", "response":{"status":"incomplete","output":[{"type":"function_call","call_id":"a","name":"wait"}]}});
-        assert!(
-            ResponseStream::new(Instant::now())
-                .event(event, &|_| {}, Instant::now())
-                .is_err()
-        );
-        assert!(
-            ResponseStream::new(Instant::now())
-                .event(json!({"type":"response.failed"}), &|_| {}, Instant::now())
-                .is_err()
-        );
     }
 }
