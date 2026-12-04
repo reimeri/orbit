@@ -167,6 +167,7 @@ impl Harness {
                             conversation.pending_activity.lock().expect("activity lock")
                                 .push(crate::store::activity::Sample::new(snapshot, &completed));
                             let answer = reconcile_text(&mut session, &completed.output);
+                            session.record_reasoning_drops(&completed.reasoning_drops);
                             conversation.changed();
                             answer
                         };

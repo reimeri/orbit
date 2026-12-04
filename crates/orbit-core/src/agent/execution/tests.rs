@@ -148,6 +148,185 @@ async fn steering_accepted_at_the_idle_boundary_dates_only_the_last_answer() {
     ));
 }
 
+#[tokio::test]
+async fn reasoning_drop_notices_survive_clean_continuation_and_full_replay() -> Result<()> {
+    let mut f = Fixture::new().await;
+    let a = json!({"type":"reasoning","action":"removed","id":"rs_a","reason":"prefix_mismatch"});
+    let b = json!({"type":"reasoning","action":"removed","id":"rs_b","reason":"other_reason"});
+    let completion = |id: &str, output: Value, transformations: Value| {
+        json!({"type":"response.completed","response":{"status":"completed","id":id,
+            "output":output,"input_transformations":transformations}})
+        .to_string()
+    };
+    f.request().await.reply.send(completion(
+        "tool-response",
+        json!([call("run", "text('done')")]),
+        json!([
+            null, {"type":"reasoning","action":"kept"}, {"type":"message","action":"removed"},
+            {"type":"reasoning","action":"removed","reason":"turn_boundary"}, a, a, b
+        ]),
+    ))?;
+    let chained = f.request().await;
+    assert_eq!(chained.body["previous_response_id"], "tool-response");
+    assert_eq!(chained.body["input"][0]["call_id"], "run");
+    let notices = |session: &Session| {
+        session
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                if let EntryKind::ReasoningDrops { items } = &entry.kind {
+                    Some((
+                        entry.text.clone(),
+                        items.iter().map(|item| item.id.clone()).collect::<Vec<_>>(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = (
+        "OpenAI dropped 2 reasoning items: prefix_mismatch, other_reason".into(),
+        vec![Some("rs_a".into()), Some("rs_b".into())],
+    );
+    assert_eq!(notices(&f.saved()), std::slice::from_ref(&first));
+    chained.reply.send(completed(json!([])))?;
+    f.settled().await;
+
+    // A new harness reads the durable session and has no parked socket.
+    let store = f.h.store.clone();
+    let reopened = Harness::with_provider(
+        store.clone(),
+        vec![],
+        Provider::fixture(store, f.endpoint.clone()),
+    )?;
+    let id = f.c.id.clone();
+    reopened.send(&id, "more", "Continue".into(), Settings::default())?;
+    let full = f.request().await;
+    assert!(full.body.get("previous_response_id").is_none());
+    assert!(
+        full.body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "custom_tool_call_output")
+    );
+    assert!(!full.body.to_string().contains("prefix_mismatch"));
+    full.reply
+        .send(completion("replay", json!([]), json!([a, b])))?;
+    until(reopened.subscribe(), || {
+        !reopened.get(&id).unwrap().is_turn_active()
+    })
+    .await;
+    assert_eq!(
+        notices(&reopened.store.load_session(&id)?),
+        std::slice::from_ref(&first)
+    );
+
+    reopened.send(&id, "next", "One more".into(), Settings::default())?;
+    let next = f.request().await;
+    next.reply.send(completion(
+        "last",
+        json!([]),
+        json!([b, {"type":"reasoning","action":"removed","id":"rs_c"}]),
+    ))?;
+    until(reopened.subscribe(), || {
+        !reopened.get(&id).unwrap().is_turn_active()
+    })
+    .await;
+    assert_eq!(
+        notices(&reopened.store.load_session(&id)?),
+        [
+            first,
+            (
+                "OpenAI dropped 1 reasoning item".into(),
+                vec![Some("rs_c".into())]
+            )
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn anonymous_reasoning_drops_only_reset_when_context_is_replaced() -> Result<()> {
+    let mut f = Fixture::new().await;
+    let settings = Settings::default();
+    let id = f.c.id.clone();
+    let anonymous = json!({"type":"reasoning","action":"removed","reason":"prefix_mismatch"});
+    let unknown = json!({"type":"reasoning","action":"removed","id":123,"reason":false});
+    let completion = |items: Value, output: Value| {
+        json!({"type":"response.completed","response":{
+            "status":"completed","output":output,"input_transformations":items
+        }})
+        .to_string()
+    };
+    f.request().await.reply.send(completion(
+        json!([anonymous, anonymous, unknown]),
+        json!([]),
+    ))?;
+    f.settled().await;
+    // A decrease and rebound is not a new high, even without identifiable items.
+    for (submission, reports) in [
+        ("decrease", json!([anonymous, unknown])),
+        ("rebound", json!([anonymous, anonymous, unknown])),
+    ] {
+        f.h.send(&id, submission, "Continue".into(), settings.clone())?;
+        f.request()
+            .await
+            .reply
+            .send(completion(reports, json!([])))?;
+        f.settled().await;
+    }
+    let mut expected = vec!["OpenAI dropped 3 reasoning items: prefix_mismatch"];
+    for boundary in [
+        "failed compaction",
+        "successful compaction",
+        "account change",
+    ] {
+        if boundary == "account change" {
+            f.h.edit(&id, |s| s.context_account = Some("previous account".into()))?;
+        } else {
+            f.h.compact(&id, settings.clone())?;
+            let req = f.request().await;
+            req.reply.send(if boundary == "failed compaction" {
+                json!({"type":"response.failed","response":{"error":{"message":"fixture failure"}}})
+                    .to_string()
+            } else {
+                // A drop on the compaction request itself doesn't belong in chat.
+                completion(
+                    json!([{"type":"reasoning","action":"removed","id":"compaction-only"}]),
+                    json!([{"type":"compaction","encrypted_content":"opaque"}]),
+                )
+            })?;
+            f.settled().await;
+        }
+        f.h.send(&id, boundary, "Continue".into(), settings.clone())?;
+        let req = f.request().await;
+        assert!(!req.body.to_string().contains("prefix_mismatch"));
+        req.reply.send(completion(
+            json!([unknown, anonymous, anonymous, anonymous]),
+            json!([]),
+        ))?;
+        f.settled().await;
+        expected.push(if boundary == "failed compaction" {
+            "OpenAI dropped 1 reasoning item: prefix_mismatch"
+        } else {
+            "OpenAI dropped 4 reasoning items: prefix_mismatch"
+        });
+        let saved = f.saved();
+        assert_eq!(
+            saved
+                .entries
+                .iter()
+                .filter(|e| matches!(e.kind, EntryKind::ReasoningDrops { .. }))
+                .map(|e| e.text.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    Ok(())
+}
+
 fn call(id: &str, source: &str) -> Value {
     json!({"type":"custom_tool_call", "id":format!("item-{id}"), "call_id":id,
         "name":"exec", "input":source, "status":"completed"})

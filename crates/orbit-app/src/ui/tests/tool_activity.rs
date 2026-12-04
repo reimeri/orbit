@@ -649,3 +649,65 @@ fn tool_panel_stop_targets_its_owner_once_without_toggling_raw_input() {
         }
     }
 }
+
+#[tokio::test]
+async fn reasoning_drop_details_are_visible_and_copyable_only_when_expanded() {
+    let mut app = app();
+    let path = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, path).await;
+    let summary = "OpenAI dropped 1 reasoning item: prefix_mismatch";
+    let notice = Entry::new(
+        EntryKind::ReasoningDrops {
+            items: vec![orbit_core::store::ReasoningDrop {
+                id: Some("rs_detail".into()),
+                reason: Some("prefix_mismatch".into()),
+            }],
+        },
+        summary,
+    );
+    let id = notice.id.clone();
+    app.harness
+        .as_ref()
+        .unwrap()
+        .edit(app.selected.as_ref().unwrap(), |s| {
+            s.entries = vec![
+                Entry::new(EntryKind::Reasoning, "prior reasoning"),
+                notice,
+                Entry::new(EntryKind::Reply { final_at: None }, "Done"),
+            ]
+            .into();
+        })
+        .unwrap();
+    dispatch(&mut app, Message::Changed).await;
+
+    // Select across the entire notice: hidden detail must not leak into a copy.
+    for expanded in [false, true, false] {
+        let visible = chat_text(&app);
+        assert!(visible.contains(summary) && visible.contains("Details"));
+        assert_eq!(visible.contains("rs_detail"), expanded);
+        assert!(app.details.groups.is_empty());
+        {
+            let mut selection = app.chat_selection.borrow_mut();
+            selection.anchor = Some(Position {
+                entry: 1,
+                block: 0,
+                byte: 0,
+            });
+            selection.focus = Some(Position {
+                entry: 2,
+                block: 0,
+                byte: 4,
+            });
+        }
+        let copied = copied_text(app.update_inner(Message::CopySelection)).await;
+        assert_eq!(
+            copied,
+            if expanded {
+                format!("{summary}\n\nrs_detail · prefix_mismatch\n\nDone")
+            } else {
+                format!("{summary}\n\nDone")
+            }
+        );
+        dispatch(&mut app, Message::ToggleEntry(id.clone())).await;
+    }
+}

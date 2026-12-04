@@ -1,6 +1,20 @@
 use super::*;
 use iced::widget::column;
 
+pub(super) fn reasoning_drop_details(items: &[orbit_core::store::ReasoningDrop]) -> String {
+    items
+        .iter()
+        .map(|item| {
+            format!(
+                "{} · {}",
+                item.id.as_deref().unwrap_or("No item ID"),
+                item.reason.as_deref().unwrap_or("No reason supplied")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl App {
     pub(super) fn append_transcript(&mut self) {
         let Some(session) = &self.current_session else {
@@ -669,20 +683,47 @@ impl App {
             EntryKind::Notice if activity::subagent_notice(entry).is_some() => {
                 self.subagent_notice_view(entry, index)
             }
-            EntryKind::Notice => container(chat_selection::plain(
-                &entry.text,
-                12.,
-                Some(colors.warning),
-                self.chat_selection.clone(),
-                Position {
-                    entry: index,
-                    block: 0,
-                    byte: 0,
-                },
-            ))
-            .padding(12)
-            .style(card)
-            .into(),
+            EntryKind::Notice | EntryKind::ReasoningDrops { .. } => {
+                let mut block = column![chat_selection::plain(
+                    &entry.text,
+                    12.,
+                    Some(colors.warning),
+                    self.chat_selection.clone(),
+                    Position {
+                        entry: index,
+                        block: 0,
+                        byte: 0,
+                    },
+                )]
+                .spacing(6);
+                if let EntryKind::ReasoningDrops { items } = &entry.kind {
+                    let open = self.details.expanded.contains(&entry.id);
+                    block = block.push(
+                        theme::button(
+                            row![chevron_icon(open), text("Details").size(12)]
+                                .spacing(6)
+                                .align_y(iced::Center),
+                        )
+                        .on_press(Message::ToggleEntry(entry.id.clone()))
+                        .padding([4, 2])
+                        .style(theme::text_button),
+                    );
+                    if open {
+                        block = block.push(chat_selection::plain(
+                            &reasoning_drop_details(items),
+                            12.,
+                            Some(colors.muted),
+                            self.chat_selection.clone(),
+                            Position {
+                                entry: index,
+                                block: 1,
+                                byte: 0,
+                            },
+                        ));
+                    }
+                }
+                container(block).padding(12).style(card).into()
+            }
             EntryKind::Reasoning => {
                 let content: Element<'_, Message> =
                     if let Some(markdown) = self.markdown.get(&entry.id) {

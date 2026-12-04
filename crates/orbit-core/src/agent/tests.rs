@@ -1081,6 +1081,7 @@ fn turn_usage_sums_only_response_streaming_time_and_resets_on_start() {
         let mut usage = conversation.turn_usage.lock().unwrap();
         for (output, seconds) in [(17, 2), (43, 3)] {
             usage.record_response(&crate::provider::Response {
+                reasoning_drops: vec![],
                 output: vec![],
                 usage: crate::store::Usage {
                     output,

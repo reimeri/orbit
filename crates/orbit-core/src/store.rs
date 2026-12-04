@@ -2,6 +2,7 @@
 pub mod activity;
 mod forks;
 mod note_images;
+mod reasoning_drops;
 use crate::{
     agent::subagents::Profile,
     history::{History, Record},
@@ -12,6 +13,8 @@ use anyhow::{Context, Result, bail};
 pub use forks::ForkOrigin;
 pub(crate) use note_images::remove_note_image_dir;
 pub use note_images::{NoteImage, PublishedImage};
+pub use reasoning_drops::ReasoningDrop;
+use reasoning_drops::ReportedDrops;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -362,6 +365,9 @@ pub enum EntryKind {
     },
     Reasoning,
     Notice,
+    ReasoningDrops {
+        items: Vec<ReasoningDrop>,
+    },
     Tool {
         name: String,
         input: String,
@@ -526,6 +532,8 @@ pub struct Session {
     /// Sidebar category and filing time; absent for active sessions.
     pub filing: Option<Filing>,
     pub context_account: Option<String>,
+    #[serde(default)]
+    pub(crate) reported_drops: ReportedDrops,
 }
 pub(crate) fn title_excerpt(text: &str, limit: usize) -> Option<String> {
     text.lines()
@@ -573,6 +581,7 @@ impl Session {
             unchecked_completion: false,
             filing: None,
             context_account: None,
+            reported_drops: Default::default(),
         }
     }
     pub(crate) fn latest_effort_update(&self) -> Option<&Value> {

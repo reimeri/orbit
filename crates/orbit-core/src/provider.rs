@@ -1,7 +1,7 @@
 use crate::{
     auth::{Auth, safe_error},
     code_mode,
-    store::{Session, Usage},
+    store::{EntryKind, ReasoningDrop, Session, Usage},
 };
 use anyhow::{Context, Result, bail};
 mod websocket;
@@ -61,6 +61,7 @@ pub enum Delta {
 }
 #[derive(Debug)]
 pub struct Response {
+    pub reasoning_drops: Vec<ReasoningDrop>,
     pub first_output_latency: Option<Duration>,
     pub streaming_time: Duration,
     pub output: Vec<Value>,
@@ -214,10 +215,14 @@ impl Provider {
         // Summarize bounded plaintext chunks when the context is already too large, or the
         // model lacks native compaction. Never cut tool-call/output pairs into invalid input.
         let max_bytes = (context_limit / 2).min(100_000) as usize;
-        let mut history = session
-            .entries
-            .range(session.summarized_entries)
-            .filter(|entry| !matches!(entry.kind, crate::store::EntryKind::Reasoning))
+        let context_entries = || {
+            session
+                .entries
+                .range(session.summarized_entries)
+                .filter(|entry| !matches!(entry.kind, EntryKind::ReasoningDrops { .. }))
+        };
+        let mut history = context_entries()
+            .filter(|entry| !matches!(entry.kind, EntryKind::Reasoning))
             .map(|entry| {
                 // Keep references, tool relationships and notices, but never put
                 // display-only backend metadata in a summarizer request.
@@ -239,7 +244,7 @@ impl Provider {
                 .as_bytes(),
             1024 * 1024,
         );
-        for entry in session.entries.range(session.summarized_entries) {
+        for entry in context_entries() {
             let mut context_entry = entry.clone();
             if let crate::store::EntryKind::Tool { web, .. } = &mut context_entry.kind {
                 *web = None;
@@ -605,7 +610,31 @@ impl ResponseStream<'_> {
                 for (index, item) in output.iter().enumerate() {
                     self.complete_item(index, item.clone(), emit)?;
                 }
+                // Optional diagnostics must never turn a valid completion into a retry.
+                let reasoning_drops = response["input_transformations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| {
+                        item["type"] == "reasoning"
+                            && item["action"] == "removed"
+                            && item["reason"] != "turn_boundary"
+                    })
+                    .map(|item| {
+                        let field = |key: &str| {
+                            item[key]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        };
+                        ReasoningDrop {
+                            id: field("id"),
+                            reason: field("reason"),
+                        }
+                    })
+                    .collect();
                 return Ok(Some(Response {
+                    reasoning_drops,
                     first_output_latency: self.first_token.map(|first| first - self.sent_at),
                     streaming_time: self.first_token.map_or(Duration::ZERO, |start| now - start),
                     output,
@@ -1112,7 +1141,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_ui_metadata_stays_out_of_provider_context() {
+    async fn ui_diagnostics_stay_out_of_provider_context() {
         use crate::web_search::Metadata;
         let reply = crate::test_support::completed(
             json!([{"type":"message","content":[{"type":"output_text","text":"summary"}]}]),
@@ -1141,6 +1170,10 @@ mod tests {
             },
             "",
         ));
+        session.record_reasoning_drops(&[ReasoningDrop {
+            id: Some("rs_diagnostic".into()),
+            reason: None,
+        }]);
         provider
             .respond(&session, "fixture", &CancellationToken::new(), &|_| {})
             .await
@@ -1148,6 +1181,8 @@ mod tests {
         let live = requests.recv().await.unwrap();
         assert!(live.contains("web__run"));
         assert!(!live.contains("ui-metadata-marker"));
+        assert!(!live.contains("rs_diagnostic"));
+        assert!(!live.contains("OpenAI dropped"));
         session.input[0]["content"] = json!("x".repeat(30_000));
         let summary = provider
             .compact(
@@ -1167,11 +1202,15 @@ mod tests {
         while let Some(request) = requests.recv().await {
             chunks += 1;
             assert!(!request.contains("ui-metadata-marker"));
+            assert!(!request.contains("rs_diagnostic"));
+            assert!(!request.contains("OpenAI dropped"));
         }
         assert!(chunks > 0);
         let archive = String::from_utf8(crate::test_support::saved_output(&summary)).unwrap();
         assert!(archive.contains("Agent-visible text"));
         assert!(!archive.contains("ui-metadata-marker"));
+        assert!(!archive.contains("rs_diagnostic"));
+        assert!(!archive.contains("OpenAI dropped"));
         assert!(
             matches!(&session.entries[1].kind,crate::store::EntryKind::Tool{web:Some(metadata),..} if metadata.details=="ui-metadata-marker")
         );

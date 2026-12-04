@@ -37,6 +37,19 @@ an authorized subscription, compare frame sizes for an image prompt, its tool
 result and a later user message without logging content. Only the first frame
 should upload the original image; a new image must still be uploaded when added.
 
+## Reasoning drop notices
+
+If OpenAI reports removing reasoning items from a normal request, Orbit adds a
+warning to that chat when the response completes. **Details** shows the reported
+item IDs and reasons. Nothing is deleted from the transcript, and the notice
+does not interrupt the turn or go back to the model. Routine `turn_boundary`
+removals are not shown.
+
+Replaying a context after reconnecting or reopening a session won't repeat a
+notice for the same item IDs. For items without IDs, Orbit reports increases in
+the count for each reason. Compaction and account changes start a new context;
+forks inherit what was already reported at their branch point.
+
 ## Reasoning effort
 
 The first turn sets the request-level effort for the model. Changing effort on a

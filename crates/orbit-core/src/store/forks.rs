@@ -67,6 +67,8 @@ struct ContextState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unanswered_submissions: Vec<String>,
     account: Option<String>,
+    #[serde(default)]
+    reported_drops: ReportedDrops,
     input_tokens: u64,
 }
 
@@ -123,6 +125,7 @@ impl Session {
                     summarized_entries: self.summarized_entries,
                     unanswered_submissions: boundary.unanswered_submissions,
                     account: self.context_account.clone(),
+                    reported_drops: self.reported_drops.clone(),
                     input_tokens: self.usage.input,
                 },
             }),
@@ -171,6 +174,8 @@ impl Session {
         fork.unanswered_submissions
             .clone_from(&point.context.unanswered_submissions);
         fork.context_account.clone_from(&point.context.account);
+        fork.reported_drops
+            .clone_from(&point.context.reported_drops);
         fork.usage.input = point.context.input_tokens;
         fork.points.records = self
             .points
@@ -412,6 +417,10 @@ mod tests {
             source.entries[1].text = "updated tool status".into();
             source.input = vec![compact.clone()].into();
             source.context_account = Some("prior".into());
+            source.record_reasoning_drops(&[ReasoningDrop {
+                id: Some("rs_seen".into()),
+                reason: None,
+            }]);
             source.summary = "past summary".into();
             source.summarized_entries = source.entries.len();
             source.checkpoint()?;
@@ -432,7 +441,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let fork = db.load_session(&fork.id)?;
+        let mut fork = db.load_session(&fork.id)?;
         assert_eq!(fork.input.len(), 1);
         assert_eq!(fork.input[0], compact);
         assert_eq!(fork.context_account.as_deref(), Some("prior"));
@@ -441,7 +450,20 @@ mod tests {
         assert!(fork.entries.by_id("second").is_none());
         assert!(fork.pending_submissions.is_empty() && !fork.interrupted);
         assert_eq!(fork.draft, "different");
-        let nested = fork.fork("first", &settings)?;
+        // Both branches see the same report; only the earlier checkpoint predates it.
+        let report = [ReasoningDrop {
+            id: Some("rs_seen".into()),
+            reason: None,
+        }];
+        let size = fork.entries.len();
+        fork.record_reasoning_drops(&report);
+        assert_eq!(fork.entries.len(), size);
+        let mut nested = fork.fork("first", &settings)?;
+        nested.record_reasoning_drops(&report);
+        assert_eq!(
+            nested.entries.iter().last().unwrap().text,
+            "OpenAI dropped 1 reasoning item"
+        );
         assert_eq!(nested.origin.as_ref().unwrap().family, source.id);
         assert_eq!(nested.input.len(), 2);
         assert_eq!(nested.input[1], before);

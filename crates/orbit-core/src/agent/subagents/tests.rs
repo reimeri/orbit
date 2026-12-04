@@ -166,6 +166,44 @@ fn answer(text: &str) -> String {
 }
 
 #[tokio::test]
+async fn child_reasoning_drops_do_not_warn_or_suppress_the_parent() -> Result<()> {
+    let mut f = Fixture::new().await;
+    let run = f.spawn(Profile::Explore, None, "inspect")?;
+    let reply = |reason: &str| {
+        let mut event: Value = serde_json::from_str(&answer("Finished")).unwrap();
+        event["response"]["input_transformations"] =
+            json!([{"type":"reasoning","action":"removed","id":"rs_shared","reason":reason}]);
+        event.to_string()
+    };
+    f.request().await.reply.send(reply("child_reason"))?;
+    let parent = f.request().await;
+    assert_eq!(parent.body["prompt_cache_key"], f.parent);
+    assert!(!parent.body.to_string().contains("child_reason"));
+    parent.reply.send(reply("parent_reason"))?;
+    until(f.h.subscribe(), || {
+        !f.h.get(&f.parent).unwrap().is_turn_active()
+    })
+    .await;
+    for (session, reason) in [
+        (&run.session_id, "child_reason"),
+        (&f.parent, "parent_reason"),
+    ] {
+        let saved = f.h.store.load_session(session)?;
+        let warnings: Vec<_> = saved
+            .entries
+            .iter()
+            .filter(|e| matches!(e.kind, EntryKind::ReasoningDrops { .. }))
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(
+            warnings,
+            [format!("OpenAI dropped 1 reasoning item: {reason}")]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn child_activity_tracks_streamed_reasoning_and_message_text() {
     let mut f = Fixture::new().await;
     let run = f

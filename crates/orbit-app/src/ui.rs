@@ -2696,8 +2696,10 @@ impl App {
                 }
                 if let Some(session) = &self.current_session
                     && let Some(index) = session.entries.index_of(&id)
+                    && let block = self.activity.block(index)
+                    && block.summary.is_some()
                 {
-                    let head = self.activity.block(index).range.start;
+                    let head = block.range.start;
                     self.details.groups.insert(session.entries[head].id.clone());
                 }
                 self.rebuild_transcript();
@@ -2875,7 +2877,23 @@ impl App {
                                 {
                                     vec![]
                                 }
-                                EntryKind::User { .. } | EntryKind::Notice => {
+                                EntryKind::ReasoningDrops { items }
+                                    if self.details.expanded.contains(&entry.id) =>
+                                {
+                                    vec![
+                                        chat_selection::Block {
+                                            text: entry.text.clone(),
+                                            separator: "\n\n",
+                                        },
+                                        chat_selection::Block {
+                                            text: transcript::reasoning_drop_details(items),
+                                            separator: "\n\n",
+                                        },
+                                    ]
+                                }
+                                EntryKind::User { .. }
+                                | EntryKind::Notice
+                                | EntryKind::ReasoningDrops { .. } => {
                                     vec![chat_selection::Block {
                                         text: entry.text.clone(),
                                         separator: "\n\n",

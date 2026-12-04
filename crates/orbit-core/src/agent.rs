@@ -1583,6 +1583,7 @@ impl Harness {
             if s.context_account != account && s.context_account.is_some() {
                 s.consume_pending();
                 s.input = plaintext_context(&s).into();
+                s.reported_drops = Default::default();
                 s.effort_baseline = None;
                 s.usage.input = 0;
                 s.entries.push(Entry::new(EntryKind::Notice, "ChatGPT account changed. Rebuilt context from the preserved transcript; encrypted provider context was not sent to the new account."));
@@ -1782,6 +1783,7 @@ impl Harness {
             let mut session = conversation.state.lock().expect("session lock");
             anyhow::ensure!(!cancel.is_cancelled(), "Compaction cancelled");
             session.input = input.input.into();
+            session.reported_drops = Default::default();
             if let Some(update) = snapshot.latest_effort_update() {
                 session.input.push(update.clone());
             }
