@@ -219,7 +219,7 @@ async fn local_chat_links_keep_confirmation_and_invalid_links_report_errors() {
 }
 
 #[tokio::test]
-async fn steering_labels_live_only_in_queued_bubbles_not_the_composer() {
+async fn steering_bubbles_are_faded_only_until_consumed() {
     let mut app = app();
     let root = app.smoke_dir.clone().unwrap();
     stored_session(&mut app, root).await;
@@ -234,28 +234,59 @@ async fn steering_labels_live_only_in_queued_bubbles_not_the_composer() {
     })
     .unwrap();
     app.refresh();
-    assert!(!chat_text(&app).to_lowercase().contains("steering"));
-
+    let peak_contrast = |app: &App, index: usize| {
+        use iced::advanced::Renderer as _;
+        let mut renderer = header_renderer();
+        let size = iced::Size::new(200., 80.);
+        let mut ui = iced_runtime::UserInterface::build(
+            app.entry_view(&app.current().unwrap().entries[index], index),
+            size,
+            iced_runtime::user_interface::Cache::new(),
+            &mut renderer,
+        );
+        let preset = app.preset();
+        renderer.reset(iced::Rectangle::with_size(size));
+        ui.draw(
+            &mut renderer,
+            &preset.theme,
+            &iced::advanced::renderer::Style {
+                text_color: preset.colors.text,
+            },
+            mouse::Cursor::Unavailable,
+        );
+        let pixels = crate::test_renderer::screenshot(
+            &mut renderer,
+            iced::Size::new(size.width as u32, size.height as u32),
+            1.,
+            preset.colors.background,
+        );
+        let background = preset.colors.background.into_rgba8();
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| {
+                (0..3)
+                    .map(|c| u32::from(p[c].abs_diff(background[c])))
+                    .sum::<u32>()
+            })
+            .max()
+            .unwrap()
+    };
+    let normal = peak_contrast(&app, 0);
     h.edit(&id, |s| {
-        for submission in ["steer-1", "steer-2"] {
-            s.accept_submission(submission.into(), "Same text".into(), true);
-        }
+        s.accept_submission("steer".into(), "Same text".into(), true);
     })
     .unwrap();
     app.refresh();
-    assert!(!entry_text(&app, 0).contains("Steering"));
-    for index in [1, 2] {
-        assert!(entry_text(&app, index).contains("Steering"));
-    }
-    assert_eq!(chat_text(&app).matches("Steering").count(), 2);
-    assert!(!chat_text(&app).contains("steering message(s)"));
+    assert_eq!(entry_text(&app, 1), "Same text");
+    assert!(!chat_text(&app).to_lowercase().contains("steering"));
+    let pending = peak_contrast(&app, 1);
+    assert!(pending > 0 && pending < normal);
 
     h.edit(&id, Session::consume_pending).unwrap();
     app.refresh();
-    assert!(!chat_text(&app).contains("Steering"));
-    for index in 0..3 {
-        assert_eq!(entry_text(&app, index), "Same text");
-    }
+    assert_eq!(peak_contrast(&app, 1), normal);
     conversation.running.store(false, Ordering::Release);
 }
 

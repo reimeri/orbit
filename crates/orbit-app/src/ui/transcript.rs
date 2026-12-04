@@ -719,18 +719,10 @@ impl App {
                 if let EntryKind::User {
                     attachments,
                     tagged_files,
-                    steering,
                     questionnaire,
                     ..
                 } = &entry.kind
                 {
-                    if *steering {
-                        content = content.push(
-                            text("Steering · waiting for the next boundary")
-                                .size(11)
-                                .color(colors.accent),
-                        );
-                    }
                     if questionnaire.is_none() {
                         for media in attachments {
                             content =
@@ -797,8 +789,20 @@ impl App {
                         paint,
                     ));
                 }
-                if matches!(entry.kind, EntryKind::User { .. }) {
-                    container(content).padding(12).style(card).into()
+                if let EntryKind::User { steering, .. } = entry.kind {
+                    let bubble = container(content).padding(12).style(card);
+                    if steering {
+                        // Blend the whole bubble, including thumbnails, into the chat background.
+                        stack![
+                            bubble,
+                            container(space().width(Fill).height(Fill)).style(|_| {
+                                container::background(colors.background.scale_alpha(0.35))
+                            }),
+                        ]
+                        .into()
+                    } else {
+                        bubble.into()
+                    }
                 } else {
                     container(content).padding([6, 12]).width(Fill).into()
                 }
