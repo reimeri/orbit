@@ -78,6 +78,8 @@ struct Order {
 pub struct Worker {
     sender: mpsc::UnboundedSender<BoxFuture<'static, ()>>,
     order: RefCell<Order>,
+    #[cfg(test)]
+    independent_of: RefCell<Option<watch::Receiver<()>>>,
     catalog: Arc<Mutex<CatalogWriter>>,
 }
 impl Worker {
@@ -95,8 +97,16 @@ impl Worker {
         Self {
             sender,
             order: RefCell::default(),
+            #[cfg(test)]
+            independent_of: RefCell::default(),
             catalog: Arc::new(Mutex::new(CatalogWriter { committed })),
         }
+    }
+
+    /// Fail at registration rather than deadlocking on the held predecessor.
+    #[cfg(test)]
+    pub(crate) fn require_independent_of(&self, held: &Lane) {
+        *self.independent_of.borrow_mut() = Some(self.order.borrow().lanes[held].clone());
     }
 
     pub fn run_in(
@@ -150,6 +160,13 @@ impl Worker {
         } else {
             before.extend(order.lanes.drain().map(|(_, r)| r));
             order.barrier = Some(tail);
+        }
+        #[cfg(test)]
+        if let Some(held) = self.independent_of.borrow().as_ref() {
+            assert!(
+                !before.iter().any(|r| r.same_channel(held)),
+                "job queued behind the held filing lane"
+            );
         }
         let (reply, result) = oneshot::channel();
         self.sender

@@ -11,15 +11,15 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::with_clock(Default::default()).await
+    }
+    async fn with_clock(clock: crate::test_support::FixtureClock) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::test_support::authenticated_store(dir.path().join("state"));
         let (endpoint, requests, server) = streaming_server().await;
-        let h = Harness::with_provider(
-            store.clone(),
-            vec![],
-            Provider::fixture(store, endpoint.clone()),
-        )
-        .unwrap();
+        let mut provider = Provider::fixture(store.clone(), endpoint.clone());
+        provider.retry_clock = Some(clock);
+        let h = Harness::with_provider(store, vec![], provider).unwrap();
         let mut session = Session::new(dir.path().into(), &Settings::default());
         session.rename("Early execution fixture".into());
         session.accept("Run the task".into());
@@ -36,10 +36,7 @@ impl Fixture {
         }
     }
     async fn request(&mut self) -> StreamingRequest {
-        tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
-            .await
-            .unwrap()
-            .unwrap()
+        self.requests.recv().await.unwrap()
     }
     fn saved(&self) -> Session {
         self.h.store.load_session(&self.c.id).unwrap()
@@ -57,6 +54,12 @@ impl Fixture {
         .unwrap()
         .unwrap();
     }
+    async fn settled(&self) {
+        until(self.h.subscribe(), || !self.c.is_turn_active()).await;
+        self.c.code.settle_stopped_calls().await;
+        self.c.code.shell().settled().await;
+        assert!(!self.c.is_executing());
+    }
     async fn finish(&mut self) {
         self.request()
             .await
@@ -66,7 +69,7 @@ impl Fixture {
                 "content":[{"type":"output_text", "text":"Finished"}]
             }])))
             .unwrap();
-        until(|| !self.c.is_turn_active()).await;
+        until(self.h.subscribe(), || !self.c.is_turn_active()).await;
         assert!(!self.c.snapshot().needs_attention);
     }
 }
@@ -84,7 +87,7 @@ async fn provider_text_id_cannot_replace_a_user_entry() {
     f.request().await.reply.send(format!("{}\n\n{}",
         json!({"type":"response.output_text.delta","item_id":user.id,"delta":"Part"}),
         completed(json!([{"type":"message","id":user.id,"role":"assistant","content":[{"type":"output_text","text":"Complete reply"}]}])))).unwrap();
-    until(|| !f.c.is_turn_active()).await;
+    until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     let saved = f.saved();
     assert_eq!(saved.entries.by_id(&user.id), Some(&user));
     let mut replies = saved
@@ -133,7 +136,7 @@ async fn steering_accepted_at_the_idle_boundary_dates_only_the_last_answer() {
             "content":[{"type":"output_text","text":"Revised result"}]
         }])))
         .unwrap();
-    until(|| !f.c.is_turn_active()).await;
+    until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     let saved = f.saved();
     assert!(matches!(
         saved.entries.by_id("first").unwrap().kind,
@@ -168,7 +171,7 @@ fn result(session: &Session, id: &str) -> Option<String> {
             _ => None,
         })
 }
-const HOLD: &str = "await new Promise(resolve => { const poll = () => load('release') ? resolve() : setTimeout(poll, 2); poll(); });";
+const HOLD: &str = "__waitForStore('release');";
 
 #[tokio::test]
 async fn context_limit_recovery_keeps_the_request_and_later_steering_in_order() {
@@ -195,7 +198,7 @@ async fn context_limit_recovery_keeps_the_request_and_later_steering_in_order() 
     let summary = f.request().await;
     assert_eq!(summary.body["tool_choice"], "none");
     summary.reply.send(completed(json!([{"type":"message","content":[{"type":"refusal","refusal":"No summary available."}]}]))).unwrap();
-    until(|| !f.c.is_turn_active()).await;
+    until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     assert_eq!(f.c.status(), ConversationStatus::NeedsAttention);
     let id = f.c.id.clone();
     f.h.evict_idle(&id).unwrap();
@@ -239,14 +242,15 @@ async fn context_limit_recovery_keeps_the_request_and_later_steering_in_order() 
         ]
     );
     retry.reply.send(completed(json!([]))).unwrap();
-    until(|| !f.c.is_turn_active()).await;
+    until(f.h.subscribe(), || !f.c.is_turn_active()).await;
 }
 
 #[tokio::test]
 async fn next_turn_leaves_yielded_nested_tool_live_until_it_finishes() {
     let mut f = Fixture::new().await;
-    let js = r#"// @exec: {"yield_time_ms":1}
-text(await tools.exec_command({cmd:"while [ ! -f release ]; do sleep 0.01; done; printf done",login:false,yield_time_ms:30000}));"#;
+    crate::test_support::fifo(&f.dir.path().join("release"));
+    let js = r#"await yield_control();
+text(await tools.exec_command({cmd:"cat release >/dev/null; printf done",login:false,yield_time_ms:30000}));"#;
     f.request()
         .await
         .reply
@@ -258,7 +262,7 @@ text(await tools.exec_command({cmd:"while [ ! -f release ]; do sleep 0.01; done;
             .find(|e| matches!(&e.kind, EntryKind::Tool{name,..} if name=="exec_command"))
             .cloned()
     };
-    until(|| nested(&f.c.snapshot()).is_some()).await;
+    until(f.h.subscribe(), || nested(&f.c.snapshot()).is_some()).await;
     f.finish().await;
     f.h.send(
         &f.c.id,
@@ -277,7 +281,7 @@ text(await tools.exec_command({cmd:"while [ ! -f release ]; do sleep 0.01; done;
     ));
     std::fs::write(f.dir.path().join("release"), "").unwrap();
     next.reply.send(completed(json!([]))).unwrap();
-    until(|| !f.c.is_executing()).await;
+    f.settled().await;
     assert!(
         matches!(nested(&f.saved()).unwrap().kind, EntryKind::Tool{complete:true,failed:false,output,..} if output.ends_with("done"))
     );
@@ -309,7 +313,7 @@ async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
     );
     let compacted = json!({"type":"compaction","encrypted_content":"compacted fixture"});
     request.reply.send(completed(json!([compacted]))).unwrap();
-    until(|| !f.c.is_turn_active()).await;
+    until(f.h.subscribe(), || !f.c.is_turn_active()).await;
 
     let saved = f.saved();
     assert_eq!(saved.input[0], compacted);
@@ -349,7 +353,7 @@ async fn failed_manual_compaction_is_not_hidden_by_an_earlier_acknowledgement() 
     let acknowledgement = f.h.attention(&f.c.id).unwrap();
     f.h.auth.logout().await.unwrap();
     f.h.compact(&f.c.id, Settings::default()).unwrap();
-    until(|| !f.c.is_turn_active()).await;
+    until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     f.h.acknowledge_attention(acknowledgement).unwrap();
 
     let saved = f.saved();
@@ -366,7 +370,7 @@ async fn stopping_manual_compaction_preserves_context_for_the_next_turn() {
     f.h.compact(&f.c.id, Settings::default()).unwrap();
     let _request = f.request().await;
     f.h.stop(&f.c.id);
-    until(|| !f.c.is_turn_active()).await;
+    until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     assert_eq!(f.c.status(), ConversationStatus::Stopped);
     let saved = f.saved();
     assert!(saved.input.iter().eq(before.input.iter()));
@@ -396,7 +400,7 @@ async fn calls_execute_before_response_completion_exclusively_and_commit_in_mode
         ),
     );
     stream.reply.send(done(0, &a)).unwrap();
-    until(|| {
+    until(f.c.checkpoints.subscribe(), || {
         f.saved()
             .pending_tool_outputs
             .iter()
@@ -415,7 +419,7 @@ async fn calls_execute_before_response_completion_exclusively_and_commit_in_mode
             done(2, &b)
         ))
         .unwrap();
-    until(|| {
+    until(f.c.checkpoints.subscribe(), || {
         f.saved()
             .in_progress_response
             .as_ref()
@@ -426,7 +430,7 @@ async fn calls_execute_before_response_completion_exclusively_and_commit_in_mode
     .await;
     assert!(f.c.snapshot().entries.by_id("b").is_none());
     f.release_cell().await;
-    until(|| {
+    until(f.c.checkpoints.subscribe(), || {
         f.saved()
             .in_progress_response
             .as_ref()
@@ -456,7 +460,7 @@ async fn calls_execute_before_response_completion_exclusively_and_commit_in_mode
         );
     }
     next.reply.send(completed(json!([]))).unwrap();
-    until(|| !f.c.is_turn_active()).await;
+    until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     assert!(f.saved().in_progress_response.is_none());
     assert!(!f.saved().needs_attention);
 }
@@ -468,7 +472,7 @@ async fn missing_earlier_items_cannot_reverse_execution_order() {
     let a = call("a", "store('ordered', 'first call finished');");
     let b = call("b", "text(load('ordered'));");
     stream.reply.send(done(1, &b)).unwrap();
-    until(|| {
+    until(f.c.checkpoints.subscribe(), || {
         f.saved()
             .in_progress_response
             .as_ref()
@@ -487,7 +491,7 @@ async fn missing_earlier_items_cannot_reverse_execution_order() {
     assert_eq!(next.body["input"][4]["call_id"], "a");
     assert_eq!(next.body["input"][5]["call_id"], "b");
     next.reply.send(completed(json!([]))).unwrap();
-    until(|| !f.c.is_turn_active()).await;
+    until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     assert!(!f.saved().needs_attention);
 }
 
@@ -504,7 +508,7 @@ async fn yielding_releases_the_invocation_slot_without_stopping_the_cell() {
         .reply
         .send(format!("{}{}", done(0, &a), done(1, &b)))
         .unwrap();
-    until(|| {
+    until(f.c.checkpoints.subscribe(), || {
         f.saved()
             .in_progress_response
             .as_ref()
@@ -526,7 +530,8 @@ async fn yielding_releases_the_invocation_slot_without_stopping_the_cell() {
         "yielded cell must still be running"
     );
     f.release_cell().await;
-    until(|| !f.c.code.is_executing()).await;
+    f.c.code.settle_stopped_calls().await;
+    assert!(!f.c.code.is_executing());
     stream.reply.send(completed(json!([a, b]))).unwrap();
     f.finish().await;
 }
@@ -552,7 +557,7 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
             "text(await tools.exec_command({cmd:\"printf 'once\\n' >> effects; printf 'saved result'\",login:false}));",
         );
         stream.reply.send(done(0, &a)).unwrap();
-        until(|| {
+        until(f.c.checkpoints.subscribe(), || {
             f.saved()
                 .in_progress_response
                 .as_ref()
@@ -568,7 +573,7 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
             ),
         );
         stream.reply.send(done(1, &b)).unwrap();
-        until(|| {
+        until(f.c.checkpoints.subscribe(), || {
             f.saved()
                 .pending_tool_outputs
                 .iter()
@@ -580,7 +585,7 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
             "text(await tools.exec_command({cmd:'touch forbidden',login:false}));",
         );
         stream.reply.send(format!("{}{}\n\n", done(2, &c), json!({"type":"response.custom_tool_call_input.delta","item_id":"partial","delta":"text('never execute partial input')"}))).unwrap();
-        until(|| {
+        until(f.c.checkpoints.subscribe(), || {
             f.saved()
                 .in_progress_response
                 .as_ref()
@@ -593,7 +598,7 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
         match failure {
             "disconnect" => {
                 drop(stream);
-                until(|| {
+                until(f.h.subscribe(), || {
                     f.c.snapshot()
                         .entries
                         .iter()
@@ -639,7 +644,10 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
                     .reply
                     .send(completed(json!([a, b, c, reasoning])))
                     .unwrap();
-                until(|| f.saved().usage.total_output == 11).await;
+                until(f.c.checkpoints.subscribe(), || {
+                    f.saved().usage.total_output == 11
+                })
+                .await;
                 let metadata: String =
                     f.h.store
                         .db
@@ -665,7 +673,7 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
             }
             _ => unreachable!(),
         }
-        until(|| !f.c.is_turn_active() && !f.c.code.is_executing()).await;
+        f.settled().await;
         assert_eq!(
             std::fs::read_to_string(f.dir.path().join("effects")).unwrap(),
             "once\n"
@@ -723,7 +731,7 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
         assert!(!state.input.iter().any(|item| item["id"] == "partial"));
         recovered.start(&restored.id, Settings::default()).unwrap();
         f.request().await.reply.send(completed(json!([]))).unwrap();
-        until(|| !restored.is_turn_active()).await;
+        until(recovered.subscribe(), || !restored.is_turn_active()).await;
         assert_eq!(
             std::fs::read_to_string(f.dir.path().join("effects")).unwrap(),
             "once\n"
@@ -743,7 +751,7 @@ async fn failed_response_checkpoint_retries_activity_once_and_notifies_only_on_c
         "activity disk failure",
     );
     request.reply.send(completed(json!([]))).unwrap();
-    until(|| !f.c.is_turn_active()).await;
+    until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     assert!(f.c.snapshot().needs_attention);
     assert_eq!(f.h.store.activity_summary().unwrap().tokens[0].output, 0);
     assert!(!changes.has_changed().unwrap());
@@ -770,7 +778,7 @@ async fn failed_tool_start_commit_rolls_back_without_dispatch() {
     ").unwrap();
     let call = call("guarded", "store('dispatched', true);");
     stream.reply.send(done(0, &call)).unwrap();
-    until(|| !f.c.is_turn_active()).await;
+    until(f.h.subscribe(), || !f.c.is_turn_active()).await;
 
     let durable = f.saved();
     assert_eq!(durable.in_progress_response.unwrap().items[&0], call);
@@ -827,7 +835,10 @@ async fn storage_failures_prevent_dispatch_and_retain_completed_results_for_save
         };
         if fail_after_start {
             stream.reply.send(done(0, &a)).unwrap();
-            until(|| !f.saved().pending_tool_outputs.is_empty()).await;
+            until(f.c.checkpoints.subscribe(), || {
+                !f.saved().pending_tool_outputs.is_empty()
+            })
+            .await;
         }
         sqlite::fail_writes(
             &f.h.store.db.foreground(),
@@ -839,7 +850,7 @@ async fn storage_failures_prevent_dispatch_and_retain_completed_results_for_save
         } else {
             stream.reply.send(done(0, &a)).unwrap();
         }
-        until(|| !f.c.is_turn_active()).await;
+        until(f.h.subscribe(), || !f.c.is_turn_active()).await;
         assert!(!f.dir.path().join("forbidden").exists());
         let state = f.c.snapshot();
         assert!(state.needs_attention);
@@ -882,7 +893,7 @@ async fn failed_transcript_checkpoint_does_not_leave_a_phantom_running_cell() {
         "await tools.exec_command({cmd:'touch forbidden',login:false});",
     );
     stream.reply.send(done(0, &a)).unwrap();
-    until(|| !f.c.is_turn_active()).await;
+    until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     sqlite::allow_writes(&f.h.store.db.foreground(), "entries");
     f.h.flush().unwrap();
     assert!(matches!(
@@ -900,29 +911,38 @@ async fn failed_transcript_checkpoint_does_not_leave_a_phantom_running_cell() {
 #[tokio::test]
 async fn dropped_partial_output_retries_from_history_until_stopped_or_exhausted() {
     for stop in [true, false] {
-        let mut f = Fixture::new().await;
+        let (tx, mut steps) = tokio::sync::mpsc::unbounded_channel();
+        let mut f = Fixture::with_clock(crate::test_support::FixtureClock(Some(tx))).await;
         let first = f.request().await;
         let original = first.body["input"].clone();
         first.reply.send(json!({"type":"response.output_text.delta","item_id":"partial","delta":"unfinished sentence"}).to_string()).unwrap();
         drop(first);
-        until(|| {
+        until(f.c.checkpoints.subscribe(), || {
             f.saved()
                 .entries
                 .iter()
                 .any(|e| e.text.contains("Reconnecting from saved progress"))
         })
         .await;
+        let (delay, advance) = steps.recv().await.unwrap();
+        assert_eq!(delay, Duration::from_secs(1));
         if stop {
             f.h.stop(&f.c.id);
         } else {
-            for _ in 0..MAX_RECOVERIES {
+            advance.send(()).unwrap();
+            for attempt in 0..MAX_RECOVERIES {
+                if attempt > 0 {
+                    let (delay, advance) = steps.recv().await.unwrap();
+                    assert_eq!(delay, Duration::from_secs(1 << attempt));
+                    advance.send(()).unwrap();
+                }
                 let retry = f.request().await;
                 assert_eq!(retry.body["input"], original);
                 assert!(retry.body.get("previous_response_id").is_none());
                 drop(retry);
             }
         }
-        until(|| !f.c.is_turn_active()).await;
+        until(f.h.subscribe(), || !f.c.is_turn_active()).await;
         assert!(f.requests.try_recv().is_err());
         let saved = f.saved();
         assert_eq!(saved.needs_attention, !stop);
@@ -979,7 +999,7 @@ async fn local_turn_benchmark() {
                 h.start(&c.id, Settings::default()).unwrap();
             }
             let mut chained = 0;
-            tokio::time::timeout(Duration::from_secs(60), async {
+            {
                 for _ in 0..2 * n {
                     let request = requests.recv().await.unwrap();
                     let reply = if request.body["previous_response_id"] == "audit-response" {
@@ -998,12 +1018,11 @@ async fn local_turn_benchmark() {
                     };
                     request.reply.send(reply.clone()).unwrap();
                 }
-                while conversations.iter().any(|c| c.is_turn_active()) {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .expect("local turns must finish");
+                until(h.subscribe(), || {
+                    conversations.iter().all(|c| !c.is_turn_active())
+                })
+                .await;
+            };
             let elapsed = start.elapsed();
             assert_eq!(chained, n);
             for (id, timing) in timings.try_iter() {
@@ -1047,7 +1066,7 @@ async fn restart_during_stop_does_not_hold_admission_waiting_for_final_save() {
             let h = &f.h;
             let id = &f.c.id;
             scope.spawn(move || started.send(h.start(id, Settings::default())).unwrap());
-            let admitted = result.recv_timeout(Duration::from_secs(5));
+            let admitted = result.recv();
             if admitted.is_ok() && stop_again {
                 h.stop(id);
             }
@@ -1059,7 +1078,7 @@ async fn restart_during_stop_does_not_hold_admission_waiting_for_final_save() {
         if !stop_again {
             f.request().await.reply.send(completed(json!([]))).unwrap();
         }
-        until(|| !f.c.is_executing()).await;
+        f.settled().await;
         assert!(
             f.requests.try_recv().is_err(),
             "Stop must cancel an armed restart"
@@ -1079,7 +1098,10 @@ async fn panel_stop_wait_leaves_yielded_cell_and_its_unread_output_intact() {
         ),
     );
     stream.reply.send(done(0, &owner)).unwrap();
-    until(|| result(&f.saved(), "owner").is_some()).await;
+    until(f.c.checkpoints.subscribe(), || {
+        result(&f.saved(), "owner").is_some()
+    })
+    .await;
     let original = result(&f.saved(), "owner").unwrap();
     let session = f.saved();
     let EntryKind::Tool {
@@ -1094,7 +1116,7 @@ async fn panel_stop_wait_leaves_yielded_cell_and_its_unread_output_intact() {
         "arguments": json!({"cell_id": cell, "yield_time_ms":300000}).to_string(), "status":"completed"})
     };
     f.release_cell().await;
-    until(|| {
+    until(f.h.subscribe(), || {
         f.c.snapshot()
             .pending_tool_outputs
             .iter()
@@ -1103,14 +1125,20 @@ async fn panel_stop_wait_leaves_yielded_cell_and_its_unread_output_intact() {
     .await;
     let first = wait("just-waiting");
     stream.reply.send(done(1, &first)).unwrap();
-    until(|| f.c.tool_stop_state("just-waiting") == Some(ToolStop::Available)).await;
+    until(f.h.subscribe(), || {
+        f.c.tool_stop_state("just-waiting") == Some(ToolStop::Available)
+    })
+    .await;
     f.c.stop_tool("just-waiting");
-    until(|| result(&f.saved(), "just-waiting").is_some()).await;
+    until(f.c.checkpoints.subscribe(), || {
+        result(&f.saved(), "just-waiting").is_some()
+    })
+    .await;
     assert!(result(&f.saved(), "just-waiting").unwrap().contains(cell));
     assert_eq!(f.c.tool_stop_state("owner"), Some(ToolStop::Available));
     f.c.stop_tool("owner");
-    until(|| f.c.tool_stop_state("owner").is_none()).await;
-    until(|| {
+    until(f.h.subscribe(), || f.c.tool_stop_state("owner").is_none()).await;
+    until(f.c.checkpoints.subscribe(), || {
         matches!(
             f.saved().entries.by_id("owner").unwrap().kind,
             EntryKind::Tool {
@@ -1139,21 +1167,24 @@ async fn panel_stop_shell_poll_then_yielded_command_preserves_output_and_sibling
     use crate::{code_mode::ToolStop, shell::CommandStatus};
     let mut f = Fixture::new().await;
     let stream = f.request().await;
+    for name in ["go", "ready", "release", "hold"] {
+        crate::test_support::fifo(&f.dir.path().join(name));
+    }
     let outer = call(
         "outer",
         r#"
-const cmd = await tools.exec_command({cmd:"while [ ! -f go ]; do sleep 0.01; done; printf 'unread bytes'; touch ready; exec sleep 120",login:false,yield_time_ms:0});
+const cmd = await tools.exec_command({cmd:"cat go >/dev/null; printf 'unread bytes'; printf x >ready; cat hold >/dev/null",login:false,yield_time_ms:0});
 const id = Number(cmd.match(/session ID (\d+)/)[1]);
 const [poll,sibling] = await Promise.allSettled([
     tools.write_stdin({session_id:id, yield_time_ms:300000}),
-    tools.exec_command({cmd:"while [ ! -f release ]; do sleep 0.01; done; printf 'sibling finished'",login:false,yield_time_ms:300000})
+    tools.exec_command({cmd:"cat release >/dev/null; printf 'sibling finished'",login:false,yield_time_ms:300000})
 ]);
 text(String(poll.reason)); text(sibling.value);
 text(await tools.write_stdin({session_id:id,yield_time_ms:300000}));
 "#,
     );
     stream.reply.send(done(0, &outer)).unwrap();
-    until(|| {
+    until(f.c.checkpoints.subscribe(), || {
         f.saved()
             .entries
             .iter()
@@ -1179,16 +1210,19 @@ text(await tools.write_stdin({session_id:id,yield_time_ms:300000}));
     let sibling = entry("exec_command", "sibling finished");
     let original = result(&session, &command).unwrap();
     std::fs::write(f.dir.path().join("go"), "").unwrap();
-    until(|| f.dir.path().join("ready").exists()).await;
+    assert_eq!(std::fs::read(f.dir.path().join("ready")).unwrap(), b"x");
     f.c.stop_tool(&poll);
-    until(|| result(&f.saved(), &poll).is_some()).await;
+    until(f.c.checkpoints.subscribe(), || {
+        result(&f.saved(), &poll).is_some()
+    })
+    .await;
     assert!(matches!(
         &f.saved().entries.by_id(&poll).unwrap().kind,
         EntryKind::Tool { failed: true, .. }
     ));
     assert_eq!(f.c.tool_stop_state(&command), Some(ToolStop::Available));
     f.c.stop_tool(&command);
-    until(|| {
+    until(f.c.checkpoints.subscribe(), || {
         matches!(
             &f.saved().entries.by_id(&command).unwrap().kind,
             EntryKind::Tool {

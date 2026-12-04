@@ -15,15 +15,7 @@ if [[ ! -x "$binary" ]]; then
     exit 1
 fi
 runtime=$(mktemp -d)
-weston_pid=
-cleanup() {
-    if [[ -n "$weston_pid" ]]; then
-        kill "$weston_pid" 2>/dev/null || true
-        wait "$weston_pid" 2>/dev/null || true
-    fi
-    rm -rf "$runtime"
-}
-trap cleanup EXIT
+trap 'rm -rf "$runtime"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 export XDG_RUNTIME_DIR="$runtime"
@@ -31,23 +23,14 @@ export WAYLAND_DISPLAY=orbit-smoke
 export ICED_BACKEND=wgpu
 unset DISPLAY WAYLAND_SOCKET
 
-weston --backend=headless --renderer=pixman --shell=kiosk "${output_args[@]}" \
-    --socket="$WAYLAND_DISPLAY" --idle-time=0 --no-config \
-    --log="$runtime/weston.log" >"$runtime/weston-stderr.log" 2>&1 &
-weston_pid=$!
-for ((attempt = 0; attempt < 100; attempt++)); do
-    [[ -S "$runtime/$WAYLAND_DISPLAY" ]] && break
-    kill -0 "$weston_pid" 2>/dev/null || break
-    sleep 0.1
-done
-if [[ ! -S "$runtime/$WAYLAND_DISPLAY" ]]; then
-    cat "$runtime/weston.log" "$runtime/weston-stderr.log" >&2
-    echo "Headless Wayland did not start. Re-enter nix develop and retry 'just smoke'." >&2
-    exit 1
-fi
-if ! bash "$(dirname "$0")/test-renderer.sh" timeout 60s "$binary" "${app_args[@]}" >"$runtime/app.log" 2>&1; then
+# Weston 16 runs the client when ready, in its own session. Record the
+# client's status explicitly: Weston's exit status is not the client's.
+if ! timeout --kill-after=5s 90s weston --backend=headless --renderer=pixman --shell=kiosk "${output_args[@]}" \
+    --socket="$WAYLAND_DISPLAY" --idle-time=0 --no-config --log="$runtime/weston.log" \
+    -- bash -c 'timeout --kill-after=5s 60s "$@"; echo "$?" >"$XDG_RUNTIME_DIR/client.status"' bash \
+        bash "$(dirname "$0")/test-renderer.sh" "$binary" "${app_args[@]}" >"$runtime/app.log" 2>&1 ||
+   [[ $(cat "$runtime/client.status" 2>/dev/null) != 0 ]]; then
     cat "$runtime/app.log" "$runtime/weston.log" >&2
-    echo "Window capture failed or timed out (renderer: $ICED_BACKEND)." >&2
     exit 1
 fi
 cat "$runtime/app.log"

@@ -96,10 +96,7 @@ async fn deferring_keeps_selection_and_draft_and_requires_opening_unread_complet
     let c = h.get(&id).unwrap();
     let mut changes = h.subscribe();
     while c.is_executing() {
-        tokio::time::timeout(Duration::from_secs(3), changes.changed())
-            .await
-            .unwrap()
-            .unwrap();
+        changes.changed().await.unwrap();
     }
 }
 

@@ -275,8 +275,13 @@ async fn read_info(
             &diff[..]
         };
         let (mut added, removed) = numstat(stats, files.as_mut())?;
-        let (untracked_added, unreadable) =
-            untracked_lines(&root, &untracked, deadline, &counts, files.as_mut())?;
+        let (untracked_added, unreadable) = untracked_lines(
+            &root,
+            &untracked,
+            || Instant::now() >= deadline,
+            &counts,
+            files.as_mut(),
+        )?;
         added += untracked_added;
         Ok::<_, String>((added, removed, unreadable, files.map(Arc::new)))
     })
@@ -322,7 +327,7 @@ fn numstat(bytes: &[u8], mut files: Option<&mut changes::Files>) -> Result<(u64,
 fn untracked_lines(
     root: &Path,
     paths: &[u8],
-    deadline: Instant,
+    expired: impl Fn() -> bool,
     counts: &LineCounts,
     mut files: Option<&mut changes::Files>,
 ) -> Result<(u64, usize), String> {
@@ -331,7 +336,7 @@ fn untracked_lines(
     let scan_start = Instant::now();
     let mut total = 0;
     for name in paths.split(|b| *b == 0).filter(|name| !name.is_empty()) {
-        if Instant::now() >= deadline {
+        if expired() {
             return Err("Git status timed out; will retry automatically".into());
         }
         let path = root.join(OsStr::from_bytes(name));
@@ -356,7 +361,7 @@ fn untracked_lines(
                 return Ok((hit.lines, version));
             }
             let file = read_pinned(&pinned)?;
-            let lines = count_lines(&file, deadline)?;
+            let lines = count_lines(&file, &expired)?;
             // Never memoize a partial scan or a file replaced/edited while we
             // read it. Check the open descriptor, not a new lookup by pathname.
             if FileVersion::from(&file.metadata()?) == version {
@@ -423,7 +428,7 @@ fn read_pinned(file: &std::fs::File) -> std::io::Result<std::fs::File> {
     std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-fn count_lines(file: &std::fs::File, deadline: Instant) -> std::io::Result<u64> {
+fn count_lines(file: &std::fs::File, expired: impl Fn() -> bool) -> std::io::Result<u64> {
     let mut reader = std::io::BufReader::new(file);
     // Match Git's binary-content heuristic (NUL in the first 8000 bytes).
     let first = reader.fill_buf()?;
@@ -434,7 +439,7 @@ fn count_lines(file: &std::fs::File, deadline: Instant) -> std::io::Result<u64> 
     let mut last = None;
     let mut buffer = [0; 8192];
     loop {
-        if Instant::now() >= deadline {
+        if expired() {
             return Err(std::io::ErrorKind::TimedOut.into());
         }
         let n = reader.read(&mut buffer)?;
@@ -761,14 +766,7 @@ mod tests {
             .add(dir.path(), WatchMask::ACCESS)
             .unwrap();
         let mut scan = |paths: &[u8], expected| {
-            let total = untracked_lines(
-                dir.path(),
-                paths,
-                Instant::now() + Duration::from_secs(15),
-                &counts,
-                None,
-            )
-            .unwrap();
+            let total = untracked_lines(dir.path(), paths, || false, &counts, None).unwrap();
             assert_eq!(total, (expected, 0));
             let mut buf = [0; 4096];
             match watcher.read_events(&mut buf) {

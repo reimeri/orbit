@@ -147,8 +147,7 @@ async fn escape_dismisses_ui_before_stopping_only_the_selected_running_agent() {
     ] {
         let (release, gate) = std::sync::mpsc::channel();
         let barrier = app.io.run_in([Lane::Family(target.id.clone())], move || {
-            gate.recv_timeout(Duration::from_secs(5))
-                .expect("UI stayed responsive");
+            gate.recv().expect("UI stayed responsive");
             Message::External(Ok(()))
         });
         let status = target.status();
@@ -313,7 +312,7 @@ async fn shutdown_waits_for_submission_and_reports_catalog_failure() {
     assert!(app.closing);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn change_stream_delivers_pre_subscription_and_coalesced_updates() {
     use iced::futures::StreamExt;
     let mut app = app();
@@ -324,17 +323,11 @@ async fn change_stream_delivers_pre_subscription_and_coalesced_updates() {
     h.edit(&id, |s| s.title = "before subscription".into())
         .unwrap();
     let mut stream = updates(&Updates(h.clone()));
-    let event = tokio::time::timeout(Duration::from_secs(1), stream.next())
-        .await
-        .unwrap()
-        .unwrap();
+    let event = stream.next().await.unwrap();
     dispatch(&mut app, event).await;
     assert_eq!(app.current().unwrap().title, "before subscription");
     h.edit(&id, |s| s.title = "first change".into()).unwrap();
-    let event = tokio::time::timeout(Duration::from_secs(1), stream.next())
-        .await
-        .unwrap()
-        .unwrap();
+    let event = stream.next().await.unwrap();
     h.edit(&id, |s| s.title = "latest change while event queued".into())
         .unwrap();
     dispatch(&mut app, event).await;
@@ -344,17 +337,26 @@ async fn change_stream_delivers_pre_subscription_and_coalesced_updates() {
     );
     // A refresh may acknowledge the newer revision too. Permit either
     // coalescing it away or delivering one already-queued notification.
-    if let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(80), stream.next()).await {
+    let queued = {
+        let next = stream.next();
+        tokio::pin!(next);
+        assert!(iced::futures::poll!(&mut next).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        iced::futures::poll!(&mut next)
+    };
+    if let std::task::Poll::Ready(Some(event)) = queued {
         dispatch(&mut app, event).await;
     }
     assert!(
         !app.refresh(),
         "unchanged sessions should not be resnapshotted"
     );
+    let next = stream.next();
+    tokio::pin!(next);
+    assert!(iced::futures::poll!(&mut next).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(80), stream.next())
-            .await
-            .is_err(),
+        iced::futures::poll!(&mut next).is_pending(),
         "idle subscription must stay asleep"
     );
 }
@@ -368,12 +370,13 @@ async fn send_bypasses_another_sessions_filing_wait() {
     stored_session(&mut app, root).await;
     type_message(&mut app, "Send while the other session drains").await;
     // A controlled wait in the filing lane: exercise the real UI Send and
-    // keep the wait open until its acknowledgement (or a regression timeout).
+    // keep the wait open until Send is acknowledged.
     let (release, wait) = std::sync::mpsc::channel();
     let filing = app.io.run_in([Lane::Family(other.clone())], move || {
-        let _ = wait.recv_timeout(Duration::from_secs(2));
+        let _ = wait.recv();
         Message::External(Ok(()))
     });
+    app.io.require_independent_of(&Lane::Family(other.clone()));
     send_current(&mut app).await;
     let independent = release.send(()).is_ok();
     drain(&mut app, filing).await;

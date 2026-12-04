@@ -38,19 +38,7 @@ async fn two_4k_import_probe() {
         path
     });
     let baseline = pss_kib();
-    let (done, stop) = std::sync::mpsc::channel::<()>();
-    let sampler = std::thread::spawn(move || {
-        let mut peak = baseline;
-        loop {
-            peak = peak.max(pss_kib());
-            if !matches!(
-                stop.recv_timeout(Duration::from_millis(5)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ) {
-                return peak;
-            }
-        }
-    });
+    let mut peak = baseline;
     let start = Instant::now();
     let mut tasks = SelectAll::new();
     for path in paths {
@@ -74,6 +62,7 @@ async fn two_4k_import_probe() {
             None => tasks.next().await.expect("pending import or selection"),
         };
         if let iced_runtime::Action::Output(message) = action {
+            peak = peak.max(pss_kib());
             let selected = matches!(message, Message::Selected(_));
             if matches!(message, Message::AttachmentLoaded(_)) {
                 prepared.push(start.elapsed());
@@ -90,8 +79,7 @@ async fn two_4k_import_probe() {
     }
     let ready = ready.unwrap();
     let published = start.elapsed();
-    done.send(()).unwrap();
-    let peak = sampler.join().unwrap();
+    peak = peak.max(pss_kib());
     let saved = app
         .harness
         .as_ref()
@@ -109,6 +97,6 @@ async fn two_4k_import_probe() {
             .all(|m| (m.width, m.height) == (3840, 2160))
     );
     eprintln!(
-        "selected={ready:?} prepared={prepared:?} both_published={published:?} baseline_pss={baseline} KiB peak_pss={peak} KiB"
+        "selected={ready:?} prepared={prepared:?} both_published={published:?} baseline_pss={baseline} KiB peak_event_pss={peak} KiB"
     );
 }

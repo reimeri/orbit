@@ -39,7 +39,7 @@ static GPU: LazyLock<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> = LazyLock::new
     })
 });
 
-fn engine() -> Engine {
+fn engine(shell: Shell) -> Engine {
     let (adapter, device, queue) = &*GPU;
     Engine::new(
         adapter,
@@ -51,14 +51,37 @@ fn engine() -> Engine {
             wgpu::TextureFormat::Rgba8Unorm
         },
         Some(Antialiasing::MSAAx4),
-        Shell::headless(),
+        shell,
     )
 }
 
-static ENGINE: LazyLock<Engine> = LazyLock::new(engine);
+static ENGINE: LazyLock<Engine> = LazyLock::new(|| engine(Shell::headless()));
 
 pub fn new(text_size: f32) -> iced::Renderer {
     iced::Renderer::new(ENGINE.clone(), iced::Font::DEFAULT, iced::Pixels(text_size))
+}
+
+/// Unlike the shared headless engine, this renderer can drive the window
+/// redraw requested when an asynchronous texture upload completes.
+pub fn with_redraw(text_size: f32) -> (iced::Renderer, tokio::sync::watch::Receiver<()>) {
+    struct Redraw(tokio::sync::watch::Sender<()>);
+    impl iced::advanced::graphics::shell::Notifier for Redraw {
+        fn request_redraw(&self) {
+            self.0.send_replace(());
+        }
+        fn invalidate_layout(&self) {
+            self.request_redraw();
+        }
+    }
+    let (tx, rx) = tokio::sync::watch::channel(());
+    (
+        iced::Renderer::new(
+            engine(Shell::new(Redraw(tx))),
+            iced::Font::DEFAULT,
+            iced::Pixels(text_size),
+        ),
+        rx,
+    )
 }
 
 pub fn screenshot(
@@ -187,7 +210,7 @@ fn growing_the_glyph_atlas_keeps_earlier_and_later_uploads() {
         .collect();
     assert!(expected.as_chunks::<4>().0.iter().any(|px| px[0] > 128));
     // Same device, independent empty atlas regardless of test order.
-    let mut cold = iced::Renderer::new(engine(), Font::DEFAULT, 16.into());
+    let mut cold = iced::Renderer::new(engine(Shell::headless()), Font::DEFAULT, 16.into());
     let actual = render(&mut cold, &glyphs);
     assert!(actual == expected, "atlas growth changed rendered glyphs");
 }

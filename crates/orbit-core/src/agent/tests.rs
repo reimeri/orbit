@@ -1,5 +1,4 @@
 use super::*;
-use std::time::Instant;
 #[test]
 #[ignore = "requires packaged CEF; run just browser-smoke"]
 fn native_browser_tool_returns_session_media() {
@@ -43,15 +42,7 @@ fn unrelated_send_and_stop_do_not_wait_for_session_persistence() {
         };
         let a = &a;
         let first = scope.spawn(move || send(&a.id));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let family = h.family(&a.id);
-        while family.try_lock().is_ok() {
-            assert!(
-                Instant::now() < deadline,
-                "first send never entered acceptance"
-            );
-            std::thread::yield_now();
-        }
+        a.persisted.wait_queued(Priority::Foreground, 1);
         let (tx, rx) = std::sync::mpsc::channel();
         let b = &b;
         let h = &h;
@@ -60,7 +51,7 @@ fn unrelated_send_and_stop_do_not_wait_for_session_persistence() {
             h.stop(&b.id);
             tx.send(()).unwrap();
         });
-        let independent = rx.recv_timeout(Duration::from_secs(2));
+        let independent = rx.recv();
         drop(disk);
         first.join().unwrap().unwrap();
         second.join().unwrap();
@@ -99,9 +90,7 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
         format!("Use {mention}").into(),
         settings.clone(),
     )?;
-    let req = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-        .await?
-        .unwrap();
+    let req = requests.recv().await.unwrap();
     let prefix = req.body["input"].as_array().unwrap().clone();
     assert_eq!(prefix[0]["role"], "developer");
     assert!(!prefix[0].to_string().contains("Prepare a release"));
@@ -121,16 +110,14 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
             .contains("First workflow revision")
     );
     req.reply.send(completed(json!([]))).unwrap();
-    until(|| !h.get(&id).unwrap().is_turn_active()).await;
+    until(h.subscribe(), || !h.get(&id).unwrap().is_turn_active()).await;
     h.evict_inactive(None)?;
     std::fs::write(
         &skill_file,
         "---\nname: release\ndescription: Updated release checklist\n---\nNew workflow body",
     )?;
     h.send(&id, "second", "Continue".into(), settings)?;
-    let req = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-        .await?
-        .unwrap();
+    let req = requests.recv().await.unwrap();
     let input = req.body["input"].as_array().unwrap();
     assert!(input.starts_with(&prefix));
     let suffix = &input[prefix.len()..];
@@ -144,7 +131,7 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
     assert_eq!(suffix[1]["content"], "Continue");
     assert!(!req.body.to_string().contains("New workflow body"));
     req.reply.send(completed(json!([]))).unwrap();
-    until(|| !h.get(&id).unwrap().is_turn_active()).await;
+    until(h.subscribe(), || !h.get(&id).unwrap().is_turn_active()).await;
     h.edit(&id, |s| s.usage.input = Settings::default().context_limit)?;
     h.send(
         &id,
@@ -152,9 +139,7 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
         format!("Now use {mention}").into(),
         Settings::default(),
     )?;
-    let req = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-        .await?
-        .unwrap();
+    let req = requests.recv().await.unwrap();
     assert_eq!(
         req.body["input"].as_array().unwrap().last().unwrap()["type"],
         "compaction_trigger"
@@ -164,9 +149,7 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
             json!([{"type":"compaction","encrypted_content":"opaque"}]),
         ))
         .unwrap();
-    let req = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-        .await?
-        .unwrap();
+    let req = requests.recv().await.unwrap();
     let fresh = req.body["input"].as_array().unwrap();
     assert!(fresh.iter().any(|item| item["role"] == "developer"
         && item.to_string().contains("Updated release checklist")));
@@ -180,7 +163,7 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
             .contains("New workflow body")
     );
     req.reply.send(completed(json!([]))).unwrap();
-    until(|| !h.get(&id).unwrap().is_turn_active()).await;
+    until(h.subscribe(), || !h.get(&id).unwrap().is_turn_active()).await;
     server.abort();
     Ok(())
 }
@@ -227,10 +210,7 @@ async fn project_guidance_changes_append_and_compaction_keeps_only_the_current_v
             settings.clone(),
         )
         .unwrap();
-        let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let request = requests.recv().await.unwrap();
         let input = request.body["input"].as_array().unwrap();
         assert_eq!(input[0]["role"], "developer");
         assert!(!input[0].to_string().contains("Use sapphire."));
@@ -249,10 +229,7 @@ async fn project_guidance_changes_append_and_compaction_keeps_only_the_current_v
             assert_eq!(suffix[1]["type"], "compaction_trigger");
             let compact = json!({"type":"compaction", "encrypted_content":"opaque"});
             request.reply.send(completed(json!([compact]))).unwrap();
-            let next = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let next = requests.recv().await.unwrap();
             previous = next.body["input"].as_array().unwrap().clone();
             assert_eq!(previous.len(), 5);
             assert_eq!(previous[0], input[0]);
@@ -268,7 +245,7 @@ async fn project_guidance_changes_append_and_compaction_keeps_only_the_current_v
             request.reply.send(completed(json!([response]))).unwrap();
         }
         previous.push(response);
-        until(|| !h.get(&id).unwrap().is_turn_active()).await;
+        until(h.subscribe(), || !h.get(&id).unwrap().is_turn_active()).await;
         // Exercise the durable context rather than an in-memory "already sent" flag.
         h.evict_inactive(None).unwrap();
     }
@@ -305,9 +282,7 @@ async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> 
             })?;
         }
         h.send(&id, &msg, msg.clone().into(), settings.clone())?;
-        let req = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-            .await?
-            .unwrap();
+        let req = requests.recv().await.unwrap();
         let input = req.body["input"].as_array().unwrap();
         assert_eq!(
             req.body["reasoning"]["effort"],
@@ -341,9 +316,7 @@ async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> 
                 assert_eq!(input[6]["content"], msg);
                 assert_eq!(input[7]["type"], "compaction_trigger");
                 req.reply.send(completed(json!([compact])))?;
-                let next = tokio::time::timeout(Duration::from_secs(5), requests.recv())
-                    .await?
-                    .unwrap();
+                let next = requests.recv().await.unwrap();
                 assert_eq!(next.body["reasoning"]["effort"], "low");
                 assert_eq!(
                     next.body["input"],
@@ -360,7 +333,7 @@ async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> 
                 req.reply.send(completed(json!([answer(turn)])))?;
             }
         }
-        until(|| !h.get(&id).unwrap().is_turn_active()).await;
+        until(h.subscribe(), || !h.get(&id).unwrap().is_turn_active()).await;
     }
     server.abort();
     Ok(())
@@ -448,20 +421,23 @@ async fn filing_persists_retries_and_only_accepted_messages_restore() {
         assert!(store.load_session(&c.id).unwrap().filing.is_none());
         let mut changes = h.subscribe();
         while c.is_executing() {
-            tokio::time::timeout(Duration::from_secs(3), changes.changed())
-                .await
-                .unwrap()
-                .unwrap();
+            changes.changed().await.unwrap();
         }
     }
 }
 
 fn start_lingering_command(c: &Conversation) {
+    let gate = c.code.shell().cwd().join(format!("hold-{}", c.id));
+    crate::test_support::fifo(&gate);
     let output = c.code.exec(
-        r#"text(await tools.exec_command({cmd:"sleep 60 & wait", login:false, yield_time_ms:0}));"#,
+        &format!(r#"text(await tools.exec_command({{cmd:"cat hold-{} >/dev/null", login:false, yield_time_ms:0}}));"#, c.id),
         "outer", &CancellationToken::new(),
     ).unwrap();
     assert!(output.contains("Process running with session ID"));
+    c.code
+        .shell()
+        .runtime()
+        .block_on(c.code.settle_stopped_calls());
 }
 
 #[test]
@@ -616,8 +592,9 @@ fn command_status_tracks_yielded_processes_without_polling() {
         let store = Store::open(dir.path().into()).unwrap();
         let h = Harness::new(store.clone(), vec![]).unwrap();
         let c = h.insert(Session::new(dir.path().into(), &Settings::default()));
+        crate::test_support::fifo(&dir.path().join("release"));
         let args = json!({
-            "cmd": format!("while [ ! -f release ]; do sleep 0.01; done; printf finished; exit {exit}"),
+            "cmd": format!("cat release >/dev/null; printf finished; exit {exit}"),
             "login": false, "tty": tty, "yield_time_ms": 0
         });
         let result = c
@@ -670,20 +647,17 @@ fn command_status_tracks_yielded_processes_without_polling() {
         } else {
             CommandStatus::Succeeded
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let saved = store.load_session(&c.id).unwrap();
-            if matches!(&saved.entries.by_id(&entry_id).unwrap().kind,
+        c.code
+            .shell()
+            .runtime()
+            .block_on(crate::test_support::until(
+                c.checkpoints.subscribe(),
+                || {
+                    let saved = store.load_session(&c.id).unwrap();
+                    matches!(&saved.entries.by_id(&entry_id).unwrap().kind,
                 EntryKind::Tool { command_status: Some(status), .. } if *status == expected)
-            {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "process status was not persisted automatically"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+                },
+            ));
         assert!(
             matches!(&c.snapshot().entries.by_id(&entry_id).unwrap().kind,
             EntryKind::Tool { complete: true, failed: false, output, .. } if output == &original_output),
@@ -928,10 +902,7 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
     let c = h.insert(session);
     let id = c.id.clone();
     h.send(&id, "initial", "Draft a report".into(), settings.clone())?;
-    let timeout = Duration::from_secs(5);
-    let first = tokio::time::timeout(timeout, requests.recv())
-        .await?
-        .unwrap();
+    let first = requests.recv().await.unwrap();
     let source = r#"for (const questions of [
         [{id:"audience",question:"Audience?",kind:"text"}, {id:"locale",question:"Which language?",kind:"text"}],
         [{id:"length",question:"Length?",kind:"text"}]
@@ -940,9 +911,7 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
         json!([{"type":"custom_tool_call","name":"exec","call_id":"ask","input":source}]),
     ))?;
     // A new model request, not just a yielded cell, before either answer.
-    let working = tokio::time::timeout(timeout, requests.recv())
-        .await?
-        .unwrap();
+    let working = requests.recv().await.unwrap();
     let out = working.body["input"]
         .as_array()
         .unwrap()
@@ -1032,22 +1001,16 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
     let mut completion: Value = serde_json::from_str(&completed(json!([])))?;
     completion["response"]["usage"]["input_tokens"] = json!(settings.context_limit);
     working.reply.send(completion.to_string())?;
-    let native = tokio::time::timeout(timeout, requests.recv())
-        .await?
-        .unwrap();
+    let native = requests.recv().await.unwrap();
     assert_eq!(
         native.body["input"].as_array().unwrap().last().unwrap()["type"],
         "compaction_trigger"
     );
     native.reply.send(completed(json!([])))?;
-    let summary = tokio::time::timeout(timeout, requests.recv())
-        .await?
-        .unwrap();
+    let summary = requests.recv().await.unwrap();
     assert_eq!(summary.body["tools"], json!([]));
     summary.reply.send(completed(json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Continue the report."}]}])))?;
-    let steered = tokio::time::timeout(timeout, requests.recv())
-        .await?
-        .unwrap();
+    let steered = requests.recv().await.unwrap();
     let inputs = steered.body["input"].as_array().unwrap();
     let answers: Vec<_> = inputs
         .iter()
@@ -1064,7 +1027,7 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
         );
     }
     steered.reply.send(completed(json!([])))?;
-    until(|| !c.is_executing()).await;
+    until(h.subscribe(), || !c.is_executing()).await;
     assert_eq!(c.status(), ConversationStatus::Completed);
 
     assert!(
@@ -1077,11 +1040,9 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
     h.send(&id, "next", "Check sources".into(), settings.clone())?;
     let front = h.take_notifications().pop().expect("outstanding question");
     assert_eq!(front.kind, notifications::Kind::Question(late.id.clone()));
-    let _stopped_request = tokio::time::timeout(timeout, requests.recv())
-        .await?
-        .unwrap();
+    let _stopped_request = requests.recv().await.unwrap();
     h.stop(&id);
-    until(|| !c.is_executing()).await;
+    until(h.subscribe(), || !c.is_executing()).await;
     assert!(h.notification_is_current(&front));
     drop(c);
     drop(h);
@@ -1095,15 +1056,13 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
         std::slice::from_ref(late)
     );
     h.answer_question(&id, &late.id, vec!["Two pages".into()], settings)?;
-    let resumed = tokio::time::timeout(timeout, requests.recv())
-        .await?
-        .unwrap();
+    let resumed = requests.recv().await.unwrap();
     let message = resumed.body["input"].as_array().unwrap().last().unwrap();
     assert_eq!(message["role"], "user");
     let text = message["content"].as_str().unwrap();
     assert!(text.contains(&late.id) && text.contains("Length?") && text.ends_with("Two pages"));
     resumed.reply.send(completed(json!([])))?;
-    until(|| !c.is_executing()).await;
+    until(h.subscribe(), || !c.is_executing()).await;
     assert!(store.load_session(&id)?.async_questions.is_empty());
     server.abort();
     Ok(())
@@ -1173,11 +1132,12 @@ fn file_submissions_are_durable_idempotent_and_keep_failed_drafts() {
     h.send(&id, "files", text.into(), Settings::default())
         .unwrap();
     let c = h.get(&id).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while c.is_running() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    h.runtime
+        .as_ref()
+        .unwrap()
+        .block_on(crate::test_support::until(h.subscribe(), || {
+            !c.is_running()
+        }));
     let state = c.snapshot();
     let EntryKind::User {
         tagged_files: files,
@@ -1198,10 +1158,12 @@ fn file_submissions_are_durable_idempotent_and_keep_failed_drafts() {
     let mut replay = serde_json::json!(plaintext_context(&saved));
     crate::media::project(&mut replay, false).unwrap();
     assert!(replay.to_string().contains("captured λ"));
-    while c.is_turn_active() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    h.runtime
+        .as_ref()
+        .unwrap()
+        .block_on(crate::test_support::until(h.subscribe(), || {
+            !c.is_turn_active()
+        }));
     let fork = h.fork(&id, "files", &Settings::default()).unwrap();
     h.remove(&id).unwrap();
     let snapshot_path = &files[0].snapshot;
@@ -1221,10 +1183,12 @@ fn file_submissions_are_durable_idempotent_and_keep_failed_drafts() {
     h.send_new(fresh.clone(), "first", "@fresh".into(), Settings::default())
         .unwrap();
     let new = h.get(&fresh.id).unwrap();
-    while new.is_running() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    h.runtime
+        .as_ref()
+        .unwrap()
+        .block_on(crate::test_support::until(h.subscribe(), || {
+            !new.is_running()
+        }));
     h.edit(&fresh.id, |s| s.consume_pending()).unwrap();
     std::fs::remove_file(project.join("fresh")).unwrap();
     h.send_new(fresh.clone(), "first", "@fresh".into(), Settings::default())
@@ -1262,11 +1226,12 @@ fn failed_acceptance_can_be_edited_and_restarted_without_queuing_old_text() {
     h.send(&id, "new", "corrected text".into(), Settings::default())
         .unwrap();
     let c = h.get(&id).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while c.is_running() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    h.runtime
+        .as_ref()
+        .unwrap()
+        .block_on(crate::test_support::until(h.subscribe(), || {
+            !c.is_running()
+        }));
     let accepted = c.snapshot();
     assert_eq!(accepted.pending_submissions, ["new"]);
     assert_eq!(
@@ -1345,11 +1310,12 @@ fn failed_submission_retry_is_idempotent_and_interrupted_load_keeps_positions() 
         store.load_session(&id).unwrap().updated,
         c.snapshot().updated
     );
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while c.is_running() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    h.runtime
+        .as_ref()
+        .unwrap()
+        .block_on(crate::test_support::until(h.subscribe(), || {
+            !c.is_running()
+        }));
     assert_eq!(
         c.snapshot()
             .entries
@@ -1387,7 +1353,7 @@ fn evicting_transcript_keeps_completed_cell_results_and_shared_store() {
         "preserved history",
     ));
     let c = h.insert(session);
-    let result=c.code.exec("// @exec: {\"yield_time_ms\": 1}\nstore('key','retained');while (!load('release')) await new Promise(r=>setTimeout(r,1));text('unread result');","parent",&CancellationToken::new()).unwrap();
+    let result=c.code.exec("store('key','retained'); await yield_control(); __waitForStore('release');text('unread result');","parent",&CancellationToken::new()).unwrap();
     let cell = result
         .lines()
         .find_map(|l| l.strip_prefix("Script running with cell ID "))
@@ -1400,11 +1366,11 @@ fn evicting_transcript_keeps_completed_cell_results_and_shared_store() {
             &CancellationToken::new(),
         )
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while c.code.is_executing() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    c.code
+        .shell()
+        .runtime()
+        .block_on(c.code.settle_stopped_calls());
+    c.code.shell().runtime().block_on(c.code.shell().settled());
     h.evict_inactive(None).unwrap();
     assert!(!c.loaded.load(Ordering::Acquire));
     assert!(c.snapshot().entries.is_empty());
@@ -1447,16 +1413,12 @@ async fn revisions_notify_completion_and_background_changes_without_polling() {
             Settings::default(),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            changes.changed().await.unwrap();
-            if !conversation.is_running() {
-                break;
-            }
+    loop {
+        changes.changed().await.unwrap();
+        if !conversation.is_running() {
+            break;
         }
-    })
-    .await
-    .unwrap();
+    }
     assert!(conversation.revision() > initial);
     assert_eq!(conversation.status(), ConversationStatus::NeedsAttention);
     assert!(
@@ -1479,10 +1441,7 @@ async fn revisions_notify_completion_and_background_changes_without_polling() {
     .await
     .unwrap()
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), changes.changed())
-        .await
-        .unwrap()
-        .unwrap();
+    changes.changed().await.unwrap();
     assert!(!conversation.is_running());
     assert!(conversation.revision() > settled);
     assert_eq!(
@@ -1502,20 +1461,19 @@ fn deleting_a_session_stops_its_yielded_tool_without_recreating_the_session() {
     let c = harness.insert(Session::new(dir.path().into(), &Settings::default()));
     // The marker is written by the nested command, not by the JS caller:
     // deletion must race with real work rather than an unstarted cell.
-    c.code.exec(r#"// @exec: {"yield_time_ms": 1}
-        text(await tools.exec_command({cmd:"touch started; exec sleep 60",login:false,yield_time_ms:60000}));"#,
+    for name in ["started", "hold"] {
+        crate::test_support::fifo(&dir.path().join(name));
+    }
+    c.code.exec(r#"await yield_control();
+        text(await tools.exec_command({cmd:"printf x >started; cat hold >/dev/null",login:false,yield_time_ms:60000}));"#,
         "background", &CancellationToken::new()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !dir.path().join("started").exists() {
-        assert!(Instant::now() < deadline, "command did not start");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    assert_eq!(std::fs::read(dir.path().join("started")).unwrap(), b"x");
     harness.remove(&c.id).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while c.is_executing() {
-        assert!(Instant::now() < deadline, "deleted session still executing");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    c.code
+        .shell()
+        .runtime()
+        .block_on(c.code.settle_stopped_calls());
+    c.code.shell().runtime().block_on(c.code.shell().settled());
     assert!(store.load().unwrap().1.is_empty());
 }
 
@@ -1587,11 +1545,13 @@ fn missing_login_preserves_a_message_across_retry_and_restart() {
         )
         .unwrap();
     for attempt in 0..2 {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while harness.get(&id).unwrap().is_running() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        harness
+            .runtime
+            .as_ref()
+            .unwrap()
+            .block_on(crate::test_support::until(harness.subscribe(), || {
+                !harness.get(&id).unwrap().is_running()
+            }));
         let snapshot = harness.get(&id).unwrap().snapshot();
         assert_eq!(
             snapshot
@@ -1713,7 +1673,7 @@ fn foreground_edit_preempts_queued_background_saves() {
             c_bg.save().unwrap();
         });
         bg_ready_rx.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        c.persisted.wait_queued(Priority::Background, 1);
 
         let h_fg = h.clone();
         let id_fg = id.clone();
@@ -1723,7 +1683,7 @@ fn foreground_edit_preempts_queued_background_saves() {
                 .unwrap();
         });
         fg_ready_rx.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        c.persisted.wait_queued(Priority::Foreground, 1);
 
         drop(holder);
         fg.join().unwrap();

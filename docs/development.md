@@ -53,6 +53,13 @@ binary. The smoke and marketing recipes enable the `staged-capture` feature for
 the full fixture suite; those scenes and assets are not in the default binary.
 `just smoke-gpu` checks your desktop driver, which Lavapipe cannot validate.
 
+Wait for events in tests, not elapsed time. Subscribe before checking a condition;
+use the notification for the state being asserted (for example, *commit* for
+durable state, not the earlier UI change). Gate concurrent work with channels
+or FIFOs. Advance a fixture clock when the behavior under test depends on time.
+Keep deadlock detection outside the test, e.g. `timeout 10m just test`; do not
+make successful assertions depend on a busy machine meeting a deadline.
+
 Keep `target/` and the same toolchain, linker (mold), profile and compiler flags
 between builds. Dev/test profiles are incremental and retain line tables, not
 full dependency debug info. Nix packaging builds do not reuse local artifacts.

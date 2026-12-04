@@ -9,6 +9,21 @@ use tokio::{
     sync::mpsc,
 };
 
+/// Advance immediately, or hand each scheduled delay to a test to release.
+pub type ClockStep = (Duration, tokio::sync::oneshot::Sender<()>);
+
+#[derive(Clone, Default)]
+pub struct FixtureClock(pub Option<mpsc::UnboundedSender<ClockStep>>);
+impl FixtureClock {
+    pub async fn sleep(&self, duration: Duration) {
+        if let Some(steps) = &self.0 {
+            let (advance, wait) = tokio::sync::oneshot::channel();
+            steps.send((duration, advance)).unwrap();
+            wait.await.unwrap();
+        }
+    }
+}
+
 /// Wall-clock stages for the ignored local-turn probe.
 #[derive(Debug)]
 pub enum SaveTiming {
@@ -37,13 +52,22 @@ pub fn authenticated_store(root: PathBuf) -> Store {
     store
 }
 
-pub async fn until(mut condition: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !condition() {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
+/// Subscribe before checking: an update racing the predicate remains unread.
+pub async fn until(
+    mut changes: tokio::sync::watch::Receiver<()>,
+    mut condition: impl FnMut() -> bool,
+) {
+    while !condition() {
+        changes.changed().await.expect("test event source closed");
+    }
+}
+
+/// A shell can block on this FIFO until the test writes a byte (or vice versa).
+pub fn fifo(path: &std::path::Path) {
+    nix::unistd::mkfifo(
+        path,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
     .unwrap();
 }
 
@@ -60,11 +84,7 @@ pub async fn server(
     let replies = replies.into_iter();
     let task = tokio::spawn(async move {
         for reply in replies {
-            let (mut socket, _) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
             let request = read_request(&mut socket).await;
             let (status, body) = reply;
             tx.send(request).unwrap();

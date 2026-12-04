@@ -10,7 +10,7 @@ use rquickjs::{
     loader::{BuiltinLoader, BuiltinResolver},
     promise::PromiseState,
 };
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 #[test]
 fn pending_top_level_await_teardown_and_settled_controls() {
@@ -102,16 +102,16 @@ fn cancelled_code_mode_cell_finishes_teardown_and_allows_the_next_cell() {
     let cancel = CancellationToken::new();
     let running = mode
         .exec_output(
-            "// @exec: {\"yield_time_ms\": 1}\n\
-             setTimeout(() => notify('suspended'), 0);\n\
+            "await yield_control();\n\
+             Promise.resolve().then(() => notify('suspended'));\n\
              await new Promise(resolve => { globalThis.keepAlive = resolve; });",
             "pending",
             &cancel,
         )
         .unwrap();
-    // A timer notification runs after module evaluation installs its reactions;
+    // The queued microtask runs after module evaluation installs its reactions;
     // unlike sleeping, this cannot cancel before the pending await is reached.
-    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    ready.recv().unwrap();
     let result = mode
         .wait_output(
             &serde_json::json!({

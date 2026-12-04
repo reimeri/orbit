@@ -191,7 +191,9 @@ type SharedOutput = Arc<(Mutex<Output>, tokio::sync::Notify)>;
 fn append(output: &SharedOutput, bytes: &[u8]) {
     let mut state = output.0.lock().expect("output lock");
     state.buffer.append(bytes, BUFFER_LIMIT);
-    // Readers do not need to wake consumers until exit: reads yield on their deadline.
+    // Production consumers yield on exit or their requested deadline.
+    #[cfg(test)]
+    output.1.notify_waiters();
 }
 fn finish_reader(output: &SharedOutput, error: Option<std::io::Error>) {
     if let Some(e) = error
@@ -230,6 +232,7 @@ async fn pty_reader(source: Arc<Async<FileDescriptor>>, output: SharedOutput) {
             Err(e) => break Some(e),
         }
     };
+    drop(source);
     finish_reader(&output, error);
 }
 fn shared_runtime() -> tokio::runtime::Handle {
@@ -247,15 +250,24 @@ fn shared_runtime() -> tokio::runtime::Handle {
 
 // Keep the conversation resident until its final process status has been saved,
 // even if a concurrent poll already removed the process from the session map.
-struct PendingStatus(Arc<AtomicUsize>);
+struct PendingStatus(
+    Arc<AtomicUsize>,
+    #[cfg(test)] tokio::sync::watch::Sender<()>,
+);
 impl Drop for PendingStatus {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
+        #[cfg(test)]
+        self.1.send_replace(());
     }
 }
 
 pub struct Shell {
     pending_status: Arc<AtomicUsize>,
+    #[cfg(test)]
+    status_changes: tokio::sync::watch::Sender<()>,
+    #[cfg(test)]
+    timeout_clock: Option<crate::test_support::FixtureClock>,
     cwd: PathBuf,
     processes: Mutex<HashMap<i32, Arc<Process>>>,
     next: AtomicI32,
@@ -267,6 +279,10 @@ impl Shell {
     }
     pub fn with_runtime(cwd: PathBuf, runtime: tokio::runtime::Handle) -> Self {
         Self {
+            #[cfg(test)]
+            status_changes: Default::default(),
+            #[cfg(test)]
+            timeout_clock: None,
             pending_status: Arc::new(AtomicUsize::new(0)),
             runtime,
             cwd,
@@ -355,9 +371,9 @@ impl Shell {
                     .wait()
                     .map(|s| (s.exit_code().to_string(), !s.success()))
                     .unwrap_or_else(|e| (format!("unknown ({e})"), true));
+                drop(pair.master);
                 state.0.lock().expect("output lock").exit = Some(status);
                 state.1.notify_waiters();
-                drop(pair.master);
             });
             Arc::new(Process {
                 output,
@@ -414,15 +430,21 @@ impl Shell {
         };
         if let Some(timeout) = args.timeout_ms {
             let process = process.clone();
+            #[cfg(test)]
+            let clock = self.timeout_clock.clone();
             self.runtime.spawn(async move {
-                if tokio::time::timeout(
-                    Duration::from_millis(timeout.min(86_400_000)),
-                    process.wait_for_exit(),
-                )
-                .await
-                .is_err()
-                {
-                    process.stop();
+                let elapsed = async {
+                    let delay = Duration::from_millis(timeout.min(86_400_000));
+                    #[cfg(test)]
+                    if let Some(clock) = clock {
+                        clock.sleep(delay).await;
+                        return;
+                    }
+                    tokio::time::sleep(delay).await
+                };
+                tokio::select! {
+                    _ = process.wait_for_exit() => (),
+                    _ = elapsed => { process.stop(); }
                 }
             });
         }
@@ -431,7 +453,11 @@ impl Shell {
         drop(processes);
         if let Some((_, observer)) = tracking {
             self.pending_status.fetch_add(1, Ordering::AcqRel);
-            let pending = PendingStatus(self.pending_status.clone());
+            let pending = PendingStatus(
+                self.pending_status.clone(),
+                #[cfg(test)]
+                self.status_changes.clone(),
+            );
             if let Err(error) = observer(CommandStatus::Running) {
                 process.stop();
                 self.processes.lock().expect("process lock").remove(&id);
@@ -546,6 +572,18 @@ impl Shell {
         }
         Ok(output)
     }
+    #[cfg(test)]
+    pub(crate) async fn settled(&self) {
+        let processes: Vec<_> = self.processes.lock().unwrap().values().cloned().collect();
+        for process in processes {
+            process.wait_for_exit().await;
+        }
+        crate::test_support::until(self.status_changes.subscribe(), || {
+            self.pending_status.load(Ordering::Acquire) == 0
+        })
+        .await;
+    }
+
     pub fn is_executing(&self) -> bool {
         self.pending_status.load(Ordering::Acquire) > 0 || self.has_running_commands()
     }
@@ -625,15 +663,32 @@ mod tests {
         assert!(!shell.has_work());
         assert_eq!(rx.into_iter().collect::<Vec<_>>(), [CommandStatus::Running]);
     }
+    fn wait_output(process: &Process, condition: impl Fn(&Output) -> bool) {
+        process.runtime.block_on(async {
+            loop {
+                let changed = process.output.1.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if condition(&process.output.0.lock().unwrap()) {
+                    return;
+                }
+                changed.await;
+            }
+        });
+    }
+
     #[test]
     fn command_status_includes_children_retaining_output_after_shell_exit() {
         let dir = tempfile::tempdir().unwrap();
         let shell = Shell::new(dir.path().into());
+        for name in ["release", "emitted", "hold"] {
+            crate::test_support::fifo(&dir.path().join(name));
+        }
         let (events, received) = std::sync::mpsc::channel();
         let result = shell
             .exec_observed(
                 serde_json::from_value(serde_json::json!({
-                    "cmd": "(while [ ! -f release ]; do sleep 0.01; done; printf unread; touch emitted; exec sleep 120) &",
+                    "cmd": "(cat release >/dev/null; printf unread; printf x >emitted; cat hold >/dev/null) &",
                     "login": false, "yield_time_ms": 0
                 }))
                 .unwrap(),
@@ -649,38 +704,20 @@ mod tests {
             .unwrap();
         let id = running_id(&result.text);
         let process = shell.processes.lock().unwrap()[&id].clone();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        // Establish that the shell itself exited successfully, but its child still
-        // owns the output pipes, before stopping the session.
-        loop {
-            let output = process.output.0.lock().unwrap();
-            if let Some((_, failed)) = output.exit {
-                assert!(!failed);
-                assert!(output.readers > 0);
-                break;
-            }
-            drop(output);
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(1));
+        wait_output(&process, |state| state.exit.is_some());
+        {
+            let state = process.output.0.lock().unwrap();
+            assert!(!state.exit.as_ref().unwrap().1 && state.readers > 0);
         }
-        assert_eq!(
-            received.recv_timeout(Duration::from_secs(5)).unwrap(),
-            CommandStatus::Running
-        );
+        assert_eq!(received.recv().unwrap(), CommandStatus::Running);
         assert!(matches!(
             received.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
         ));
         std::fs::write(dir.path().join("release"), "").unwrap();
-        while !dir.path().join("emitted").exists() {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(1));
-        }
+        assert_eq!(std::fs::read(dir.path().join("emitted")).unwrap(), b"x");
         shell.stop_all();
-        assert_eq!(
-            received.recv_timeout(Duration::from_secs(5)).unwrap(),
-            CommandStatus::Failed
-        );
+        assert_eq!(received.recv().unwrap(), CommandStatus::Failed);
         let poll = || {
             shell.write(
                 StdinArgs {
@@ -712,10 +749,7 @@ mod tests {
                     Arc::new(move |status| {
                         events.send(status).unwrap();
                         if status != CommandStatus::Running {
-                            gate.lock()
-                                .unwrap()
-                                .recv_timeout(Duration::from_secs(5))
-                                .unwrap();
+                            gate.lock().unwrap().recv().unwrap();
                         }
                         Ok(())
                     }),
@@ -723,14 +757,8 @@ mod tests {
             )
             .unwrap();
         assert!(output.failed);
-        assert_eq!(
-            received.recv_timeout(Duration::from_secs(5)).unwrap(),
-            CommandStatus::Running
-        );
-        assert_eq!(
-            received.recv_timeout(Duration::from_secs(5)).unwrap(),
-            CommandStatus::Failed
-        );
+        assert_eq!(received.recv().unwrap(), CommandStatus::Running);
+        assert_eq!(received.recv().unwrap(), CommandStatus::Failed);
         assert!(
             !shell.has_work(),
             "the completed result was already consumed"
@@ -740,11 +768,7 @@ mod tests {
             "do not evict a transcript before the exit event is saved"
         );
         release.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while shell.is_executing() {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(1));
-        }
+        shell.runtime.block_on(shell.settled());
     }
 
     #[test]
@@ -776,10 +800,11 @@ mod tests {
             .map(|i| ((i * 17 + i / 29) % 251) as u8)
             .collect();
         std::fs::write(dir.path().join("binary"), &bytes).unwrap();
+        crate::test_support::fifo(&dir.path().join("release"));
         let initial = shell
             .exec(
                 serde_json::from_value(serde_json::json!({
-                    "cmd": "while [ ! -f release ]; do sleep 0.01; done; cat binary >&2; exit 7",
+                    "cmd": "cat release >/dev/null; cat binary >&2; exit 7",
                     "login": false, "yield_time_ms": 0
                 }))
                 .unwrap(),
@@ -788,6 +813,7 @@ mod tests {
             .unwrap();
         let session_id = running_id(&initial.text);
         std::fs::write(dir.path().join("release"), "").unwrap();
+        shell.runtime.block_on(shell.settled());
         let result = shell
             .write(
                 StdinArgs {
@@ -816,8 +842,11 @@ mod tests {
             let shell = Shell::new(dir.path().into());
             let cell = CancellationToken::new();
             let panel = CancellationToken::new();
+            for name in ["ready", "hold"] {
+                crate::test_support::fifo(&dir.path().join(name));
+            }
             let args = serde_json::from_value(serde_json::json!({
-                "cmd": "printf 'before stop'; touch ready; exec sleep 30",
+                "cmd": "printf 'before stop'; printf x >ready; cat hold >/dev/null",
                 "login": false, "yield_time_ms": 300000,
             }))
             .unwrap();
@@ -825,11 +854,7 @@ mod tests {
                 let job = scope.spawn(|| {
                     shell.exec_observed(args, &cell, Some((&panel, Arc::new(|_| Ok(())))))
                 });
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !dir.path().join("ready").exists() {
-                    assert!(Instant::now() < deadline);
-                    thread::sleep(Duration::from_millis(1));
-                }
+                assert_eq!(std::fs::read(dir.path().join("ready")).unwrap(), b"x");
                 if stop_cell {
                     cell.cancel()
                 } else {
@@ -852,23 +877,35 @@ mod tests {
 
     #[test]
     fn cancelled_commands_release_slots_without_stop_all() {
-        let shell = Arc::new(Shell::new(std::env::temp_dir()));
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_support::fifo(&dir.path().join("hold"));
+        let shell = Arc::new(Shell::new(dir.path().into()));
         for _ in 0..66 {
             let cancel = CancellationToken::new();
             let worker_cancel = cancel.clone();
             let worker = shell.clone();
+            let (started, ready) = std::sync::mpsc::channel();
             let job = thread::spawn(move || {
-                worker.exec(
-                    serde_json::from_value(serde_json::json!({"cmd":"sleep 30","login":false}))
-                        .unwrap(),
+                worker.exec_observed(
+                    serde_json::from_value(
+                        serde_json::json!({"cmd":"cat hold >/dev/null","login":false}),
+                    )
+                    .unwrap(),
                     &worker_cancel,
+                    Some((
+                        &worker_cancel,
+                        Arc::new(move |status| {
+                            if status == CommandStatus::Running {
+                                started.send(()).unwrap();
+                            }
+                            Ok(())
+                        }),
+                    )),
                 )
             });
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !shell.has_running_commands() {
-                assert!(Instant::now() < deadline);
-                thread::yield_now();
-            }
+            ready
+                .recv()
+                .expect("command rejected before acquiring a slot");
             cancel.cancel();
             assert!(job.join().unwrap().is_err());
         }
@@ -889,9 +926,28 @@ mod tests {
     }
     #[test]
     fn timeout_terminates_descendants_after_shell_leader_exits() {
-        let shell = Shell::new(std::env::temp_dir());
-        let out = shell.exec(serde_json::from_value(serde_json::json!({"cmd":"sleep 10 &", "login":false,"timeout_ms":30,"yield_time_ms":1000})).unwrap(), &CancellationToken::new()).unwrap();
-        assert!(out.text.contains("Process exited"), "{}", out.text);
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_support::fifo(&dir.path().join("hold"));
+        let mut shell = Shell::new(dir.path().into());
+        let (tx, mut steps) = tokio::sync::mpsc::unbounded_channel();
+        shell.timeout_clock = Some(crate::test_support::FixtureClock(Some(tx)));
+        let out = shell
+            .exec(
+                serde_json::from_value(serde_json::json!({
+                    "cmd":"cat hold >/dev/null &", "login":false,"yield_time_ms":0,"timeout_ms":30000
+                }))
+                .unwrap(),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        let process = shell.processes.lock().unwrap()[&running_id(&out.text)].clone();
+        wait_output(&process, |state| state.exit.is_some());
+        let (delay, advance) = steps.blocking_recv().unwrap();
+        assert_eq!(delay, Duration::from_secs(30));
+        assert!(process.is_running());
+        advance.send(()).unwrap();
+        shell.runtime.block_on(process.wait_for_exit());
+        assert!(process.output.0.lock().unwrap().stopped);
     }
     // Pin the devpts inode, not an open terminal. Its link disappears when the last
     // master closes, even if a concurrent test immediately reuses the PTY number.
@@ -907,11 +963,30 @@ mod tests {
     }
 
     fn assert_pty_released(slave: std::os::fd::OwnedFd) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while rustix::fs::fstat(&slave).unwrap().st_nlink != 0 {
-            assert!(Instant::now() < deadline, "PTY master was not released");
-            thread::sleep(Duration::from_millis(2));
+        use rustix::{
+            event::{PollFd, PollFlags, poll},
+            fs::{Mode, OFlags, open},
+        };
+        use std::os::fd::AsRawFd;
+        if rustix::fs::fstat(&slave).unwrap().st_nlink != 0 {
+            // Concurrent forks can temporarily inherit a CLOEXEC master fd.
+            // Reopen the pinned inode (not the recyclable PTY number) and wait
+            // for the kernel's hangup, rather than racing that final close.
+            match open(
+                format!("/proc/self/fd/{}", slave.as_raw_fd()),
+                OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(tty) => {
+                    let mut fds = [PollFd::new(&tty, PollFlags::empty())];
+                    poll(&mut fds, None).unwrap();
+                    assert!(fds[0].revents().contains(PollFlags::HUP));
+                }
+                Err(rustix::io::Errno::IO | rustix::io::Errno::NOENT) => (),
+                Err(error) => panic!("reopen PTY slave: {error}"),
+            }
         }
+        assert_eq!(rustix::fs::fstat(&slave).unwrap().st_nlink, 0);
     }
 
     #[test]
@@ -919,8 +994,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let shell = Arc::new(Shell::new(dir.path().into()));
         let cancel = CancellationToken::new();
-        let first = shell.exec(serde_json::from_value(serde_json::json!({"cmd":"stty -echo -icanon; dd bs=1 count=1 of=/dev/null 2>/dev/null && touch received; exec sleep 20", "tty":true,"login":false,"yield_time_ms":30})).unwrap(), &cancel).unwrap();
+        for name in ["received", "hold", "raw"] {
+            crate::test_support::fifo(&dir.path().join(name));
+        }
+        let first = shell.exec(serde_json::from_value(serde_json::json!({"cmd":"stty -echo -icanon; printf x >raw; dd bs=1 count=1 of=/dev/null 2>/dev/null && printf x >received; cat hold >/dev/null", "tty":true,"login":false,"yield_time_ms":0})).unwrap(), &cancel).unwrap();
         let session_id = running_id(&first.text);
+        assert_eq!(std::fs::read(dir.path().join("raw")).unwrap(), b"x");
         let slave = pty_slave_inode(&shell, session_id);
         let worker = shell.clone();
         let token = cancel.clone();
@@ -937,17 +1016,9 @@ mod tests {
             );
             tx.send(result).unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !dir.path().join("received").exists() {
-            assert!(Instant::now() < deadline, "PTY received no input");
-            thread::sleep(Duration::from_millis(2));
-        }
+        assert_eq!(std::fs::read(dir.path().join("received")).unwrap(), b"x");
         cancel.cancel();
-        let error = rx
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .err()
-            .unwrap();
+        let error = rx.recv().unwrap().err().unwrap();
         assert!(error.to_string().contains("cancelled"), "{error}");
         let poll = shell.write(
             StdinArgs {
@@ -964,6 +1035,7 @@ mod tests {
             "stopping a writer does not own the process"
         );
         shell.stop_all();
+        shell.runtime.block_on(shell.settled());
         assert_pty_released(slave);
     }
     #[test]
@@ -971,24 +1043,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let shell = Shell::new(dir.path().into());
         let cancel = CancellationToken::new();
-        let first = shell.exec(serde_json::from_value(serde_json::json!({"cmd":"printf before; while [ ! -f release ]; do sleep 0.01; done; printf after >&2; exit 7","login":false,"yield_time_ms":20})).unwrap(), &cancel).unwrap();
+        crate::test_support::fifo(&dir.path().join("release"));
+        let first = shell.exec(serde_json::from_value(serde_json::json!({"cmd":"printf before; cat release >/dev/null; printf after >&2; exit 7","login":false,"yield_time_ms":0})).unwrap(), &cancel).unwrap();
         let session_id = running_id(&first.text);
         fn output(text: &str) -> &str {
             text.split_once("\nOutput:\n").unwrap().1
         }
         let mut before = output(&first.text).to_owned();
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let process = shell.processes.lock().unwrap()[&session_id].clone();
         while before.len() < "before".len() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "first marker never arrived"
-            );
+            wait_output(&process, |s| !s.buffer.is_empty());
             let next = shell
                 .write(
                     StdinArgs {
                         session_id,
                         chars: String::new(),
-                        yield_time_ms: 20,
+                        yield_time_ms: 0,
                         max_output_tokens: None,
                     },
                     &cancel,
@@ -1014,6 +1084,7 @@ mod tests {
         assert!(!first.text.contains("@exec"));
 
         std::fs::write(dir.path().join("release"), "").unwrap();
+        shell.runtime.block_on(shell.settled());
         let second = shell
             .write(
                 StdinArgs {
@@ -1057,6 +1128,7 @@ mod tests {
         assert!(out.text.contains("received:asymmetric"));
         assert!(!out.failed);
         assert!(out.text.contains("code 0"));
+        shell.runtime.block_on(shell.settled());
         assert_pty_released(slave);
     }
 }

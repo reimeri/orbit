@@ -592,7 +592,7 @@ async fn reply_footers_and_image_captions_do_not_add_an_extra_gap_before_the_nex
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn copying_again_keeps_the_check_until_the_new_timeout() {
     use iced::futures::StreamExt as _;
     let mut app = app();

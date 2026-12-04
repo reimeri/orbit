@@ -34,7 +34,7 @@ impl App {
             crate::Launch::Normal => Task::none(),
             crate::Launch::Marketing(_) => {
                 self.stage_marketing_session();
-                delayed_capture()
+                next_capture()
             }
             crate::Launch::Smoke => {
                 // Change the view and request capture in the same update;
@@ -61,7 +61,7 @@ impl App {
             Ok(Progress::Complete) => {
                 self.screenshot_check = None;
                 println!("SCREENSHOT_CHECK_OK: fresh text and content in queued native captures");
-                delayed_capture()
+                next_capture()
             }
             Err(error) => {
                 eprintln!("Screenshot ordering check failed: {error}");
@@ -83,14 +83,36 @@ impl App {
                 .is_some(),
             "selected smoke tool must have a projected activity row"
         );
-        Task::done(Message::ToggleEntry("smoke-tool".into())).chain(delayed_capture())
+        Task::done(Message::ToggleEntry("smoke-tool".into())).chain(next_capture())
     }
 
     pub(super) fn capture_frame(&self) -> Task<Message> {
-        if self.io_busy {
-            delayed_capture()
-        } else if let Some(id) = self.window_id {
-            window::screenshot(id).map(Message::Screenshot)
+        if let Some(id) = self.window_id {
+            if self.io_busy {
+                // A frame requested before Selected was applied cannot count,
+                // even if the storage job completes before it is delivered.
+                window::screenshot(id).map(|_| Message::Capture)
+            } else if matches!(self.smoke_stage, 24 | 25 | 31) {
+                // A tiling/kiosk compositor can decline a requested resize.
+                // Compare against its configured size, not the requested one.
+                window::size(id).then(move |size| {
+                    window::screenshot(id).map(move |frame| {
+                        let scale = frame.scale_factor;
+                        if frame.size
+                            == iced::Size::new(
+                                (size.width * scale).round() as u32,
+                                (size.height * scale).round() as u32,
+                            )
+                        {
+                            Message::Screenshot(frame)
+                        } else {
+                            Message::Capture
+                        }
+                    })
+                })
+            } else {
+                window::screenshot(id).map(Message::Screenshot)
+            }
         } else {
             Task::none()
         }
@@ -121,6 +143,10 @@ impl App {
         self.prepare_visible();
     }
     pub(super) fn staged_frame(&mut self, screenshot: window::Screenshot) -> Task<Message> {
+        // Advance only on a fresh frame after pending storage work settles.
+        if self.io_busy {
+            return next_capture();
+        }
         let pixels = &screenshot.rgba;
         if let crate::Launch::Marketing(path) = &self.launch {
             match image::save_buffer_with_format(
@@ -249,11 +275,8 @@ impl App {
                 self.right_panel = Some(RightPanel::Settings);
                 self.settings_tab = SettingsTab::General;
                 let _ = self.update_inner(Message::Theme("Solarized Light"));
-                return Task::batch([
-                    self.update_inner(Message::ToggleSearch),
-                    bottom(),
-                    delayed_capture(),
-                ]);
+                return Task::batch([self.update_inner(Message::ToggleSearch), bottom()])
+                    .chain(next_capture());
             }
             3 => {
                 // A populated chat and its sidebar must actually repaint, not just
@@ -305,25 +328,21 @@ impl App {
                     })
                     .expect("save smoke fixture");
                 self.refresh();
-                return Task::batch([bottom(), delayed_capture()]);
+                return bottom().chain(next_capture());
             }
             6 => {
-                return Task::batch([
-                    widget::operation::snap_to(
-                        "tool-output-smoke-tool",
-                        scrollable::RelativeOffset { x: 0., y: 0.5 },
-                    ),
-                    delayed_capture(),
-                ]);
+                return widget::operation::snap_to(
+                    "tool-output-smoke-tool",
+                    scrollable::RelativeOffset { x: 0., y: 0.5 },
+                )
+                .chain(next_capture());
             }
             7 => {
-                return Task::batch([
-                    widget::operation::snap_to(
-                        "tool-output-smoke-tool",
-                        scrollable::RelativeOffset::END,
-                    ),
-                    delayed_capture(),
-                ]);
+                return widget::operation::snap_to(
+                    "tool-output-smoke-tool",
+                    scrollable::RelativeOffset::END,
+                )
+                .chain(next_capture());
             }
             8 => {
                 // The virtualized tail row only mounts after the inner scrollable reaches it.
@@ -332,18 +351,15 @@ impl App {
                         eprintln!("Scrolled smoke tool output did not show its tail row.");
                         return iced::exit();
                     }
-                    Task::done(Message::ToggleSettings)
-                        .chain(Task::batch([bottom(), delayed_capture()]))
+                    Task::done(Message::ToggleSettings).chain(bottom().chain(next_capture()))
                 });
             }
             9 => {
-                return Task::batch([
-                    widget::operation::snap_to(
-                        "tool-output-smoke-tool",
-                        scrollable::RelativeOffset::END,
-                    ),
-                    delayed_capture(),
-                ]);
+                return widget::operation::snap_to(
+                    "tool-output-smoke-tool",
+                    scrollable::RelativeOffset::END,
+                )
+                .chain(next_capture());
             }
             10 => {
                 let h = self.harness.as_ref().expect("smoke harness");
@@ -386,8 +402,8 @@ impl App {
                             y: self.sidebar_list.prefix(5000),
                         },
                     ),
-                    delayed_capture(),
-                ]);
+                ])
+                .chain(next_capture());
             }
             11 => {
                 assert!(self.markdown.len() < 100, "bounded visible Markdown cache");
@@ -398,7 +414,7 @@ impl App {
                 self.auto_scroll = true;
                 self.transcript.end();
                 self.prepare_visible();
-                return Task::batch([bottom(), delayed_capture()]);
+                return bottom().chain(next_capture());
             }
             12 => {
                 assert_eq!(
@@ -408,7 +424,7 @@ impl App {
                 );
                 self.right_panel = None;
                 self.view_epoch = self.view_epoch.wrapping_add(1);
-                return Task::batch([bottom(), delayed_capture()]);
+                return bottom().chain(next_capture());
             }
             13 => {
                 self.view_epoch = self.view_epoch.wrapping_add(1);
@@ -417,27 +433,24 @@ impl App {
                 self.append_transcript();
                 self.transcript.end();
                 self.prepare_visible();
-                return Task::batch([bottom(), delayed_capture()]);
+                return bottom().chain(next_capture());
             }
             14 => {
                 // Return the virtual sidebar to the top before moving surviving
                 // visible rows with a search, then restore the full large list.
-                return Task::batch([
-                    self.update_inner(Message::Search(String::new())),
-                    delayed_capture(),
-                ]);
+                return self
+                    .update_inner(Message::Search(String::new()))
+                    .chain(next_capture());
             }
             15 => {
-                return Task::batch([
-                    self.update_inner(Message::Search("Historical session 1".into())),
-                    delayed_capture(),
-                ]);
+                return self
+                    .update_inner(Message::Search("Historical session 1".into()))
+                    .chain(next_capture());
             }
             16 => {
-                return Task::batch([
-                    self.update_inner(Message::Search(String::new())),
-                    delayed_capture(),
-                ]);
+                return self
+                    .update_inner(Message::Search(String::new()))
+                    .chain(next_capture());
             }
             17 => {
                 self.right_panel = None;
@@ -501,10 +514,8 @@ impl App {
                 self.window_height = 560.;
                 self.view_epoch = self.view_epoch.wrapping_add(1);
                 if let Some(window) = self.window_id {
-                    return Task::batch([
-                        window::resize(window, iced::Size::new(860., 560.)),
-                        delayed_capture(),
-                    ]);
+                    return window::resize(window, iced::Size::new(860., 560.))
+                        .chain(next_capture());
                 }
             }
             25 => {
@@ -517,10 +528,8 @@ impl App {
                 self.right_panel = None;
                 self.select(Selection::Session(parent));
                 if let Some(window) = self.window_id {
-                    return Task::batch([
-                        window::resize(window, iced::Size::new(1200., 800.)),
-                        delayed_capture(),
-                    ]);
+                    return window::resize(window, iced::Size::new(1200., 800.))
+                        .chain(next_capture());
                 }
             }
             26 => {
@@ -565,7 +574,7 @@ impl App {
                     })
                     .task
                     .map(|message| Message::Questionnaire("smoke-questionnaire".into(), message));
-                return Task::batch([task, delayed_capture()]);
+                return task.chain(next_capture());
             }
             31 => {
                 let request = serde_json::json!({"questions":[{"id":"many","question":"A long question that wraps rather than overflowing the available space. Choose an option, scroll through the complete list, or provide a custom answer.","kind":"select","options":(1..=20).map(|i| format!("Option {i}: preserve this complete descriptive label even in a narrow window with settings open.")).collect::<Vec<_>>()}]});
@@ -575,10 +584,8 @@ impl App {
                 self.right_panel = Some(RightPanel::Settings);
                 self.settings_tab = SettingsTab::General;
                 if let Some(window) = self.window_id {
-                    return Task::batch([
-                        window::resize(window, iced::Size::new(860., 560.)),
-                        delayed_capture(),
-                    ]);
+                    return window::resize(window, iced::Size::new(860., 560.))
+                        .chain(next_capture());
                 }
             }
             32 => {
@@ -621,7 +628,7 @@ impl App {
                 self.details.expanded.insert("smoke-image".into());
                 self.details.groups.insert("smoke-image".into());
                 self.stage_smoke_transcript(session);
-                return Task::batch(std::iter::once(delayed_capture()).chain(self.tasks.drain(..)));
+                return Task::batch(self.tasks.drain(..)).chain(next_capture());
             }
             34 => {
                 let media = orbit_core::media::MediaStore::new(
@@ -634,7 +641,7 @@ impl App {
                 .expect("valid GIF fixture");
                 let task = self.image_view.open(media.path.clone()).map(Message::Image);
                 self.modal = Some(Modal::Image(media));
-                return Task::batch([task, delayed_capture()]);
+                return task.chain(next_capture());
             }
             35 => {
                 self.image_view.update(crate::image_view::Message::Toggle);
@@ -650,7 +657,7 @@ impl App {
                 .expect("valid PNG fixture");
                 let task = self.image_view.open(media.path.clone()).map(Message::Image);
                 self.modal = Some(Modal::Image(media));
-                return Task::batch([task, delayed_capture()]);
+                return task.chain(next_capture());
             }
             37 => {
                 self.modal = None;
@@ -670,7 +677,7 @@ impl App {
                 self.markdown.clear();
                 self.message_heights.clear();
                 self.stage_smoke_transcript(session);
-                return Task::batch(std::iter::once(delayed_capture()).chain(self.tasks.drain(..)));
+                return Task::batch(self.tasks.drain(..)).chain(next_capture());
             }
             38 => {
                 let image = self
@@ -682,7 +689,7 @@ impl App {
                     .open_bytes(&image.url, image.bytes.clone())
                     .map(Message::Image);
                 self.modal = Some(Modal::MarkdownImage(image));
-                return Task::batch([task, delayed_capture()]);
+                return task.chain(next_capture());
             }
             39 => {
                 self.modal = None;
@@ -728,7 +735,7 @@ impl App {
                         .join("\n"),
                 );
                 self.prepare_visible();
-                return Task::batch(std::iter::once(delayed_capture()).chain(self.tasks.drain(..)));
+                return Task::batch(self.tasks.drain(..)).chain(next_capture());
             }
             41 => {
                 self.right_panel = None;
@@ -781,10 +788,8 @@ impl App {
                     tool("activity-live-b", "exec_command", r#"{"cmd":"nix develop --command just verify"}"#, Some("activity-live"), false, false),
                 ].into();
                 self.stage_smoke_transcript(session);
-                return Task::batch([
-                    widget::operation::snap_to("chat", scrollable::RelativeOffset::START),
-                    delayed_capture(),
-                ]);
+                return widget::operation::snap_to("chat", scrollable::RelativeOffset::START)
+                    .chain(next_capture());
             }
             42 => {
                 let _ = self.update_inner(Message::ToggleGroup("activity-reason".into()));
@@ -800,10 +805,9 @@ impl App {
                 self.right_panel = Some(RightPanel::Settings);
             }
             45 => {
-                return Task::batch([
-                    self.update_inner(Message::ToggleToolRaw("activity-check".into())),
-                    delayed_capture(),
-                ]);
+                return self
+                    .update_inner(Message::ToggleToolRaw("activity-check".into()))
+                    .chain(next_capture());
             }
 
             46 => {
@@ -850,13 +854,11 @@ impl App {
                         )
                     }));
                 self.sidebar_list.offset = 0.;
-                return Task::batch([
-                    widget::operation::scroll_to(
-                        "sessions",
-                        scrollable::AbsoluteOffset { x: 0., y: 0. },
-                    ),
-                    delayed_capture(),
-                ]);
+                return widget::operation::scroll_to(
+                    "sessions",
+                    scrollable::AbsoluteOffset { x: 0., y: 0. },
+                )
+                .chain(next_capture());
             }
 
             47 => {
@@ -877,7 +879,7 @@ impl App {
                 self.sessions.push(SessionSummary::from(&idle));
                 self.collapsed[CollapsedSection::Settled as usize].open = true;
                 self.prepare_sidebar();
-                return Task::batch(std::iter::once(delayed_capture()).chain(self.tasks.drain(..)));
+                return Task::batch(self.tasks.drain(..)).chain(next_capture());
             }
             48 => {
                 self.collapsed[CollapsedSection::Settled as usize]
@@ -886,18 +888,16 @@ impl App {
                     .list
                     .total()
                     - self.collapsed_list_height(CollapsedSection::Settled);
-                return Task::batch([
-                    widget::operation::scroll_to(
-                        "settled-sessions",
-                        scrollable::AbsoluteOffset {
-                            x: 0.,
-                            y: self.collapsed[CollapsedSection::Settled as usize]
-                                .list
-                                .offset,
-                        },
-                    ),
-                    delayed_capture(),
-                ]);
+                return widget::operation::scroll_to(
+                    "settled-sessions",
+                    scrollable::AbsoluteOffset {
+                        x: 0.,
+                        y: self.collapsed[CollapsedSection::Settled as usize]
+                            .list
+                            .offset,
+                    },
+                )
+                .chain(next_capture());
             }
 
             49 => {
@@ -961,14 +961,14 @@ impl App {
                 self.selected = Some(session.id.clone());
                 self.stage_smoke_transcript(session);
                 self.restore_draft();
-                return Task::batch(std::iter::once(delayed_capture()).chain(self.tasks.drain(..)));
+                return Task::batch(self.tasks.drain(..)).chain(next_capture());
             }
             54 if !self
                 .equations
                 .rendered(include_str!("../fixtures/search-chance.md").trim_end()) =>
             {
                 self.smoke_stage -= 1;
-                return delayed_capture();
+                return next_capture();
             }
 
             _ => {
@@ -979,7 +979,7 @@ impl App {
                 return iced::exit();
             }
         }
-        delayed_capture()
+        next_capture()
     }
 }
 
@@ -999,9 +999,6 @@ impl iced::advanced::widget::Operation<bool> for FindSmokeTail {
         iced::advanced::widget::operation::Outcome::Some(self.0)
     }
 }
-fn delayed_capture() -> Task<Message> {
-    Task::perform(
-        async { tokio::time::sleep(Duration::from_millis(250)).await },
-        |_| Message::Capture,
-    )
+fn next_capture() -> Task<Message> {
+    Task::done(Message::Capture)
 }

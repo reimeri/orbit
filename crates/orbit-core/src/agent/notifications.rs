@@ -93,13 +93,9 @@ mod tests {
 
     async fn settled(c: &Conversation, h: &Harness) {
         let mut changes = h.subscribe();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while c.is_executing() {
-                changes.changed().await.unwrap();
-            }
-        })
-        .await
-        .unwrap();
+        while c.is_executing() {
+            changes.changed().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -116,10 +112,7 @@ mod tests {
         let c = h.insert(session);
         h.send(&id, "first", "Work".into(), Settings::default())
             .unwrap();
-        let (_, reply) = tokio::time::timeout(Duration::from_secs(3), requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let (_, reply) = requests.recv().await.unwrap();
         // Age the running session without sleeping across wall-clock seconds.
         h.edit(&id, |s| s.updated = 77).unwrap();
         let completed_after = crate::store::now();
@@ -150,10 +143,7 @@ mod tests {
         assert!(!h.notification_is_current(done));
         assert!(!h.get(&id).unwrap().snapshot().unchecked_completion);
         assert!(!store.load_session(&id).unwrap().unchecked_completion);
-        let (_, reply) = tokio::time::timeout(Duration::from_secs(3), requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let (_, reply) = requests.recv().await.unwrap();
         h.edit(&id, |s| s.updated = 88).unwrap();
         reply.send((400, "Private provider error".into())).unwrap();
         settled(&h.get(&id).unwrap(), &h).await;

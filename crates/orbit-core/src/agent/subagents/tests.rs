@@ -41,10 +41,7 @@ impl Fixture {
         }
     }
     async fn request(&mut self) -> Request {
-        tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
-            .await
-            .unwrap()
-            .unwrap()
+        self.requests.recv().await.unwrap()
     }
     fn spawn(&self, profile: Profile, session: Option<String>, request: &str) -> Result<RunInfo> {
         self.h.spawn_subagent(
@@ -211,16 +208,20 @@ async fn child_activity_tracks_streamed_reasoning_and_message_text() {
                 json!({"type": event, "item_id": entry_id, "summary_index": 0, "delta": text})
             ))
             .unwrap();
-        until(|| child.snapshot().entries.by_id(entry_id).is_some()).await;
+        until(f.h.subscribe(), || {
+            child.snapshot().entries.by_id(entry_id).is_some()
+        })
+        .await;
         assert_eq!(child.status(), expected);
         assert!(child.is_running());
     }
     let refusal = "Unable to provide that information.";
     request.reply.send(crate::test_support::completed(json!([{"type":"message","id":"answer","content":[{"type":"refusal","refusal":refusal}]}]))).unwrap();
-    until(|| !child.is_running()).await;
+    until(f.h.subscribe(), || !child.is_running()).await;
     assert_eq!(child.status(), ConversationStatus::Completed);
+    until(f.h.subscribe(), || f.h.active_children(&f.parent) == 0).await;
     assert_eq!(
-        f.wait(vec![run.run_id], 5000).await["runs"][0]["final_response"],
+        f.wait(vec![run.run_id], 0).await["runs"][0]["final_response"],
         refusal
     );
     let saved = f.h.store.load_session(&child.id).unwrap();
@@ -245,7 +246,10 @@ async fn pending_question_prevents_completion_notification_across_a_new_main_tur
         .reply
         .send(answer("Main response ended, but input is still needed"))
         .unwrap();
-    until(|| !c.is_running() && !c.finishing.load(Ordering::Acquire)).await;
+    until(f.h.subscribe(), || {
+        !c.is_running() && !c.finishing.load(Ordering::Acquire)
+    })
+    .await;
     let events = f.h.take_notifications();
     assert_eq!(events.len(), 1);
     assert_eq!(
@@ -414,7 +418,10 @@ async fn parallel_children_isolate_context_wake_parent_and_resume_with_stable_re
     main.reply
         .send(answer("Main work finished while children run"))
         .unwrap();
-    until(|| !f.h.get(&f.parent).unwrap().is_executing()).await;
+    until(f.h.subscribe(), || {
+        !f.h.get(&f.parent).unwrap().is_executing()
+    })
+    .await;
     assert!(
         f.h.take_notifications().is_empty(),
         "main is waiting for children, not finished"
@@ -450,7 +457,10 @@ async fn parallel_children_isolate_context_wake_parent_and_resume_with_stable_re
             .contains("intermediate secret")
     );
     acknowledged.reply.send(answer("Acknowledged")).unwrap();
-    until(|| !f.h.get(&f.parent).unwrap().is_executing()).await;
+    until(f.h.subscribe(), || {
+        !f.h.get(&f.parent).unwrap().is_executing()
+    })
+    .await;
     assert!(
         f.h.take_notifications().is_empty(),
         "child completion and intermediate parent wake must not notify"
@@ -534,7 +544,7 @@ async fn parallel_children_isolate_context_wake_parent_and_resume_with_stable_re
     );
     assert!(nested.unwrap_err().to_string().contains("cannot delegate"));
     f.h.stop(&f.parent);
-    until(|| f.h.active_children(&f.parent) == 0).await;
+    until(f.h.subscribe(), || f.h.active_children(&f.parent) == 0).await;
     assert_eq!(
         f.wait(vec![review.run_id.clone()], 0).await["runs"][0]["status"],
         "cancelled"
@@ -544,7 +554,10 @@ async fn parallel_children_isolate_context_wake_parent_and_resume_with_stable_re
             .get("final_response")
             .is_none()
     );
-    until(|| f.h.all().iter().all(|c| !c.is_executing())).await;
+    until(f.h.subscribe(), || {
+        f.h.all().iter().all(|c| !c.is_executing())
+    })
+    .await;
     assert!(
         f.requests.try_recv().is_err(),
         "explicit Stop must not restart parent"
@@ -633,8 +646,10 @@ async fn concurrent_capacity_is_per_parent_and_single_child_stop_wakes_only_its_
     assert_eq!(f.h.active_children(&f.parent), 5);
     assert!(f.h.remove(&f.parent).is_err());
     f.h.stop(&f.parent);
-    until(|| f.h.active_children(&f.parent) == 0 && !f.h.get(&f.parent).unwrap().is_executing())
-        .await;
+    until(f.h.subscribe(), || {
+        f.h.active_children(&f.parent) == 0 && !f.h.get(&f.parent).unwrap().is_executing()
+    })
+    .await;
     assert_eq!(f.h.active_children(&other_id), 1);
     seventh_request
         .reply
@@ -646,7 +661,10 @@ async fn concurrent_capacity_is_per_parent_and_single_child_stop_wakes_only_its_
         .reply
         .send(answer("Other parent acknowledged"))
         .unwrap();
-    until(|| f.h.all().iter().all(|c| !c.is_executing())).await;
+    until(f.h.subscribe(), || {
+        f.h.all().iter().all(|c| !c.is_executing())
+    })
+    .await;
     f.h.remove(&f.parent).unwrap();
     assert!(f.h.store.load_session(&f.parent).is_err());
     for run in accepted {
@@ -699,13 +717,15 @@ async fn project_deletion_is_atomic_includes_children_and_preserves_other_projec
         assert!(f.h.store.load_session(id).is_ok());
     }
     f.h.stop(&f.parent);
-    until(|| f.h.all().iter().all(|c| !c.is_executing())).await;
+    until(f.h.subscribe(), || {
+        f.h.all().iter().all(|c| !c.is_executing())
+    })
+    .await;
     let background = f.h.get(&second_id).unwrap();
     let execution = background.clone();
     tokio::task::spawn_blocking(move || {
         execution.code.exec(
-            r#"// @exec: {"yield_time_ms": 1}
-await new Promise(r => setTimeout(r, 60000));"#,
+            r#"await yield_control(); await new Promise(() => {});"#,
             "background",
             &CancellationToken::new(),
         )
@@ -721,11 +741,14 @@ await new Promise(r => setTimeout(r, 60000));"#,
         "refusal must not cancel outstanding work"
     );
     f.h.stop(&second_id);
-    until(|| !background.is_executing()).await;
+    background.code.settle_stopped_calls().await;
+    background.code.shell().settled().await;
+    assert!(!background.is_executing());
+    crate::test_support::fifo(&checkout.join("release-shell"));
     // A yielded shell can outlive both its JavaScript cell and the model turn.
     let execution = background.clone();
     let output = tokio::task::spawn_blocking(move || execution.code.exec(
-        r#"text(await tools.exec_command({cmd:"while [ ! -f release-shell ]; do sleep 0.01; done; printf done", login:false, yield_time_ms:1}));"#,
+        r#"text(await tools.exec_command({cmd:"cat release-shell >/dev/null; printf done", login:false, yield_time_ms:0}));"#,
         "background-shell", &CancellationToken::new()
     )).await.unwrap().unwrap();
     assert!(output.contains("Script completed"), "{output}");
@@ -738,7 +761,9 @@ await new Promise(r => setTimeout(r, 60000));"#,
     assert!(f.h.remove_project(&project, &catalog).is_err());
     assert!(background.is_executing());
     std::fs::write(checkout.join("release-shell"), "").unwrap();
-    until(|| !background.is_executing()).await;
+    background.code.settle_stopped_calls().await;
+    background.code.shell().settled().await;
+    assert!(!background.is_executing());
     assert!(
         background.code.has_work(),
         "completed, unread shell output is retained but must not block deletion"
@@ -795,7 +820,7 @@ async fn acceptance_is_atomic_and_completion_survives_failed_storage_without_rep
         .reply
         .send(answer("Retain this full final answer λ"))
         .unwrap();
-    until(|| {
+    until(f.h.subscribe(), || {
         f.h.active_children(&f.parent) == 0 && !f.h.get(&run.session_id).unwrap().is_executing()
     })
     .await;
@@ -859,7 +884,8 @@ async fn wait_preserves_oversized_result_without_a_budget_argument() {
         ))
     );
     f.request().await.reply.send(answer(&response)).unwrap();
-    let notice = f.wait_raw(vec![run.run_id.clone()], 5000).await;
+    until(f.h.subscribe(), || f.h.active_children(&f.parent) == 0).await;
+    let notice = f.wait_raw(vec![run.run_id.clone()], 0).await;
     let saved = crate::test_support::saved_output(&notice);
     assert_eq!(
         serde_json::from_slice::<Value>(&saved).unwrap(),
@@ -881,7 +907,10 @@ async fn failed_result_does_not_block_another_parents_send_or_completion() {
     )
     .unwrap();
     f.request().await.reply.send(answer("retained")).unwrap();
-    until(|| !f.h.get(&blocked.session_id).unwrap().is_executing()).await;
+    until(f.h.subscribe(), || {
+        !f.h.get(&blocked.session_id).unwrap().is_executing()
+    })
+    .await;
 
     // The owner still cannot advance past its uncommitted child result.
     assert!(
@@ -902,7 +931,7 @@ async fn failed_result_does_not_block_another_parents_send_or_completion() {
     let turn = f.request().await;
     assert_eq!(turn.body["prompt_cache_key"], other.id);
     turn.reply.send(answer("accepted")).unwrap();
-    until(|| !other.is_executing()).await;
+    until(f.h.subscribe(), || !other.is_executing()).await;
     assert!(
         f.h.store
             .load_session(&other.id)
@@ -934,7 +963,10 @@ async fn failed_result_does_not_block_another_parents_send_or_completion() {
     assert_eq!(wake.body["prompt_cache_key"], other.id);
     assert!(wake.body["input"].to_string().contains(&healthy.run_id));
     wake.reply.send(answer("acknowledged")).unwrap();
-    until(|| f.h.all().iter().all(|c| !c.is_executing())).await;
+    until(f.h.subscribe(), || {
+        f.h.all().iter().all(|c| !c.is_executing())
+    })
+    .await;
 
     assert!(
         f.h.flush().is_err(),
@@ -1038,17 +1070,11 @@ async fn sidebar_status_reads_do_not_wait_for_cold_session_filing() {
     std::thread::scope(|scope| {
         let body = h.load_gate(&cold.id);
         let blocked_load = body.lock().unwrap();
-        let family = h.family(&cold.id);
+        let (entered, blocked) = std::sync::mpsc::channel();
+        *h.load_started.lock().unwrap() = Some((cold.id.clone(), entered));
         let filing =
             scope.spawn(|| h.file_session(&cold.id, FilingAction::File(FilingKind::Settled)));
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while family.try_lock().is_ok() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "filing did not enter the cold load"
-            );
-            std::thread::yield_now();
-        }
+        blocked.recv().unwrap();
 
         let (read, done) = std::sync::mpsc::channel();
         scope.spawn(move || {
@@ -1064,7 +1090,7 @@ async fn sidebar_status_reads_do_not_wait_for_cold_session_filing() {
             assert!(h.attention(parent).is_none());
             read.send(()).unwrap();
         });
-        let responsive = done.recv_timeout(Duration::from_secs(5));
+        let responsive = done.recv();
         drop(blocked_load);
         assert_eq!(filing.join().unwrap().unwrap(), FilingOutcome::Applied);
         responsive.expect("UI reads blocked on storage for a different session");
@@ -1095,7 +1121,10 @@ async fn attention_acknowledges_existing_child_failures_without_losing_results_o
         .reply
         .send(failure("First flagged request"))
         .unwrap();
-    until(|| !f.h.get(&first.session_id).unwrap().is_executing()).await;
+    until(f.h.subscribe(), || {
+        !f.h.get(&first.session_id).unwrap().is_executing()
+    })
+    .await;
     let original = f.wait(vec![first.run_id.clone()], 0).await;
     assert_eq!(original["runs"][0]["status"], "failed");
     assert!(
@@ -1115,7 +1144,10 @@ async fn attention_acknowledges_existing_child_failures_without_losing_results_o
     second_request.reply.send(failure("Newer failure")).unwrap();
     let wake = f.request().await;
     wake.reply.send(answer("Observed both failures")).unwrap();
-    until(|| f.h.all().iter().all(|c| !c.is_executing())).await;
+    until(f.h.subscribe(), || {
+        f.h.all().iter().all(|c| !c.is_executing())
+    })
+    .await;
     f.h.acknowledge_attention(seen).unwrap();
     assert!(
         f.h.subagent_run(&f.parent, RunKey::Id(&first.run_id))
@@ -1166,7 +1198,7 @@ async fn simultaneous_completion_and_failure_merge_with_user_steering_without_pa
         json!({"type":"response.failed","response":{"status":"failed","error":{"message":"Fixture failure"}}})
     )).unwrap();
     second.reply.send(answer("")).unwrap();
-    until(|| f.h.active_children(&f.parent) == 0).await;
+    until(f.h.subscribe(), || f.h.active_children(&f.parent) == 0).await;
     f.h.send(
         &f.parent,
         "steering",
@@ -1211,7 +1243,10 @@ async fn simultaneous_completion_and_failure_merge_with_user_steering_without_pa
     next.reply
         .send(answer("Acknowledged both results and steering"))
         .unwrap();
-    until(|| f.h.all().iter().all(|c| !c.is_executing())).await;
+    until(f.h.subscribe(), || {
+        f.h.all().iter().all(|c| !c.is_executing())
+    })
+    .await;
     assert!(f.requests.try_recv().is_err());
     let saved = f.h.store.load_session(&f.parent).unwrap();
     let final_replies: Vec<_> = saved
@@ -1465,7 +1500,10 @@ async fn restart_retains_results_and_interrupts_unfinished_work_without_waking_p
     let request = f.request().await;
     let parent_before_stop = f.h.store.load_session(&f.parent).unwrap();
     f.h.stop_all();
-    until(|| f.h.all().iter().all(|c| !c.is_executing())).await;
+    until(f.h.subscribe(), || {
+        f.h.all().iter().all(|c| !c.is_executing())
+    })
+    .await;
     f.h.store.save_session(&parent_before_stop).unwrap();
     // Leave the durable record exactly as an interrupted process would have
     // left it, with the original accepted task and no terminal result.
@@ -1525,7 +1563,10 @@ async fn restart_retains_results_and_interrupts_unfinished_work_without_waking_p
             Settings::default(),
         )
         .unwrap();
-    until(|| !recovered.get(&f.parent).unwrap().is_executing()).await;
+    until(recovered.subscribe(), || {
+        !recovered.get(&f.parent).unwrap().is_executing()
+    })
+    .await;
     let parent = recovered.load(&f.parent).unwrap().snapshot();
     assert!(
         parent

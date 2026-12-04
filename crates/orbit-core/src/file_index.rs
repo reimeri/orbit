@@ -284,6 +284,8 @@ struct State {
     refreshing: bool,
     dirty: Option<Instant>,
     force: bool,
+    #[cfg(test)]
+    probe: Option<std::sync::mpsc::Sender<()>>,
     explicit_scope: Option<PathBuf>,
     // Invalidates scoped snapshots after watch setup or reconciliation.
     scope_revision: u64,
@@ -315,6 +317,8 @@ impl Service {
                 refreshing: true,
                 dirty: None,
                 force: false,
+                #[cfg(test)]
+                probe: None,
                 explicit_scope: None,
                 scope_revision: 0,
             }),
@@ -1261,11 +1265,17 @@ fn discovery_worker(shared: Arc<Shared>, root: PathBuf, cache: PathBuf, reconcil
                 return;
             }
             let now = Instant::now();
+            #[cfg(test)]
+            if state.probe.is_some() {
+                next = now;
+            }
             rebuild = state.force
                 || state
                     .dirty
                     .is_some_and(|last| now.duration_since(last) >= DEBOUNCE || now >= next);
             if !rebuild && now >= next {
+                #[cfg(test)]
+                let probe = state.probe.take();
                 drop(state);
                 // Failed discovery, missing watches, or an inconclusive probe
                 // take the full recovery path. Never do filesystem I/O under the lock.
@@ -1276,6 +1286,11 @@ fn discovery_worker(shared: Arc<Shared>, root: PathBuf, cache: PathBuf, reconcil
                     });
                 state = shared.state.lock().expect("file index");
                 next = Instant::now() + reconcile;
+
+                #[cfg(test)]
+                if let Some(done) = probe {
+                    done.send(()).unwrap();
+                }
                 if !rebuild {
                     continue; // Recheck events/force/scope that arrived during the probe.
                 }
@@ -1529,7 +1544,7 @@ mod tests {
         let mut rx = service.subscribe();
         service.query(1, b"wrong".to_vec(), None, false);
         service.query(2, b"first".to_vec(), None, false);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        {
             loop {
                 rx.changed().await.unwrap();
                 let r = rx.borrow_and_update().clone();
@@ -1551,25 +1566,23 @@ mod tests {
                     break;
                 }
             }
-        })
-        .await
-        .unwrap();
+        };
         drop(service);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while rx.changed().await.is_ok() {}
-        })
-        .await
-        .unwrap();
+        while rx.changed().await.is_ok() {}
+    }
+    // Wake the same reconciliation path as the periodic clock, not the
+    // unconditional rebuild path used by refresh().
+    fn reconcile(service: &Service) {
+        let (done, checked) = std::sync::mpsc::channel();
+        service.shared.state.lock().unwrap().probe = Some(done);
+        service.shared.wake.notify_all();
+        checked.recv().unwrap();
     }
     async fn until(
         rx: &mut tokio::sync::watch::Receiver<Response>,
         check: impl Fn(&Response) -> bool,
     ) -> Response {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            rx.wait_for(check).await.unwrap().clone()
-        })
-        .await
-        .unwrap()
+        rx.wait_for(check).await.unwrap().clone()
     }
 
     #[tokio::test]
@@ -1640,8 +1653,7 @@ mod tests {
         fs::write(&excludes, "other-name\n").unwrap();
         git(&["config", "core.excludesFile", excludes.to_str().unwrap()]);
         fs::write(root.path().join("visible"), "before").unwrap();
-        let interval = Duration::from_millis(100);
-        let service = Service::start(root.path().into(), cache.path().into(), interval).unwrap();
+        let service = Service::open(root.path().into(), cache.path().into()).unwrap();
         let mut rx = service.subscribe();
         service.query(1, b"visible".to_vec(), None, false);
         let first = until(&mut rx, |r| {
@@ -1655,7 +1667,7 @@ mod tests {
         };
         let inode = cached();
         fs::write(root.path().join("visible"), "ordinary content edit").unwrap();
-        tokio::time::sleep(interval * 4).await;
+        reconcile(&service);
         service.query(2, b"visible".to_vec(), None, false);
         let idle = until(&mut rx, |r| {
             r.request == 2 && r.phase != SearchPhase::Pending
@@ -1671,6 +1683,7 @@ mod tests {
         // No event in any watched directory: the periodic safety check must
         // still notice an external policy edit and rerun the active query.
         fs::write(excludes, "visible\n").unwrap();
+        reconcile(&service);
         until(&mut rx, |r| {
             r.generation > idle.generation && r.phase != SearchPhase::Pending && r.paths.is_empty()
         })
@@ -1728,18 +1741,10 @@ mod tests {
         // There is no query to publish a response to while cancelled. Wait on the
         // worker's existing completion signal rather than sleeping for a debounce.
         {
-            let deadline = Instant::now() + Duration::from_secs(10);
             let mut state = service.shared.state.lock().unwrap();
             assert!(state.explicit_scope.is_none());
             while state.scope_revision == previous {
-                let now = Instant::now();
-                assert!(now < deadline, "cancelled scope watches must be released");
-                state = service
-                    .shared
-                    .wake
-                    .wait_timeout(state, deadline - now)
-                    .unwrap()
-                    .0;
+                state = service.shared.wake.wait(state).unwrap();
             }
             assert_eq!(state.generation, refreshed.generation);
         }
@@ -1809,12 +1814,7 @@ mod tests {
         let root = parent.path().join("workspace");
         fs::create_dir(&root).unwrap();
         fs::write(root.join("original"), "x").unwrap();
-        let service = Service::start(
-            root.clone(),
-            cache.path().into(),
-            Duration::from_millis(200),
-        )
-        .unwrap();
+        let service = Service::open(root.clone(), cache.path().into()).unwrap();
         let mut rx = service.subscribe();
         service.query(1, vec![], None, false);
         until(&mut rx, |r| {
@@ -1831,6 +1831,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::write(root.join("replacement"), "x").unwrap();
         // Failed discovery must retry without a watch on the new inode.
+        reconcile(&service);
         until(&mut rx, |r| {
             r.paths == vec!["@replacement"] && r.phase != SearchPhase::Pending
         })
@@ -1850,8 +1851,6 @@ mod tests {
     #[test]
     fn git_shutdown_kills_closed_stdout_and_inherited_pipe_children() {
         use std::{io::ErrorKind, os::unix::process::ExitStatusExt, sync::mpsc};
-
-        let timeout = Duration::from_secs(5);
         for (script, inherited_pipe) in [
             ("exec 1>&-; read -r line", false),
             ("exec 3<&0; read -r line <&3 & exit 0", true),
@@ -1897,11 +1896,11 @@ mod tests {
                 done.send(status).unwrap();
             });
             ready
-                .recv_timeout(timeout)
+                .recv()
                 .expect("Git read or reap did not become pending");
             drop(service);
             let (status, ()) = result
-                .recv_timeout(timeout)
+                .recv()
                 .expect("shutdown did not release the pending Git operation")
                 .unwrap();
             if inherited_pipe {
@@ -1984,16 +1983,13 @@ mod tests {
                 let service = Service::open(root.clone(), cache.path().into()).unwrap();
                 let mut rx = service.subscribe();
                 service.query(1, vec![], None, false);
-                let response = tokio::time::timeout(Duration::from_secs(120), async {
-                    rx.wait_for(|r| {
+                let response = rx
+                    .wait_for(|r| {
                         r.request == 1 && r.phase != SearchPhase::Pending && !r.paths.is_empty()
                     })
                     .await
                     .unwrap()
-                    .clone()
-                })
-                .await
-                .unwrap();
+                    .clone();
                 let elapsed = start.elapsed().as_secs_f64() * 1000.;
                 let files = service
                     .shared
@@ -2010,11 +2006,7 @@ mod tests {
                     response.status
                 );
                 drop(service);
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while rx.changed().await.is_ok() {}
-                })
-                .await
-                .unwrap();
+                while rx.changed().await.is_ok() {}
             }
         }
     }

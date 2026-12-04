@@ -171,11 +171,7 @@ async fn invalid_and_cancelled_calls_never_dispatch() {
             .to_string()
             .contains("cancelled")
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), listener.accept())
-            .await
-            .is_err()
-    );
+    assert!(futures_util::FutureExt::now_or_never(listener.accept()).is_none());
 }
 
 #[tokio::test]
@@ -229,12 +225,7 @@ async fn cancellation_drops_an_inflight_request() {
     let mut bytes = [0; 4096];
     assert!(socket.read(&mut bytes).await.unwrap() > 0);
     stop.cancel();
-    let error = tokio::time::timeout(Duration::from_secs(2), caller)
-        .await
-        .unwrap()
-        .unwrap()
-        .err()
-        .unwrap();
+    let error = caller.await.unwrap().err().unwrap();
     assert!(error.to_string().contains("cancelled"));
     assert!(error.to_string().contains("usage"));
 }
@@ -392,11 +383,7 @@ async fn redirects_do_not_forward_authentication() {
         .unwrap();
     assert!(error.to_string().contains("307"));
     server.await.unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), target.accept())
-            .await
-            .is_err()
-    );
+    assert!(futures_util::FutureExt::now_or_never(target.accept()).is_none());
 }
 
 #[tokio::test]

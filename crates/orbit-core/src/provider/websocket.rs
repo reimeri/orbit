@@ -85,7 +85,7 @@ impl Attempts {
         &mut self,
         status: StatusCode,
         retry_after: Option<u64>,
-        auth: &Arc<Auth>,
+        provider: &Provider,
         credentials: &mut crate::auth::Credentials,
         emit: &(dyn Fn(Delta) + Send + Sync),
     ) -> Result<bool> {
@@ -95,7 +95,7 @@ impl Attempts {
                     "ChatGPT rejected your login ({status}). Stop running turns, then sign out and sign in again in Settings."
                 );
             }
-            *credentials = auth.token(Some(&credentials.access_token)).await?;
+            *credentials = provider.auth.token(Some(&credentials.access_token)).await?;
             self.refreshed = true;
             return Ok(true);
         }
@@ -108,7 +108,7 @@ impl Attempts {
                 status,
                 delay_secs,
             }));
-            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            provider.retry_delay(Duration::from_secs(delay_secs)).await;
             return Ok(true);
         }
         Ok(false)
@@ -169,7 +169,7 @@ impl Provider {
                     emit(Delta::Retrying(RetryStatus::Reconnecting {
                         retry: attempts.transient,
                     }));
-                    tokio::time::sleep(delay).await;
+                    self.retry_delay(delay).await;
                     continue;
                 }
                 Err(e) => {
@@ -186,7 +186,7 @@ impl Provider {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse().ok());
                 if attempts
-                    .rejected(status, retry_after, &self.auth, credentials, emit)
+                    .rejected(status, retry_after, self, credentials, emit)
                     .await?
                 {
                     continue;
@@ -350,7 +350,7 @@ impl Provider {
                             .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
                             .and_then(|(_, v)| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
                         if attempts
-                            .rejected(status, retry_after, &self.auth, &mut credentials, emit)
+                            .rejected(status, retry_after, self, &mut credentials, emit)
                             .await?
                         {
                             continue 'attempt;
@@ -389,7 +389,7 @@ impl Provider {
                         let delay_secs = 1 << attempts.transient;
                         attempts.transient += 1;
                         emit(Delta::Retrying(RetryStatus::Overloaded { delay_secs }));
-                        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                        self.retry_delay(Duration::from_secs(delay_secs)).await;
                         continue 'attempt;
                     }
                     Err(error) => return Err(error),
@@ -561,11 +561,9 @@ mod tests {
                     .unwrap();
             }
         };
-        tokio::time::timeout(Duration::from_secs(5), async {
+        {
             tokio::join!(client, fixture);
-        })
-        .await
-        .unwrap();
+        };
         server.abort();
     }
 }
@@ -618,30 +616,26 @@ mod effort_acceptance {
 
     async fn completion(socket: &mut Socket, frame: Value) -> Result<Value> {
         send_create(socket, serde_json::to_string(&frame)?).await?;
-        timeout(Duration::from_secs(120), async {
-            loop {
-                match socket.next().await.context("socket ended")?? {
-                    Message::Text(raw) => {
-                        let event: Value = serde_json::from_str(&raw)?;
-                        match event["type"].as_str() {
-                            Some("response.completed")
-                                if event["response"]["status"] == "completed" =>
-                            {
-                                return Ok(event["response"].clone());
-                            }
-                            Some("error" | "response.failed" | "response.incomplete") => {
-                                let error =
-                                    event.get("error").unwrap_or(&event["response"]["error"]);
-                                bail!("{}: {}", error["code"], error["message"]);
-                            }
-                            _ => {}
+        loop {
+            match socket.next().await.context("socket ended")?? {
+                Message::Text(raw) => {
+                    let event: Value = serde_json::from_str(&raw)?;
+                    match event["type"].as_str() {
+                        Some("response.completed")
+                            if event["response"]["status"] == "completed" =>
+                        {
+                            return Ok(event["response"].clone());
                         }
+                        Some("error" | "response.failed" | "response.incomplete") => {
+                            let error = event.get("error").unwrap_or(&event["response"]["error"]);
+                            bail!("{}: {}", error["code"], error["message"]);
+                        }
+                        _ => {}
                     }
-                    Message::Ping(_) | Message::Pong(_) => (),
-                    _ => bail!("socket closed or unexpected non-text message"),
                 }
+                Message::Ping(_) | Message::Pong(_) => (),
+                _ => bail!("socket closed or unexpected non-text message"),
             }
-        })
-        .await?
+        }
     }
 }

@@ -100,12 +100,15 @@ pub struct Provider {
     upgrade_client: reqwest::Client,
     pub auth: Arc<Auth>,
     endpoint: String,
+    #[cfg(test)]
+    pub(crate) retry_clock: Option<crate::test_support::FixtureClock>,
 }
 impl Provider {
     #[cfg(test)]
     pub(crate) fn fixture(store: crate::store::Store, endpoint: String) -> Self {
         let mut provider = Self::new(Auth::new(store).unwrap()).unwrap();
         provider.endpoint = endpoint;
+        provider.retry_clock = Some(Default::default());
         provider
     }
 
@@ -113,6 +116,8 @@ impl Provider {
         Ok(Self {
             auth,
             sockets: Default::default(),
+            #[cfg(test)]
+            retry_clock: None,
             upgrade_client: reqwest::Client::builder()
                 .http1_only()
                 .redirect(reqwest::redirect::Policy::none())
@@ -121,6 +126,15 @@ impl Provider {
             endpoint: "wss://chatgpt.com/backend-api/codex/responses".into(),
         })
     }
+    pub(crate) async fn retry_delay(&self, duration: Duration) {
+        #[cfg(test)]
+        if let Some(clock) = &self.retry_clock {
+            clock.sleep(duration).await;
+            return;
+        }
+        tokio::time::sleep(duration).await;
+    }
+
     fn turn_request(session: &Session, instructions: &str) -> Value {
         let mut body = request_base(session, instructions);
         if let Some(base) = &session.effort_baseline {
@@ -657,9 +671,8 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut provider = Provider::new(Auth::new(store.clone()).unwrap()).unwrap();
         let (url, requests, task) = crate::test_support::ws_server(replies).await;
-        provider.endpoint = url;
+        let provider = Provider::fixture(store.clone(), url);
         (dir, store, provider, requests, task)
     }
     #[tokio::test]

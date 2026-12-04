@@ -83,7 +83,8 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
             });
         }
     });
-    let mut renderer = header_renderer();
+    use iced::futures::{FutureExt, StreamExt};
+    let (mut renderer, mut redraw) = crate::test_renderer::with_redraw(16.);
     let size = Size::new(1200., 800.);
     let mut cache = Cache::default();
     dispatch(&mut app, Message::Browser(Action::Toggle)).await;
@@ -95,9 +96,12 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
     let mut clicked = false;
     let mut fit_bounds = None;
     let mut preview_clicked = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let harness = app.harness.clone().unwrap();
+    let subscribe = || browser::subscription(&(Updates(harness.clone()), first.clone()));
+    let mut observed = None;
+    let mut frames = subscribe();
+    dispatch(&mut app, frames.next().await.unwrap()).await;
     loop {
-        refresh_frame(&mut app).await;
         let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
         let mut layout = UiBounds::default();
         ui.operate(&renderer, &mut layout);
@@ -129,16 +133,13 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
         );
         let i = 4 * (page.center_y() as usize * 1200 + page.center_x() as usize);
         let pixel = &pixels[i..i + 3];
-        if std::time::Instant::now() >= deadline {
-            let frame = b
-                .frame(&first, None)
-                .unwrap()
-                .map(|f| (f.width, f.height, f.bgra[0..4].to_vec()));
-            panic!(
-                "page={page:?} pixel={pixel:?} status={:?} CEF={frame:?} error={:?} switched={switched} clicked={clicked}",
-                b.status(&first),
-                app.error
+        let state = (pixel.to_vec(), page, switched, clicked, preview_clicked);
+        if observed.as_ref() != Some(&state) {
+            eprintln!(
+                "browser panel: {state:?}, viewport {:?}",
+                b.status(&first).viewport
             );
+            observed = Some(state);
         }
         if pixel == [48, 201, 116] {
             assert!(clicked);
@@ -265,6 +266,7 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
             }
             clicked = true;
         }
+        let dispatched = !messages.is_empty();
         cache = ui.into_cache();
         drive_ui_messages(
             App::view,
@@ -291,9 +293,21 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
             cache = other.into_cache();
             drive_ui_messages(App::view, &mut app, &mut renderer, &mut cache, size, m).await;
             dispatch(&mut app, Message::Select(first.clone())).await;
+            frames = subscribe();
+            dispatch(&mut app, frames.next().await.unwrap()).await;
             switched = true;
+            continue;
         }
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        if dispatched {
+            if let Some(Some(frame)) = frames.next().now_or_never() {
+                dispatch(&mut app, frame).await;
+            }
+        } else {
+            tokio::select! {
+                frame = frames.next() => dispatch(&mut app, frame.unwrap()).await,
+                changed = redraw.changed() => changed.unwrap(),
+            }
+        }
     }
     dispatch(&mut app, Message::ToggleAgents).await;
     assert!(app.right_panel == Some(RightPanel::Agents));
@@ -381,13 +395,12 @@ async fn native_browser_toolbar_preserves_page_until_close() {
     assert_eq!(find.browser_field.unwrap().center_y(), field.center_y());
     // An unwritten surface is not an input target. Wait for the blank tab's
     // first real frame, as the UI's browser subscription does in production.
-    tokio::time::timeout(Duration::from_secs(10), async {
+    {
+        let mut changes = browser.subscribe();
         while browser.frame(&id, None).unwrap().is_none() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            changes.changed().await.unwrap();
         }
-    })
-    .await
-    .unwrap();
+    };
     refresh_frame(&mut app).await;
     for m in probe(&app, Some(page.center())).1 {
         dispatch(&mut app, m).await;

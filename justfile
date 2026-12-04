@@ -56,4 +56,4 @@ timings:
 
 # Real sandboxed CEF, disposable cookies and loopback-only HTTP fixture.
 browser-smoke:
-    cargo test --locked --workspace native_browser_ -- --ignored --test-threads=1
+    timeout --kill-after=5s 10m cargo test --locked --workspace native_browser_ -- --ignored --nocapture --test-threads=1

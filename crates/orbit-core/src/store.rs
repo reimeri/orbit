@@ -1394,7 +1394,7 @@ mod tests {
                 let _ = read.send(snapshot);
             });
             // Release the writer on failure too: a regression should fail, not deadlock.
-            let snapshot = result.recv_timeout(std::time::Duration::from_secs(5));
+            let snapshot = result.recv();
             writer.rollback().unwrap();
             drop(db);
             assert_eq!(

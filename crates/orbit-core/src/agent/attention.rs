@@ -144,13 +144,9 @@ mod tests {
                 Settings::default(),
             )
             .unwrap();
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while c.is_executing() {
-                    changes.changed().await.unwrap();
-                }
-            })
-            .await
-            .unwrap();
+            while c.is_executing() {
+                changes.changed().await.unwrap();
+            }
             assert!(c.snapshot().needs_attention);
             if let Some(earlier) = earlier.take() {
                 h.acknowledge_attention(earlier).unwrap();

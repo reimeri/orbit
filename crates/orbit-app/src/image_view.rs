@@ -992,7 +992,7 @@ mod tests {
         viewer.update(Message::Tick(Instant::now() + ZOOM_DURATION));
         assert!(stream.next().now_or_never().is_none());
         assert!(viewer.frames.is_none());
-        let mut renderer = crate::test_renderer::new(16.);
+        let (mut renderer, mut redraw) = crate::test_renderer::with_redraw(16.);
         let draw = |viewer: &Viewer, renderer: &mut iced::Renderer| {
             let window = Size::new(800., 600.);
             let mut ui = iced_runtime::UserInterface::build(
@@ -1022,24 +1022,21 @@ mod tests {
         assert_eq!(pixel(&before, 600), [0, 0, 255]);
         // Use the same asynchronous allocation API as iced's window shell.
         renderer.allocate_image(&handle, move |result| sender.send(result).unwrap());
-        let message = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                match stream.next().now_or_never() {
-                    Some(Some(iced_runtime::Action::Output(message))) => break message,
-                    Some(_) => panic!("expected GPU-ready completion"),
-                    None => {
-                        // Headless tests drive redraws explicitly; rendering collects
-                        // the GPU worker's completion just as the window shell does.
-                        let pending = draw(&viewer, &mut renderer);
-                        assert_eq!(pixel(&pending, 200), [0, 0, 255]);
-                        assert_eq!(pixel(&pending, 600), [0, 0, 255]);
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
+        let message = loop {
+            tokio::select! {
+                action = stream.next() => match action {
+                    Some(iced_runtime::Action::Output(message)) => break message,
+                    _ => panic!("expected GPU-ready completion"),
+                },
+                changed = redraw.changed() => {
+                    changed.unwrap();
+                    // Consume the worker result, just as a window redraw does.
+                    let pending = draw(&viewer, &mut renderer);
+                    assert_eq!(pixel(&pending, 200), [0, 0, 255]);
+                    assert_eq!(pixel(&pending, 600), [0, 0, 255]);
                 }
             }
-        })
-        .await
-        .expect("asynchronous GPU upload completed");
+        };
         viewer.update(message);
         assert!(stream.next().await.is_none());
         let after = draw(&viewer, &mut renderer);

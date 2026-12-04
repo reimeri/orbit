@@ -39,3 +39,7 @@ pulldown-cmark = { version = "0.12", default-features = false }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+rustix = { version = "1", features = ["event"] }
+tokio = { version = "1", features = ["test-util"] }

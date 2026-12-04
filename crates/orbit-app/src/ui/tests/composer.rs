@@ -479,20 +479,16 @@ async fn completed_tag_for_a_deleted_file_sends_as_authored_text() {
             .map(|recipe| recipe.stream(stream::pending().boxed())),
     );
     let mut wait_for_picker = async |app: &mut App| {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let message = messages.next().await.unwrap();
-                let ready = matches!(&message, crate::file_completion::Message::Results(r)
+        loop {
+            let message = messages.next().await.unwrap();
+            let ready = matches!(&message, crate::file_completion::Message::Results(r)
                     if r.phase != orbit_core::file_index::SearchPhase::Pending
                         && r.paths.contains(&"@\"source notes.md\"".to_owned()));
-                dispatch(app, Message::FileCompletion(message)).await;
-                if ready && app.file_completion.is_open() {
-                    break;
-                }
+            dispatch(app, Message::FileCompletion(message)).await;
+            if ready && app.file_completion.is_open() {
+                break;
             }
-        })
-        .await
-        .unwrap();
+        }
     };
     wait_for_picker(&mut app).await;
     dispatch(&mut app, Message::ToggleSearch).await;

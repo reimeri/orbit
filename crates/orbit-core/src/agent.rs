@@ -81,6 +81,8 @@ pub struct Conversation {
     pub id: String,
     notifications: Arc<notifications::Notifications>,
     front_question: Mutex<Option<String>>,
+    #[cfg(test)]
+    checkpoints: tokio::sync::watch::Sender<()>,
     revision: AtomicU64,
     changes: tokio::sync::watch::Sender<()>,
     pub state: Mutex<Session>,
@@ -237,6 +239,9 @@ impl Conversation {
             return Err(error);
         }
         *saved = Some(snapshot);
+        // Durable-state assertions must not race the earlier in-memory change.
+        #[cfg(test)]
+        self.checkpoints.send_replace(());
         Ok(())
     }
     pub fn save(&self) -> Result<()> {
@@ -423,6 +428,8 @@ pub struct Harness {
     // per-ID hydration, conversation persistence, then the short-lived state lock.
     library: RwLock<()>,
     families: Mutex<FamilyRegistry>,
+    #[cfg(test)]
+    load_started: Mutex<Option<(String, std::sync::mpsc::Sender<()>)>>,
     loading: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     run_index: Mutex<subagents::RunIndex>,
     /// Recoverable problems opening individual records, for the startup UI.
@@ -466,6 +473,8 @@ impl Harness {
             weak: weak.clone(),
             library: RwLock::default(),
             families: Mutex::default(),
+            #[cfg(test)]
+            load_started: Mutex::default(),
             loading: Mutex::default(),
             run_index: Mutex::new(run_index),
             startup_warnings,
@@ -669,6 +678,8 @@ impl Harness {
             Conversation {
                 id: id.clone(),
                 notifications: self.notifications.clone(),
+                #[cfg(test)]
+                checkpoints: tokio::sync::watch::channel(()).0,
                 revision: AtomicU64::new(0),
                 changes: self.changes.clone(),
                 last_settings: Mutex::new(Settings::default()),
@@ -787,6 +798,12 @@ impl Harness {
     }
     pub fn load(&self, id: &str) -> Result<Arc<Conversation>> {
         let gate = self.load_gate(id);
+        #[cfg(test)]
+        if let Some((key, tx)) = self.load_started.lock().unwrap().as_ref()
+            && key == id
+        {
+            let _ = tx.send(());
+        }
         let _loading = gate.lock().expect("loading lock");
         self.load_locked(id)
     }
@@ -1678,7 +1695,7 @@ impl Harness {
                         commit_progress(&mut session);
                         conversation.changed();
                     }
-                    recovery.retry(conversation, cancel).await?;
+                    recovery.retry(&self.provider, conversation, cancel).await?;
                     continue;
                 }
                 Err(error)

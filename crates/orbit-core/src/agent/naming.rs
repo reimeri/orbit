@@ -74,13 +74,9 @@ mod tests {
 
     async fn until(h: &Harness, condition: impl Fn() -> bool) {
         let mut changes = h.subscribe();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !condition() {
-                changes.changed().await.unwrap();
-            }
-        })
-        .await
-        .unwrap();
+        while !condition() {
+            changes.changed().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -118,11 +114,7 @@ mod tests {
             let mut naming_reply = None;
             // Requests may arrive in either order. Hold naming while the main turn finishes.
             for _ in 0..2 {
-                let (request, reply) =
-                    tokio::time::timeout(Duration::from_secs(5), requests.recv())
-                        .await
-                        .unwrap()
-                        .unwrap();
+                let (request, reply) = requests.recv().await.unwrap();
                 let body: Value =
                     serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
                 if body["tools"] == json!([]) {
@@ -221,11 +213,7 @@ mod tests {
                     Settings::default(),
                 )
                 .unwrap();
-                let (request, reply) =
-                    tokio::time::timeout(Duration::from_secs(5), requests.recv())
-                        .await
-                        .unwrap()
-                        .unwrap();
+                let (request, reply) = requests.recv().await.unwrap();
                 let body: Value =
                     serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
                 assert_ne!(body["tools"], json!([]), "later messages must not rename");

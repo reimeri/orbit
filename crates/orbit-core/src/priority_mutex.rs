@@ -30,6 +30,8 @@ struct Queue {
 
 pub(crate) struct PriorityMutex<T> {
     queue: Mutex<Queue>,
+    #[cfg(test)]
+    queued: std::sync::Condvar,
     value: Mutex<T>,
 }
 
@@ -37,6 +39,8 @@ impl<T> PriorityMutex<T> {
     pub(crate) fn new(value: T) -> Self {
         Self {
             queue: Mutex::new(Queue::default()),
+            #[cfg(test)]
+            queued: Default::default(),
             value: Mutex::new(value),
         }
     }
@@ -56,6 +60,8 @@ impl<T> PriorityMutex<T> {
                     Priority::Foreground => queue.foreground.push_back(Arc::clone(&waiter)),
                     Priority::Background => queue.background.push_back(Arc::clone(&waiter)),
                 }
+                #[cfg(test)]
+                self.queued.notify_all();
                 Some(waiter)
             }
         };
@@ -71,6 +77,16 @@ impl<T> PriorityMutex<T> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn wait_queued(&self, priority: Priority, count: usize) {
+        let _queue = self
+            .queued
+            .wait_while(self.queue.lock().unwrap(), |q| match priority {
+                Priority::Foreground => q.foreground.len() < count,
+                Priority::Background => q.background.len() < count,
+            })
+            .unwrap();
+    }
     pub(crate) fn foreground(&self) -> PriorityGuard<'_, T> {
         self.lock(Priority::Foreground)
     }
@@ -149,42 +165,29 @@ impl<T> Drop for PriorityGuard<'_, T> {
 mod tests {
     use super::*;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     #[test]
     fn foreground_waiters_preempt_queued_background_waiters_in_fifo_order() {
         let mutex = Arc::new(PriorityMutex::new(Vec::<&'static str>::new()));
         let guard = mutex.foreground();
 
-        let (queued_tx, queued_rx) = mpsc::channel();
         let spawn = |priority: Priority, label: &'static str| {
             let mutex = Arc::clone(&mutex);
-            let tx = queued_tx.clone();
             thread::spawn(move || {
-                let _ = tx.send(());
                 let mut g = mutex.lock(priority);
                 g.push(label);
             })
         };
 
         let bg1 = spawn(Priority::Background, "bg1");
-        queued_rx.recv().unwrap();
+        mutex.wait_queued(Priority::Background, 1);
         let bg2 = spawn(Priority::Background, "bg2");
-        queued_rx.recv().unwrap();
-        while mutex.queue.lock().unwrap().background.len() < 2 {
-            thread::sleep(Duration::from_millis(1));
-        }
+        mutex.wait_queued(Priority::Background, 2);
 
         let fg1 = spawn(Priority::Foreground, "fg1");
-        queued_rx.recv().unwrap();
-        while mutex.queue.lock().unwrap().foreground.is_empty() {
-            thread::sleep(Duration::from_millis(1));
-        }
+        mutex.wait_queued(Priority::Foreground, 1);
         let fg2 = spawn(Priority::Foreground, "fg2");
-        queued_rx.recv().unwrap();
-        while mutex.queue.lock().unwrap().foreground.len() < 2 {
-            thread::sleep(Duration::from_millis(1));
-        }
+        mutex.wait_queued(Priority::Foreground, 2);
 
         drop(guard);
         for handle in [bg1, bg2, fg1, fg2] {
@@ -210,9 +213,7 @@ mod tests {
         let waiter = thread::spawn(move || {
             let _g = m2.background();
         });
-        while mutex.queue.lock().unwrap().background.is_empty() {
-            thread::sleep(Duration::from_millis(1));
-        }
+        mutex.wait_queued(Priority::Background, 1);
         panic_tx.send(()).unwrap();
         assert!(holder.join().is_err());
         assert!(waiter.join().is_err());

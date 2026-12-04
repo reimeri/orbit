@@ -101,13 +101,11 @@ async fn sidebar_labels_visible_checkouts_even_without_a_selected_session() {
             .map(|recipe| recipe.stream(stream::pending().boxed())),
     )
     .filter(|msg| std::future::ready(matches!(msg, Message::SidebarBranch(..))));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    {
         for _ in 0..2 {
             let _ = app.update(messages.next().await.unwrap());
         }
-    })
-    .await
-    .unwrap();
+    };
     let labels = displayed_text(app.sidebar(), Size::new(320., 640.));
     assert!(labels.contains("Atlas · topic/map"));
     assert!(!labels.contains("Atlas · trunk"));

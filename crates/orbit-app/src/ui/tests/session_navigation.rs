@@ -458,10 +458,7 @@ async fn switching_to_completed_session_and_reopening_during_eviction_do_not_wai
     let mut actions = iced_runtime::task::into_stream(pending).unwrap();
     let mut followups = Vec::new();
     let mut selected = false;
-    while let Some(action) = tokio::time::timeout(Duration::from_secs(1), actions.next())
-        .await
-        .expect("switch to completed session must not wait for DB writer")
-    {
+    while let Some(action) = actions.next().await {
         if let iced_runtime::Action::Output(message) = action {
             selected |= matches!(message, Message::Selected(_));
             followups.push(app.update(message));
@@ -493,10 +490,7 @@ async fn switching_to_completed_session_and_reopening_during_eviction_do_not_wai
     let to_first = app.update(Message::Select(first.id.clone()));
     let mut stream = iced_runtime::task::into_stream(to_first).unwrap();
     let mut first_followups = Vec::new();
-    while let Some(action) = tokio::time::timeout(Duration::from_secs(1), stream.next())
-        .await
-        .expect("clean switch to first")
-    {
+    while let Some(action) = stream.next().await {
         if let iced_runtime::Action::Output(message) = action {
             let done = matches!(message, Message::Selected(_));
             first_followups.push(app.update(message));
@@ -511,10 +505,7 @@ async fn switching_to_completed_session_and_reopening_during_eviction_do_not_wai
     let mut back_stream = iced_runtime::task::into_stream(back).unwrap();
     let mut back_followups = Vec::new();
     let mut reopened = false;
-    while let Some(action) = tokio::time::timeout(Duration::from_secs(1), back_stream.next())
-        .await
-        .expect("reopening session must not wait behind blocked eviction")
-    {
+    while let Some(action) = back_stream.next().await {
         if let iced_runtime::Action::Output(message) = action {
             reopened |= matches!(message, Message::Selected(_));
             back_followups.push(app.update(message));

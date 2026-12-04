@@ -97,7 +97,7 @@ async fn fixture() -> String {
                     <button aria-labelledby="email">Alias</button><button id="apply" disabled>Apply</button><a href="/guide">Guide</a>
                     <iframe srcdoc="<button>Frame-only action</button>"></iframe></nav>
                     <script>onresize=()=>metrics.textContent=[innerWidth,innerHeight,Math.round(devicePixelRatio*100)/100].join('/');
-                    onresize(); email.oninput=()=>setTimeout(()=>apply.disabled=email.value!=='reader@example.org',150);</script>"#.into()
+                    onresize(); email.oninput=()=>queueMicrotask(()=>apply.disabled=email.value!=='reader@example.org');</script>"#.into()
                 } else if req.starts_with("GET /eval ") {
                     r#"<!doctype html><button id="run">Run</button><script>
                     let runs=0; run.onclick=()=>{ runs++; document.title='Ran '+runs };
@@ -115,7 +115,12 @@ async fn fixture() -> String {
                         history.pushState({}, '', '/terms');
                         document.body.innerHTML = '<main style="margin-left:35%"><h1>Terms</h1>'
                             + 'Client-side page content. '.repeat(500) + '</main>';
-                        setTimeout(() => document.body.style.background = 'lime', 12000);
+                        new PerformanceObserver((entries, observer) => {
+                            if (entries.getEntries().some(e => e.name.endsWith('/terms'))) {
+                                observer.disconnect();
+                                document.body.style.background = 'lime';
+                            }
+                        }).observe({type:'soft-navigation', buffered:true});
                     };
                     </script>"#
                         .to_owned()
@@ -140,17 +145,21 @@ async fn act(t: &AgentTab, v: Value) -> Result<(Value, Option<Vec<u8>>)> {
 }
 async fn see(t: &AgentTab, url: &str, rgb: [u8; 3]) {
     let mut last = None;
-    for _ in 0..30 {
+    // Each screenshot requests a new compositor paint, including for hidden
+    // tabs (which do not broadcast unsolicited paint notifications).
+    loop {
         let (v, png) = act(t, json!({"action":"screenshot"})).await.unwrap();
         let img = image::load_from_memory(&png.unwrap()).unwrap().to_rgb8();
         let pixel = img.get_pixel(240, 150).0;
         if v["url"] == url && pixel == rgb {
             return;
         }
-        last = Some((v, pixel));
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let observed = (v["url"].clone(), pixel);
+        if last.as_ref() != Some(&observed) {
+            eprintln!("Tab {} waiting for {url} {rgb:?}; saw {observed:?}", t.id);
+            last = Some(observed);
+        }
     }
-    panic!("Tab {} expected {url}, {rgb:?}; saw {last:?}", t.id);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires packaged CEF helper and Linux renderer sandbox; run just browser-smoke"]
@@ -173,8 +182,7 @@ async fn native_browser_spa_link_keeps_rendering() {
         .await
         .unwrap();
     // CEF #4234 crashes after the URL changes, when soft-navigation metrics arrive.
-    // Observe a delayed page update, not just the immediate navigation event.
-    tokio::time::sleep(Duration::from_secs(12)).await;
+    // The test page paints lime only after receiving the soft-navigation entry.
     see(&tab, &format!("{server}/terms"), [0, 255, 0]).await;
     tab.browser.shutdown().unwrap();
 }
@@ -403,11 +411,7 @@ async fn native_browser_responsive_accessibility_and_waits() -> Result<()> {
     tokio::pin!(pending);
     assert!(futures_util::poll!(&mut pending).is_pending());
     tab.browser.control(&tab.id, true)?;
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), pending)
-            .await?
-            .is_err()
-    );
+    assert!(pending.await.is_err());
     assert!(
         act(&tab, inspect)
             .await
@@ -449,7 +453,7 @@ async fn native_browser_main_world_evaluation() -> Result<()> {
     act(&tab, json!({"action":"navigate","url":url})).await?;
     act(&tab, json!({"action":"wait","role":"button","name":"Run"})).await?;
     let eval = |s: &str| json!({"action":"evaluate","expression":s});
-    let v=act(&tab,eval("new Promise(resolve=>setTimeout(()=>{run.click(); resolve({name:appFixture.name, data:[document.title, runs, null, false]})},80))")).await?.0;
+    let v=act(&tab,eval("new Promise(resolve=>queueMicrotask(()=>{run.click(); resolve({name:appFixture.name, data:[document.title, runs, null, false]})}))")).await?.0;
     assert_eq!(v["url"], url);
     assert_eq!(
         v["value"],
@@ -516,9 +520,7 @@ async fn native_browser_main_world_evaluation() -> Result<()> {
         format!("Page evaluation: {}\0TAIL", "z".repeat(80000))
     );
 
-    let mut busy = eval(
-        "(()=>{const end=performance.now()+1000; while(performance.now()<end){}; return true})()",
-    );
+    let mut busy = eval("(()=>{for (;;) {} })()");
     busy["timeout_ms"] = json!(30);
     let err = act(&tab, busy).await.unwrap_err().to_string();
     assert!(
@@ -539,11 +541,7 @@ async fn native_browser_main_world_evaluation() -> Result<()> {
     )
     .await?;
     tab.browser.control(&tab.id, true)?;
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), pending)
-            .await?
-            .is_err()
-    );
+    assert!(pending.await.is_err());
     assert!(
         act(&tab, eval("run.click()"))
             .await

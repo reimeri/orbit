@@ -631,9 +631,9 @@ Five local release runs on ext4, each in a fresh test process:
 | First drop → both images persisted in the originating draft | 654 ms | 646–689 ms |
 | Sampled peak process PSS (41 MiB baseline) | 174 MiB | 171–176 MiB |
 
-Selection finished before the first import in every run. PSS is sampled from
+Selection finished before the first import in every run. For these historical numbers PSS was sampled from
 `/proc/self/smaps_rollup` roughly every 5 ms; it includes the UI test harness
-and is not an allocation limit. This exercises file drops, not a live Wayland
+and is not an allocation limit. The current probe instead samples at UI events and publication; its reported peak may miss transients between events. This exercises file drops, not a live Wayland
 clipboard. Reproduce inside `nix develop`:
 
 ```sh

@@ -25,6 +25,7 @@ impl Recovery {
 
     pub(super) async fn retry(
         &mut self,
+        provider: &Provider,
         conversation: &Arc<Conversation>,
         cancel: &CancellationToken,
     ) -> Result<()> {
@@ -43,7 +44,7 @@ impl Recovery {
         conversation.save_async().await?;
         tokio::select! {
             _ = cancel.cancelled() => bail!("Turn cancelled"),
-            _ = tokio::time::sleep(Duration::from_secs(1 << (self.attempts - 1))) => Ok(())
+            _ = provider.retry_delay(Duration::from_secs(1 << (self.attempts - 1))) => Ok(())
         }
     }
     pub(super) fn stopped(&mut self, conversation: &Conversation, cancelled: bool) {

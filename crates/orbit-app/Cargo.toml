@@ -45,6 +45,7 @@ winit = { version = "=0.30.13", default-features = false, features = ["wayland"]
 workspace = true
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 inotify = { version = "0.11", default-features = false }
 pollster = "0.4"
 rusqlite = { version = "0.40.2", features = ["bundled"] }

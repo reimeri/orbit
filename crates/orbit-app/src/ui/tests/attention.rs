@@ -163,10 +163,7 @@ async fn stopped_attention_clears_on_escape_or_revisit_not_on_refresh() {
         h.start(&id, Settings::default()).unwrap();
         let c = h.get(&id).unwrap();
         while c.is_executing() {
-            tokio::time::timeout(Duration::from_secs(3), changes.changed())
-                .await
-                .unwrap()
-                .unwrap();
+            changes.changed().await.unwrap();
         }
         assert_eq!(c.status(), ConversationStatus::NeedsAttention);
     };

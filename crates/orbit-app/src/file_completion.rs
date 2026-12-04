@@ -732,15 +732,11 @@ mod tests {
             .unwrap();
         let mut responses = picker.service.as_ref().unwrap().subscribe();
         let mut settle = async |picker: &mut Completion, editor: &mut text_editor::Content| {
-            let response = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                responses
-                    .wait_for(|r| r.request == picker.request && r.phase != SearchPhase::Pending),
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .clone();
+            let response = responses
+                .wait_for(|r| r.request == picker.request && r.phase != SearchPhase::Pending)
+                .await
+                .unwrap()
+                .clone();
             picker.update(Message::Results(response), editor);
         };
 

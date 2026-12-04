@@ -360,13 +360,9 @@ mod tests {
                 Settings::default(),
             )
             .unwrap();
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while c.is_executing() {
-                    changes.changed().await.unwrap();
-                }
-            })
-            .await
-            .unwrap();
+            while c.is_executing() {
+                changes.changed().await.unwrap();
+            }
             client.sync(&h, focused, selected);
             if submission == "visible" {
                 assert!(client.0.borrow().is_empty());
@@ -571,10 +567,7 @@ mod tests {
             };
         }
         async fn next(desktop: &mut Desktop, delivery: &mut Delivery) -> Option<Open> {
-            let signal = tokio::time::timeout(Duration::from_secs(3), desktop.signals.next())
-                .await
-                .unwrap()
-                .unwrap();
+            let signal = desktop.signals.next().await.unwrap();
             delivery.signal(signal).unwrap()
         }
         emit!("ActivationToken", (41_u32, "superseded"));

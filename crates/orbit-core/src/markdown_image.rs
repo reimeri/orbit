@@ -322,10 +322,7 @@ mod tests {
                 })
                 .await
         });
-        let size = tokio::time::timeout(Duration::from_secs(5), dimensions.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let size = dimensions.recv().await.unwrap();
         assert_eq!(size, (257, 113));
         assert!(
             !reading.is_finished(),

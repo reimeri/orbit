@@ -499,21 +499,15 @@ async fn assert_activity_clock(app: &App, expected: bool) {
             .map(|recipe| recipe.stream(stream::pending().boxed())),
     );
     let mut ticks = messages.filter(|m| std::future::ready(matches!(m, Message::Tick)));
-    if expected {
-        assert!(matches!(
-            tokio::time::timeout(ACTIVITY_INTERVAL + Duration::from_secs(1), ticks.next()).await,
-            Ok(Some(Message::Tick))
-        ));
-    } else {
-        assert!(
-            tokio::time::timeout(ACTIVITY_INTERVAL * 3, ticks.next())
-                .await
-                .is_err()
-        );
-    }
+    let next = ticks.next();
+    tokio::pin!(next);
+    // Poll once to install the subscription before advancing its virtual timer.
+    assert!(iced::futures::poll!(&mut next).is_pending());
+    tokio::time::advance(ACTIVITY_INTERVAL * 3).await;
+    assert_eq!(iced::futures::poll!(&mut next).is_ready(), expected);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn sidebar_work_keeps_activity_ticks_until_frozen_or_idle() {
     let mut app = app();
     let session = Session::new(app.smoke_dir.clone().unwrap(), &app.catalog.settings);
@@ -532,7 +526,7 @@ async fn sidebar_work_keeps_activity_ticks_until_frozen_or_idle() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn hidden_background_turn_animates_only_when_shown_and_returns_when_finished() {
     let mut app = app();
     let root = app.smoke_dir.clone().unwrap();

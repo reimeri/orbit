@@ -129,6 +129,8 @@ struct Wait {
 struct Stored {
     values: HashMap<String, String>,
     bytes: usize,
+    #[cfg(test)]
+    updated: tokio::sync::watch::Sender<()>,
 }
 pub struct CodeMode {
     services: Services,
@@ -608,6 +610,26 @@ fn run_cell(
             })();
             result.map_err(|e|rquickjs::Error::new_from_js_message("media","output",format!("{e:#}")))
         })).map_err(js_error)?;
+        // Event-driven rendezvous for unit-test cells. Like a pending native
+        // tool, this wait can always be interrupted by Stop.
+        #[cfg(test)]
+        {
+            let values = stored.clone();
+            let runtime = executor.clone();
+            let cancel = cell.cancel.clone();
+            ctx.globals().set("__waitForStore", Function::new(ctx.clone(), move |key: String| -> rquickjs::Result<()> {
+                let mut updates = values.lock().unwrap().updated.subscribe();
+                runtime.block_on(async {
+                    loop {
+                        if values.lock().unwrap().values.contains_key(&key) { return Ok(()); }
+                        tokio::select! {
+                            _ = cancel.cancelled() => return Err(rquickjs::Error::new_from_js_message("gate", "cell", "Cell terminated")),
+                            result = updates.changed() => result.unwrap(),
+                        }
+                    }
+                })
+            })).map_err(js_error)?;
+        }
         let save = stored.clone();
         ctx.globals()
             .set(
@@ -627,6 +649,8 @@ fn run_cell(
                         }
                         stored.bytes=size;
                         stored.values.insert(key, value);
+                        #[cfg(test)]
+                        stored.updated.send_replace(());
                         Ok(())
                     },
                 ),
@@ -817,7 +841,7 @@ fn run_cell(
                     biased;
                     _=cell.cancel.cancelled()=>None,
                     result=rx.recv()=>result,
-                    _=async {match delay {Some(ms)=>tokio::time::sleep(Duration::from_secs_f64((ms/1000.).clamp(0.,86400.))).await,None=>std::future::pending().await}}=>None,
+                    _=async {match delay {Some(0.)=>(),Some(ms)=>tokio::time::sleep(Duration::from_secs_f64((ms/1000.).clamp(0.,86400.))).await,None=>std::future::pending().await}}=>None,
                 }
             });
             if let Some(reply) = completion {
@@ -889,7 +913,7 @@ mod tests {
         );
         let result = mode
             .exec_output(
-                "// @exec: {\"yield_time_ms\":1}\nawait new Promise(() => {});",
+                "await yield_control(); await new Promise(() => {});",
                 "yield",
                 &cancel,
             )
@@ -897,7 +921,7 @@ mod tests {
         assert!(!result.failed);
         assert!(result.summary().starts_with("Script running"));
         mode.stop_all();
-        let yielded = mode.exec_output("text(await tools.exec_command({cmd:'printf ready',login:false})); await yield_control(); while (!load('resume-tools')) await new Promise(r => setTimeout(r, 1));", "yielded-tools", &cancel).unwrap();
+        let yielded = mode.exec_output("text(await tools.exec_command({cmd:'printf ready',login:false})); await yield_control(); __waitForStore('resume-tools');", "yielded-tools", &cancel).unwrap();
         let cell = yielded.cell_id.as_ref().unwrap();
         assert!(yielded.summary().starts_with("Script running"));
         mode.exec("store('resume-tools', true);", "resume", &cancel)
@@ -993,7 +1017,7 @@ mod tests {
             .unwrap();
         assert_eq!(out.media().len(), 1);
         assert!(out.summary().ends_with("saved hint"));
-        let out=mode.exec_output("// @exec: {\"yield_time_ms\": 1, \"max_output_tokens\": 0}\nimage(load('viewed'));text('first text');await yield_control();while (!load('resume-media')) await new Promise(r=>setTimeout(r,1));image(load('viewed'));text('second text');","yield",&cancel).unwrap();
+        let out=mode.exec_output("// @exec: {\"max_output_tokens\": 0}\nimage(load('viewed'));text('first text');await yield_control();__waitForStore('resume-media');image(load('viewed'));text('second text');","yield",&cancel).unwrap();
         mode.exec("store('resume-media', true);", "resume", &cancel)
             .unwrap();
         let mut all = out.media().len();
@@ -1039,7 +1063,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let id = mode
             .exec_output(
-                "await yield_control(); while (!load('go')) await new Promise(r=>setTimeout(r,1)); text('unread'); store('buffered',true); await new Promise(() => {});",
+                "await yield_control(); __waitForStore('go'); text('unread'); store('buffered',true); await new Promise(() => {});",
                 "outer",
                 &cancel,
             )
@@ -1047,7 +1071,7 @@ mod tests {
             .cell_id
             .unwrap();
         mode.exec(
-            "store('go', true); while (!load('buffered')) await new Promise(r=>setTimeout(r,1));",
+            "store('go', true); __waitForStore('buffered');",
             "release",
             &cancel,
         )
@@ -1076,6 +1100,7 @@ mod tests {
         use std::sync::mpsc;
         let dir = tempfile::tempdir().unwrap();
         let release = dir.path().join("release");
+        crate::test_support::fifo(&release);
         let (terminal, read) = mpsc::channel();
         let (resume, gate) = mpsc::channel();
         let gate = Mutex::new(gate);
@@ -1088,10 +1113,7 @@ mod tests {
                         None => std::fs::write(&release, "")?,
                         Some(output) => {
                             terminal.send(output).unwrap();
-                            gate.lock()
-                                .unwrap()
-                                .recv_timeout(Duration::from_secs(5))
-                                .unwrap();
+                            gate.lock().unwrap().recv().unwrap();
                         }
                     },
                     Event::Notification { text, .. } => notice.send(text).unwrap(),
@@ -1101,11 +1123,11 @@ mod tests {
             }),
         );
         let cancel = CancellationToken::new();
-        let cell = mode.exec_output(r#"// @exec: {"yield_time_ms":1}
-const start = await tools.exec_command({cmd:"while [ ! -f release ]; do sleep 0.01; done; printf handoff",login:false,yield_time_ms:0});
+        let cell = mode.exec_output(r#"await yield_control();
+const start = await tools.exec_command({cmd:"cat release >/dev/null; printf handoff",login:false,yield_time_ms:0});
 text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[1]),yield_time_ms:300000}));
 "#, "outer", &cancel).unwrap().cell_id.unwrap();
-        let result = read.recv_timeout(Duration::from_secs(5)).unwrap();
+        let result = read.recv().unwrap();
         assert!(result.ends_with("handoff"));
         mode.stop_all();
         let stopped = mode
@@ -1117,9 +1139,7 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
             tokio::pin!(settled);
             assert!(futures_util::poll!(&mut settled).is_pending());
             resume.send(()).unwrap();
-            tokio::time::timeout(Duration::from_secs(5), settled)
-                .await
-                .unwrap();
+            settled.await;
             assert!(recovered.try_recv().unwrap().ends_with(&result));
         });
     }
@@ -1143,26 +1163,23 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
         );
         let result = mode
             .exec(
-                "// @exec: {\"yield_time_ms\": 1}\nnotify('blocked');",
+                "await yield_control(); notify('blocked');",
                 "parent",
                 &CancellationToken::new(),
             )
             .unwrap();
         assert!(result.contains("Script running"));
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv().unwrap();
         mode.stop_all();
         assert!(mode.is_executing(), "Stop must not hide live callbacks");
         *release.0.lock().unwrap() = true;
         release.1.notify_all();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while mode.is_executing() {
-            assert!(std::time::Instant::now() < deadline);
-            thread::yield_now();
-        }
+        mode.shell().runtime().block_on(mode.settle_stopped_calls());
+        assert!(!mode.is_executing());
     }
     #[test]
     fn timer_exit_uses_the_private_scheduler_and_keeps_prior_output() {
-        let out = mode().exec("globalThis.__tick = () => { throw Error('wrong timer') }; text(typeof __store); await new Promise(() => setTimeout(() => {text('before exit'); exit()}, 1));", "timer", &CancellationToken::new()).unwrap();
+        let out = mode().exec("globalThis.__tick = () => { throw Error('wrong timer') }; text(typeof __store); await new Promise(() => setTimeout(() => {text('before exit'); exit()}, 0));", "timer", &CancellationToken::new()).unwrap();
         assert!(out.starts_with("Script completed"), "{out}");
         assert!(out.ends_with("undefined\nbefore exit"), "{out}");
     }
@@ -1249,7 +1266,7 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
             .unwrap()
             .strip_prefix("Script running with cell ID ")
             .unwrap();
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv().unwrap();
         *release.0.lock().unwrap() = true;
         release.1.notify_all();
         let result = waiting
@@ -1307,7 +1324,13 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
     fn completed_module_discards_unawaited_microtasks_and_exit_is_successful() {
         let mode = mode();
         let cancel = CancellationToken::new();
-        let out = mode.exec("// @exec: {\"yield_time_ms\": 100}\n(async()=>{while(true) await Promise.resolve()})(); text('finished');", "p", &cancel).unwrap();
+        let out = mode
+            .exec(
+                "(async()=>{while(true) await Promise.resolve()})(); text('finished');",
+                "p",
+                &cancel,
+            )
+            .unwrap();
         assert!(out.starts_with("Script completed"), "{out}");
         let out = mode
             .exec("text('before'); exit(); text('unreachable');", "p", &cancel)
@@ -1352,7 +1375,13 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
         let cancel = CancellationToken::new();
         // Explicitly hand off the first batch; a five-millisecond deadline can
         // elapse before the JS worker even starts on a busy test runner.
-        let out = mode.exec("text('first'); await yield_control(); while (!load('resume')) await new Promise(r=>setTimeout(r,1)); text('last');", "p", &cancel).unwrap();
+        let out = mode
+            .exec(
+                "text('first'); await yield_control(); __waitForStore('resume'); text('last');",
+                "p",
+                &cancel,
+            )
+            .unwrap();
         assert!(out.contains("first"));
         assert!(!out.contains("last"));
         let id = out
@@ -1382,11 +1411,7 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
         let mode = mode();
         let cancel = CancellationToken::new();
         let out = mode
-            .exec(
-                "// @exec: {\"yield_time_ms\": 5}\nwhile(true) {}",
-                "p",
-                &cancel,
-            )
+            .exec("yield_control(); while(true) {}", "p", &cancel)
             .unwrap();
         let id = out
             .lines()
