@@ -13,10 +13,14 @@ requested task and keep the implementation simple without cutting useful functio
 - Do not delete or otherwise manage these temporary files; leave cleanup to the OS. If saving fails, retain the data and report a recoverable error rather than returning incomplete output as though it were complete.
 - Display-only shortening is fine when the complete underlying data remains available.
 
-## Failure recovery
+## Failure recovery & threat model
 
-Automatically recover when safe. If recovery needs user action, explain what
-failed, what was preserved, and the shortest way to continue.
+Orbit is a single-user local desktop app whose agent runs local shell commands.
+Design recovery and validation proportionally to that environment:
+
+- Automatically recover when safe from realistic failures: network/API drops, OAuth expiry, process crashes or restarts, and missing or deleted user files.
+- If recovery needs user action, explain what failed, what was preserved, and the shortest way to continue.
+- Do not engineer or test multi-tenant server defenses or contrived local-storage faults: no TOCTOU symlink-swap hardening, no workspace jailbreaks that hurt legitimate local workflows (e.g. `@`-tagging symlinks or `../` paths), no arbitrary DoS size caps on internal model/tool JSON, and no per-table local SQLite write-failure / config-file-sabotage retry machinery.
 
 ## Compatibility
 
@@ -45,42 +49,33 @@ Write idiomatic, straightforward Rust. Trust the type system and established inv
 ## Testing guidelines
 
 Inspect existing coverage before adding tests. Choose the smallest set that
-would catch plausible bugs, prioritizing boundaries, state transitions, failure
-recovery and interactions. Trivial or already covered changes need no new tests.
+would catch plausible bugs, prioritizing state transitions, persistence across
+restarts, concurrency/cancellation, and real user workflows. Trivial or already
+covered changes need no new tests.
 
 ### Test design
 
-- Test observable behavior and public contracts rather than implementation details.
-- Tests should remain valid when code is refactored without changing its behavior.
-- Distinguish explicit unit-test fixture inputs from production defaults. Integration tests should exercise the real production configuration and derive expectations from its shared settings or observable relationships, not copy current default values into separate test fixtures. Include meaningful growth/overflow/transition checks so configuration-derived assertions do not become tautologies.
-- Do not freeze incidental styling, defaults, catalog sizes, animation phases, or tuning values with hardcoded expectations. For consistency checks, derive expectations from the shared theme/configuration, explicit test inputs, or measured layout relationships; intentional styling/configuration changes should not require rewriting unrelated tests.
-- Keep independent expected values for actual contracts (protocols, persisted formats, specified algorithms, and deliberate fixtures). Do not replace meaningful assertions with calls to the same implementation being tested, or make a test tautological merely to remove literals.
-- Exercise behavior such as alignment, containment, overflow, state transitions, and bounded work rather than exact pixels, current defaults, or internal operation counts unless those exact values are the contract.
-- Derive expected results independently from requirements, specifications, or manually verified examples. Do not simply copy results produced by the implementation under test.
-- Use asymmetric inputs, boundaries, and contrasting cases to expose mistakes that simple or uniform inputs would miss.
-- Prefer realistic inputs and scenarios over artificially simplified cases that avoid the difficult parts of the problem.
-- For regression tests, reproduce the original failure and verify the fix where practical.
+- **Test observable contracts, not internals.** Tests should survive refactors that preserve behavior. Assert through public APIs and structured state rather than private fields, internal widget trees/IDs, SQLite table/column names, or internal operation/commit/shaping counts.
+- **Do not freeze incidental presentation or tuning.** Never hardcode exact UI copy, error/notice prose, formatted labels, relative timestamps, theme colors/contrast thresholds, model/tool catalog lists, defaults, animation phases/timings, or tuning caps. Assert typed errors, structured fields, or presence/absence (`is_err()`, `is_some()`); derive limits and catalog choices from shared constants or explicit test fixtures.
+- **Keep independent expected values for real contracts.** For actual protocols, persisted formats, specified algorithms, and deliberate fixtures, verify concrete expected outcomes independently rather than calling the implementation under test or writing tautologies.
+- **Avoid pixel-scraping and sub-pixel layout locks.** Do not use software screenshots (`test_renderer::screenshot`), raw RGBA comparisons, exact `f32` equalities, or `< 1px` geometry checks to test styling, hover states, tooltips, icons, borders, opacity, or animations. Reserve GPU/pixel assertions strictly for custom renderer/atlas patches and a minimal Wayland smoke check.
+- **Do not scrape UI layouts to drive state tests.** Dispatch messages or call state APIs directly instead of rendering full views to click by exact label text or guess widget coordinates from container geometry. Only use layout/input rendering when layout, hit-testing, containment, or overflow is the behavior under test.
+- **Never lock in unwanted behavior.** Do not write tests for backward compatibility (retired models, old schemas/directories) or freeze missing features and UX quirks (e.g. asserting a menu ignores keyboard navigation).
+- **Use realistic, asymmetric, lightweight inputs.** Prefer small parameterized limits and modest fixtures over allocating tens of megabytes, spawning dozens of OS processes, seeding tens of thousands of SQLite rows, or leaking megabytes into `/tmp`. Use asymmetric inputs and real failure modes to catch bugs uniform inputs miss.
 
-### Test structure
+### Test structure & hygiene
 
-- Prefer the lowest-cost test level that reliably detects the targeted failure.
-- Use integration tests when correctness depends on interactions between components.
-- Mock external dependencies when useful, but avoid mocking away the actual behavior being tested.
-- Do not expose private internals or change production APIs solely to make testing easier.
-- Follow existing testing conventions and reuse fixtures/helpers where appropriate.
-- Keep tests deterministic, independent, and easy to understand.
-
-### Advanced techniques
-
-- Use property-based, fuzz, differential, or mutation testing when they meaningfully address a risk, not simply because the techniques are available.
-- For randomized testing, generate valid, varied inputs that reach interesting code paths. Avoid large volumes of random invalid inputs that all exercise the same rejection behavior.
-- Ensure properties and reference outputs have an independent basis for correctness.
-- Avoid snapshot tests for volatile or irrelevant output.
+- **Prefer the lowest-cost test level** that reliably detects the targeted failure; use integration tests only when correctness depends on component interactions.
+- **Do not pollute production code for tests.** Never add `#[cfg(test)]` fields, counters, callbacks, or synchronization probes to production types solely to observe or orchestrate private internals. Keep test seams limited to lightweight boundary injection (e.g. loopback fixture URL or deterministic clock to avoid network/wall-clock flakiness).
+- **Do not test third-party crates or OS/stdlib guarantees.** Skip tests that primarily exercise `iced` built-in widgets (`hover`, `column!`, `draw_svg`, `draw_image`), `reqwest` redirects, derived `serde` errors, `chrono` formatting, POSIX semantics, or unused third-party APIs.
+- **Keep benchmarks, probes, and live scripts out of `#[test]`.** Do not add `#[ignore]` timing/CPU/memory probes or paid live-API scripts to unit test modules (put standalone benchmarks/tools under `examples/` or `scripts/`). Keep `ui/smoke.rs` minimal—only a few stages verifying native Wayland/wgpu startup, screenshot ordering, and representative rendering—rather than an unasserted tour of every UI feature.
+- **Keep tests deterministic and self-contained.** Never depend on wall-clock sleeps/timeouts for grouping or ordering, external environment variables that silently pass when unset, or uncleaned temp directories.
+- **Consolidate overlapping scenarios.** Extend an existing test when exercising the same mechanism rather than adding parallel tests with heavy duplicated setup.
 
 ### Reviewing tests
 
-- Ask whether each test would fail if the targeted behavior were broken.
-- Remove newly introduced duplicate, trivial, or implementation-coupled tests.
+- Ask whether each test would actually fail if the targeted behavior were broken (avoid no-op callbacks, immutable-borrow assertions, and false-cause checks).
+- Remove duplicate, trivial, or implementation-coupled tests—including any dead helpers or `#[cfg(test)]` hooks they leave behind.
 - Do not weaken assertions or change expected values merely to make a failing test pass.
 - Run relevant tests after changes and report failures honestly.
 - Briefly explain what important risks the new tests cover and any significant risks left untested.
