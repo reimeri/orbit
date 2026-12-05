@@ -91,7 +91,10 @@ impl Completion {
         session: Option<(String, PathBuf)>,
         cache: PathBuf,
     ) -> Result<(), orbit_core::Error> {
-        if self.session.as_deref() == session.as_ref().map(|s| s.0.as_str()) {
+        if self.session.as_deref() == session.as_ref().map(|s| s.0.as_str())
+            && self.service.as_ref().map(|s| s.root.as_path())
+                == session.as_ref().map(|s| s.1.as_path())
+        {
             return Ok(());
         }
         self.session = session.as_ref().map(|s| s.0.clone());

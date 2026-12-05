@@ -16,6 +16,10 @@ const MAX_PREVIEW_HEIGHT: f32 = 440.;
 static LOADERS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
 
+const MAX_QUEUED_DECODE_KIB: usize = 64 * 1024;
+static DECODE_QUEUE_KIB: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_DECODE_KIB)));
+
 // Ordered by transcript entry, top-level Markdown item, then nested leaf.
 pub type LinkPosition = (usize, (usize, usize));
 
@@ -311,14 +315,22 @@ async fn load(
         .read_with_dimensions(dimensions)
         .await
         .map_err(|e| format!("{e:#}"))?;
+    // Bound resident encoded bytes waiting to decode before releasing the loader slot.
+    let queued_kib = bytes.len().div_ceil(1024).clamp(1, MAX_QUEUED_DECODE_KIB) as u32;
+    let queued = DECODE_QUEUE_KIB
+        .clone()
+        .acquire_many_owned(queued_kib)
+        .await
+        .expect("decode queue semaphore");
+    drop(loading);
     let permit = crate::image_view::DECODERS
         .clone()
         .acquire_owned()
         .await
         .expect("decoder semaphore");
     tokio::task::spawn_blocking(move || {
-        let _loading = loading;
         let _permit = permit;
+        let _queued = queued;
         let (decoded, _) = orbit_core::media::decode_image(&bytes).map_err(|e| format!("{e:#}"))?;
         let (width, height) = (decoded.width(), decoded.height());
         let preview = decoded.thumbnail(640, 440).into_rgba8();

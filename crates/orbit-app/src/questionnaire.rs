@@ -989,6 +989,7 @@ impl Widget<Message, Theme, iced::Renderer> for Input<'_> {
         if matches!(
             event,
             Event::Mouse(mouse::Event::ButtonPressed(_))
+                | Event::Keyboard(_)
                 | Event::Window(iced::window::Event::Unfocused)
         ) {
             self.sync_editor_focus(tree, layout, renderer);

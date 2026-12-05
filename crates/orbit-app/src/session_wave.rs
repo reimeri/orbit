@@ -275,32 +275,10 @@ fn wave_mesh(bounds: Rectangle, color: Color, elapsed: f32) -> mesh::Mesh {
     // outline; vertex alpha gives two broad, counter-moving Gaussian crests.
     const COLUMNS: usize = 24;
     const ROWS: usize = 16;
-    let radius = crate::theme::RADIUS_CONTROL
-        .min(bounds.width / 2.)
-        .min(bounds.height / 2.);
-    let slow = elapsed * std::f32::consts::TAU / PERIOD;
-    let mut vertices = Vec::with_capacity((ROWS + 1) * (COLUMNS + 1));
-    let mut indices = Vec::with_capacity(ROWS * COLUMNS * 6);
-    for row in 0..=ROWS {
-        let y = bounds.height * row as f32 / ROWS as f32;
-        let corner_y = ((y - bounds.height / 2.).abs() - (bounds.height / 2. - radius)).max(0.);
-        let inset = radius - (radius * radius - corner_y * corner_y).max(0.).sqrt();
-        for col in 0..=COLUMNS {
-            let x = inset + (bounds.width - 2. * inset) * col as f32 / COLUMNS as f32;
-            let u = x / bounds.width;
-            let v = y / bounds.height;
-            let crest_a = 0.45 + 0.38 * (u * 5.2 - slow).sin();
-            let crest_b = 0.55 + 0.42 * (u * 4.0 + slow * 2.).sin();
-            let a = (v - crest_a) / 0.38;
-            let b = (v - crest_b) / 0.45;
-            let envelope = 0.65 + 0.35 * (u * 4.5 - slow * 2.).sin();
-            let alpha = crate::theme::SESSION_WAVE_ALPHA
-                * (0.1 + 0.6 * (-a * a).exp() * envelope + 0.3 * (-b * b).exp());
-            vertices.push(mesh::SolidVertex2D {
-                position: [bounds.x + x, bounds.y + y],
-                color: color::pack(Color { a: alpha, ..color }),
-            });
-            if row > 0 && col > 0 {
+    static INDICES: std::sync::LazyLock<Vec<u32>> = std::sync::LazyLock::new(|| {
+        let mut indices = Vec::with_capacity(ROWS * COLUMNS * 6);
+        for row in 1..=ROWS {
+            for col in 1..=COLUMNS {
                 let d = (row * (COLUMNS + 1) + col) as u32;
                 let a = d - (COLUMNS + 1) as u32 - 1;
                 let b = a + 1;
@@ -308,9 +286,56 @@ fn wave_mesh(bounds: Rectangle, color: Color, elapsed: f32) -> mesh::Mesh {
                 indices.extend_from_slice(&[a, b, d, a, d, c]);
             }
         }
+        indices
+    });
+    let radius = crate::theme::RADIUS_CONTROL
+        .min(bounds.width / 2.)
+        .min(bounds.height / 2.);
+    let slow = elapsed * std::f32::consts::TAU / PERIOD;
+    // Interior rows share the same horizontal coordinates, so precompute their
+    // column waves once instead of repeating trig for every row.
+    let mut interior = [(0.0f32, 0.0f32, 0.0f32); COLUMNS + 1];
+    for (col, slot) in interior.iter_mut().enumerate() {
+        let u = col as f32 / COLUMNS as f32;
+        *slot = (
+            0.45 + 0.38 * (u * 5.2 - slow).sin(),
+            0.55 + 0.42 * (u * 4.0 + slow * 2.).sin(),
+            0.65 + 0.35 * (u * 4.5 - slow * 2.).sin(),
+        );
+    }
+    let mut vertices = Vec::with_capacity((ROWS + 1) * (COLUMNS + 1));
+    for row in 0..=ROWS {
+        let y = bounds.height * row as f32 / ROWS as f32;
+        let v = y / bounds.height;
+        let corner_y = ((y - bounds.height / 2.).abs() - (bounds.height / 2. - radius)).max(0.);
+        let inset = radius - (radius * radius - corner_y * corner_y).max(0.).sqrt();
+        for (col, &(int_a, int_b, int_env)) in interior.iter().enumerate() {
+            let x = inset + (bounds.width - 2. * inset) * col as f32 / COLUMNS as f32;
+            let (crest_a, crest_b, envelope) = if inset == 0. {
+                (int_a, int_b, int_env)
+            } else {
+                let u = x / bounds.width;
+                (
+                    0.45 + 0.38 * (u * 5.2 - slow).sin(),
+                    0.55 + 0.42 * (u * 4.0 + slow * 2.).sin(),
+                    0.65 + 0.35 * (u * 4.5 - slow * 2.).sin(),
+                )
+            };
+            let a = (v - crest_a) / 0.38;
+            let b = (v - crest_b) / 0.45;
+            let alpha = crate::theme::SESSION_WAVE_ALPHA
+                * (0.1 + 0.6 * (-a * a).exp() * envelope + 0.3 * (-b * b).exp());
+            vertices.push(mesh::SolidVertex2D {
+                position: [bounds.x + x, bounds.y + y],
+                color: color::pack(Color { a: alpha, ..color }),
+            });
+        }
     }
     mesh::Mesh::Solid {
-        buffers: mesh::Indexed { vertices, indices },
+        buffers: mesh::Indexed {
+            vertices,
+            indices: INDICES.clone(),
+        },
         transformation: iced::Transformation::IDENTITY,
         clip_bounds: bounds,
     }

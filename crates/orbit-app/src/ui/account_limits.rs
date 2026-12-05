@@ -3,6 +3,70 @@ use super::*;
 use iced::widget::{column, progress_bar, svg};
 use orbit_core::auth::limits::Window;
 use std::fmt::Write;
+use std::sync::Mutex;
+
+#[derive(PartialEq)]
+struct RingsKey {
+    five_hour: Option<u8>,
+    weekly: Option<u8>,
+    border: [u8; 4],
+    accent: [u8; 4],
+    warning: [u8; 4],
+}
+
+fn color_key(c: Color) -> [u8; 4] {
+    c.into_rgba8()
+}
+
+fn rings_handle(
+    five_hour: Option<Window>,
+    weekly: Option<Window>,
+    colors: &theme::Colors,
+) -> svg::Handle {
+    static CACHE: Mutex<Option<(RingsKey, svg::Handle)>> = Mutex::new(None);
+    let key = RingsKey {
+        five_hour: five_hour.map(|w| w.remaining),
+        weekly: weekly.map(|w| w.remaining),
+        border: color_key(colors.border),
+        accent: color_key(colors.accent),
+        warning: color_key(colors.warning),
+    };
+    let mut cache = CACHE.lock().expect("rings cache");
+    if let Some((cached_key, handle)) = cache.as_ref()
+        && *cached_key == key
+    {
+        return handle.clone();
+    }
+    let mut rings = String::from(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 34 34"><g fill="none" stroke-width="1.7" transform="rotate(-90 17 17)">"#,
+    );
+    for (radius, window, color) in [
+        (16., five_hour, colors.accent),
+        (12.6, weekly, colors.warning),
+    ] {
+        if let Some(window) = window {
+            write!(
+                rings,
+                r#"<circle cx="17" cy="17" r="{radius}" stroke="{}"/>"#,
+                colors.border
+            )
+            .unwrap();
+            if window.remaining > 0 {
+                let length = std::f32::consts::TAU * radius;
+                let filled = length * f32::from(window.remaining) / 100.;
+                write!(
+                    rings,
+                    r#"<circle cx="17" cy="17" r="{radius}" stroke="{color}" stroke-dasharray="{filled} {length}"/>"#
+                )
+                .unwrap();
+            }
+        }
+    }
+    rings.push_str("</g></svg>");
+    let handle = svg::Handle::from_memory(rings.into_bytes());
+    *cache = Some((key, handle.clone()));
+    handle
+}
 
 #[derive(Clone, Copy, Hash)]
 pub(super) enum Query {
@@ -141,30 +205,8 @@ impl App {
         if let Some(Ok(limits)) = &self.account_limits
             && limits.has_windows()
         {
-            let mut rings = String::from(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 34 34"><g fill="none" stroke-width="1.7" transform="rotate(-90 17 17)">"#,
-            );
-            for (radius, window, color) in [
-                (16., limits.five_hour, colors.accent),
-                (12.6, limits.weekly, colors.warning),
-            ] {
-                if let Some(window) = window {
-                    write!(
-                        rings,
-                        r#"<circle cx="17" cy="17" r="{radius}" stroke="{}"/>"#,
-                        colors.border
-                    )
-                    .unwrap();
-                    if window.remaining > 0 {
-                        let length = std::f32::consts::TAU * radius;
-                        let filled = length * f32::from(window.remaining) / 100.;
-                        write!(rings, r#"<circle cx="17" cy="17" r="{radius}" stroke="{color}" stroke-dasharray="{filled} {length}"/>"#).unwrap();
-                    }
-                }
-            }
-            rings.push_str("</g></svg>");
             icon = stack![
-                svg(svg::Handle::from_memory(rings.into_bytes()))
+                svg(rings_handle(limits.five_hour, limits.weekly, colors))
                     .width(SIZE)
                     .height(SIZE),
                 Icon::SettingsInRings.view(SIZE),

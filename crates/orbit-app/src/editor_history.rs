@@ -22,16 +22,18 @@ pub enum Direction {
 }
 impl Direction {
     pub fn from_key_press(event: &text_editor::KeyPress) -> Option<Self> {
-        use keyboard::{Key, Modifiers};
+        use keyboard::Modifiers;
         if !matches!(event.status, text_editor::Status::Focused { .. }) {
             return None;
         }
-        match (event.key.as_ref(), event.modifiers) {
-            (Key::Character("z"), Modifiers::CTRL) => Some(Self::Undo),
-            (Key::Character("y"), Modifiers::CTRL) => Some(Self::Redo),
-            (Key::Character("z" | "Z"), m) if m == Modifiers::CTRL | Modifiers::SHIFT => {
-                Some(Self::Redo)
-            }
+        let latin = event
+            .key
+            .to_latin(event.physical_key)
+            .map(|c| c.to_ascii_lowercase());
+        match (latin, event.modifiers) {
+            (Some('z'), Modifiers::CTRL) => Some(Self::Undo),
+            (Some('y'), Modifiers::CTRL) => Some(Self::Redo),
+            (Some('z'), m) if m == Modifiers::CTRL | Modifiers::SHIFT => Some(Self::Redo),
             _ => None,
         }
     }
@@ -211,6 +213,7 @@ impl DraftHistories {
         if let Some(key) = self.owner.take()
             && !(old.is_empty() && outgoing.undo.is_empty() && outgoing.redo.is_empty())
         {
+            self.parked.retain(|draft| draft.owner != key);
             self.parked.push_back(ParkedDraft {
                 owner: key,
                 fingerprint: fingerprint(old),
@@ -239,6 +242,9 @@ impl DraftHistories {
     }
 
     pub fn reset(&mut self, owner: Option<Draft>) {
+        if let Some(key) = &owner {
+            self.parked.retain(|draft| &draft.owner != key);
+        }
         self.active = History::default();
         self.owner = owner;
     }

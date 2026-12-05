@@ -108,9 +108,16 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Label<'_> {
         if state.paint.replace(paint) != paint {
             state.geometry.clear();
         }
+        // Keep the cached glyph bounds translation-invariant so scrolling does
+        // not re-tessellate outlines, while clipping to `clip` on the outside.
+        let pad = self.size.0;
+        let local_bounds = Rectangle::new(
+            Point::new(-natural.width / 2. - pad, -natural.height / 2. - pad),
+            Size::new(natural.width + 2. * pad, natural.height + 2. * pad),
+        );
         let glyphs = state
             .geometry
-            .draw_with_bounds(renderer, clip - origin, |frame| {
+            .draw_with_bounds(renderer, local_bounds, |frame| {
                 frame.rotate(self.angle);
                 frame.fill_text(canvas::Text {
                     content: self.value.into(),
@@ -122,7 +129,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Label<'_> {
                     ..Default::default()
                 });
             });
-        renderer.with_translation(origin, |r| r.draw_geometry(glyphs));
+        renderer.with_layer(clip, |r| {
+            r.with_translation(origin, |r| r.draw_geometry(glyphs));
+        });
     }
 
     fn operate(

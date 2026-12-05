@@ -4,7 +4,11 @@ use iced::{
     Element, Event, Length, Rectangle, Size, Theme,
     advanced::{
         Clipboard, Layout, Renderer as _, Shell, Widget,
-        graphics::text::{cosmic_text::LayoutRun, editor::cluster_x},
+        graphics::{
+            color,
+            mesh::{self, Renderer as _},
+            text::{cosmic_text::LayoutRun, editor::cluster_x},
+        },
         layout, renderer,
         text::highlighter::PlainText,
         widget::{Operation, Tree, tree},
@@ -468,39 +472,67 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for GrowingEditor<'_
         {
             let text_bounds = layout.bounds().shrink(editor_padding());
             if let Some(clip) = text_bounds.intersection(viewport) {
-                let color = theme::colors(theme).danger;
-                renderer.with_layer(clip, |renderer| {
-                    self.content.with_editor(|editor| {
-                        let left = clip.x - text_bounds.x;
-                        underline_spans(
-                            editor,
-                            spelling.marks,
-                            spelling.typing_at,
-                            left..left + clip.width,
-                            |x, y, width| {
-                                let mut offset = 0.;
-                                let mut high = true;
-                                while offset < width {
-                                    let step = (width - offset).min(2.);
-                                    renderer.fill_quad(
-                                        renderer::Quad {
-                                            bounds: Rectangle {
-                                                x: text_bounds.x + x + offset,
-                                                y: text_bounds.y + y + if high { 0. } else { 1. },
-                                                width: step,
-                                                height: 1.,
-                                            },
-                                            ..Default::default()
-                                        },
-                                        color,
-                                    );
-                                    offset += step;
-                                    high = !high;
-                                }
-                            },
-                        );
-                    });
+                let packed = color::pack(theme::colors(theme).danger);
+                let mut vertices = Vec::new();
+                let mut indices = Vec::new();
+                self.content.with_editor(|editor| {
+                    let left = clip.x - text_bounds.x;
+                    underline_spans(
+                        editor,
+                        spelling.marks,
+                        spelling.typing_at,
+                        left..left + clip.width,
+                        |x, y, width| {
+                            let mut offset = 0.;
+                            let mut high = true;
+                            while offset < width {
+                                let step = (width - offset).min(2.);
+                                let x0 = text_bounds.x + x + offset;
+                                let y0 = text_bounds.y + y + if high { 0. } else { 1. };
+                                let x1 = x0 + step;
+                                let y1 = y0 + 1.;
+                                let base = vertices.len() as u32;
+                                vertices.extend_from_slice(&[
+                                    mesh::SolidVertex2D {
+                                        position: [x0, y0],
+                                        color: packed,
+                                    },
+                                    mesh::SolidVertex2D {
+                                        position: [x1, y0],
+                                        color: packed,
+                                    },
+                                    mesh::SolidVertex2D {
+                                        position: [x1, y1],
+                                        color: packed,
+                                    },
+                                    mesh::SolidVertex2D {
+                                        position: [x0, y1],
+                                        color: packed,
+                                    },
+                                ]);
+                                indices.extend_from_slice(&[
+                                    base,
+                                    base + 1,
+                                    base + 2,
+                                    base,
+                                    base + 2,
+                                    base + 3,
+                                ]);
+                                offset += step;
+                                high = !high;
+                            }
+                        },
+                    );
                 });
+                if !indices.is_empty() {
+                    renderer.with_layer(clip, |renderer| {
+                        renderer.draw_mesh(mesh::Mesh::Solid {
+                            buffers: mesh::Indexed { vertices, indices },
+                            transformation: iced::Transformation::IDENTITY,
+                            clip_bounds: clip,
+                        });
+                    });
+                }
             }
         }
 

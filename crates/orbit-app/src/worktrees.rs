@@ -4,8 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
     ffi::{OsStr, OsString},
-    fs,
-    io::{BufRead, ErrorKind},
+    io::ErrorKind,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -69,36 +68,40 @@ pub struct Repo {
     pub base: Option<OsString>,
 }
 
-fn reflog_birth(common: &Path, branch: &OsStr) -> Result<Option<u64>> {
-    let file = match fs::File::open(common.join("logs/refs/heads").join(branch)) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let mut first = Vec::new();
-    match std::io::BufReader::new(file).read_until(b'\n', &mut first) {
-        Err(e) if e.kind() == ErrorKind::IsADirectory => return Ok(None),
-        result => {
-            result?;
-        }
+/// Read the branch creation timestamp through Git plumbing so both `files` and
+/// `reftable` ref backends work without inspecting `.git/logs` directly.
+/// Returns `None` if the oldest surviving reflog entry does not establish branch
+/// creation (for example after normal reflog expiry).
+async fn reflog_birth(dir: &Path, branch: &OsStr) -> Option<u64> {
+    let mut reference = OsString::from("refs/heads/");
+    reference.push(branch);
+    let out = crate::git::local_command(dir)
+        .args([
+            "log".as_ref(),
+            "-g".as_ref(),
+            "--date=unix".as_ref(),
+            "--format=%gd%x00%gs".as_ref(),
+            reference.as_os_str(),
+        ])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
     }
-    // The old object ID is all zeros on ref creation. An expired/pruned
-    // first entry is not evidence of the branch's creation date.
-    let header = first
-        .split(|&b| b == b'\t')
-        .next()
-        .expect("split always yields a field");
-    if header
-        .split(|&b| b == b' ')
-        .next()
-        .is_some_and(|oid| !oid.is_empty() && oid.iter().all(|&b| b == b'0'))
-    {
-        return Ok(header
-            .rsplit(|&b| b == b' ')
-            .nth(1)
-            .and_then(|s| std::str::from_utf8(s).ok()?.parse().ok()));
+    let last = out
+        .stdout
+        .rsplit(|&b| b == b'\n')
+        .find(|line| !line.is_empty())?;
+    let (selector, subject) = std::str::from_utf8(last).ok()?.split_once('\0')?;
+    let is_creation = subject.starts_with("branch: Created")
+        || subject.starts_with("commit (initial):")
+        || subject.starts_with("clone:");
+    if !is_creation {
+        return None;
     }
-    Ok(None)
+    let (_, rest) = selector.rsplit_once("@{")?;
+    rest.strip_suffix('}')?.parse().ok()
 }
 
 impl Repo {
@@ -172,9 +175,17 @@ impl Repo {
                 continue;
             }
             let available = !missing && tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir());
+            let canonical_path = if available {
+                tokio::fs::canonicalize(&path).await.ok()
+            } else {
+                None
+            };
             let mut created = None;
             let mut owned = false;
-            if available && path.parent() == Some(&managed) {
+            if available
+                && (path.parent() == Some(&managed)
+                    || canonical_path.as_deref().and_then(Path::parent) == Some(managed.as_path()))
+            {
                 let marker = git_path(&path, "--absolute-git-dir").await?.join(MARKER);
                 match tokio::fs::read_to_string(marker).await {
                     Ok(stamp) => {
@@ -195,10 +206,7 @@ impl Repo {
             if created.is_none()
                 && let Some(branch) = &branch
             {
-                let common = common.clone();
-                let branch = branch.clone();
-                created =
-                    tokio::task::spawn_blocking(move || reflog_birth(&common, &branch)).await??;
+                created = reflog_birth(&current, branch).await;
             }
             let label = branch
                 .as_ref()
@@ -234,8 +242,12 @@ impl Repo {
     /// Check against a live Git root, not just an existing directory: a
     /// checkout could have been removed/replaced since the list opened.
     pub async fn open(&self, path: &Path) -> Result<PathBuf> {
+        let toplevel = git_path(path, "--show-toplevel").await?;
+        let same_root = toplevel == path
+            || tokio::fs::canonicalize(&toplevel).await.ok()
+                == tokio::fs::canonicalize(path).await.ok();
         ensure!(
-            git_path(path, "--show-toplevel").await? == path
+            same_root
                 && tokio::fs::canonicalize(git_path(path, "--git-common-dir").await?).await?
                     == self.common,
             "{} is no longer this repository’s checkout. Refresh the list.",
@@ -277,8 +289,22 @@ impl Repo {
         candidates: impl IntoIterator<Item = String>,
     ) -> Result<PathBuf> {
         self.open(&self.current).await?;
-        let mut reference = OsString::from("refs/heads/");
-        reference.push(base);
+        let mut base_commit = OsString::from("refs/heads/");
+        base_commit.push(base);
+        base_commit.push("^{commit}");
+        let oid = String::from_utf8(
+            git(
+                &self.current,
+                [
+                    "rev-parse".as_ref(),
+                    "--verify".as_ref(),
+                    base_commit.as_os_str(),
+                ],
+            )
+            .await?,
+        )
+        .context("Base commit OID is not valid UTF-8")?;
+        let oid = oid.trim().to_owned();
         tokio::fs::create_dir_all(&self.managed).await?;
         for name in candidates {
             let path = self.managed.join(&name);
@@ -287,34 +313,75 @@ impl Repo {
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }
+            let mut candidate_ref = OsString::from("refs/heads/");
+            candidate_ref.push(&name);
+            // Atomically reserve the branch before checkout so a checkout failure
+            // (e.g. smudge filter) is never mistaken for a branch-name collision.
+            if let Err(error) = git(
+                &self.current,
+                [
+                    "update-ref".as_ref(),
+                    "--create-reflog".as_ref(),
+                    "-m".as_ref(),
+                    "branch: Created".as_ref(),
+                    candidate_ref.as_os_str(),
+                    oid.as_ref(),
+                    "".as_ref(),
+                ],
+            )
+            .await
+            {
+                let _ = tokio::fs::remove_dir(&path).await;
+                if crate::git::local_command(&self.current)
+                    .args([
+                        "show-ref".as_ref(),
+                        "--verify".as_ref(),
+                        "--quiet".as_ref(),
+                        candidate_ref.as_os_str(),
+                    ])
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.success())
+                {
+                    continue;
+                }
+                return Err(error);
+            }
             if let Err(error) = git(
                 &self.current,
                 [
                     "worktree".as_ref(),
                     "add".as_ref(),
-                    "-b".as_ref(),
-                    name.as_ref(),
                     "--".as_ref(),
                     path.as_os_str(),
-                    &reference,
+                    name.as_ref(),
                 ],
             )
             .await
             {
                 // Only release our empty reservation. Never recursively undo Git.
-                if tokio::fs::try_exists(&path).await? {
+                let removed = if tokio::fs::try_exists(&path).await? {
                     tokio::fs::remove_dir(&path).await.with_context(|| {
                         format!(
                             "{error}. Inspect the preserved directory {}",
                             path.display()
                         )
                     })?;
-                }
-                if error
-                    .to_string()
-                    .contains(&format!("branch named '{name}' already exists"))
-                {
-                    continue;
+                    true
+                } else {
+                    true
+                };
+                if removed {
+                    let _ = git(
+                        &self.current,
+                        [
+                            "update-ref".as_ref(),
+                            "-d".as_ref(),
+                            candidate_ref.as_os_str(),
+                            oid.as_ref(),
+                        ],
+                    )
+                    .await;
                 }
                 return Err(error);
             }
@@ -379,6 +446,7 @@ impl Repo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn command<S: AsRef<OsStr>>(dir: &Path, args: &[S]) {
         use std::process::Command;
@@ -553,5 +621,43 @@ mod tests {
             1,
             "branches without a checkout are base choices only"
         );
+    }
+
+    #[tokio::test]
+    async fn checkout_failure_does_not_retry_extra_branches_and_pruned_reflog_has_no_birth() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("repo");
+        let state = dir.path().join("state");
+        fs::create_dir_all(&main).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        command(&main, &["init", "--template=", "-b", "main"]);
+        fs::write(main.join(".gitattributes"), "data.txt filter=failer\n").unwrap();
+        fs::write(main.join("data.txt"), "hello\n").unwrap();
+        command(&main, &["add", "."]);
+        command(&main, &["commit", "-m", "initial"]);
+
+        // Creation entry yields a birth timestamp; expiring it leaves only a
+        // regular commit entry, so birth must become None.
+        assert!(reflog_birth(&main, OsStr::new("main")).await.is_some());
+        command(&main, &["commit", "--allow-empty", "-m", "second"]);
+        command(&main, &["reflog", "delete", "main@{1}"]);
+        assert!(reflog_birth(&main, OsStr::new("main")).await.is_none());
+
+        // A failing required smudge filter fails checkout after branch reservation:
+        // create must surface the error without spawning extra branches.
+        command(&main, &["config", "filter.failer.smudge", "false"]);
+        command(&main, &["config", "filter.failer.required", "true"]);
+        let repo = Repo::read(&main, &state).await.unwrap();
+        let branches_before = repo.branches.clone();
+        let err = repo
+            .create_from_candidates(
+                OsStr::new("main"),
+                ["first-try", "second-try", "third-try"].map(str::to_owned),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains("unique worktree name"), "{err:#}");
+        let after = Repo::read(&main, &state).await.unwrap();
+        assert_eq!(after.branches, branches_before);
     }
 }

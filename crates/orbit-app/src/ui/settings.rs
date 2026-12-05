@@ -584,15 +584,28 @@ impl App {
                 colors.muted
             };
             // Rasterize the ring and dot together so pixel snapping cannot offset their centers.
-            let mark: &[u8] = if selected {
-                br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="7" fill="none" stroke="black" stroke-width="1.5"/><circle cx="8" cy="8" r="4"/></svg>"#
+            static SELECTED_MARK: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(
+                || {
+                    svg::Handle::from_memory(
+                        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="7" fill="none" stroke="black" stroke-width="1.5"/><circle cx="8" cy="8" r="4"/></svg>"#.as_slice(),
+                    )
+                },
+            );
+            static UNSELECTED_MARK: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(
+                || {
+                    svg::Handle::from_memory(
+                        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="7" fill="none" stroke="black" stroke-width="1.5"/></svg>"#.as_slice(),
+                    )
+                },
+            );
+            let indicator = svg(if selected {
+                SELECTED_MARK.clone()
             } else {
-                br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="7" fill="none" stroke="black" stroke-width="1.5"/></svg>"#
-            };
-            let indicator = svg(svg::Handle::from_memory(mark))
-                .width(16)
-                .height(16)
-                .style(move |_, _| svg::Style { color: Some(color) });
+                UNSELECTED_MARK.clone()
+            })
+            .width(16)
+            .height(16)
+            .style(move |_, _| svg::Style { color: Some(color) });
             let labels = column![
                 theme::primary_label(label).size(16),
                 text(detail).size(12).style(theme::muted)

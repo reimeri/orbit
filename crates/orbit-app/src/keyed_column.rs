@@ -139,6 +139,20 @@ impl<Key: Clone + Eq + Hash + 'static, Message> Widget<Message, iced::Theme, ice
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<State<Key>>();
         state.now = state.now.max(Instant::now());
+        // Steady-state fast path: identical key order avoids HashMap allocation
+        // and double key cloning on every frame.
+        if state.keys.len() == self.keys.len()
+            && state
+                .keys
+                .iter()
+                .zip(&self.keys)
+                .all(|(old, (new, _))| old == new)
+        {
+            for (child_tree, child) in tree.children.iter_mut().zip(&self.children) {
+                child_tree.diff(child);
+            }
+            return;
+        }
         let mut previous: HashMap<_, _> = state
             .keys
             .drain(..)
@@ -229,18 +243,56 @@ impl<Key: Clone + Eq + Hash + 'static, Message> Widget<Message, iced::Theme, ice
             }
             state.now = state.now.max(*now);
         }
-        // Rows can cross during reordering. Last drawn is topmost, so it must
-        // receive pointer input first (children respect event capture).
-        for ((child, tree), layout) in self
-            .children
-            .iter_mut()
-            .zip(&mut tree.children)
-            .zip(layout.children())
-            .rev()
-        {
-            child.as_widget_mut().update(
-                tree, event, layout, cursor, renderer, clipboard, shell, viewport,
-            );
+        let animating = state.animating;
+        if animating {
+            // Rows can cross during reordering. Last drawn is topmost, so it
+            // receives pointer input first; hide the cursor from lower rows once captured.
+            for ((child, tree), layout) in self
+                .children
+                .iter_mut()
+                .zip(&mut tree.children)
+                .zip(layout.children())
+                .rev()
+            {
+                let effective_cursor = if shell.is_event_captured() {
+                    mouse::Cursor::Unavailable
+                } else {
+                    cursor
+                };
+                child.as_widget_mut().update(
+                    tree,
+                    event,
+                    layout,
+                    effective_cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+            }
+        } else {
+            for ((child, tree), layout) in self
+                .children
+                .iter_mut()
+                .zip(&mut tree.children)
+                .zip(layout.children())
+            {
+                let effective_cursor = if shell.is_event_captured() {
+                    mouse::Cursor::Unavailable
+                } else {
+                    cursor
+                };
+                child.as_widget_mut().update(
+                    tree,
+                    event,
+                    layout,
+                    effective_cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+            }
         }
     }
 

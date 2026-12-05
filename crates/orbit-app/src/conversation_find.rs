@@ -78,6 +78,7 @@ struct Row {
 #[derive(Default, Debug)]
 pub struct Results {
     pub source: History<Entry>,
+    query: String,
     rows: Vector<Row>,
 }
 
@@ -255,6 +256,7 @@ impl Index {
                 .map_err(|e| e.to_string())?;
             self.matcher = Some((query.to_owned(), re));
         }
+        let previous = previous.filter(|p| p.query == query);
         if previous.is_none() {
             self.blocks.retain(|&i, _| {
                 i < source.len() && matches!(source[i].kind, EntryKind::Reply { .. })
@@ -337,7 +339,11 @@ impl Index {
             end += row.hits.len();
             row.end = end;
         }
-        Ok(Some(Results { source, rows }))
+        Ok(Some(Results {
+            source,
+            query: query.to_owned(),
+            rows,
+        }))
     }
 }
 
@@ -480,10 +486,21 @@ mod tests {
             .text
             .push_str("\n\n[alias]: https://example.org/");
         let resolved = index
-            .search(entries, Some(&appended), "hit", &cancel)
+            .search(entries.clone(), Some(&appended), "hit", &cancel)
             .unwrap()
             .unwrap();
         assert_eq!(resolved.len(), 3);
         assert_eq!((resolved.at(1).1.block, resolved.at(1).1.start), (1, 0));
+
+        // Passing previous results from an older query must not retain stale hits.
+        let changed_query = index
+            .search(entries, Some(&resolved), "first", &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed_query.len(), 1);
+        assert_eq!(
+            (changed_query.at(0).1.block, changed_query.at(0).1.start),
+            (0, 0)
+        );
     }
 }

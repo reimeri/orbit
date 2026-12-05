@@ -266,6 +266,9 @@ pub struct App {
     // Present until project deletion is acknowledged: newer snapshots must
     // incorporate its outcome instead of writing the old project list.
     catalog_save_after_delete: Option<bool>,
+    catalog_save_serial: Arc<std::sync::atomic::AtomicU64>,
+    draft_retry_secs: u64,
+    poll_paused: bool,
     tasks: Vec<Task<Message>>,
     io_busy: bool,
     pending_selection: Option<Selection>,
@@ -671,6 +674,9 @@ impl App {
             io,
             evictions: HashMap::new(),
             catalog_save_after_delete: None,
+            catalog_save_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            draft_retry_secs: 1,
+            poll_paused: false,
             tasks: vec![],
             io_busy: false,
             pending_selection: None,
@@ -1089,7 +1095,12 @@ impl App {
         if let Some(h) = &self.harness {
             let store = h.store.clone();
             let catalog = self.catalog.clone();
+            let serial = self.catalog_save_serial.clone();
+            let generation = serial.fetch_add(1, Ordering::AcqRel) + 1;
             self.tasks.push(self.io.run_catalog(move |writer| {
+                if serial.load(Ordering::Acquire) != generation {
+                    return Message::CatalogSaved(Ok(()));
+                }
                 Message::CatalogSaved(writer.save_state(&store, catalog).map_err(|e| {
                     format!(
                         "Could not save settings: {e:#}. Fix storage and retry before quitting."
@@ -1336,6 +1347,10 @@ impl App {
             self.advance_panel(now);
             return Task::none();
         }
+        if matches!(message, Message::Tick) {
+            self.tick = self.tick.wrapping_add(1);
+            return Task::none();
+        }
         if let Message::Browser(action @ browser::Action::Data(..)) = message {
             return self.browser_action(action);
         }
@@ -1451,7 +1466,18 @@ impl App {
                     | Message::StopAgent(_)
                     | Message::StopTool { .. }
                     | Message::FileSession(..)
-                    | Message::Worktree(_)
+                    | Message::Worktree(
+                        worktrees::Action::Panel
+                            | worktrees::Action::Popup(_)
+                            | worktrees::Action::ClosePopup
+                            | worktrees::Action::RetryLoad
+                            | worktrees::Action::Bases
+                            | worktrees::Action::Row(_)
+                            | worktrees::Action::Copy(_)
+                            | worktrees::Action::AskRemove(_)
+                            | worktrees::Action::CancelRemove
+                            | worktrees::Action::Run(_)
+                    )
             )
         {
             return Task::none();
@@ -1462,7 +1488,25 @@ impl App {
         if (self.closing || self.close_requested)
             && matches!(
                 message,
-                Message::Editor(_)
+                Message::SaveApiKey
+                    | Message::RemoveApiKey
+                    | Message::StopAgent(_)
+                    | Message::StopTool { .. }
+                    | Message::FileSession(..)
+                    | Message::Worktree(
+                        worktrees::Action::Panel
+                            | worktrees::Action::Popup(_)
+                            | worktrees::Action::ClosePopup
+                            | worktrees::Action::RetryLoad
+                            | worktrees::Action::Bases
+                            | worktrees::Action::Row(_)
+                            | worktrees::Action::Copy(_)
+                            | worktrees::Action::AskRemove(_)
+                            | worktrees::Action::CancelRemove
+                            | worktrees::Action::Run(_)
+                    )
+                    | Message::ViewOriginal(..)
+                    | Message::Editor(_)
                     | Message::EditorScroll(_)
                     | Message::Questionnaire(_, _)
                     | Message::ComposerHistory(_)
@@ -1873,6 +1917,9 @@ impl App {
                 if let Err(error) = result {
                     self.error = Some(error);
                     self.new_draft_dirty = true;
+                    self.draft_retry_secs = (self.draft_retry_secs * 2).clamp(2, 60);
+                } else {
+                    self.draft_retry_secs = 1;
                 }
             }
             Message::DraftSaved(id, generation, result) => {
@@ -1888,8 +1935,12 @@ impl App {
                     if self.selected.as_ref() == Some(&id) {
                         self.draft_dirty = true;
                     }
-                } else if self.selected.as_ref() != Some(&id) && !self.io_busy && !self.closing {
-                    self.release_inactive_sessions();
+                    self.draft_retry_secs = (self.draft_retry_secs * 2).clamp(2, 60);
+                } else {
+                    self.draft_retry_secs = 1;
+                    if self.selected.as_ref() != Some(&id) && !self.io_busy && !self.closing {
+                        self.release_inactive_sessions();
+                    }
                 }
             }
             Message::CompletionAcknowledged(id, result) => {
@@ -2526,13 +2577,21 @@ impl App {
                 self.save_catalog();
             }
             Message::Font(value) => {
+                if (self.catalog.settings.font_size - value).abs() < f32::EPSILON {
+                    return Task::none();
+                }
                 self.view_epoch = self.view_epoch.wrapping_add(1);
+                self.message_heights.clear();
                 self.settings.font_size = value;
                 self.catalog.settings.font_size = value;
                 self.save_catalog();
             }
             Message::ChatWidth(value) => {
+                if (self.catalog.settings.chat_width - value).abs() < f32::EPSILON {
+                    return Task::none();
+                }
                 self.view_epoch = self.view_epoch.wrapping_add(1);
+                self.message_heights.clear();
                 self.settings.chat_width = value;
                 self.catalog.settings.chat_width = value;
                 self.save_catalog();
@@ -2926,7 +2985,8 @@ impl App {
                                     let viewer = chat_selection::Viewer::new(
                                         self.chat_selection.clone(),
                                         index,
-                                    );
+                                    )
+                                    .with_blocks();
                                     let _ = markdown::view_with(content.items(), settings, &viewer);
                                     viewer.blocks.into_inner()
                                 }
@@ -3122,11 +3182,16 @@ impl App {
                     return self.browser_action(browser::Action::Scale(s));
                 }
                 iced::Event::Window(window::Event::Focused) => {
+                    let was_paused = std::mem::replace(&mut self.poll_paused, false);
                     self.window_focused = true;
                     self.acknowledge_focused_completion();
+                    if was_paused && self.current().is_some() {
+                        return self.refresh_git();
+                    }
                 }
                 iced::Event::Window(window::Event::Unfocused) => {
                     self.window_focused = false;
+                    self.poll_paused = true;
                     if self.drag.take().is_some() {
                         self.save_catalog();
                     }
@@ -3156,7 +3221,8 @@ impl App {
                         self.import(Some(path));
                     }
                 }
-                iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                iced::Event::Mouse(mouse::Event::CursorMoved { position })
+                | iced::Event::Touch(iced::touch::Event::FingerMoved { position, .. }) => {
                     if let Some((right, start, width)) = self.drag {
                         self.view_epoch = self.view_epoch.wrapping_add(1);
                         self.sidebar_epoch = self.sidebar_epoch.wrapping_add(1);
@@ -3177,7 +3243,10 @@ impl App {
                         }
                     }
                 }
-                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                | iced::Event::Touch(
+                    iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. },
+                ) => {
                     if self.drag.take().is_some() {
                         self.save_catalog();
                     }
@@ -3185,6 +3254,9 @@ impl App {
                 iced::Event::Window(window::Event::Resized(size)) => {
                     self.view_epoch = self.view_epoch.wrapping_add(1);
                     self.sidebar_epoch = self.sidebar_epoch.wrapping_add(1);
+                    if (self.window_width - size.width).abs() >= 0.5 {
+                        self.message_heights.clear();
+                    }
                     self.window_width = size.width;
                     self.window_height = size.height;
                 }
@@ -3202,10 +3274,14 @@ impl App {
                 }
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
+                    physical_key,
                     modifiers,
                     repeat,
                     ..
                 }) => {
+                    if self.close_requested {
+                        return Task::none();
+                    }
                     // Holding Escape must not dismiss the next request or stop the agent.
                     if repeat && key == keyboard::Key::Named(keyboard::key::Named::Escape) {
                         return Task::none();
@@ -3319,7 +3395,8 @@ impl App {
                             self.set_right_panel(Some(RightPanel::Settings));
                         }
                         return self.update_inner(Message::SettingsTab(SettingsTab::Account));
-                    } else if key.as_ref() == keyboard::Key::Character("f")
+                    } else if key.to_latin(physical_key).map(|c| c.to_ascii_lowercase())
+                        == Some('f')
                         && modifiers == keyboard::Modifiers::CTRL
                     {
                         return self.find_action(find::Action::Open);
@@ -3343,8 +3420,8 @@ impl App {
                         );
                     } else if self.modal.is_none()
                         && self.context_menu.is_none()
-                        && modifiers.control()
-                        && key.as_ref() == keyboard::Key::Character("n")
+                        && modifiers == keyboard::Modifiers::CTRL
+                        && key.to_latin(physical_key).map(|c| c.to_ascii_lowercase()) == Some('n')
                     {
                         self.select(Selection::Picker);
                     }
@@ -3548,19 +3625,63 @@ impl App {
             return self.io.barrier_catalog(move |writer| {
                 // Ordered after earlier jobs: no queued Send can start behind this barrier.
                 h.stop_all();
-                let result=(|| {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-                    while h.all().iter().any(|s| s.is_executing()) {
-                        anyhow::ensure!(std::time::Instant::now() < deadline, "Agent work has not stopped yet; wait for it to finish and retry closing");
-                        std::thread::sleep(Duration::from_millis(20));
+                let result = (|| {
+                    let rt = tokio::runtime::Handle::current();
+                    let mut changes = h.subscribe();
+                    changes.borrow_and_update();
+                    if h.all().iter().any(|s| s.is_executing()) {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let waiter = rt.spawn(async move {
+                            while changes.changed().await.is_ok() {
+                                if tx.send(()).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                        let mut stopped = false;
+                        loop {
+                            if !h.all().iter().any(|s| s.is_executing()) {
+                                stopped = true;
+                                break;
+                            }
+                            let Some(remaining) =
+                                deadline.checked_duration_since(std::time::Instant::now())
+                            else {
+                                break;
+                            };
+                            // Recheck periodically in case a command finished and dropped its
+                            // pending-status guard after its last notification was emitted.
+                            match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    continue;
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        waiter.abort();
+                        if !stopped && h.all().iter().any(|s| s.is_executing()) {
+                            anyhow::bail!(
+                                "Agent work has not stopped yet; wait for it to finish and retry closing"
+                            );
+                        }
                     }
-                    for (project, text) in notes { h.store.save_project_note(&project, &text).with_context(|| format!("Save notes for {}", project.display()))?; }
-                    if let Some((id,draft))=draft {h.edit(&id,|s| { s.draft=draft.text; s.draft_attachments=draft.attachments; })?;}
+                    for (project, text) in notes {
+                        h.store
+                            .save_project_note(&project, &text)
+                            .with_context(|| format!("Save notes for {}", project.display()))?;
+                    }
+                    if let Some((id, draft)) = draft {
+                        h.edit(&id, |s| {
+                            s.draft = draft.text;
+                            s.draft_attachments = draft.attachments;
+                        })?;
+                    }
                     h.store.save_new_draft(&new_draft)?;
                     writer.save_state(&h.store, catalog)?;
                     h.flush()?;
                     h.browser.shutdown()?;
-                    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(h.auth.flush())
+                    rt.block_on(h.auth.flush())
                 })();
                 Message::Exit(result.map_err(|e|format!("Could not finish saving or closing: {e:#}. Orbit remains open; resolve the issue and retry.")))
             });
@@ -3624,18 +3745,21 @@ impl App {
                 subscriptions.push(iced::time::every(ACTIVITY_INTERVAL).map(|_| Message::Tick));
             }
         }
-        // Poll each mounted checkout once, independent of which session is selected.
-        let mut checkouts = HashSet::new();
-        for row in mounted_rows {
-            if let SidebarRow::Session(index, _) = row {
-                let path = &self.sessions[*index].project;
-                if checkouts.insert(path) {
-                    subscriptions.push(sidebar::branch_subscription(path));
+        // Poll mounted checkouts and active Git status only while the window is active.
+        if !self.poll_paused {
+            let mut checkouts = HashSet::new();
+            for row in mounted_rows {
+                if let SidebarRow::Session(index, _) = row {
+                    let path = &self.sessions[*index].project;
+                    if checkouts.insert(path) {
+                        subscriptions.push(sidebar::branch_subscription(path));
+                    }
                 }
             }
-        }
-        if self.current().is_some() {
-            subscriptions.push(iced::time::every(Duration::from_secs(5)).map(|_| Message::GitTick));
+            if self.current().is_some() {
+                subscriptions
+                    .push(iced::time::every(Duration::from_secs(5)).map(|_| Message::GitTick));
+            }
         }
         if self.notice.is_some() {
             subscriptions
@@ -3648,8 +3772,10 @@ impl App {
             );
         }
         if self.draft_dirty || self.new_draft_dirty || self.imports.retry_on_save {
-            subscriptions
-                .push(iced::time::every(Duration::from_secs(1)).map(|_| Message::SaveDraft));
+            subscriptions.push(
+                iced::time::every(Duration::from_secs(self.draft_retry_secs.max(1)))
+                    .map(|_| Message::SaveDraft),
+            );
         }
         if self.smoke_dir.is_none() {
             subscriptions.push(self.notifications.subscription().map(Message::Notification));
@@ -5564,11 +5690,13 @@ fn updates(data: &Updates) -> iced::futures::stream::BoxStream<'static, Message>
         1,
         async move |mut output: iced::futures::channel::mpsc::Sender<Message>| {
             while changes.changed().await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
                 changes.borrow_and_update();
                 if output.send(Message::Changed).await.is_err() {
                     break;
                 }
+                // Coalesce rapid streaming bursts after emitting the leading update
+                // so the first change has zero artificial delay.
+                tokio::time::sleep(Duration::from_millis(32)).await;
             }
         },
     ))

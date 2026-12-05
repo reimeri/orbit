@@ -321,6 +321,7 @@ pub struct Viewer<'a> {
     selection: Shared,
     entry: usize,
     next: Cell<usize>,
+    collect_blocks: bool,
     pub blocks: RefCell<Vec<Block>>,
 }
 impl<'a> Viewer<'a> {
@@ -332,8 +333,13 @@ impl<'a> Viewer<'a> {
             selection,
             entry,
             next: Cell::new(0),
+            collect_blocks: false,
             blocks: RefCell::new(Vec::new()),
         }
+    }
+    pub fn with_blocks(mut self) -> Self {
+        self.collect_blocks = true;
+        self
     }
     pub fn start_block(&self, block: usize) {
         self.next.set(block);
@@ -359,10 +365,12 @@ impl<'a> Viewer<'a> {
     ) -> Element<'static, Message> {
         let block = self.next.get();
         self.next.set(block + 1);
-        self.blocks.borrow_mut().push(Block {
-            text: spans.iter().map(|span| span.text.as_ref()).collect(),
-            separator,
-        });
+        if self.collect_blocks {
+            self.blocks.borrow_mut().push(Block {
+                text: spans.iter().map(|span| span.text.as_ref()).collect(),
+                separator,
+            });
+        }
         selectable(
             spans,
             size,
@@ -647,13 +655,32 @@ impl PromptText {
     }
 }
 
+/// Shared tool-output buffer whose word/line segmentation is built lazily on
+/// double- or triple-click instead of on every streamed chunk.
+#[derive(Default)]
+pub struct ToolText {
+    pub display: String,
+    units: Option<TextUnits>,
+}
+impl ToolText {
+    pub fn invalidate_units(&mut self) {
+        self.units = None;
+    }
+    fn range(&mut self, byte: usize, granularity: Granularity) -> Range<usize> {
+        let display = &self.display;
+        self.units
+            .get_or_insert_with(|| TextUnits::lines(display))
+            .range(byte, granularity)
+    }
+}
+
 pub fn tool_row(
     value: &str,
     selection: Shared,
     at: Position,
     height: f32,
     heading: bool,
-    units: Arc<TextUnits>,
+    units: Rc<RefCell<ToolText>>,
 ) -> Element<'static, Message> {
     let span = Span::new(value.to_owned());
     let row = selectable(
@@ -685,7 +712,10 @@ enum SelectableText {
     Block,
     Plain,
     Prompt(Rc<PromptText>, Length),
-    Row { height: f32, units: Arc<TextUnits> },
+    Row {
+        height: f32,
+        units: Rc<RefCell<ToolText>>,
+    },
 }
 
 fn selectable(
@@ -745,7 +775,7 @@ struct State {
     // Paragraph-local, unpadded bounds; translation and styling stay draw-time inputs.
     decorations: Vec<(usize, Vec<Rectangle>)>,
     content: String,
-    units: Arc<TextUnits>,
+    units: Option<Arc<TextUnits>>,
     units_key: Option<(usize, Paragraphs)>,
     pressed_link: Option<String>,
 }
@@ -758,43 +788,33 @@ fn decoration_bounds(
     decorated: impl Iterator<Item = usize>,
 ) -> Vec<(usize, Vec<Rectangle>)> {
     let mut result: Vec<_> = decorated.map(|i| (i, Vec::<Rectangle>::new())).collect();
-    let mut remaining = result.len();
-    if remaining == 0 {
+    if result.is_empty() {
         return result;
     }
 
-    // Keep results in paint order, including empty spans. Taking a slot on
-    // entry matches iced's first contiguous group if bidi reorders a span.
-    let mut slots: Vec<_> = (0..span_count).map(|_| None).collect();
-    for (index, regions) in &mut result {
-        slots[*index] = Some(regions);
+    // Keep all visual runs for a decorated span, including spans split by bidi
+    // reordering, without merging across intervening glyphs.
+    let mut slots: Vec<Option<usize>> = vec![None; span_count];
+    for (slot, (index, _)) in result.iter().enumerate() {
+        slots[*index] = Some(slot);
     }
-    let mut previous = None;
-    let mut active = None;
-    'runs: for run in paragraph.buffer().layout_runs() {
+    for run in paragraph.buffer().layout_runs() {
         for glyph in run.glyphs {
-            if previous != Some(glyph.metadata) {
-                if remaining == 0 {
-                    break 'runs;
-                }
-                previous = Some(glyph.metadata);
-                active = slots[glyph.metadata].take();
-                if active.is_some() {
-                    remaining -= 1;
-                }
-            }
-            let Some(regions) = active.as_deref_mut() else {
+            let Some(slot) = slots.get(glyph.metadata).copied().flatten() else {
                 continue;
             };
+            let regions = &mut result[slot].1;
             let y = run.line_top + glyph.y;
+            let height = glyph.line_height_opt.unwrap_or(run.line_height);
             if let Some(last) = regions.last_mut()
                 && last.y == y
+                && (last.x + last.width - glyph.x).abs() < 0.5
             {
                 last.width += glyph.w;
             } else {
                 regions.push(Rectangle::new(
                     Point::new(glyph.x, y),
-                    Size::new(glyph.w, glyph.line_height_opt.unwrap_or(run.line_height)),
+                    Size::new(glyph.w, height),
                 ));
             }
         }
@@ -854,17 +874,37 @@ struct Hit {
     unit_byte: usize,
 }
 impl Selectable {
-    fn unit(&self, state: &State, byte: usize, granularity: Granularity) -> Range<usize> {
+    fn unit(&self, state: &mut State, byte: usize, granularity: Granularity) -> Range<usize> {
         if granularity == Granularity::Character {
             return byte..byte;
         }
-        let units = match &self.kind {
+        match &self.kind {
             SelectableText::Prompt(text, _) => text
                 .units
-                .get_or_init(|| TextUnits::new(&text.source.text, 0, Paragraphs::BlankLines)),
-            _ => &state.units,
-        };
-        units.range(byte, granularity)
+                .get_or_init(|| TextUnits::new(&text.source.text, 0, Paragraphs::BlankLines))
+                .range(byte, granularity),
+            SelectableText::Row { units, .. } => units.borrow_mut().range(byte, granularity),
+            SelectableText::Block | SelectableText::Plain => {
+                let paragraphs = match self.kind {
+                    SelectableText::Block => Paragraphs::Block,
+                    _ => Paragraphs::BlankLines,
+                };
+                let key = (self.at.byte, paragraphs);
+                if state.units_key != Some(key) || state.units.is_none() {
+                    state.units = Some(Arc::new(TextUnits::new(
+                        &state.content,
+                        self.at.byte,
+                        paragraphs,
+                    )));
+                    state.units_key = Some(key);
+                }
+                state
+                    .units
+                    .as_ref()
+                    .expect("initialized text units")
+                    .range(byte, granularity)
+            }
+        }
     }
     fn hit(&self, state: &State, point: Point) -> Option<Hit> {
         // Iced's generic hit_test drops the hard-line index. Use the renderer's
@@ -929,35 +969,12 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
         layout::sized(limits, self.size().width, self.height, |limits| {
             let state = tree.state.downcast_mut::<State>();
             let spans_replaced = !Arc::ptr_eq(&state.spans, &self.spans);
-            let spans_changed = state.spans != self.spans;
+            let spans_changed = spans_replaced && state.spans != self.spans;
             if spans_changed {
                 let content: String = self.spans.iter().map(|span| span.text.as_ref()).collect();
                 if content != state.content {
                     state.content = content;
-                    state.units_key = None;
-                }
-            }
-            // Selection boundaries follow logical text, not styling, wrapping or
-            // viewport position. Retain them with the mounted paragraph instead
-            // of segmenting unchanged text during every view reconstruction.
-            match &self.kind {
-                SelectableText::Block | SelectableText::Plain => {
-                    let paragraphs = match self.kind {
-                        SelectableText::Block => Paragraphs::Block,
-                        _ => Paragraphs::BlankLines,
-                    };
-                    let key = (self.at.byte, paragraphs);
-                    if state.units_key != Some(key) {
-                        state.units =
-                            Arc::new(TextUnits::new(&state.content, self.at.byte, paragraphs));
-                        state.units_key = Some(key);
-                    }
-                }
-                SelectableText::Prompt(..) => (), // Shared and computed on interaction.
-                SelectableText::Row { units, .. } => {
-                    // Tool rows share boundaries for the entire output; a word or
-                    // logical line may extend beyond this mounted visual row.
-                    state.units = units.clone();
+                    state.units = None;
                     state.units_key = None;
                 }
             }
@@ -1731,7 +1748,10 @@ pub(crate) mod tests {
             ("prefix café tail", 17),
             ("prefix café much longer tail", 29),
         ] {
-            let units = Arc::new(TextUnits::lines(source));
+            let units = Rc::new(RefCell::new(ToolText {
+                display: source.to_owned(),
+                units: None,
+            }));
             let mut ui = UserInterface::build(
                 pointer_input(
                     tool_row(
@@ -1777,7 +1797,10 @@ pub(crate) mod tests {
                 },
                 20.,
                 false,
-                Arc::new(TextUnits::lines("alpha omega")),
+                Rc::new(RefCell::new(ToolText {
+                    display: "alpha omega".to_owned(),
+                    units: None,
+                })),
             )
         });
         let mut ui = UserInterface::build(
@@ -1957,7 +1980,7 @@ pub(crate) mod tests {
         let content = markdown::Content::parse(
             "Before\n\nca**fé** with words that wrap onto another row.  \nHard break.\n\nAfter\n\n```text\ncode first\ncode second\n```\n",
         );
-        let viewer = Viewer::new(selection.clone(), 0);
+        let viewer = Viewer::new(selection.clone(), 0).with_blocks();
         let mut renderer = renderer();
         let mut ui = UserInterface::build(
             pointer_input(
@@ -2136,16 +2159,30 @@ pub(crate) mod tests {
                 wrapping: text::Wrapping::WordOrGlyph,
             });
             let decorated = [0, 1, 2, 3];
-            let expected: Vec<_> = decorated
+            let actual = decoration_bounds(&paragraph, spans.len(), decorated.into_iter());
+            let iced_bounds: Vec<_> = decorated
                 .iter()
                 .map(|&i| (i, paragraph.span_bounds(i)))
                 .collect();
-            assert!(expected[2].1.is_empty());
-            assert!(expected[3].1.len() >= 2);
-            assert_eq!(
-                decoration_bounds(&paragraph, spans.len(), decorated.into_iter()),
-                expected
-            );
+            assert!(iced_bounds[2].1.is_empty());
+            assert!(iced_bounds[3].1.len() >= 2);
+            // Non-bidi spans (empty and wrapped multi-line) match iced exactly.
+            assert_eq!(actual[2], iced_bounds[2]);
+            assert_eq!(actual[3], iced_bounds[3]);
+            // Bidi-split spans 0 and 1 each split into two non-adjacent visual runs on the
+            // first line; unlike iced's span_bounds (which drops the second run), both runs
+            // must be returned and together tile the line continuously from x = 0.
+            for idx in [0, 1] {
+                assert_eq!(actual[idx].0, idx);
+                assert_eq!(actual[idx].1.len(), 2);
+                assert_eq!(actual[idx].1[0], iced_bounds[idx].1[0]);
+            }
+            let mut first_line: Vec<_> = actual[0].1.iter().chain(&actual[1].1).copied().collect();
+            first_line.sort_by(|a, b| a.x.total_cmp(&b.x));
+            assert_eq!(first_line[0].x, 0.0);
+            for pair in first_line.windows(2) {
+                assert!(((pair[0].x + pair[0].width) - pair[1].x).abs() < 0.01);
+            }
         }
     }
 
@@ -2154,8 +2191,10 @@ pub(crate) mod tests {
         let selection = Shared::default();
         let content = markdown::Content::parse("Before\n\n![Caption](image.png)\n\nAfter");
         let images = crate::markdown_images::Cache::default();
-        let visible = Viewer::new(selection.clone(), 0).with_images(&images);
-        let copy = Viewer::new(selection.clone(), 0);
+        let visible = Viewer::new(selection.clone(), 0)
+            .with_images(&images)
+            .with_blocks();
+        let copy = Viewer::new(selection.clone(), 0).with_blocks();
         let settings = markdown::Settings::from(iced::Theme::Dark);
         let _ = markdown::view_with(content.items(), settings, &visible);
         let _ = markdown::view_with(content.items(), settings, &copy);
@@ -2265,7 +2304,7 @@ pub(crate) mod tests {
         let content = markdown::Content::parse(
             "# Heading\n\nA **bold** café界.  \nHard break.\n\n```rust\nfirst\n\nlast\n```\n\n> Quoted\n\n| Left | Right |\n| --- | --- |\n| uno | dos |\n",
         );
-        let viewer = Viewer::new(selection.clone(), 0);
+        let viewer = Viewer::new(selection.clone(), 0).with_blocks();
         let md = markdown::view_with(
             content.items(),
             markdown::Settings::from(iced::Theme::Dark),
@@ -2389,7 +2428,7 @@ pub(crate) mod tests {
         let selection = Shared::default();
         let content =
             markdown::Content::parse("[link words](https://example.com)\n\nsecond\n\nthird");
-        let viewer = Viewer::new(selection.clone(), 0);
+        let viewer = Viewer::new(selection.clone(), 0).with_blocks();
         let view = pointer_input(
             scrollable(markdown::view_with(
                 content.items(),
@@ -2534,7 +2573,10 @@ pub(crate) mod tests {
                 },
                 17.,
                 false,
-                Arc::new(TextUnits::lines(source)),
+                Rc::new(RefCell::new(ToolText {
+                    display: source.to_owned(),
+                    units: None,
+                })),
             ),
             false,
             selection.clone(),

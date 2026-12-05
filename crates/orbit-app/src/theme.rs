@@ -15,7 +15,7 @@ use iced::{
     },
 };
 use orbit_core::store::DEFAULT_THEME;
-use std::sync::LazyLock;
+use std::{collections::HashMap, sync::LazyLock};
 
 pub const SCRIM: Color = Color::from_rgba(0., 0., 0., 0.65);
 pub const IMAGE_TEXT: Color = Color::WHITE;
@@ -35,6 +35,27 @@ pub const CHAT_SCROLLBAR_VERTICAL_INSET: f32 = 4.;
 pub const SCROLLBAR_THUMB_WIDTH: f32 = 3.;
 pub const SCROLLBAR_ALPHA: f32 = 0.25;
 pub const SCROLLBAR_ACTIVE_ALPHA: f32 = 0.4;
+
+#[derive(Clone, Copy)]
+struct TonalPalette {
+    active: (Color, Color, Color),
+    hovered: (Color, Color, Color),
+    pressed: (Color, Color, Color),
+}
+
+impl TonalPalette {
+    fn new(panel: Color, border: Color, tint: Color) -> Self {
+        let tinted = |wash, line| {
+            let fill = mix(panel, tint, wash);
+            (fill, mix(border, tint, line), contrasting_ink(tint, fill))
+        };
+        Self {
+            active: tinted(0.08, 0.26),
+            hovered: tinted(0.14, 0.48),
+            pressed: tinted(0.20, 0.64),
+        }
+    }
+}
 
 /// Derived once per preset; view construction and draw callbacks share these roles.
 pub struct Colors {
@@ -58,6 +79,8 @@ pub struct Colors {
     pub error_surface: Color,
     pub selection: Color,
     pub code: Color,
+    primary_tonal: TonalPalette,
+    danger_tonal: TonalPalette,
 }
 
 /// Keep the hue of a foreground (notably project badges and status text) as
@@ -107,19 +130,23 @@ impl Colors {
         };
         // The highlight is the only selection cue in a native pick-list row.
         let highlight = with_contrast(mix(bg.strong.color, p.primary, 0.18), bg.weaker.color, 3.);
+        let danger = ink(p.danger);
+        let accent = ink(p.primary);
+        let panel = bg.weaker.color;
+        let border = bg.strong.color;
         Self {
             background: p.background,
             text: bg.base.text,
             success: ink(p.success),
-            danger: ink(p.danger),
+            danger,
             warning: ink(p.warning),
-            accent: ink(p.primary),
+            accent,
             muted,
             button_idle,
             button_hover,
-            panel: bg.weaker.color,
+            panel,
             panel_inset: bg.weakest.color,
-            border: bg.strong.color,
+            border,
             secondary: bg.weak.color,
             // Keep the specified foreground and adjust the hover fill if necessary.
             secondary_hover: contrasting_ink(bg.strong.color, button_hover),
@@ -132,6 +159,8 @@ impl Colors {
             error_surface: mix(p.background, p.danger, 0.12),
             selection: p.primary.scale_alpha(0.35),
             code: bg.weak.color,
+            primary_tonal: TonalPalette::new(panel, border, accent),
+            danger_tonal: TonalPalette::new(panel, border, danger),
         }
     }
 }
@@ -149,10 +178,25 @@ pub static PRESETS: LazyLock<Vec<Preset>> = LazyLock::new(|| {
         })
         .collect()
 });
+static PRESET_INDEX: LazyLock<HashMap<String, usize>> = LazyLock::new(|| {
+    PRESETS
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.theme.name().to_owned(), i))
+        .collect()
+});
+static DEFAULT_PRESET_INDEX: LazyLock<usize> = LazyLock::new(|| {
+    *PRESET_INDEX
+        .get(DEFAULT_THEME)
+        .expect("default theme must be shipped")
+});
 
 pub fn preset(name: &str) -> &'static Preset {
-    let find = |name| PRESETS.iter().find(|p| p.theme.name() == name);
-    find(name).unwrap_or_else(|| find(DEFAULT_THEME).expect("default theme must be shipped"))
+    let index = PRESET_INDEX
+        .get(name)
+        .copied()
+        .unwrap_or(*DEFAULT_PRESET_INDEX);
+    &PRESETS[index]
 }
 
 pub fn colors(theme: &Theme) -> &'static Colors {
@@ -203,26 +247,25 @@ pub fn cancel<'a, Message: 'a>(label: &'a str) -> widget::Button<'a, Message> {
 
 pub fn primary(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
     let c = colors(theme);
-    tonal_button(c, c.accent, status)
+    tonal_button(c, c.primary_tonal, status)
 }
 
 pub fn danger(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
     let c = colors(theme);
-    tonal_button(c, c.danger, status)
+    tonal_button(c, c.danger_tonal, status)
 }
 
-fn tonal_button(c: &Colors, tint: Color, status: button_widget::Status) -> button_widget::Style {
+fn tonal_button(
+    c: &Colors,
+    palette: TonalPalette,
+    status: button_widget::Status,
+) -> button_widget::Style {
     use button_widget::Status;
 
-    // Keep most of the panel color; put the emphasis in the label and keyline.
-    let tinted = |wash, line| {
-        let fill = mix(c.panel, tint, wash);
-        (fill, mix(c.border, tint, line), contrasting_ink(tint, fill))
-    };
     let (fill, edge, ink) = match status {
-        Status::Active => tinted(0.08, 0.26),
-        Status::Hovered => tinted(0.14, 0.48),
-        Status::Pressed => tinted(0.20, 0.64),
+        Status::Active => palette.active,
+        Status::Hovered => palette.hovered,
+        Status::Pressed => palette.pressed,
         Status::Disabled => (c.panel, c.border, c.muted),
     };
     button_widget::Style {

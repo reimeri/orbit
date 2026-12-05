@@ -91,6 +91,32 @@ impl Files {
         }
         Ok(bytes)
     }
+    pub(super) fn mark_unmerged(&mut self, bytes: &[u8]) -> Result<(), String> {
+        for record in bytes.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let Some(sep) = record.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let path = Path::new(OsStr::from_bytes(&record[sep + 1..]));
+            if let Some(file) = self.entries.get_mut(path) {
+                file.status = Status::Unmerged;
+            } else {
+                let stamp = FileVersion::at(&self.root.join(path))
+                    .map_err(|e| format!("Could not inspect {}: {e}", path.display()))?;
+                self.entries.insert(
+                    path.to_owned(),
+                    File {
+                        status: Status::Unmerged,
+                        added: 0,
+                        removed: 0,
+                        gitlink: false,
+                        stamp,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn add_untracked(&mut self, path: &Path, count: u64, stamp: Option<FileVersion>) {
         self.entries
             .entry(path.to_owned())
@@ -189,16 +215,15 @@ pub async fn patch(root: &Path, base: &str, path: &Path, file: &File) -> anyhow:
             "--output-indicator-context= ",
         ]);
         if untracked {
-            let root_fd = fs::File::open(root)?;
-            let pinned = super::pin_untracked(&root_fd, path)?;
-            let meta = pinned.metadata()?;
+            let full = root.join(path);
+            let meta = fs::symlink_metadata(&full)?;
             let input = if meta.is_file() {
-                super::read_pinned(&pinned)?
+                fs::File::open(&full)?
             } else if meta.is_symlink() {
                 use std::io::Write;
-                let target = rustix::fs::readlinkat(&pinned, "", Vec::new())?;
+                let target = fs::read_link(&full)?;
                 let mut link = tempfile::tempfile()?;
-                link.write_all(target.as_bytes())
+                link.write_all(target.as_os_str().as_bytes())
                     .and_then(|()| link.rewind())?;
                 link
             } else {
@@ -211,14 +236,19 @@ pub async fn patch(root: &Path, base: &str, path: &Path, file: &File) -> anyhow:
             // replacement those are additions when this row is a deletion, or vice versa.
             match file.status {
                 Status::Deleted | Status::Recreated => {
-                    cmd.arg("--diff-filter=D");
+                    cmd.arg("--diff-filter=D").arg(base);
                 }
                 Status::Added => {
-                    cmd.arg("--diff-filter=A");
+                    cmd.arg("--diff-filter=A").arg(base);
                 }
-                _ => {}
+                Status::Unmerged => {
+                    cmd.arg("--cc");
+                }
+                _ => {
+                    cmd.arg(base);
+                }
             }
-            cmd.arg(base).arg("--").arg(path);
+            cmd.arg("--").arg(path);
         }
         let child = cmd
             .stdout(spool.as_file().try_clone()?)
@@ -258,11 +288,25 @@ pub async fn patch(root: &Path, base: &str, path: &Path, file: &File) -> anyhow:
 }
 
 fn parse(diff: &str) -> anyhow::Result<Patch> {
+    enum Hunk {
+        Unified {
+            old: usize,
+            new: usize,
+        },
+        Combined {
+            parents: usize,
+            old: usize,
+            new: usize,
+        },
+    }
     let mut rows = Vec::new();
-    let mut at = None;
+    let mut at: Option<Hunk> = None;
     let mut meta = Vec::new();
     for line in diff.split_terminator('\n') {
-        if line.starts_with("diff --git ") {
+        if line.starts_with("diff --git ")
+            || line.starts_with("diff --cc ")
+            || line.starts_with("diff --combined ")
+        {
             at = None;
             continue;
         }
@@ -275,31 +319,92 @@ fn parse(diff: &str) -> anyhow::Result<Patch> {
             };
             let old = start(old)?;
             let new = start(new)?;
-            if let Some((prev, _)) = at
+            if let Some(Hunk::Unified { old: prev, .. }) = at
                 && old > prev
             {
                 rows.push(Line::Gap(old - prev));
             }
-            at = Some((old, new));
-        } else if let Some((old, new)) = &mut at {
-            let (a, b) = match line.as_bytes().first() {
-                Some(b'-') => (true, false),
-                Some(b'+') => (false, true),
-                Some(b' ') => (true, true),
-                Some(b'\\') => {
-                    rows.push(Line::Note(line.trim_start_matches("\\ ").into()));
-                    continue;
-                }
-                _ => anyhow::bail!("Invalid line in Git hunk"),
+            at = Some(Hunk::Unified { old, new });
+        } else if line.starts_with("@@@") {
+            let markers = line.bytes().take_while(|&b| b == b'@').count();
+            let parents = markers.saturating_sub(1);
+            let close = format!(" {}", "@".repeat(markers));
+            let (ranges, _) = line[markers..]
+                .split_once(&close)
+                .ok_or_else(|| anyhow::anyhow!("Invalid combined Git hunk"))?;
+            let start = |s: &str| -> anyhow::Result<usize> {
+                Ok(s.split([',', ' ']).next().expect("range").parse()?)
             };
-            rows.push(Line::Code {
-                old: a.then_some(*old),
-                new: b.then_some(*new),
-                text: line[1..].into(),
-                highlight: None,
-            });
-            *old += usize::from(a);
-            *new += usize::from(b);
+            let old = ranges
+                .trim_start()
+                .strip_prefix('-')
+                .ok_or_else(|| anyhow::anyhow!("Invalid combined Git hunk"))?;
+            let old = start(old)?;
+            let (_, after_plus) = ranges
+                .rsplit_once(" +")
+                .ok_or_else(|| anyhow::anyhow!("Invalid combined Git hunk"))?;
+            let new = start(after_plus)?;
+            if let Some(Hunk::Combined { new: prev, .. }) = at
+                && new > prev
+            {
+                rows.push(Line::Gap(new - prev));
+            }
+            at = Some(Hunk::Combined { parents, old, new });
+        } else if let Some(hunk) = &mut at {
+            match hunk {
+                Hunk::Unified { old, new } => {
+                    let (a, b) = match line.as_bytes().first() {
+                        Some(b'-') => (true, false),
+                        Some(b'+') => (false, true),
+                        Some(b' ') => (true, true),
+                        Some(b'\\') => {
+                            rows.push(Line::Note(line.trim_start_matches("\\ ").into()));
+                            continue;
+                        }
+                        _ => anyhow::bail!("Invalid line in Git hunk"),
+                    };
+                    rows.push(Line::Code {
+                        old: a.then_some(*old),
+                        new: b.then_some(*new),
+                        text: line[1..].into(),
+                        highlight: None,
+                    });
+                    *old += usize::from(a);
+                    *new += usize::from(b);
+                }
+                Hunk::Combined { parents, old, new } => {
+                    if line.starts_with('\\') {
+                        rows.push(Line::Note(line.trim_start_matches("\\ ").into()));
+                        continue;
+                    }
+                    let prefix = line
+                        .as_bytes()
+                        .get(..*parents)
+                        .ok_or_else(|| anyhow::anyhow!("Invalid line in combined Git hunk"))?;
+                    let has_plus = prefix.contains(&b'+');
+                    let has_minus = prefix.contains(&b'-');
+                    let from_first_parent = matches!(prefix.first(), Some(b' ' | b'-'));
+                    let (old_num, new_num) = if has_plus && !has_minus {
+                        (None, Some(*new))
+                    } else if has_minus && !has_plus {
+                        (from_first_parent.then_some(*old), None)
+                    } else {
+                        (from_first_parent.then_some(*old), Some(*new))
+                    };
+                    if from_first_parent {
+                        *old += 1;
+                    }
+                    if new_num.is_some() {
+                        *new += 1;
+                    }
+                    rows.push(Line::Code {
+                        old: old_num,
+                        new: new_num,
+                        text: line[*parents..].into(),
+                        highlight: None,
+                    });
+                }
+            }
         } else if line.starts_with("old mode ") || line.starts_with("new mode ") {
             rows.push(Line::Note(line.into()));
         } else if line.starts_with("Binary files ") {
@@ -308,41 +413,74 @@ fn parse(diff: &str) -> anyhow::Result<Patch> {
             meta.push(line.to_owned())
         }
     }
-    // Highlight the differing middle of an adjacent removal/replacement.
-    for i in 1..rows.len() {
-        let (before, after) = rows.split_at_mut(i);
-        if let (
-            Line::Code {
-                new: None,
-                text: a,
-                highlight: ah,
-                ..
-            },
-            Line::Code {
-                old: None,
-                text: b,
-                highlight: bh,
-                ..
-            },
-        ) = (&mut before[i - 1], &mut after[0])
+    // Pair removed/added lines sequentially within each contiguous change block
+    // so multi-line replacements highlight every corresponding line.
+    let mut i = 0;
+    while i < rows.len() {
+        let rem_start = i;
+        while i < rows.len()
+            && matches!(
+                rows[i],
+                Line::Code {
+                    old: Some(_),
+                    new: None,
+                    ..
+                }
+            )
         {
-            let prefix = a
-                .chars()
-                .zip(b.chars())
-                .take_while(|(x, y)| x == y)
-                .map(|(x, _)| x.len_utf8())
-                .sum::<usize>();
-            let suffix = a[prefix..]
-                .chars()
-                .rev()
-                .zip(b[prefix..].chars().rev())
-                .take_while(|(x, y)| x == y)
-                .map(|(x, _)| x.len_utf8())
-                .sum::<usize>();
-            if !a[..prefix].trim().is_empty() || !a[a.len() - suffix..].trim().is_empty() {
-                *ah = Some(prefix..a.len() - suffix);
-                *bh = Some(prefix..b.len() - suffix);
+            i += 1;
+        }
+        let rem_end = i;
+        let add_start = i;
+        while i < rows.len()
+            && matches!(
+                rows[i],
+                Line::Code {
+                    old: None,
+                    new: Some(_),
+                    ..
+                }
+            )
+        {
+            i += 1;
+        }
+        let pairs = (rem_end - rem_start).min(i - add_start);
+        for k in 0..pairs {
+            let (before, after) = rows.split_at_mut(add_start + k);
+            if let (
+                Line::Code {
+                    text: a,
+                    highlight: ah,
+                    ..
+                },
+                Line::Code {
+                    text: b,
+                    highlight: bh,
+                    ..
+                },
+            ) = (&mut before[rem_start + k], &mut after[0])
+            {
+                let prefix = a
+                    .chars()
+                    .zip(b.chars())
+                    .take_while(|(x, y)| x == y)
+                    .map(|(x, _)| x.len_utf8())
+                    .sum::<usize>();
+                let suffix = a[prefix..]
+                    .chars()
+                    .rev()
+                    .zip(b[prefix..].chars().rev())
+                    .take_while(|(x, y)| x == y)
+                    .map(|(x, _)| x.len_utf8())
+                    .sum::<usize>();
+                if !a[..prefix].trim().is_empty() || !a[a.len() - suffix..].trim().is_empty() {
+                    *ah = Some(prefix..a.len() - suffix);
+                    *bh = Some(prefix..b.len() - suffix);
+                }
             }
+        }
+        if rem_end == rem_start && i == add_start {
+            i += 1;
         }
     }
     if rows.is_empty() {
@@ -377,6 +515,56 @@ mod tests {
             })
             .collect();
         assert_eq!(edits, ["旧", "new"]);
+
+        let Patch::Rows(multi) =
+            parse("@@ -1,2 +1,2 @@\n-alpha one\n-beta two\n+alpha ONE\n+beta TWO\n").unwrap()
+        else {
+            panic!("multi rows")
+        };
+        let multi_edits: Vec<_> = multi
+            .iter()
+            .filter_map(|r| match r {
+                Line::Code {
+                    text,
+                    highlight: Some(h),
+                    ..
+                } => Some(&text[h.clone()]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(multi_edits, ["one", "two", "ONE", "TWO"]);
+
+        let combined = "diff --cc conflict.txt\nindex 1111111,2222222..0000000\n--- a/conflict.txt\n+++ b/conflict.txt\n@@@ -10,2 -1,2 +20,5 @@@ int a + b\n  shared\n++<<<<<<< HEAD\n +ours\n++=======\n+ theirs\n++>>>>>>> branch\n";
+        let Patch::Rows(conflict_rows) = parse(combined).unwrap() else {
+            panic!("combined conflict diff must produce rows, not Notice")
+        };
+        assert!(conflict_rows.iter().any(|r| matches!(
+            r,
+            Line::Code {
+                old: Some(10),
+                new: Some(20),
+                text,
+                ..
+            } if text == "shared"
+        )));
+        assert!(conflict_rows.iter().any(|r| matches!(
+            r,
+            Line::Code {
+                old: None,
+                new: Some(22),
+                text,
+                ..
+            } if text == "ours"
+        )));
+        assert!(conflict_rows.iter().any(|r| matches!(
+            r,
+            Line::Code {
+                old: None,
+                new: Some(24),
+                text,
+                ..
+            } if text == "theirs"
+        )));
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -482,5 +670,62 @@ mod tests {
             rows.iter()
                 .any(|r| matches!(r,Line::Code{old:None,text,..} if text=="again"))
         );
+    }
+
+    #[tokio::test]
+    async fn conflicted_checkout_renders_combined_diff_through_patch() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "--template=", "--initial-branch=main"]);
+        let p = Path::new("conflict.txt");
+        fs::write(root.join(p), "header\nbase\nfooter\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        git(root, &["checkout", "-qb", "side"]);
+        fs::write(root.join(p), "header\nside\nfooter\n").unwrap();
+        git(root, &["commit", "-qam", "side"]);
+        git(root, &["checkout", "-q", "main"]);
+        fs::write(root.join(p), "header\nmain\nfooter\n").unwrap();
+        git(root, &["commit", "-qam", "main"]);
+        let merge = std::process::Command::new("git")
+            .args(["merge", "side"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(!merge.status.success(), "expected merge conflict");
+
+        let (_, files) = super::super::capture(root.into(), Default::default(), true).await;
+        let files = files.unwrap();
+        let entry = &files.entries[p];
+        assert_eq!(entry.status, Status::Unmerged);
+        let Patch::Rows(rows) = patch(root, &files.base, p, entry).await.unwrap() else {
+            panic!("expected combined conflict rows")
+        };
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            Line::Code {
+                old: Some(1),
+                new: Some(1),
+                text,
+                ..
+            } if text == "header"
+        )));
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, Line::Code { old: None, text, .. } if text == "main"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, Line::Code { old: None, text, .. } if text == "side"))
+        );
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            Line::Code {
+                old: Some(3),
+                new: Some(7),
+                text,
+                ..
+            } if text == "footer"
+        )));
     }
 }

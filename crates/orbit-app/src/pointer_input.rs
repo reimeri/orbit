@@ -96,9 +96,15 @@ struct PointerInput<'a> {
     selection: crate::chat_selection::Shared,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    Mouse,
+    Touch(touch::Finger),
+}
+
 #[derive(Default)]
 struct State {
-    dragging: Cell<bool>,
+    dragging: Cell<Option<Drag>>,
 }
 
 impl Widget<Message, iced::Theme, iced::Renderer> for PointerInput<'_> {
@@ -259,7 +265,13 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerInput<'_> {
                 };
                 match press {
                     Press::Resize(right) => {
-                        state.dragging.set(true);
+                        let drag = match event {
+                            Event::Touch(touch::Event::FingerPressed { id, .. }) => {
+                                Drag::Touch(*id)
+                            }
+                            _ => Drag::Mouse,
+                        };
+                        state.dragging.set(Some(drag));
                         Message::ResizeStart(right, position)
                     }
                     Press::SessionMenu(id) => Message::SessionMenu(id, position),
@@ -288,14 +300,28 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerInput<'_> {
         }
         // Widget-local state changes during the press event, before the next event
         // in the same batch. No subscription installation race or idle motion messages.
-        if state.dragging.get() {
-            match event {
-                Event::Window(iced::window::Event::Unfocused) => state.dragging.set(false),
-                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+        if let Some(drag) = state.dragging.get() {
+            match (drag, event) {
+                (_, Event::Window(iced::window::Event::Unfocused)) => state.dragging.set(None),
+                (Drag::Mouse, Event::Mouse(mouse::Event::CursorMoved { .. })) => {
                     shell.publish(Message::Event(event.clone()));
                 }
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                    state.dragging.set(false);
+                (Drag::Mouse, Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))) => {
+                    state.dragging.set(None);
+                    shell.publish(Message::Event(event.clone()));
+                }
+                (Drag::Touch(active), Event::Touch(touch::Event::FingerMoved { id, .. }))
+                    if *id == active =>
+                {
+                    shell.publish(Message::Event(event.clone()));
+                }
+                (
+                    Drag::Touch(active),
+                    Event::Touch(
+                        touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. },
+                    ),
+                ) if *id == active => {
+                    state.dragging.set(None);
                     shell.publish(Message::Event(event.clone()));
                 }
                 _ => {}
@@ -515,6 +541,51 @@ mod tests {
             ),
             "release outside the divider must stop subsequent motion messages"
         );
+        messages.clear();
+
+        // Touch resize must track only the initiating finger and stop after FingerLifted.
+        let finger = touch::Finger(1);
+        let other = touch::Finger(2);
+        ui.update(
+            &[
+                Event::Touch(touch::Event::FingerPressed {
+                    id: finger,
+                    position: start,
+                }),
+                Event::Touch(touch::Event::FingerMoved {
+                    id: other,
+                    position: Point::new(220., 60.),
+                }),
+                Event::Touch(touch::Event::FingerLifted {
+                    id: other,
+                    position: Point::new(220., 60.),
+                }),
+                Event::Touch(touch::Event::FingerMoved {
+                    id: finger,
+                    position: moved,
+                }),
+                Event::Touch(touch::Event::FingerLifted {
+                    id: finger,
+                    position: moved,
+                }),
+                Event::Touch(touch::Event::FingerMoved {
+                    id: finger,
+                    position: Point::new(150., 60.),
+                }),
+            ],
+            mouse::Cursor::Available(start),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(matches!(
+            messages.as_slice(),
+            [
+                Message::ResizeStart(false, point),
+                Message::Event(Event::Touch(touch::Event::FingerMoved { id, position })),
+                Message::Event(Event::Touch(touch::Event::FingerLifted { id: lifted, .. })),
+            ] if *point == start && *id == finger && *position == moved && *lifted == finger
+        ));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use iced::{
     task,
     widget::text_editor::{Content, Cursor, Edit, Position},
 };
-use pulldown_cmark::{Event, LinkType, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 use std::{
     collections::BTreeMap,
     fs,
@@ -382,14 +382,27 @@ impl Backend {
         text: &str,
         latest: impl Fn() -> bool,
     ) -> Report {
-        let paths = self.paths.get_or_insert_with(|| discover(dirs));
+        let should_rediscover = self.paths.as_ref().is_none_or(|paths| {
+            paths.is_empty()
+                || language
+                    .as_deref()
+                    .is_some_and(|tag| !paths.contains_key(tag))
+        });
+        if should_rediscover {
+            self.paths = Some(discover(dirs));
+        }
+        let paths = self.paths.as_ref().expect("dictionary paths discovered");
         let mut report = Report {
             languages: paths.keys().cloned().collect(),
             unavailable: None,
             marks: Vec::new(),
         };
         if let Some(language) = language {
-            if self.loaded.as_ref().map(|(tag, _)| tag) != Some(&language) {
+            if self
+                .loaded
+                .as_ref()
+                .is_none_or(|(tag, res)| tag != &language || res.is_err())
+            {
                 self.loaded = Some((language.clone(), load(paths, &language)));
             }
             match &self.loaded.as_ref().expect("selected dictionary loaded").1 {
@@ -465,7 +478,11 @@ fn check_words(text: &str, latest: impl Fn() -> bool, correct: impl Fn(&str) -> 
     };
     let mut copied = 0;
     let mut skip_until = 0;
-    for (event, range) in Parser::new(text).into_offset_iter() {
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_DISPLAY_BLOCKS;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         if !latest() {
             return Vec::new();
         }
@@ -579,6 +596,7 @@ pub(crate) mod tests {
     fn checks_unicode_prose_without_marking_code_links_paths_or_file_tags() {
         let text = "A misspëll café don't rock’n’roll. camelCase XML2 snake_case src/main.rs `fuzzz`\r\n\
                     ~~~rust\nmisst in fence\n~~~\r\
+                    $$\n\\alpha + \\beta_{wrng}\n$$\n\
                     See https://example.test no@host.test @\"quoted file.rs\" @plain `x` finall.\n\
                     More misst @\"unfinished file";
         let marks = check_words(text, || true, |word| matches!(word, "A" | "See" | "More"));
@@ -594,8 +612,8 @@ pub(crate) mod tests {
                 (0, "café"),
                 (0, "don't"),
                 (0, "rock’n’roll"),
-                (4, "finall"),
-                (5, "misst")
+                (7, "finall"),
+                (8, "misst")
             ]
         );
     }
@@ -719,10 +737,7 @@ pub(crate) mod tests {
         assert!(missing.unavailable.unwrap().contains("fr_FR"));
 
         pair(dir.path(), "fr_FR", "1\nbonjour\n");
-        let cached = backend.check(&dirs, Some("fr_FR".into()), "", || true);
-        assert_eq!(cached.languages, ["en_US"]);
-        let updated =
-            Backend::default().check(&dirs, Some("fr_FR".into()), "bonjour hello", || true);
+        let updated = backend.check(&dirs, Some("fr_FR".into()), "bonjour hello", || true);
         assert_eq!(updated.languages, ["en_US", "fr_FR"]);
         assert!(updated.unavailable.is_none());
         assert_eq!(

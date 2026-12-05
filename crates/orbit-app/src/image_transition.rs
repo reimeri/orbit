@@ -112,9 +112,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Preview<'_> {
                     picture = child;
                 }
                 let bounds = picture.bounds();
-                let natural = renderer
-                    .measure_image(&self.handle)
-                    .expect("decoded preview");
+                let Some(natural) = renderer.measure_image(&self.handle) else {
+                    return message;
+                };
                 let fitted = iced::ContentFit::Contain.fit(
                     Size::new(natural.width as f32, natural.height as f32),
                     bounds.size(),

@@ -242,8 +242,25 @@ async fn read_info(
     }
     let root = successful(root)?;
     let root = Path::new(OsStr::from_bytes(root.strip_suffix(b"\n").unwrap_or(&root)));
-    let head = git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
-    let branch = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+    let (head, branch, untracked, unmerged) = tokio::join!(
+        git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]),
+        git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]),
+        git(root, &["ls-files", "--others", "--exclude-standard", "-z"]),
+        async {
+            if detailed {
+                Some(git(root, &["ls-files", "--unmerged", "-z"]).await)
+            } else {
+                None
+            }
+        }
+    );
+    let head = head?;
+    let branch = branch?;
+    let untracked = successful(untracked?)?;
+    let unmerged = match unmerged {
+        Some(result) => successful(result?)?,
+        None => Vec::new(),
+    };
     let branch = if branch.status.success() {
         String::from_utf8_lossy(&branch.stdout)
             .trim_end()
@@ -264,8 +281,6 @@ async fn read_info(
         .trim_end()
         .to_owned();
     let diff = counts.tracked.diff(root, &base, detailed).await?;
-    let untracked =
-        successful(git(root, &["ls-files", "--others", "--exclude-standard", "-z"]).await?)?;
     let root = root.to_owned();
     let (added, removed, unreadable, files) = tokio::task::spawn_blocking(move || {
         let mut files = detailed.then(|| changes::Files::new(root.clone(), base));
@@ -275,6 +290,9 @@ async fn read_info(
             &diff[..]
         };
         let (mut added, removed) = numstat(stats, files.as_mut())?;
+        if let Some(files) = files.as_mut() {
+            files.mark_unmerged(&unmerged)?;
+        }
         let (untracked_added, unreadable) = untracked_lines(
             &root,
             &untracked,
@@ -332,7 +350,6 @@ fn untracked_lines(
     mut files: Option<&mut changes::Files>,
 ) -> Result<(u64, usize), String> {
     let mut unreadable = 0;
-    let root_fd = std::fs::File::open(root).map_err(|e| e.to_string())?;
     let scan_start = Instant::now();
     let mut total = 0;
     for name in paths.split(|b| *b == 0).filter(|name| !name.is_empty()) {
@@ -342,8 +359,7 @@ fn untracked_lines(
         let path = root.join(OsStr::from_bytes(name));
         let relative = Path::new(OsStr::from_bytes(name));
         let count = || -> std::io::Result<(u64, FileVersion)> {
-            let pinned = pin_untracked(&root_fd, relative)?;
-            let metadata = pinned.metadata()?;
+            let metadata = std::fs::symlink_metadata(&path)?;
             let version = FileVersion::from(&metadata);
             if metadata.file_type().is_symlink() {
                 return Ok((1, version)); // Git stores the link target as a single line.
@@ -360,7 +376,7 @@ fn untracked_lines(
                 hit.last_used = Instant::now();
                 return Ok((hit.lines, version));
             }
-            let file = read_pinned(&pinned)?;
+            let file = std::fs::File::open(&path)?;
             let lines = count_lines(&file, &expired)?;
             // Never memoize a partial scan or a file replaced/edited while we
             // read it. Check the open descriptor, not a new lookup by pathname.
@@ -408,24 +424,6 @@ fn untracked_lines(
         }
     }
     Ok((total, unreadable))
-}
-
-// Pin the directory entry itself. In particular, a symlink replacement of an
-// ancestor must not redirect a refresh or a diff to a file outside this checkout.
-fn pin_untracked(root: &std::fs::File, path: &Path) -> std::io::Result<std::fs::File> {
-    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
-    Ok(openat2(
-        root,
-        path,
-        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-    )?
-    .into())
-}
-fn read_pinned(file: &std::fs::File) -> std::io::Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 fn count_lines(file: &std::fs::File, expired: impl Fn() -> bool) -> std::io::Result<u64> {

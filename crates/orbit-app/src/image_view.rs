@@ -630,7 +630,11 @@ impl Viewer {
                 bounds,
                 clip,
                 opacity: if fade {
-                    transition.amount / transition.close_from
+                    if transition.close_from > 0. {
+                        (transition.amount / transition.close_from).clamp(0., 1.)
+                    } else {
+                        0.
+                    }
                 } else {
                     1.
                 },

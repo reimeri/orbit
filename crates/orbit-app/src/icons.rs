@@ -347,6 +347,49 @@ impl Glyph {
     }
 }
 
+/// Precomputed unit-size Lucide loader-circle geometry centered at the origin.
+/// Scaled and rotated with a single `sin_cos` per frame instead of 98 trig calls.
+fn loader_unit_geometry() -> &'static (Vec<[f32; 2]>, Vec<u32>) {
+    static UNIT: std::sync::LazyLock<(Vec<[f32; 2]>, Vec<u32>)> = std::sync::LazyLock::new(|| {
+        use std::f32::consts::{FRAC_PI_2, TAU};
+        const ARC_SEGMENTS: u32 = 40;
+        const CAP_SEGMENTS: u32 = 4;
+        const SWEEP: f32 = TAU * 0.8;
+        // Radius 9 and stroke width 2 in the original 24-unit viewBox.
+        let half_stroke = 1. / 24.;
+        let radius = 9. * half_stroke;
+        let sections = (ARC_SEGMENTS + 1 + 2 * CAP_SEGMENTS) as usize;
+        let mut points = Vec::with_capacity(2 * sections);
+        let mut indices = Vec::with_capacity(6 * (sections - 1));
+
+        let mut section = |theta: f32, cap: f32| {
+            let (sin, cos) = theta.sin_cos();
+            let (along, across) = cap.sin_cos();
+            let i = points.len() as u32;
+            for r in [radius - across * half_stroke, radius + across * half_stroke] {
+                points.push([
+                    r * cos - along * half_stroke * sin,
+                    r * sin + along * half_stroke * cos,
+                ]);
+            }
+            if i > 0 {
+                indices.extend_from_slice(&[i - 2, i - 1, i, i, i - 1, i + 1]);
+            }
+        };
+        for i in (1..=CAP_SEGMENTS).rev() {
+            section(0., -FRAC_PI_2 * i as f32 / CAP_SEGMENTS as f32);
+        }
+        for i in 0..=ARC_SEGMENTS {
+            section(SWEEP * i as f32 / ARC_SEGMENTS as f32, 0.);
+        }
+        for i in 1..=CAP_SEGMENTS {
+            section(SWEEP, FRAC_PI_2 * i as f32 / CAP_SEGMENTS as f32);
+        }
+        (points, indices)
+    });
+    &UNIT
+}
+
 /// Tessellate Lucide's round-capped loader-circle directly at its current angle.
 /// The renderer multisamples the stroke edges instead of rotating cached texels.
 fn draw_loader_circle(
@@ -356,49 +399,26 @@ fn draw_loader_circle(
     tint: Color,
     angle: f32,
 ) {
-    use std::f32::consts::{FRAC_PI_2, TAU};
-    const ARC_SEGMENTS: u32 = 40;
-    const CAP_SEGMENTS: u32 = 4;
-    const SWEEP: f32 = TAU * 0.8;
-    // Radius 9 and stroke width 2 in the original 24-unit viewBox.
-    let half_stroke = bounds.width.min(bounds.height) / 24.;
-    let radius = 9. * half_stroke;
+    let (points, unit_indices) = loader_unit_geometry();
+    let scale = bounds.width.min(bounds.height);
     let center = bounds.center();
+    let (sin, cos) = angle.sin_cos();
     let color = color::pack(tint);
-    let sections = (ARC_SEGMENTS + 1 + 2 * CAP_SEGMENTS) as usize;
-    let mut vertices = Vec::with_capacity(2 * sections);
-    let mut indices = Vec::with_capacity(6 * (sections - 1));
-
-    // Each cross-section spans the stroke radially. At either end, slide
-    // the section along the tangent and narrow it to trace a semicircle.
-    let mut section = |theta: f32, cap: f32| {
-        let (sin, cos) = theta.sin_cos();
-        let (along, across) = cap.sin_cos();
-        let i = vertices.len() as u32;
-        for r in [radius - across * half_stroke, radius + across * half_stroke] {
-            vertices.push(mesh::SolidVertex2D {
-                position: [
-                    center.x + r * cos - along * half_stroke * sin,
-                    center.y + r * sin + along * half_stroke * cos,
-                ],
-                color,
-            });
-        }
-        if i > 0 {
-            indices.extend_from_slice(&[i - 2, i - 1, i, i, i - 1, i + 1]);
-        }
-    };
-    for i in (1..=CAP_SEGMENTS).rev() {
-        section(angle, -FRAC_PI_2 * i as f32 / CAP_SEGMENTS as f32);
-    }
-    for i in 0..=ARC_SEGMENTS {
-        section(angle + SWEEP * i as f32 / ARC_SEGMENTS as f32, 0.);
-    }
-    for i in 1..=CAP_SEGMENTS {
-        section(angle + SWEEP, FRAC_PI_2 * i as f32 / CAP_SEGMENTS as f32);
-    }
+    let vertices = points
+        .iter()
+        .map(|&[px, py]| mesh::SolidVertex2D {
+            position: [
+                center.x + scale * (px * cos - py * sin),
+                center.y + scale * (px * sin + py * cos),
+            ],
+            color,
+        })
+        .collect();
     renderer.draw_mesh(mesh::Mesh::Solid {
-        buffers: mesh::Indexed { vertices, indices },
+        buffers: mesh::Indexed {
+            vertices,
+            indices: unit_indices.clone(),
+        },
         transformation: iced::Transformation::IDENTITY,
         clip_bounds: clip,
     });

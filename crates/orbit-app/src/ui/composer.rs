@@ -146,6 +146,7 @@ impl App {
         } else {
             self.draft_dirty = true;
         }
+        self.draft_retry_secs = 1;
     }
     pub(super) fn composer_message(&self) -> UserMessage {
         UserMessage {
@@ -163,6 +164,7 @@ impl App {
         } else {
             self.draft_dirty = true;
         }
+        self.draft_retry_secs = 1;
         self.prepare_visible();
     }
     pub(super) fn composer_available(&self) -> bool {

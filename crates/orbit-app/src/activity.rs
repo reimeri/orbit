@@ -133,7 +133,7 @@ pub struct Block {
     pub range: Range<usize>,
     pub summary: Option<Summary>,
     pub folded: HashSet<usize>,
-    pub thinking: BTreeMap<usize, Range<usize>>,
+    pub thinking: BTreeMap<usize, (Range<usize>, String)>,
 }
 #[derive(Default)]
 pub struct Projection {
@@ -263,14 +263,19 @@ impl Projection {
                     match &entry.kind {
                         EntryKind::Reasoning => {
                             let head = i;
+                            let mut group_preview = String::new();
                             while i < index && matches!(entries[i].kind, EntryKind::Reasoning) {
                                 let preview = reasoning_preview(&entries[i].text);
                                 if !preview.is_empty() {
+                                    group_preview = preview.clone();
                                     summary.thinking = preview;
                                 }
                                 i += 1;
                             }
-                            block.thinking.insert(head, head..i);
+                            if group_preview.is_empty() {
+                                group_preview = "Thinking".into();
+                            }
+                            block.thinking.insert(head, (head..i, group_preview));
                             continue;
                         }
                         EntryKind::Tool {
@@ -396,7 +401,7 @@ impl Projection {
             let mut i = head;
             while i < block.range.end {
                 let entry = &self.source[i];
-                if let Some(range) = block.thinking.get(&i) {
+                if let Some((range, _)) = block.thinking.get(&i) {
                     rows.push(Row::Thinking(i));
                     if expanded.contains(&entry.id) {
                         for index in range.clone() {
@@ -427,26 +432,54 @@ pub fn reasoning_preview(text: &str) -> String {
     // A provider can stream multiple summary sections into one reasoning item.
     // Prefer its latest complete heading, not a generated paraphrase.
     let mut heading = None;
-    let mut fence = None;
+    let mut fence: Option<(u8, usize)> = None;
     for line in text.lines().map(str::trim) {
-        if line.starts_with("```") || line.starts_with("~~~") {
-            let marker = &line[..3];
-            if fence == Some(marker) {
-                fence = None;
-            } else if fence.is_none() {
-                fence = Some(marker);
+        if let Some(&first) = line.as_bytes().first()
+            && (first == b'`' || first == b'~')
+        {
+            let run = line.bytes().take_while(|&b| b == first).count();
+            if run >= 3 {
+                match fence {
+                    None => {
+                        // CommonMark info strings on backtick fences cannot contain backticks.
+                        if first == b'~' || !line[run..].contains('`') {
+                            fence = Some((first, run));
+                            continue;
+                        }
+                    }
+                    Some((ch, len))
+                        if ch == first && run >= len && line[run..].trim().is_empty() =>
+                    {
+                        fence = None;
+                        continue;
+                    }
+                    Some(_) => continue,
+                }
             }
-            continue;
         }
         if fence.is_some() {
             continue;
         }
-        let atx = line.trim_start_matches('#');
-        if atx.len() < line.len() && atx.starts_with(char::is_whitespace) && !atx.trim().is_empty()
+        let hashes = line.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes)
+            && let Some(rest) = line[hashes..].strip_prefix(|c: char| c.is_whitespace())
         {
-            heading = Some(atx.trim().trim_end_matches('#').trim());
+            let trimmed = rest.trim();
+            // CommonMark strips closing '#' only when preceded by whitespace.
+            let stripped = trimmed.trim_end_matches('#');
+            let title = if stripped.len() < trimmed.len()
+                && (stripped.is_empty() || stripped.ends_with(char::is_whitespace))
+            {
+                stripped.trim()
+            } else {
+                trimmed
+            };
+            if !title.is_empty() {
+                heading = Some(title);
+            }
         } else if let Some(title) = line.strip_prefix("**").and_then(|s| s.strip_suffix("**"))
             && !title.trim().is_empty()
+            && !title.contains("**")
         {
             heading = Some(title.trim());
         }
@@ -808,5 +841,11 @@ mod tests {
         assert_eq!(reasoning_preview(&streamed), "Testing Unicode shaping");
         streamed.push_str("\n\n**Appended heading**\n```sh\n# Not a title\n```\nBody");
         assert_eq!(reasoning_preview(&streamed), "Appended heading");
+        assert_eq!(reasoning_preview("### C#\nBody"), "C#");
+        assert_eq!(
+            reasoning_preview("## Outer\n````md\n```\n# Inside fence\n````\n"),
+            "Outer"
+        );
+        assert_eq!(reasoning_preview("## Keep\n**foo** and **bar**\n"), "Keep");
     }
 }

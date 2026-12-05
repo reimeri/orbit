@@ -473,18 +473,12 @@ impl App {
                 .into()
             }
             ActivityRow::Thinking(_) => {
-                let range = &self.activity.block(index).thinking[&index];
-                let preview = range
-                    .clone()
-                    .rev()
-                    .map(|i| activity::reasoning_preview(&session.entries[i].text))
-                    .find(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Thinking".into());
+                let preview = &self.activity.block(index).thinking[&index].1;
                 container(
                     theme::button(
                         row![
                             chevron_icon(self.details.expanded.contains(&entry.id)),
-                            ellipsized_text(&preview, 12., None)
+                            ellipsized_text(preview, 12., None)
                         ]
                         .spacing(8)
                         .align_y(iced::Center),

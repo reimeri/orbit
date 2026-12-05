@@ -245,7 +245,7 @@ mod tests {
         assert!(formulas(&content).is_empty());
         content.push_str("]\nAfter\n$$x^2$$\n");
         assert_eq!(formulas(&content), [example, "$$x^2$$"]);
-        let viewer = chat_selection::Viewer::new(Default::default(), 0);
+        let viewer = chat_selection::Viewer::new(Default::default(), 0).with_blocks();
         let _ = iced::widget::markdown::view_with(content.items(), iced::Theme::Dark, &viewer);
         let blocks = viewer.blocks.into_inner();
         assert_eq!(
@@ -282,7 +282,7 @@ x^2
 $$"]
         );
         assert!(matches!(content.items().last(), Some(Item::Paragraph(_))));
-        let viewer = chat_selection::Viewer::new(Default::default(), 0);
+        let viewer = chat_selection::Viewer::new(Default::default(), 0).with_blocks();
         let _ = iced::widget::markdown::view_with(content.items(), iced::Theme::Dark, &viewer);
         assert_eq!(
             viewer.blocks.borrow().last().unwrap().text,

@@ -1039,6 +1039,10 @@ impl Store {
     }
     /// Passively fold WAL frames into the main database outside interactive writes.
     pub fn checkpoint_wal(&self) -> Result<()> {
+        let wal = self.root.join("sessions.sqlite3-wal");
+        if fs::metadata(&wal).map_or(true, |m| m.len() == 0) {
+            return Ok(());
+        }
         self.db
             .background()
             .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;

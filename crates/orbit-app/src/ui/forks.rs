@@ -4,6 +4,26 @@ use iced::widget::column;
 
 const CONTROLS_HEIGHT: f32 = 26.;
 
+fn format_local_timestamp(seconds: i64) -> Option<String> {
+    use std::{cell::RefCell, num::NonZeroUsize};
+
+    thread_local! {
+        static CACHE: RefCell<lru::LruCache<i64, String>> =
+            RefCell::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap()));
+    }
+    if let Some(cached) = CACHE.with(|cache| cache.borrow_mut().get(&seconds).cloned()) {
+        return Some(cached);
+    }
+    let formatted = chrono::DateTime::from_timestamp(seconds, 0)?
+        .with_timezone(&chrono::Local)
+        .format("%A %-I:%M %p")
+        .to_string();
+    CACHE.with(|cache| {
+        cache.borrow_mut().put(seconds, formatted.clone());
+    });
+    Some(formatted)
+}
+
 #[derive(Default)]
 pub(super) struct Index {
     families: HashMap<String, Vec<(usize, usize)>>,
@@ -157,12 +177,8 @@ impl App {
             );
         }
         if let Ok(seconds) = i64::try_from(sent_at)
-            && let Some(utc) = chrono::DateTime::from_timestamp(seconds, 0)
+            && let Some(local) = format_local_timestamp(seconds)
         {
-            let local = utc
-                .with_timezone(&chrono::Local)
-                .format("%A %-I:%M %p")
-                .to_string();
             let time = container(crate::ellipsized_text::shrinking_ellipsized_text(
                 &local,
                 12.,

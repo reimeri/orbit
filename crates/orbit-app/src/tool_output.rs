@@ -9,7 +9,7 @@ use iced::{
     Element,
     widget::{sensor, space},
 };
-use std::{ops::Range, sync::Arc};
+use std::{cell::RefCell, ops::Range, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -33,8 +33,7 @@ pub struct Output {
     headings: Vec<Range<usize>>,
     input: String,
     output: String,
-    display: String,
-    units: Arc<chat_selection::TextUnits>,
+    text: Rc<RefCell<chat_selection::ToolText>>,
     rows: Vec<Range<usize>>,
     columns: usize,
     offset: f32,
@@ -110,8 +109,7 @@ impl Output {
             headings: vec![],
             input: input.into(),
             output: output.into(),
-            display: String::new(),
-            units: Arc::new(chat_selection::TextUnits::lines("")),
+            text: Rc::new(RefCell::new(chat_selection::ToolText::default())),
             rows: vec![],
             columns: 80,
             offset: 0.,
@@ -120,11 +118,41 @@ impl Output {
         view
     }
     pub fn set(&mut self, input: &str, output: &str) {
-        if self.input != input || self.output != output {
-            self.input = input.into();
-            self.output = output.into();
-            self.rebuild();
+        if self.input == input && self.output == output {
+            return;
         }
+        // Incremental append fast path for streaming tool output: avoid re-parsing
+        // input JSON and avoid reflowing unchanged leading rows from byte 0.
+        if self.input == input
+            && !self.output.is_empty()
+            && let Some(delta) = output.strip_prefix(&self.output)
+        {
+            let prev_len = {
+                let mut text = self.text.borrow_mut();
+                let prev = text.display.len();
+                text.display.push_str(delta);
+                text.invalidate_units();
+                prev
+            };
+            self.output.push_str(delta);
+            let mut resume = self.rows.pop().map_or(0, |r| r.start);
+            // If the previous row ended directly at `resume` (a soft wrap rather than a hard
+            // newline), revisit it so a grapheme whose display width shrinks across chunks
+            // (e.g. `♈` + U+FE0E) can fit back onto that row. Also revisit `\r` before `\n`.
+            let rewind_prev = self.rows.last().is_some_and(|prev| prev.end == resume)
+                || (delta.starts_with('\n')
+                    && prev_len > 0
+                    && self.text.borrow().display.as_bytes()[prev_len - 1] == b'\r'
+                    && resume == prev_len);
+            if rewind_prev && let Some(prev_row) = self.rows.pop() {
+                resume = prev_row.start;
+            }
+            self.reflow_from(resume);
+            return;
+        }
+        self.input = input.into();
+        self.output = output.into();
+        self.rebuild();
     }
     pub fn set_raw(&mut self, raw: bool) {
         self.raw = raw;
@@ -132,15 +160,27 @@ impl Output {
         self.rebuild();
     }
     fn rebuild(&mut self) {
-        (self.display, self.headings) = document(&self.name, &self.input, &self.output, self.raw);
-        self.units = Arc::new(chat_selection::TextUnits::lines(&self.display));
-        self.reflow();
+        let (display, headings) = document(&self.name, &self.input, &self.output, self.raw);
+        self.headings = headings;
+        {
+            let mut text = self.text.borrow_mut();
+            text.display = display;
+            text.invalidate_units();
+        }
+        self.rows.clear();
+        self.reflow_from(0);
     }
     fn reflow(&mut self) {
         self.rows.clear();
-        let mut start = 0;
+        self.reflow_from(0);
+    }
+    fn reflow_from(&mut self, base: usize) {
+        let text = self.text.borrow();
+        let slice = &text.display[base..];
+        let mut start = base;
         let mut width = 0;
-        for (offset, cluster) in self.display.grapheme_indices(true) {
+        for (rel, cluster) in slice.grapheme_indices(true) {
+            let offset = base + rel;
             // Keep exact separator bytes between (not in) shaped rows.
             if matches!(
                 cluster,
@@ -167,7 +207,7 @@ impl Output {
             }
             width += cells;
         }
-        self.rows.push(start..self.display.len());
+        self.rows.push(start..text.display.len());
         self.offset = self
             .offset
             .min((self.rows.len() as f32 * LINE_HEIGHT - MAX_HEIGHT).max(0.));
@@ -197,6 +237,7 @@ impl Output {
         entry: usize,
     ) -> Element<'_, Message> {
         let visible = self.visible();
+        let text = self.text.borrow();
         let mut rows: Vec<(Row, Element<'_, Message>)> = vec![(
             Row::Top,
             space().height(visible.start as f32 * LINE_HEIGHT).into(),
@@ -207,7 +248,7 @@ impl Output {
             rows.push((
                 Row::Text(range.start),
                 chat_selection::tool_row(
-                    &self.display[range.clone()],
+                    &text.display[range.clone()],
                     selection.clone(),
                     Position {
                         entry,
@@ -218,7 +259,7 @@ impl Output {
                     self.headings
                         .iter()
                         .any(|heading| heading.contains(&range.start)),
-                    self.units.clone(),
+                    self.text.clone(),
                 ),
             ));
         }
@@ -250,13 +291,10 @@ mod tests {
     fn narrow_wrap_keeps_clusters_whole_and_skips_line_separators() {
         let mut output = Output::new("test", "", "x👩‍💻🇫🇮\u{2028}z\r\nw", false);
         output.update(Event::Resize(1.));
-        let rows: Vec<_> = output
-            .rows
-            .iter()
-            .map(|r| &output.display[r.clone()])
-            .collect();
+        let display = &output.text.borrow().display;
+        let rows: Vec<_> = output.rows.iter().map(|r| &display[r.clone()]).collect();
         assert!(rows.ends_with(&["x", "👩‍💻", "🇫🇮", "z", "w"]));
-        assert!(output.display.ends_with("🇫🇮\u{2028}z\r\nw"));
+        assert!(display.ends_with("🇫🇮\u{2028}z\r\nw"));
     }
     #[test]
     fn details_decode_commands_format_other_tools_and_preserve_raw_bytes() {
@@ -333,9 +371,10 @@ mod tests {
             );
             let mut texts = Texts::default();
             ui.operate(&renderer, &mut texts);
+            let display = output.text.borrow();
             let expected: Vec<_> = output.rows[output.visible()]
                 .iter()
-                .map(|range| &output.display[range.clone()])
+                .map(|range| &display.display[range.clone()])
                 .collect();
             assert_eq!(
                 texts
@@ -435,19 +474,36 @@ mod tests {
         assert!(output.visible().len() as f32 * LINE_HEIGHT <= MAX_HEIGHT + 3. * LINE_HEIGHT);
         assert!(output.visible().len() < output.rows.len());
         let expected = format!("Input\ncmd\n\nOutput\n{source}");
-        assert_eq!(output.display, expected);
+        let display = output.text.borrow();
+        assert_eq!(display.display, expected);
         let mounted_bytes: usize = output.rows[output.visible()].iter().map(Range::len).sum();
         assert!(mounted_bytes < 4096);
         let rebuilt = output
             .rows
             .iter()
-            .map(|range| &output.display[range.clone()])
+            .map(|range| &display.display[range.clone()])
             .collect::<String>();
         assert_eq!(rebuilt, expected.replace('\n', ""));
+        drop(display);
         output.update(Event::Scroll(
             output.rows.len() as f32 * LINE_HEIGHT - MAX_HEIGHT,
         ));
         assert_eq!(output.visible().end, output.rows.len());
-        assert!(output.display[output.rows.last().unwrap().clone()].contains("last λ界e\u{301}"));
+        assert!(
+            output.text.borrow().display[output.rows.last().unwrap().clone()]
+                .contains("last λ界e\u{301}")
+        );
+
+        // Streaming a width-shrinking variation selector after a wrapped emoji must
+        // match a fresh rebuild.
+        let mut streamed = Output::new("test", "cmd", "x", false);
+        streamed.update(Event::Resize(160.));
+        let prefix = format!("{}\u{2648}", "a".repeat(streamed.columns - 1));
+        streamed.set("cmd", &prefix);
+        let full = format!("{prefix}\u{fe0e}z");
+        streamed.set("cmd", &full);
+        let mut reopened = Output::new("test", "cmd", &full, false);
+        reopened.update(Event::Resize(160.));
+        assert_eq!(streamed.rows, reopened.rows);
     }
 }

@@ -270,10 +270,19 @@ impl Window {
         track_inside_row: bool,
         row: impl Fn(usize) -> Element<'a, Message>,
     ) -> Element<'a, Message> {
-        let mut rows = vec![(None, space().height(self.list.prefix(range.start)).into())];
-        rows.extend(range.clone().map(|i| (Some(i), row(i))));
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum RowKey {
+            Top,
+            Item(usize),
+            Bottom,
+        }
+        let mut rows = vec![(
+            RowKey::Top,
+            space().height(self.list.prefix(range.start)).into(),
+        )];
+        rows.extend(range.clone().map(|i| (RowKey::Item(i), row(i))));
         rows.push((
-            Some(self.list.order.len()),
+            RowKey::Bottom,
             space()
                 .height((self.list.total() - self.list.prefix(range.end)).max(0.))
                 .into(),
