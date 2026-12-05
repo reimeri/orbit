@@ -97,7 +97,16 @@ impl App {
             .chain(working)
             .map(|row| {
                 let height = self.transcript.position(row).map_or_else(
-                    || row.estimate(&session.entries, settings.font_size, width),
+                    || {
+                        row.estimate(
+                            &session.entries,
+                            settings.font_size,
+                            width,
+                            self.details
+                                .prompts
+                                .contains(&session.entries[row.source()].id),
+                        )
+                    },
                     |pos| self.transcript.height(pos),
                 );
                 (row, height)
@@ -275,28 +284,24 @@ impl App {
                     ..
                 } = &entry.kind
                 {
-                    // Questionnaire cells share the windowed text and thumbnail layout.
-                    if entry.text.len() >= crate::message_window::Prompt::MIN_BYTES
-                        || questionnaire.is_some()
-                    {
-                        self.prompt_windows
-                            .entry(entry.id.clone())
-                            .or_insert_with(|| {
-                                // User cards occupy the right two thirds with 12px padding on either side.
-                                let mut prompt = crate::message_window::Prompt::new(
-                                    session.entries.shared(index),
-                                    lane * 2. / 3. - 24.,
-                                    settings.font_size,
-                                );
-                                prompt.window.restore(
-                                    self.message_heights.remove(&entry.id).unwrap_or_default(),
-                                    &self.transcript,
-                                    position,
-                                    self.auto_scroll,
-                                );
-                                prompt
-                            });
-                    }
+                    // User cards take two thirds of the lane with 12px padding on either side.
+                    let width = lane * 2. / 3. - 24.;
+                    self.prompt_windows
+                        .entry(entry.id.clone())
+                        .or_insert_with(|| {
+                            let mut prompt = crate::message_window::Prompt::new(
+                                session.entries.shared(index),
+                                width,
+                                settings.font_size,
+                            );
+                            prompt.window.restore(
+                                self.message_heights.remove(&entry.id).unwrap_or_default(),
+                                &self.transcript,
+                                position,
+                                self.auto_scroll,
+                            );
+                            prompt
+                        });
                     if questionnaire.is_some() && !attachments.is_empty() {
                         let paint = self
                             .find
@@ -306,7 +311,12 @@ impl App {
                         let prompt = &self.prompt_windows[&entry.id];
                         visible_media.extend(
                             prompt
-                                .visible_attachments(&paint)
+                                .visible_attachments(
+                                    &paint,
+                                    self.details.prompts.contains(&entry.id),
+                                    width,
+                                    settings.font_size,
+                                )
                                 .filter_map(|i| attachments[i].image().cloned()),
                         );
                     } else {
@@ -837,11 +847,14 @@ impl App {
                             self.image_view
                                 .chat_attachment(&attachments[i], colors.muted)
                         },
-                        index,
-                        self.catalog.settings.font_size,
-                        colors.muted,
-                        self.chat_selection.clone(),
-                        paint,
+                        crate::message_window::PromptView {
+                            expanded: self.details.prompts.contains(&entry.id),
+                            entry: index,
+                            size: self.catalog.settings.font_size,
+                            muted: colors.muted,
+                            selection: self.chat_selection.clone(),
+                            find: paint,
+                        },
                     ));
                 } else {
                     content = content.push(chat_selection::prompt_find(

@@ -45,7 +45,13 @@ impl Row {
             _ => 2.,
         }
     }
-    pub fn estimate(self, entries: &History<Entry>, font_size: f32, width: f32) -> f32 {
+    pub fn estimate(
+        self,
+        entries: &History<Entry>,
+        font_size: f32,
+        width: f32,
+        expanded_prompt: bool,
+    ) -> f32 {
         match self.role() {
             Role::Entry if !is_activity(&entries[self.source()]) => {
                 let text = &entries[self.source()].text;
@@ -58,6 +64,13 @@ impl Row {
                     .map(|line| (line.len() as f32 / columns).ceil().max(1.))
                     .sum::<f32>()
                     + rest.len() as f32 / columns;
+                let lines = if !expanded_prompt
+                    && matches!(entries[self.source()].kind, EntryKind::User { .. })
+                {
+                    lines.min(crate::message_window::PROMPT_PREVIEW_LINES as f32 + 1.)
+                } else {
+                    lines
+                };
                 let line = iced::widget::text::LineHeight::default()
                     .to_absolute(font_size.into())
                     .0;

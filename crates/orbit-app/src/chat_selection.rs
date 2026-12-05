@@ -73,7 +73,7 @@ enum Paragraphs {
     Lines,
 }
 
-fn hard_break(c: char) -> bool {
+pub fn hard_break(c: char) -> bool {
     matches!(
         c,
         '\n' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
@@ -624,8 +624,8 @@ impl PromptText {
             units: Default::default(),
         }
     }
-    pub fn as_str(&self) -> &str {
-        &self.source.text
+    pub fn entry(&self) -> &orbit_core::store::Entry {
+        &self.source
     }
 
     pub fn chunk(

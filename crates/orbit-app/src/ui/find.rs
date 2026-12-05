@@ -66,6 +66,17 @@ impl Find {
     fn position(&self) -> Option<Position> {
         Some(self.results.as_ref()?.at(self.active?).0)
     }
+    fn expand_prompt(&self, disclosures: &mut Disclosures) {
+        if self.reveal.is_some()
+            && let (Some(results), Some(n)) = (&self.results, self.active)
+        {
+            let entry = &results.source[results.at(n).0.entry];
+            if matches!(entry.kind, EntryKind::User { .. }) {
+                disclosures.prompts.insert(entry.id.clone());
+            }
+        }
+    }
+
     pub(super) fn paint(&self, index: usize, entry: &Entry) -> Paint {
         let hits = self.results.as_ref().and_then(|r| r.hits(index, entry));
         let active = hits.as_ref().and_then(|_| {
@@ -240,6 +251,7 @@ impl App {
                                 // Update the counter, but do not take over scrolling.
                                 find.reveal = None;
                             }
+                            find.expand_prompt(&mut self.details);
                             self.prepare_visible();
                         }
                         Ok(None) => (),
@@ -263,6 +275,7 @@ impl App {
                 );
                 self.find_serial += 1;
                 find.reveal = Some(self.find_serial);
+                find.expand_prompt(&mut self.details);
                 self.prepare_visible();
                 return widget::operation::focus(INPUT);
             }

@@ -204,7 +204,9 @@ For state file locations, see [Directories & Configuration](../README.md#directo
   source line. Fences with embedded paragraph breaks or many lines of uncertain
   width keep native layout. A giant paragraph or nested structure can still
   be expensive to lay out; see the [long-reply measurements](benchmarks/session-and-rendering.md#layout-within-a-long-markdown-reply).
-- Large literal user prompts use the same inner viewport, keyed by source byte
+- User prompts show at most ten wrapped lines by default. Expand a prompt to read
+  the rest; conversation Find can reveal matches in folded text. Expanded large
+  literal prompts use the same inner viewport, keyed by source byte
   offsets rather than Markdown items. Only nearby hard lines are shaped and wrapped.
   Find and copy still address the full original text, including line endings.
   An individual very long line must still be shaped in full when mounted; no

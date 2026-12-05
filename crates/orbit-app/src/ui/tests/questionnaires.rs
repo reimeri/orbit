@@ -538,7 +538,7 @@ async fn questionnaire_large_gallery_bounds_previews_and_reveals_following_text(
     let (index, entry) = answered_prompt(&mut app, r#"{"questions":[{"id":"photos","question":"Examples?","kind":"text"},{"id":"change","question":"Design notes:\nRecommendation?","kind":"text"}]}"#,
         vec![
             Answer {
-                text: "Examples attached.".into(),
+                text: "Examples attached. ".repeat(20),
                 attachments: vec![orbit_core::chat_attachment::ChatAttachment::Image(photo); count],
             },
             Answer {
@@ -549,24 +549,36 @@ async fn questionnaire_large_gallery_bounds_previews_and_reveals_following_text(
     ).await;
     let prompt = crate::message_window::Prompt::new(entry.clone(), 500., 16.);
     let paint = crate::conversation_find::Paint::default();
-    let render = |paint| {
+    let render = |paint, expanded, width| {
         displayed_text(
             prompt.view(
                 |_| text("photo tile").into(),
-                index,
-                16.,
-                theme::default_colors().muted,
-                app.chat_selection.clone(),
-                paint,
+                crate::message_window::PromptView {
+                    expanded,
+                    entry: index,
+                    size: 16.,
+                    muted: theme::default_colors().muted,
+                    selection: app.chat_selection.clone(),
+                    find: paint,
+                },
             ),
-            Size::new(500., 500.),
+            Size::new(width, 500.),
         )
     };
-    let first = render(paint.clone());
+    let folded = render(paint.clone(), false, 120.);
+    assert!(!folded.contains("photo tile"));
+    assert_eq!(
+        prompt.visible_attachments(&paint, false, 120., 16.).count(),
+        0
+    );
+    let first = render(paint.clone(), true, 500.);
     assert!(first.contains("Examples attached.") && !first.contains("Design notes:"));
     let tiles = first.matches("photo tile").count();
     assert!(tiles > 0 && tiles < count / 2);
-    assert_eq!(tiles, prompt.visible_attachments(&paint).count());
+    assert_eq!(
+        tiles,
+        prompt.visible_attachments(&paint, true, 500., 16.).count()
+    );
     let start = entry.text.find("Recommendation?").unwrap();
     let reveal = crate::conversation_find::Paint {
         active: Some(crate::conversation_find::Hit {
@@ -577,6 +589,6 @@ async fn questionnaire_large_gallery_bounds_previews_and_reveals_following_text(
         reveal: Some(1),
         ..paint
     };
-    let last = render(reveal);
+    let last = render(reveal, true, 500.);
     assert!(last.contains("Recommendation?") && !last.contains("Examples attached."));
 }

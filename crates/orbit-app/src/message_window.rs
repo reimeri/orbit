@@ -23,6 +23,7 @@ use std::{
     rc::Rc,
 };
 
+pub const PROMPT_PREVIEW_LINES: usize = 10;
 const MIN_ITEMS: usize = 64;
 const OVERSCAN: f32 = 160.;
 
@@ -347,11 +348,34 @@ impl Window {
 pub struct Prompt {
     pub window: Window,
     text: Rc<chat_selection::PromptText>,
+    plain: bool,
     attachment_rows: BTreeMap<usize, usize>,
+    preview: RefCell<Option<PromptPreview>>,
     // The source is immutable: keep only the last fit per question, not its text.
     question_previews: RefCell<HashMap<usize, QuestionPreview>>,
     // First hard line of each questionnaire cell, mapped to its role and byte end.
     cells: BTreeMap<usize, (CellRole, usize)>,
+}
+
+pub struct PromptView {
+    pub entry: usize,
+    pub size: f32,
+    pub muted: iced::Color,
+    pub selection: chat_selection::Shared,
+    pub find: Paint,
+    pub expanded: bool,
+}
+
+struct PromptPreview {
+    width: f32,
+    size: f32,
+    cut: Option<Rc<PromptCut>>,
+}
+
+// The final visible row, and its visual runs if it is only partially shown.
+struct PromptCut {
+    row: usize,
+    runs: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Copy)]
@@ -381,7 +405,7 @@ impl CellRole {
 const ICON_GAP: f32 = 8.;
 
 impl Prompt {
-    pub const MIN_BYTES: usize = 8 * 1024;
+    const MIN_BYTES: usize = 8 * 1024;
 
     pub fn new(source: std::sync::Arc<orbit_core::store::Entry>, width: f32, size: f32) -> Self {
         let mut list = List::with_overscan(OVERSCAN);
@@ -454,7 +478,15 @@ impl Prompt {
         list.reset(heights.into_iter().enumerate());
         starts.push(source.text.len());
         Self {
+            // Small LF-only prompts can use a single shrink-wrapped paragraph. Other
+            // separators need the same hard-line interpretation folded and expanded.
+            plain: questionnaire.is_none()
+                && source.text.len() < Self::MIN_BYTES
+                && !source
+                    .text
+                    .contains(|c| c != '\n' && chat_selection::hard_break(c)),
             cells,
+            preview: RefCell::new(None),
             attachment_rows,
             question_previews: RefCell::default(),
             window: Window {
@@ -473,9 +505,19 @@ impl Prompt {
             .range(find.reveal.and(find.active).map(|hit| hit.start))
     }
 
-    pub fn visible_attachments(&self, find: &Paint) -> impl Iterator<Item = usize> + '_ {
+    pub fn visible_attachments(
+        &self,
+        find: &Paint,
+        expanded: bool,
+        width: f32,
+        size: f32,
+    ) -> impl Iterator<Item = usize> + '_ {
         self.attachment_rows
-            .range(self.range(find))
+            .range(if !expanded && let Some(cut) = self.cut(width, size) {
+                0..cut.row + 1
+            } else {
+                self.range(find)
+            })
             .map(|(_, index)| *index)
     }
 
@@ -489,7 +531,7 @@ impl Prompt {
         paint: Paint,
     ) -> Element<'_, Message> {
         let line_height = iced::widget::text::LineHeight::default().to_absolute(size.into());
-        let question = &self.text.as_str()[bytes.clone()];
+        let question = &self.text.entry().text[bytes.clone()];
         let start = bytes.start;
         // Find must still reveal and highlight matches in the hidden suffix.
         let label = if paint.active.is_some_and(|hit| bytes.contains(&hit.start)) {
@@ -552,67 +594,246 @@ impl Prompt {
             .into()
     }
 
+    fn row<'a>(
+        &'a self,
+        i: usize,
+        folded: Option<&PromptCut>,
+        attachment_view: &impl Fn(usize) -> Element<'a, Message>,
+        view: &PromptView,
+    ) -> Element<'a, Message> {
+        let PromptView {
+            entry,
+            size,
+            muted,
+            ref selection,
+            ref find,
+            expanded,
+        } = *view;
+        if let Some(index) = self.attachment_rows.get(&i) {
+            let row = container(attachment_view(*index))
+                .padding(Padding::ZERO.top(8.).left(size + ICON_GAP))
+                .into();
+            let Some(frame) = find.frame.clone() else {
+                return row;
+            };
+            let at = chat_selection::Position {
+                entry,
+                block: 0,
+                byte: self.window.starts[i],
+            };
+            return crate::transcript_viewport::observe_layout(row, move |layout, viewport| {
+                if layout.bounds().intersects(viewport) {
+                    frame.include(at, at);
+                }
+                None
+            });
+        }
+        let mut paint = find.clone();
+        let start = self.window.starts[i];
+        let end = self.window.starts[i + 1];
+        let cell = self.cells.range(..=i).next_back();
+        let bytes = start..cell.map_or(end, |(_, (_, limit))| end.min(*limit));
+        if paint.active.is_none_or(|h| !bytes.contains(&h.start)) {
+            paint.reveal = None;
+        }
+        let text = if matches!(cell, Some((_, (CellRole::Question, _)))) {
+            if !expanded {
+                paint.active = None;
+            }
+            self.question_label(bytes, entry, size, muted, selection.clone(), paint)
+        } else if let Some(cut) = folded.filter(|cut| cut.row == i && !cut.runs.is_empty()) {
+            // Keep the original breaks: rewrapping a shortened word can move
+            // part of it onto the previous line.
+            iced::widget::Column::with_children(cut.runs.iter().map(|run| {
+                self.text.chunk(
+                    start + run.start..start + run.end,
+                    entry,
+                    size,
+                    Length::Shrink,
+                    selection.clone(),
+                    paint.clone(),
+                )
+            }))
+            .into()
+        } else {
+            self.text
+                .chunk(bytes, entry, size, Length::Fill, selection.clone(), paint)
+        };
+        let Some((&first, &(role, _))) = cell else {
+            return text;
+        };
+        if i != first {
+            return container(text)
+                .padding(Padding::ZERO.left(size + ICON_GAP))
+                .into();
+        }
+        let icon = match role {
+            CellRole::Question => Icon::MessageCircleQuestionMark.colored(size, muted),
+            CellRole::Answer => Icon::MessageCircleCheck.view(size),
+        };
+        let line_height = iced::widget::text::LineHeight::default().to_absolute(size.into());
+        row![container(icon).center_y(line_height), text]
+            .spacing(ICON_GAP)
+            .padding(Padding::ZERO.top(role.top_padding(first)))
+            .into()
+    }
+
     pub fn view<'a>(
         &'a self,
-        attachment_view: impl Fn(usize) -> Element<'a, Message>,
-        entry: usize,
-        size: f32,
-        muted: iced::Color,
-        selection: chat_selection::Shared,
-        find: Paint,
+        attachment_view: impl Fn(usize) -> Element<'a, Message> + 'a,
+        view: PromptView,
     ) -> Element<'a, Message> {
-        self.window.rows(self.range(&find), false, |i| {
-            if let Some(index) = self.attachment_rows.get(&i) {
-                let row = container(attachment_view(*index))
-                    .padding(Padding::ZERO.top(8.).left(size + ICON_GAP))
-                    .into();
-                let Some(frame) = find.frame.clone() else {
-                    return row;
-                };
-                let at = chat_selection::Position {
-                    entry,
-                    block: 0,
-                    byte: self.window.starts[i],
-                };
-                return crate::transcript_viewport::observe_layout(row, move |layout, viewport| {
-                    if layout.bounds().intersects(viewport) {
-                        frame.include(at, at);
-                    }
-                    None
+        responsive(move |available| {
+            let cut = self.cut(available.width, view.size);
+            let folded = cut.as_deref().filter(|_| !view.expanded);
+            let row = |i| self.row(i, folded, &attachment_view, &view);
+            let body = if let Some(cut) = folded {
+                iced::widget::Column::with_children((0..=cut.row).map(row)).into()
+            } else if self.plain {
+                chat_selection::prompt_find(
+                    &self.text.entry().text,
+                    view.size,
+                    view.selection.clone(),
+                    view.entry,
+                    view.find.clone(),
+                )
+            } else {
+                self.window.rows(self.range(&view.find), false, row)
+            };
+            if cut.is_none() {
+                return body;
+            }
+            let (label, chevron) = if view.expanded {
+                ("Show less", Icon::ChevronUp)
+            } else {
+                ("Read more", Icon::ChevronDown)
+            };
+            iced::widget::column![
+                body,
+                crate::theme::button(
+                    row![text(label).size(12), chevron.view(14.)]
+                        .spacing(6)
+                        .align_y(iced::Center)
+                )
+                .padding([5, 10])
+                .style(crate::theme::prompt_disclosure)
+                .on_press(Message::TogglePrompt(self.text.entry().id.clone()))
+            ]
+            // Lay out the rows at the same width used to count their visual lines.
+            .width(available.width)
+            .spacing(8)
+            .into()
+        })
+        .width(if self.plain {
+            Length::Shrink
+        } else {
+            Length::Fill
+        })
+        .height(Length::Shrink)
+        .into()
+    }
+
+    fn cut(&self, width: f32, size: f32) -> Option<Rc<PromptCut>> {
+        let mut cached = self.preview.borrow_mut();
+        if let Some(fit) = cached.as_ref()
+            && fit.width == width
+            && fit.size == size
+        {
+            return fit.cut.clone();
+        }
+        let cut = self.preview_cut(width, size).map(Rc::new);
+        *cached = Some(PromptPreview {
+            width,
+            size,
+            cut: cut.clone(),
+        });
+        cut
+    }
+
+    fn preview_cut(&self, width: f32, size: f32) -> Option<PromptCut> {
+        let width = if self.cells.is_empty() {
+            width
+        } else {
+            width - size - ICON_GAP
+        };
+        let mut remaining = PROMPT_PREVIEW_LINES;
+        for (row, starts) in self.window.starts.windows(2).enumerate() {
+            let start = starts[0];
+            let cell = self.cells.range(..=row).next_back();
+            let end = cell.map_or(starts[1], |(_, (_, limit))| starts[1].min(*limit));
+            // Questions are single-line labels; attachment tiles occupy a row of their own.
+            if self.attachment_rows.contains_key(&row)
+                || matches!(cell, Some((_, (CellRole::Question, _))))
+            {
+                remaining -= 1;
+            } else {
+                let value =
+                    self.text.entry().text[start..end].trim_end_matches(chat_selection::hard_break);
+                if let Some(runs) = wrapped_prefix(value, width, size, &mut remaining) {
+                    return Some(PromptCut { row, runs });
+                }
+            }
+            if remaining == 0 && row + 1 < self.window.list.order.len() {
+                return Some(PromptCut {
+                    row,
+                    runs: Vec::new(),
                 });
             }
-            let mut paint = find.clone();
-            let start = self.window.starts[i];
-            let end = self.window.starts[i + 1];
-            let cell = self.cells.range(..=i).next_back();
-            let bytes = start..cell.map_or(end, |(_, (_, limit))| end.min(*limit));
-            if paint.active.is_none_or(|h| !bytes.contains(&h.start)) {
-                paint.reveal = None;
-            }
-            let text = if matches!(cell, Some((_, (CellRole::Question, _)))) {
-                self.question_label(bytes, entry, size, muted, selection.clone(), paint)
-            } else {
-                self.text
-                    .chunk(bytes, entry, size, Length::Fill, selection.clone(), paint)
-            };
-            let Some((&first, &(role, _))) = cell else {
-                return text;
-            };
-            if i != first {
-                return container(text)
-                    .padding(Padding::ZERO.left(size + ICON_GAP))
-                    .into();
-            }
-            let icon = match role {
-                CellRole::Question => Icon::MessageCircleQuestionMark.colored(size, muted),
-                CellRole::Answer => Icon::MessageCircleCheck.view(size),
-            };
-            let line_height = iced::widget::text::LineHeight::default().to_absolute(size.into());
-            row![container(icon).center_y(line_height), text]
-                .spacing(ICON_GAP)
-                .padding(Padding::ZERO.top(role.top_padding(first)))
-                .into()
-        })
+        }
+        None
+    }
+}
+
+/// Charge the visual lines used by a hard line; return the visible runs if it overflows.
+fn wrapped_prefix(
+    line: &str,
+    width: f32,
+    size: f32,
+    remaining: &mut usize,
+) -> Option<Vec<Range<usize>>> {
+    use iced::advanced::text::{Paragraph as _, Renderer, Span, Wrapping};
+    use unicode_segmentation::UnicodeSegmentation;
+    type Paragraph = <iced::Renderer as Renderer>::Paragraph;
+
+    // A paste may contain one very long unbroken line. Only shape a prefix, extending
+    // it if necessary; the paragraph layout, not the probe size, decides the cutoff.
+    let mut count = 256;
+    loop {
+        let end = line
+            .grapheme_indices(true)
+            .nth(count)
+            .map_or(line.len(), |(i, _)| i);
+        let spans = [Span::<()>::new(&line[..end])];
+        let paragraph = Paragraph::with_spans(iced::advanced::Text {
+            content: &spans,
+            bounds: iced::Size::new(width.max(0.), f32::INFINITY),
+            size: size.into(),
+            font: iced::Font::DEFAULT,
+            line_height: Default::default(),
+            align_x: Default::default(),
+            align_y: iced::alignment::Vertical::Top,
+            shaping: iced::advanced::text::Shaping::Advanced,
+            wrapping: Wrapping::WordOrGlyph,
+        });
+        let runs = || paragraph.buffer().layout_runs();
+        let used = runs().take(*remaining + 1).count();
+        if used > *remaining {
+            return Some(
+                runs()
+                    .take(*remaining)
+                    .map(|run| {
+                        let start = run.glyphs.iter().map(|g| g.start).min().unwrap_or(0);
+                        let end = run.glyphs.iter().map(|g| g.end).max().unwrap_or(start);
+                        start..end
+                    })
+                    .collect(),
+            );
+        }
+        if end == line.len() {
+            *remaining -= used;
+            return None;
+        }
+        count *= 2;
     }
 }
 

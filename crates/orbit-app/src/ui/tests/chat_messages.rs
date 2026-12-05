@@ -165,6 +165,43 @@ async fn user_messages_render_and_copy_literally_after_newline_and_paste() {
     );
 }
 
+#[tokio::test]
+async fn prompt_preview_counts_wrapped_lines_at_the_current_width() {
+    let mut app = app();
+    let mut session = Session::new(app.smoke_dir.clone().unwrap(), &app.catalog.settings);
+    let source = format!(
+        "{}A final line with a little more text and a distinctive ending: café.",
+        "line\n".repeat(crate::message_window::PROMPT_PREVIEW_LINES - 1)
+    );
+    session.accept(source.clone().into());
+    let step = "Pan east past the old lookout.";
+    session.accept(
+        format!(
+            "Map\n{}",
+            format!("{step}\n").repeat(crate::message_window::PROMPT_PREVIEW_LINES)
+        )
+        .into(),
+    );
+    app.current_session = Some(session);
+    app.rebuild_transcript();
+    app.prepare_visible();
+
+    let render = |app: &App, width| {
+        let entry = &app.current().unwrap().entries[0];
+        displayed_text(app.entry_view(entry, 0), Size::new(width, 800.))
+    };
+    // A hard-line-only preview must not compress its text to the disclosure button.
+    let other = &app.current().unwrap().entries[1];
+    let bounds = ui_bounds(app.entry_view(other, 1), Size::new(360., 800.));
+    assert!(bounds.label(step).height < 1.5 * bounds.label("Map").height);
+    let narrow = render(&app, 180.);
+    assert!(narrow.contains("A final") && !narrow.contains("café."));
+    assert_eq!(render(&app, 1200.), source);
+    let id = app.current().unwrap().entries[0].id.clone();
+    dispatch(&mut app, Message::TogglePrompt(id)).await;
+    assert!(render(&app, 180.).contains(&source));
+}
+
 #[test]
 fn chat_link_destinations_resolve_local_paths_and_restrict_schemes() {
     let project = Path::new("/work/project");

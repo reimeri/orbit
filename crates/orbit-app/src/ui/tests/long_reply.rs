@@ -244,7 +244,7 @@ async fn embedded_paragraph_breaks_do_not_hide_the_tail_of_a_fence() {
 }
 
 #[tokio::test]
-async fn long_prompt_opens_at_its_tail_and_finds_and_copies_across_unmounted_text() {
+async fn folded_prompt_expands_and_finds_and_copies_across_unmounted_text() {
     // A single logical paragraph spans many screens and crosses chunk boundaries.
     let mut paragraph = String::new();
     for i in 0..400 {
@@ -265,6 +265,13 @@ async fn long_prompt_opens_at_its_tail_and_finds_and_copies_across_unmounted_tex
         EntryKind::Reply { final_at: None },
         "Short reply",
     ));
+    for i in 0..3 {
+        session.entries.push(Entry::new(
+            EntryKind::Reply { final_at: None },
+            format!("Follow-up {i}\n\n{}", "More findings.\n\n".repeat(16)),
+        ));
+    }
+    let id = session.entries[0].id.clone();
     app.harness
         .as_ref()
         .unwrap()
@@ -274,19 +281,35 @@ async fn long_prompt_opens_at_its_tail_and_finds_and_copies_across_unmounted_tex
     let size = Size::new(680., 510.);
     let mut renderer = header_renderer();
     let mut cache = Cache::new();
+    dispatch(&mut app, Message::Select(session.id)).await;
     drive_messages(
         &mut app,
         &mut renderer,
         &mut cache,
         size,
-        vec![Message::Select(session.id)],
+        vec![Message::JumpToPrompt(id.clone())],
     )
     .await;
 
     let initial = chat_text(&app);
-    assert!(initial.contains("Prompt end") && initial.contains("Short reply"));
-    assert!(!initial.contains("Prompt start") && !initial.contains("MiddleNEEDLE"));
+    assert!(initial.contains("Prompt start") && initial.contains("Short reply"));
+    assert!(!initial.contains("Prompt end") && !initial.contains("MiddleNEEDLE"));
 
+    dispatch(&mut app, Message::TogglePrompt(id.clone())).await;
+    settle(&mut app, &mut renderer, &mut cache, size, None).await;
+    let tail = app.transcript.prefix(1) - app.transcript.viewport / 2.;
+    move_to(&app, &mut renderer, &mut cache, size, tail);
+    settle(&mut app, &mut renderer, &mut cache, size, None).await;
+    assert!(chat_text(&app).contains("Prompt end"));
+
+    drive_messages(
+        &mut app,
+        &mut renderer,
+        &mut cache,
+        size,
+        vec![Message::TogglePrompt(id)],
+    )
+    .await;
     settle(&mut app, &mut renderer, &mut cache, size, None).await;
     let mut ui = UserInterface::build(app.center(), size, cache, &mut renderer);
     let mut viewport = Viewport::default();
@@ -296,8 +319,9 @@ async fn long_prompt_opens_at_its_tail_and_finds_and_copies_across_unmounted_tex
     assert!(
         viewport
             .bounds
-            .contains(labels.label("Prompt end").center() - iced::Vector::new(0., viewport.dy))
+            .contains(labels.label("Prompt start").center() - iced::Vector::new(0., viewport.dy))
     );
+    assert!(!labels.labels.iter().any(|(s, _)| s.contains("Prompt end")));
     cache = ui.into_cache();
     dispatch(&mut app, Message::Find(find::Action::Open)).await;
     dispatch(

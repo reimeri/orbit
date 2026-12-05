@@ -528,6 +528,16 @@ pub fn secondary(theme: &Theme, status: button_widget::Status) -> button_widget:
     style
 }
 
+pub fn prompt_disclosure(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
+    let c = colors(theme);
+    let mut style = secondary(theme, status);
+    style.border = iced::border::rounded(20.)
+        .width(BORDER_WIDTH)
+        .color(mix(c.border, c.text, 0.25));
+    style.text_color = c.text;
+    style
+}
+
 pub fn composer_action(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
     let c = colors(theme);
     let mut style = secondary(theme, status);

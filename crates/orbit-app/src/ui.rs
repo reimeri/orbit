@@ -103,6 +103,7 @@ enum TranscriptKey {
 
 #[derive(Default, PartialEq)]
 struct Disclosures {
+    prompts: HashSet<String>,
     groups: HashSet<String>,
     execution: HashSet<String>,
     expanded: HashSet<String>,
@@ -555,6 +556,7 @@ pub enum Message {
     Rename(String),
     Delete(String),
     ToggleEntry(String),
+    TogglePrompt(String),
     HistoricalRun(String, String, Result<Option<RunInfo>, String>),
     ToggleToolRaw(String),
     ToggleGroup(String),
@@ -2765,6 +2767,27 @@ impl App {
                     self.view_epoch = self.view_epoch.wrapping_add(1);
                 }
                 // Re-evaluate the current viewport, not the viewport that requested the read.
+                self.prepare_visible();
+            }
+            Message::TogglePrompt(id) => {
+                self.view_epoch = self.view_epoch.wrapping_add(1);
+                if let Some(find) = &mut self.find {
+                    find.reveal = None;
+                }
+                if self.details.prompts.remove(&id) {
+                    // If the top of the prompt is offscreen, keep the collapsed
+                    // preview in view rather than jumping into later messages.
+                    if let Some(index) = self.current().and_then(|s| s.entries.index_of(&id))
+                        && let Some(pos) = self.transcript.position(ActivityRole::Entry.at(index))
+                        && self.transcript.prefix(pos) < self.transcript.offset
+                    {
+                        return self.jump_to_prompt(&id);
+                    }
+                } else {
+                    // Read on from the preview instead of following the new bottom.
+                    self.auto_scroll = false;
+                    self.details.prompts.insert(id);
+                }
                 self.prepare_visible();
             }
             Message::ToggleEntry(id) => {
