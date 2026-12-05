@@ -97,6 +97,8 @@ pub struct Day {
 pub struct Generation {
     pub model: String,
     pub fast: bool,
+    /// Output tokens from the responses included in the speed median.
+    pub generated_tokens: u64,
     pub tokens_per_second: Option<f64>,
     pub latency_seconds: Option<f64>,
 }
@@ -150,7 +152,7 @@ impl Store {
 
     fn activity_at(&self, at: u64) -> Result<Summary> {
         let mut summary = Summary::default();
-        let mut samples = BTreeMap::<(String, bool), (Vec<f64>, Vec<f64>)>::new();
+        let mut samples = BTreeMap::<(String, bool), (Vec<f64>, Vec<f64>, u64)>::new();
         {
             let db = self.read_connection()?;
             let mut stmt = db.prepare("SELECT completed, model, fast, input, output, cached, stream_seconds, latency_seconds
@@ -173,9 +175,11 @@ impl Store {
                 day.total += input + output;
                 *day.models.entry(model.clone()).or_default() += input + output;
                 if age < 7 {
-                    let (rates, latencies) = samples.entry((model, row.get(2)?)).or_default();
+                    let (rates, latencies, generated_tokens) =
+                        samples.entry((model, row.get(2)?)).or_default();
                     let stream: f64 = row.get(6)?;
                     if stream > 0. && output > 0 {
+                        *generated_tokens += output;
                         rates.push(output as f64 / stream);
                     }
                     latencies.extend(row.get::<_, Option<f64>>(7)?);
@@ -184,12 +188,15 @@ impl Store {
         }
         summary.generation = samples
             .into_iter()
-            .map(|((model, fast), (rates, latencies))| Generation {
-                model,
-                fast,
-                tokens_per_second: median(rates),
-                latency_seconds: median(latencies),
-            })
+            .map(
+                |((model, fast), (rates, latencies, generated_tokens))| Generation {
+                    model,
+                    fast,
+                    generated_tokens,
+                    tokens_per_second: median(rates),
+                    latency_seconds: median(latencies),
+                },
+            )
             .collect();
         Ok(summary)
     }
@@ -243,14 +250,15 @@ mod tests {
                 .map(|g| (
                     g.model.as_str(),
                     g.fast,
+                    g.generated_tokens,
                     g.tokens_per_second,
                     g.latency_seconds
                 ))
                 .collect::<Vec<_>>(),
             [
-                ("alpha", false, Some(19.5), Some(1.5)),
-                ("alpha", true, Some(40.), Some(0.2)),
-                ("beta", false, None, None),
+                ("alpha", false, 48, Some(19.5), Some(1.5)),
+                ("alpha", true, 20, Some(40.), Some(0.2)),
+                ("beta", false, 0, None, None),
             ]
         );
         store.prune_activity_at(at).unwrap();

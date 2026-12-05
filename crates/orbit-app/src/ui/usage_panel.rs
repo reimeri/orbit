@@ -211,7 +211,7 @@ pub(super) fn view(data: Option<&Result<Arc<Summary>, String>>) -> Element<'_, M
         track = track
             .push(space().width(Fill))
             .push(label(speed.as_deref().unwrap_or("—")));
-        let mut lines = column![label(format!("OpenAI · {tier}")).style(theme::muted)];
+        let mut lines = column![pair("Generated tokens", exact_count(g.generated_tokens))];
         if let Some(speed) = speed {
             lines = lines.push(pair("Generation speed", speed));
         }
