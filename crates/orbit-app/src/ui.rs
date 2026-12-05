@@ -4237,16 +4237,32 @@ impl App {
             .as_ref()
             .and_then(|h| h.get(&session.id))
             .is_some_and(|c| c.is_manually_compacting());
-        let (send_icon, action) = if self.sending_message {
-            (Icon::LoaderCircle, "Sending message…")
+        let has_input =
+            !self.editor.is_empty() || !self.attachments.is_empty() || self.composer_importing();
+        let (icon, action, on_press) = if self.sending_message {
+            (Icon::LoaderCircle, "Sending message…", None)
         } else if self.send_after_import.is_some() {
-            (Icon::LoaderCircle, "Waiting for attachments…")
+            (Icon::LoaderCircle, "Waiting for attachments…", None)
+        } else if running && !has_input {
+            (
+                Icon::Square,
+                "Stop agent",
+                Some(Message::StopAgent(session.id.clone())),
+            )
         } else if manual_compaction {
-            (Icon::ArrowUp, "Wait for compaction to finish")
+            (Icon::ArrowUp, "Wait for compaction to finish", None)
         } else if running {
-            (Icon::ArrowRight, "Steer agent")
+            (
+                Icon::ArrowRight,
+                "Steer agent",
+                Some(Message::Send(session.id.clone())),
+            )
         } else {
-            (Icon::ArrowUp, "Send message")
+            (
+                Icon::ArrowUp,
+                "Send message",
+                has_input.then(|| Message::Send(session.id.clone())),
+            )
         };
         let mut toolbar = row![
             opaque(self.model_selector(session, running)),
@@ -4257,20 +4273,12 @@ impl App {
         }
         let toolbar = toolbar
             .push(opaque(footer_tip(
-                theme::button(send_icon.spinning(16., self.sending_message))
+                theme::button(icon.spinning(16., self.sending_message))
                     .width(TOOLBAR_BUTTON_HEIGHT)
                     .height(TOOLBAR_BUTTON_HEIGHT)
                     .padding(5)
-                    .style(theme::primary)
-                    .on_press_maybe(
-                        (!manual_compaction
-                            && !self.io_busy
-                            && self.send_after_import.is_none()
-                            && (!self.editor.is_empty()
-                                || !self.attachments.is_empty()
-                                || self.composer_importing()))
-                        .then(|| Message::Send(session.id.clone())),
-                    ),
+                    .style(theme::composer_action)
+                    .on_press_maybe(on_press.filter(|_| !self.io_busy)),
                 action.into(),
             )))
             .align_y(iced::Center)

@@ -528,6 +528,18 @@ pub fn secondary(theme: &Theme, status: button_widget::Status) -> button_widget:
     style
 }
 
+pub fn composer_action(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
+    let c = colors(theme);
+    let mut style = secondary(theme, status);
+    style.border = style.border.width(BORDER_WIDTH).color(c.border);
+    style.text_color = if matches!(status, button_widget::Status::Disabled) {
+        c.text.scale_alpha(0.4)
+    } else {
+        c.text
+    };
+    style
+}
+
 pub fn panel_secondary(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
     let mut style = secondary(theme, status);
     if matches!(status, button_widget::Status::Disabled) {

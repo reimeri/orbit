@@ -57,6 +57,10 @@ because their runtime tracking cannot be restored. Original tool output is retai
 Other rows still describe tool-call status; polls remain separate calls. Status
 uses structured lifecycle events, never guesses based on command output text.
 
+While the agent is working, click **Stop** in the empty composer to interrupt
+the turn. Typing a message or attaching a file changes the button to **Steer**;
+clearing the draft brings **Stop** back.
+
 ## Session attention
 
 A stopped turn's **Needs attention** indicator is an unacknowledged notification,
