@@ -328,14 +328,13 @@ impl Projection {
                                 summary.current = if wrapper(entry) {
                                     tool_name(name).into()
                                 } else {
-                                    if name == "exec_command" {
-                                        tool_preview(name, input)
+                                    let preview = tool_preview(name, input);
+                                    if preview.is_empty() {
+                                        tool_name(name).into()
+                                    } else if name == "exec_command" {
+                                        preview
                                     } else {
-                                        format!(
-                                            "{} · {}",
-                                            tool_name(name),
-                                            tool_preview(name, input)
-                                        )
+                                        format!("{} · {preview}", tool_name(name))
                                     }
                                 };
                             }
@@ -502,6 +501,9 @@ pub fn reasoning_preview(text: &str) -> String {
         .collect()
 }
 pub fn tool_preview(name: &str, input: &str) -> String {
+    if name == "wait_subagent" {
+        return String::new();
+    }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(input) else {
         return input
             .lines()
@@ -526,10 +528,6 @@ pub fn tool_preview(name: &str, input: &str) -> String {
             "{} · {}",
             string("type"),
             value["title"].as_str().unwrap_or_else(|| string("task"))
-        ),
-        "wait_subagent" => format!(
-            "{} assignment(s)",
-            value["run_ids"].as_array().map_or(0, Vec::len)
         ),
         "view_image" => string("path").to_owned(),
         "image_gen__imagegen" => string("prompt").to_owned(),
