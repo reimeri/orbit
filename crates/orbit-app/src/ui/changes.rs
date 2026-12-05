@@ -3,7 +3,14 @@ use crate::git::{
     Info,
     changes::{File, Files, Line, Patch, Status},
 };
-use iced::widget::column;
+use iced::{
+    Rectangle,
+    advanced::{
+        Layout, Renderer as _, Widget, layout, renderer,
+        widget::{Operation, Tree},
+    },
+    widget::column,
+};
 
 const FILE_PAGE: usize = 50;
 const LINE_PAGE: usize = 100;
@@ -396,9 +403,13 @@ impl App {
             .max()
             .unwrap_or(0) as u64;
         let w = (max.to_string().len() as f32 * 7. + 5.).max(25.);
-        let mut code = column![row![gutter("OLD".into(), w), gutter("NEW".into(), w)].spacing(2)]
-            .width(iced::Shrink);
+        let header = row![gutter("OLD".into(), w), gutter("NEW".into(), w)]
+            .spacing(2)
+            .width(available);
+        let mut code = column![header].width(iced::Shrink);
+        let mut backgrounds = vec![None];
         for line in page {
+            let mut background = None;
             let element: Element<_> = match line {
                 Line::Gap(n) => row![
                     container(widget::rule::horizontal(1)).width(w * 2.),
@@ -455,20 +466,21 @@ impl App {
                     ]
                     .spacing(2)
                     .align_y(iced::Center);
-                    container(column![space().width(available).height(1), row].width(iced::Shrink))
-                        .padding([2, 0])
-                        .style(move |_| {
-                            container::Style::default().background(if sign == " " {
-                                colors.background
-                            } else {
-                                ink.scale_alpha(0.12)
-                            })
-                        })
-                        .into()
+                    background = Some(if sign == " " {
+                        colors.background
+                    } else {
+                        ink.scale_alpha(0.12)
+                    });
+                    container(row).padding([2, 0]).into()
                 }
             };
             code = code.push(element);
+            backgrounds.push(background);
         }
+        let code = Element::new(PatchBody {
+            rows: code,
+            backgrounds,
+        });
         let mut block = column![
             crate::scrollbar::horizontal(container(code).width(iced::Shrink).padding(2))
                 .width(Fill)
@@ -483,6 +495,87 @@ impl App {
         block.into()
     }
 }
+/// The horizontal scroll extent belongs to the whole page. Paint row bands
+/// using that extent, not the intrinsic width of each individual line.
+struct PatchBody<'a> {
+    rows: widget::Column<'a, Message>,
+    backgrounds: Vec<Option<Color>>,
+}
+
+impl Widget<Message, Theme, iced::Renderer> for PatchBody<'_> {
+    fn children(&self) -> Vec<Tree> {
+        self.rows.children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.rows.diff(tree);
+    }
+
+    fn size(&self) -> Size<iced::Length> {
+        self.rows.size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.rows.layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        op: &mut dyn Operation,
+    ) {
+        self.rows.operate(tree, layout, renderer, op);
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        for (bounds, color) in visible_bands(layout, &self.backgrounds, viewport) {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    ..Default::default()
+                },
+                color,
+            );
+        }
+        self.rows
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
+    }
+}
+
+fn visible_bands<'a>(
+    page: Layout<'a>,
+    backgrounds: &'a [Option<Color>],
+    viewport: &'a Rectangle,
+) -> impl Iterator<Item = (Rectangle, Color)> + 'a {
+    page.children()
+        .zip(backgrounds)
+        .filter_map(move |(row, &color)| {
+            let color = color?;
+            let band = Rectangle {
+                x: page.position().x,
+                width: page.bounds().width,
+                ..row.bounds()
+            };
+            Some((band.intersection(viewport)?, color))
+        })
+}
+
 fn counts<'a>(added: u64, removed: u64, colors: &theme::Colors) -> Element<'a, Message> {
     row![
         text(format!("+{added}")).size(12).color(colors.success),
