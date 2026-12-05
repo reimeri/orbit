@@ -519,24 +519,13 @@ fn search_worker(shared: Arc<Shared>, root: PathBuf) {
         }
     }
 }
-// Resolve exclusions once per background operation, never once per filename or
-// on the UI thread. Do not exclude arbitrary projects merely named orbit.
-fn discovery_exclusions(cache: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![cache.to_path_buf()];
-    let xdg = std::env::var_os("XDG_CONFIG_HOME");
-    let home = std::env::var_os("HOME");
-    if let Some(config) = crate::config_dir(
-        xdg.as_deref().map(Path::new),
-        home.as_deref().map(Path::new),
-    ) {
-        paths.push(config);
-    }
-    for path in paths.clone() {
-        if let Ok(resolved) = fs::canonicalize(&path)
-            && resolved != path
-        {
-            paths.push(resolved);
-        }
+// Keep the index from discovering its own cache, including through a parent alias.
+fn cache_paths(cache: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![cache.to_owned()];
+    if let Ok(resolved) = cache.canonicalize()
+        && resolved != cache
+    {
+        paths.push(resolved);
     }
     paths
 }
@@ -547,7 +536,7 @@ fn discovery_walk(root: &Path, cache: &Path) -> ignore::Walk {
         .require_git(false)
         .add_custom_ignore_filename(".rgignore")
         .filter_entry({
-            let excluded = discovery_exclusions(cache);
+            let excluded = cache_paths(cache);
             move |entry| {
                 !excluded.iter().any(|path| entry.path().starts_with(path))
                     && !internal(entry.path())
@@ -738,7 +727,7 @@ fn enumerate_git(
     shared: &Shared,
     cache: &Path,
 ) -> Result<Option<Snapshot>> {
-    let excluded = discovery_exclusions(cache);
+    let excluded = cache_paths(cache);
     let (status, snapshot) = read_git(child, shared, |output| {
         let mut snapshot = Snapshot::new();
         let mut reader = BufReader::new(output);

@@ -145,13 +145,16 @@ generatedImage(await tools.image_gen__imagegen({
 
 `output_path` must have `.png` without `gif`, or `.gif` with it. Relative paths
 resolve against the calling workspace; absolute paths are allowed. The parent
-must already exist and pass a write preflight. Existing files and symlinks, including dangling symlinks,
-are **never overwritten**. Orbit-owned storage destinations,
-including resolved parent aliases, are rejected.
+must already exist and pass a write preflight. Existing files and symlinks,
+including dangling symlinks, are **never overwritten**. Orbit checks the resolved
+parent: it must not be in the config root’s `media/` (session cleanup) or
+`note-images/` (note or project cleanup). This also rejects symlinks into either
+directory. Other config paths, including managed worktrees, follow the normal
+destination rules.
 
-Orbit holds the resolved parent directory open and publishes a complete staged file
-with Linux `renameat2(RENAME_NOREPLACE)`. A competing destination writer wins
-without being overwritten; a moved parent is rejected. Files are caller-owned:
+Orbit stages the complete file alongside its destination and publishes it with
+Linux `renameat2(RENAME_NOREPLACE)`. A competing destination writer wins
+without being overwritten. Files are caller-owned:
 session deletion never removes them. A crash can leave an uncommitted
 `.orbit-image-*.tmp` in the destination directory.
 

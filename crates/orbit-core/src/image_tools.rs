@@ -495,7 +495,7 @@ struct Destination {
     name: std::ffi::OsString,
 }
 impl Destination {
-    fn new(path: &Path, private: &Path) -> Result<Self> {
+    fn new(path: &Path, store_root: &Path) -> Result<Self> {
         let parent_path = path
             .parent()
             .context("output_path needs a parent directory")?
@@ -504,10 +504,18 @@ impl Destination {
         if !parent_path.is_dir() {
             bail!("Output parent is not a directory");
         }
-        if parent_path.starts_with(private.canonicalize()?) {
-            bail!(
-                "output_path cannot point into Orbit-owned storage, including symlink aliases. Choose a caller-owned destination; no request was sent"
-            );
+        for directory in ["media", "note-images"] {
+            let root = match store_root.join(directory).canonicalize() {
+                Ok(root) => root,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if parent_path.starts_with(&root) {
+                bail!(
+                    "Orbit cleans up files under {}. Choose an output_path outside that directory; no generation request was sent",
+                    root.display()
+                );
+            }
         }
         let name = path
             .file_name()
@@ -606,6 +614,11 @@ mod tests {
     async fn api_generation_and_gif_edit_use_explicit_billing_and_settings() {
         let dir = tempfile::tempdir().unwrap();
         let mut tools = fixture(dir.path(), true);
+        let checkout = tools.store.root().join("worktrees/repo/feature");
+        let assets = tools.store.root().join("media-assets");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::create_dir(&assets).unwrap();
+        tools.workspace = checkout.clone();
         api(&tools);
         let (url, mut requests, task) =
             server(vec![(200, response(&png())), (200, response(&gif()))]).await;
@@ -619,7 +632,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(fs::read(dir.path().join("icon.png")).unwrap(), png());
+        assert_eq!(fs::read(checkout.join("icon.png")).unwrap(), png());
         assert!(!result.text.contains("base64"));
         assert!(
             result.value["image_url"]
@@ -635,8 +648,8 @@ mod tests {
         assert_eq!(body["model"], "custom-image-model");
         assert_eq!(body["quality"], "max");
         assert_eq!(body["output_format"], "png");
-        tools.call("image_gen__imagegen",&json!({"prompt":"animate it","output_path":"icon.gif","referenced_image_paths":[dir.path().join("icon.png")],"gif":{"frame_count":2,"frame_duration_ms":230},"transparent_background":true}).to_string(),"req2",&CancellationToken::new()).await.unwrap();
-        assert_eq!(fs::read(dir.path().join("icon.gif")).unwrap(), gif());
+        tools.call("image_gen__imagegen",&json!({"prompt":"animate it","output_path":assets.join("icon.gif"),"referenced_image_paths":[checkout.join("icon.png")],"gif":{"frame_count":2,"frame_duration_ms":230},"transparent_background":true}).to_string(),"req2",&CancellationToken::new()).await.unwrap();
+        assert_eq!(fs::read(assets.join("icon.gif")).unwrap(), gif());
         let request = requests.recv().await.unwrap();
         assert!(request.starts_with("POST /edits"));
         let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -755,7 +768,16 @@ mod tests {
         let (url, mut requests, task) = server(vec![(200, response(&png()))]).await;
         tools.api_endpoint = url.clone();
         tools.codex_endpoint = url;
+        let media = tools.store.root().join("media/session");
+        let notes = tools.store.root().join("note-images");
+        let alias = dir.path().join("linked-media");
+        fs::create_dir_all(&media).unwrap();
+        fs::create_dir_all(&notes).unwrap();
+        std::os::unix::fs::symlink(&media, &alias).unwrap();
         for args in [
+            json!({"prompt":"x","output_path":media.join("icon.png")}),
+            json!({"prompt":"x","output_path":notes.join("icon.png")}),
+            json!({"prompt":"x","output_path":alias.join("icon.png")}),
             json!({"prompt":"x","output_path":"bad.png","gif":{}}),
             json!({"prompt":"x","output_path":"x.gif","gif":{"frame_count":17}}),
             json!({"prompt":"x","output_path":"x.png","num_last_images_to_include":0}),
