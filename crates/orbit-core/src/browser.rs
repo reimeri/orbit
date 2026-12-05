@@ -16,7 +16,11 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -24,6 +28,7 @@ use tempfile::NamedTempFile;
 use tokio::sync::{oneshot, watch};
 
 pub const MAX_SIDE: u32 = 4096;
+const MAX_FRAME_BYTES: usize = (MAX_SIDE as usize) * (MAX_SIDE as usize) * 4;
 #[derive(Default, Clone, Debug)]
 pub struct Status {
     pub surface_id: Option<u64>,
@@ -39,12 +44,37 @@ pub struct Status {
     pub isolated: bool,
     pub user_control: bool,
 }
+/// Recycled BGRA frame storage. Dropping the last `Arc` returns the allocation
+/// to its surface pool so steady-state paints avoid multi-megabyte zero-fills.
+#[derive(Debug)]
+pub struct FramePixels {
+    data: Vec<u8>,
+    pool: Weak<Mutex<Vec<Vec<u8>>>>,
+}
+impl std::ops::Deref for FramePixels {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
+}
+impl Drop for FramePixels {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade()
+            && self.data.capacity() <= MAX_FRAME_BYTES
+            && let Ok(mut buffers) = pool.lock()
+            && buffers.len() < 2
+        {
+            buffers.push(std::mem::take(&mut self.data));
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub key: (u64, u32),
     pub width: u32,
     pub height: u32,
-    pub bgra: Arc<Vec<u8>>,
+    pub bgra: Arc<FramePixels>,
+    pub dirty: Option<(u32, u32, u32, u32)>,
     pub view: (u32, u32),
     pub scale: f32,
 }
@@ -91,6 +121,7 @@ pub enum UserCommand {
         button: i32,
         x: i32,
         y: i32,
+        count: i32,
         mods: i32,
     },
     Move {
@@ -108,11 +139,13 @@ pub enum UserCommand {
     },
     Keydown {
         code: i32,
+        native: i32,
         mods: i32,
         text: String,
     },
     Keyup {
         code: i32,
+        native: i32,
         mods: i32,
     },
     Text {
@@ -121,6 +154,7 @@ pub enum UserCommand {
     Preedit {
         text: String,
     },
+    Copy,
     Cut,
     SelectAll,
 }
@@ -128,6 +162,7 @@ pub enum UserCommand {
 struct Surface {
     id: u64,
     file: NamedTempFile,
+    pool: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 #[derive(Default)]
 struct Tab {
@@ -186,6 +221,7 @@ struct Host {
     surfaces: tempfile::TempDir,
     id: u64,
     tx: Option<mpsc::Sender<Job>>,
+    stopping: Arc<AtomicBool>,
     child: Arc<Mutex<std::process::Child>>,
 }
 #[derive(Default)]
@@ -306,6 +342,8 @@ impl Browser {
         let mut input = child.stdin.take().unwrap();
         let output = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel::<Job>();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let writer_stopping = stopping.clone();
         let child = Arc::new(Mutex::new(child));
         let reap = child.clone();
         let host_id = state.serial();
@@ -351,17 +389,23 @@ impl Browser {
                     browser.changed();
                 }
             }
-            // stdin has closed; the reader owns reaping an unexpected exit.
+            // Terminate the entire process group on unexpected exit so Chromium
+            // renderer/GPU children are never orphaned, then reap the leader.
             let mut child = reap.lock().unwrap();
-            if error.is_some() {
-                let _ = child.kill();
-            }
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(child.id() as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
             if let Err(error) = child.wait() {
                 eprintln!("Waiting for browser helper: {error}");
             }
         });
         thread::spawn(move || {
+            let mut wire = Vec::with_capacity(512);
             for mut job in rx {
+                if writer_stopping.load(Ordering::Acquire) {
+                    break;
+                }
                 if let Some(project) = job.project {
                     match store
                         .load_catalog()
@@ -388,9 +432,12 @@ impl Browser {
                 {
                     continue;
                 }
-                if serde_json::to_writer(&mut input, &job.msg).is_err()
-                    || input.write_all(b"\n").is_err()
-                {
+                wire.clear();
+                if serde_json::to_writer(&mut wire, &job.msg).is_err() {
+                    continue;
+                }
+                wire.push(b'\n');
+                if input.write_all(&wire).is_err() {
                     break;
                 }
             }
@@ -399,6 +446,7 @@ impl Browser {
             surfaces,
             id: host_id,
             tx: Some(tx),
+            stopping,
             child,
         });
         Ok(())
@@ -406,6 +454,14 @@ impl Browser {
     fn ensure(self: &Arc<Self>, s: &mut State, id: &str, project: &Path) -> Result<u64> {
         if let Some(surface) = s.tabs.get(id).and_then(|t| t.surface.as_ref()) {
             return Ok(surface.id);
+        }
+        // If a previous shutdown timed out and the host has since exited, reap it
+        // so the browser is never left permanently bricked.
+        if let Some(host) = s.host.as_ref()
+            && host.tx.is_none()
+            && host.child.lock().unwrap().try_wait()?.is_some()
+        {
+            s.host = None;
         }
         if s.host.is_none() {
             self.start(s)?
@@ -436,7 +492,11 @@ impl Browser {
             ..Status::default()
         };
         t.status.surface_id = Some(key);
-        t.surface = Some(Arc::new(Surface { id: key, file }));
+        t.surface = Some(Arc::new(Surface {
+            id: key,
+            file,
+            pool: Arc::new(Mutex::new(Vec::new())),
+        }));
         if deny {
             s.send(json!({"op":"control","tab":key,"allow":false,"epoch":epoch}))?
         }
@@ -554,6 +614,7 @@ impl Browser {
             let Some(host) = &mut s.host else {
                 return Ok(());
             };
+            host.stopping.store(true, Ordering::Release);
             host.tx.take(); // EOF asks CEF to flush cookies before closing.
             (host.id, host.child.clone())
         };
@@ -568,11 +629,13 @@ impl Browser {
                 if std::time::Instant::now() >= deadline {
                     ensure!(!killed, "Browser is still shutting down; retry closing");
                     // The unreaped leader still owns its process group ID.
-                    nix::sys::signal::killpg(
+                    match nix::sys::signal::killpg(
                         nix::unistd::Pid::from_raw(child.id() as i32),
                         nix::sys::signal::Signal::SIGKILL,
-                    )
-                    .context("Stopping unresponsive browser")?;
+                    ) {
+                        Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                        Err(e) => return Err(e).context("Stopping unresponsive browser"),
+                    }
                     killed = true;
                     deadline = std::time::Instant::now() + Duration::from_secs(2);
                 }
@@ -671,7 +734,7 @@ impl Browser {
         else {
             return Ok(None);
         };
-        let mut header = [0u8; 28];
+        let mut header = [0u8; 44];
         let file = f.file.as_file();
         file.read_exact_at(&mut header, 0)?;
         let seq = u32::from_ne_bytes(header[0..4].try_into()?);
@@ -689,18 +752,40 @@ impl Browser {
             }
             bail!("Invalid CEF frame dimensions");
         }
-        let mut pixels = vec![0; (w * h * 4) as usize];
+        let byte_len = (w as usize) * (h as usize) * 4;
+        let mut pixels = f
+            .pool
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(byte_len));
+        pixels.resize(byte_len, 0);
         file.read_exact_at(&mut pixels, 64)?;
         let mut end = [0; 4];
         file.read_exact_at(&mut end, 0)?;
         if u32::from_ne_bytes(end) != seq {
+            if let Ok(mut pool) = f.pool.lock()
+                && pool.len() < 2
+            {
+                pool.push(pixels);
+            }
             return Ok(None);
         }
+        let dx = u32::from_ne_bytes(header[28..32].try_into()?);
+        let dy = u32::from_ne_bytes(header[32..36].try_into()?);
+        let dw = u32::from_ne_bytes(header[36..40].try_into()?);
+        let dh = u32::from_ne_bytes(header[40..44].try_into()?);
+        let dirty = (dw > 0 && dh > 0 && dx.saturating_add(dw) <= w && dy.saturating_add(dh) <= h)
+            .then_some((dx, dy, dw, dh));
         Ok(Some(Frame {
             key,
             width: w,
             height: h,
-            bgra: Arc::new(pixels),
+            bgra: Arc::new(FramePixels {
+                data: pixels,
+                pool: Arc::downgrade(&f.pool),
+            }),
+            dirty,
             view: (
                 u32::from_ne_bytes(header[16..20].try_into()?),
                 u32::from_ne_bytes(header[20..24].try_into()?),
@@ -709,28 +794,69 @@ impl Browser {
         }))
     }
 }
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let Some(child) = self.state.get_mut().ok().and_then(|s| {
+            s.pending.clear();
+            let host = s.host.as_mut()?;
+            host.stopping.store(true, Ordering::Release);
+            host.tx.take();
+            Some(host.child.clone())
+        }) else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut child = child.lock().unwrap();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(child.id() as i32),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                    let _ = child.wait();
+                    return;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+}
+
+fn has_git_ancestor(dir: &Path) -> bool {
+    dir.ancestors().any(|p| p.join(".git").exists())
+}
 
 fn profile_key(project: &Path) -> Result<String> {
     let checkout = project
         .canonicalize()
         .context("Cannot resolve browser project directory")?;
+    let mut hash = Sha256::new();
     // Only a checkout actually registered in Git's list may share the primary
     // identity. Preserve the relative path of projects rooted below a checkout.
-    let out = Command::new("git")
-        .current_dir(&checkout)
-        .args(["worktree", "list", "--porcelain", "-z"])
-        .output()?;
-    let mut hash = Sha256::new();
-    let registered = out
-        .stdout
-        .split(|b| *b == 0)
-        .filter_map(|field| field.strip_prefix(b"worktree "))
-        .map(|path| Path::new(std::ffi::OsStr::from_bytes(path)))
-        .filter(|path| checkout.starts_with(path))
-        .max_by_key(|path| path.components().count());
-    if out.status.success()
-        && let Some(path) = registered
-    {
+    let out = if has_git_ancestor(&checkout) {
+        match Command::new("git")
+            .current_dir(&checkout)
+            .args(["worktree", "list", "--porcelain", "-z"])
+            .output()
+        {
+            Ok(out) => Some(out),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        None
+    };
+    let registered = out.as_ref().filter(|o| o.status.success()).and_then(|out| {
+        out.stdout
+            .split(|b| *b == 0)
+            .filter_map(|field| field.strip_prefix(b"worktree "))
+            .map(|path| Path::new(std::ffi::OsStr::from_bytes(path)))
+            .filter(|path| checkout.starts_with(path))
+            .max_by_key(|path| path.components().count())
+    });
+    if let Some(path) = registered {
         let common = Command::new("git")
             .current_dir(&checkout)
             .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -852,7 +978,12 @@ impl AgentTab {
         let a: AgentAction = serde_json::from_str(args)?;
         let evaluating = matches!(a, AgentAction::Evaluate { .. });
         let capture = matches!(a, AgentAction::Screenshot)
-            .then(|| tempfile::NamedTempFile::new_in(self.browser.store.root()))
+            .then(|| {
+                tempfile::Builder::new()
+                    .prefix("orbit-browser-shot-")
+                    .suffix(".png")
+                    .tempfile_in("/tmp")
+            })
             .transpose()?;
         let ms = match &a {
             AgentAction::Evaluate { timeout_ms, .. } | AgentAction::Wait { timeout_ms, .. } => {
@@ -922,7 +1053,19 @@ impl AgentTab {
             AgentAction::Scroll { x, y, dy } => json!({"op":"scroll","x":x,"y":y,"dy":dy}),
             AgentAction::Type { text } => json!({"op":"text","text":text}),
             AgentAction::Key { key } => {
-                json!({"op":"key","code":match key.as_str(){"Enter"=>13,"Tab"=>9,"Escape"=>27,"Backspace"=>8,"Delete"=>46,"ArrowDown"=>40,"ArrowUp"=>38,"ArrowLeft"=>37,"ArrowRight"=>39,_=>bail!("Unknown browser key")}})
+                let (code, native) = match key.as_str() {
+                    "Enter" => (13, 36),
+                    "Tab" => (9, 23),
+                    "Escape" => (27, 9),
+                    "Backspace" => (8, 22),
+                    "Delete" => (46, 119),
+                    "ArrowDown" => (40, 116),
+                    "ArrowUp" => (38, 111),
+                    "ArrowLeft" => (37, 113),
+                    "ArrowRight" => (39, 114),
+                    _ => bail!("Unknown browser key"),
+                };
+                json!({"op":"key","code":code,"native":native})
             }
         };
         let eval_file = evaluating
@@ -961,83 +1104,140 @@ impl AgentTab {
             );
             (id, key, epoch, rx)
         };
-        let result = tokio::select! {
+        enum Outcome {
+            LocalErr(anyhow::Error),
+            Host(Result<Value>),
+        }
+        let outcome = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(anyhow!("Browser action cancelled")),
+            _ = cancel.cancelled() => Outcome::LocalErr(anyhow!("Browser action cancelled")),
             reply = tokio::time::timeout(timeout, rx) => match reply {
                 // Already removed from pending. A local lifecycle error has no
                 // page payload and belongs to this request, even after a reopen.
                 Ok(Ok(Reply::Retired(reason))) => bail!("{reason}"),
-                Ok(Ok(Reply::Host(v))) => match v["error"].as_str() {
+                Ok(Ok(Reply::Host(v))) => Outcome::Host(match v["error"].as_str() {
                     Some(error) => Err(anyhow!("{error}")),
                     None => Ok(v),
-                },
-                Ok(Err(_)) => Err(anyhow!("Browser control revoked or tab closed")),
-                Err(_) => Err(anyhow!("Browser timed out; check the page before retrying")),
+                }),
+                Ok(Err(_)) => Outcome::LocalErr(anyhow!("Browser control revoked or tab closed")),
+                Err(_) => Outcome::LocalErr(anyhow!("Browser timed out; check the page before retrying")),
             }
         };
-        // Decode/spill outside the shared browser lock, before the final lease check.
-        let result = result.and_then(|mut value| {
-            if let Some(raw) = value.as_object_mut().unwrap().remove("evaluation_json") {
-                evaluation_value(
-                    &mut value,
-                    raw.as_str().context("Invalid evaluation response")?,
-                );
+        let lease_valid = || {
+            let s = self.browser.state.lock().unwrap();
+            s.tabs.get(&self.id).is_some_and(|t| {
+                t.epoch == epoch
+                    && !t.status.user_control
+                    && t.surface.as_ref().is_some_and(|f| f.id == key)
+            })
+        };
+        let host_result = match outcome {
+            Outcome::LocalErr(error) => {
+                let mut s = self.browser.state.lock().unwrap();
+                s.pending.remove(&id);
+                let _ = s.send(json!({"op":"cancel","tab":key,"ticket":id}));
+                return Err(error);
             }
-            let pixels = capture.map(|file| fs::read(file.path())).transpose()?;
-            Ok((value, pixels))
-        });
-        let result = result.map_err(|e| {
-            if evaluating {
-                let reason = e.to_string();
-                if reason.len() > INLINE_BROWSER_BYTES {
-                    return anyhow!(
-                        "{}",
-                        crate::output::preserve_text(&reason, INLINE_BROWSER_BYTES)
-                    );
-                }
-            }
-            e
-        });
-        let mut s = self.browser.state.lock().unwrap();
-        s.pending.remove(&id);
-        if result.is_err() {
-            let _ = s.send(json!({"op":"cancel","tab":key,"ticket":id}));
-        }
-        ensure!(
-            s.tabs.get(&self.id).is_some_and(|t| t.epoch == epoch
-                && !t.status.user_control
-                && t.surface.as_ref().is_some_and(|f| f.id == key)),
-            "Browser control was revoked"
-        );
-        let (mut value, pixels) = result?;
-        if let Some(kind) = value.as_object_mut().unwrap().remove("eval_spill") {
-            let file = eval_file.context("Unexpected evaluation spool response")?;
-            match file.keep() {
-                Ok((_, path)) => {
-                    if kind == "error" {
-                        bail!(
-                            "Page evaluation failed. Complete error ({} bytes): {}",
-                            value["bytes"],
-                            path.display()
-                        );
+            Outcome::Host(host_result) => {
+                let valid = {
+                    let mut s = self.browser.state.lock().unwrap();
+                    s.pending.remove(&id);
+                    if host_result.is_err() {
+                        let _ = s.send(json!({"op":"cancel","tab":key,"ticket":id}));
                     }
-                    value["result_file"] = json!(path);
-                }
-                Err(e) => {
-                    let raw = fs::read_to_string(e.file.path())
-                        .context("Reading evaluation result after preservation failed")?;
-                    if kind == "error" {
-                        bail!("Could not preserve page error ({}): {raw}", e.error);
-                    }
-                    value["warning"] = json!(format!(
-                        "Could not preserve result ({}); returning complete JSON text inline",
-                        e.error
-                    ));
-                    value["value_json"] = json!(raw);
-                }
+                    s.tabs.get(&self.id).is_some_and(|t| {
+                        t.epoch == epoch
+                            && !t.status.user_control
+                            && t.surface.as_ref().is_some_and(|f| f.id == key)
+                    })
+                };
+                ensure!(valid, "Browser control was revoked");
+                host_result
             }
+        };
+        // Decode/spill outside the shared browser lock and off Tokio async workers.
+        let needs_blocking = match &host_result {
+            Ok(value) => {
+                capture.is_some()
+                    || value.get("evaluation_json").is_some()
+                    || value.get("eval_spill").is_some()
+            }
+            Err(e) => evaluating && e.to_string().len() > INLINE_BROWSER_BYTES,
+        };
+        let (final_result, kept_file) = if needs_blocking {
+            tokio::task::spawn_blocking(move || {
+                let mut kept = None;
+                let res = host_result
+                    .and_then(|mut value| {
+                        if let Some(raw) = value.as_object_mut().unwrap().remove("evaluation_json") {
+                            evaluation_value(
+                                &mut value,
+                                raw.as_str().context("Invalid evaluation response")?,
+                            );
+                            if let Some(path) = value.get("result_file").and_then(Value::as_str) {
+                                kept = Some(PathBuf::from(path));
+                            }
+                        }
+                        if let Some(kind) = value.as_object_mut().unwrap().remove("eval_spill") {
+                            let file = eval_file.context("Unexpected evaluation spool response")?;
+                            match file.keep() {
+                                Ok((_, path)) => {
+                                    kept = Some(path.clone());
+                                    if kind == "error" {
+                                        bail!(
+                                            "Page evaluation failed. Complete error ({} bytes): {}",
+                                            value["bytes"],
+                                            path.display()
+                                        );
+                                    }
+                                    value["result_file"] = json!(path);
+                                }
+                                Err(e) => {
+                                    let raw = fs::read_to_string(e.file.path()).context(
+                                        "Reading evaluation result after preservation failed",
+                                    )?;
+                                    if kind == "error" {
+                                        bail!("Could not preserve page error ({}): {raw}", e.error);
+                                    }
+                                    value["warning"] = json!(format!(
+                                        "Could not preserve result ({}); returning complete JSON text inline",
+                                        e.error
+                                    ));
+                                    value["value_json"] = json!(raw);
+                                }
+                            }
+                        }
+                        let pixels = capture.map(|file| fs::read(file.path())).transpose()?;
+                        Ok((value, pixels))
+                    })
+                    .map_err(|e| {
+                        if evaluating {
+                            let reason = e.to_string();
+                            if reason.len() > INLINE_BROWSER_BYTES {
+                                return anyhow!(
+                                    "{}",
+                                    crate::output::preserve_text(&reason, INLINE_BROWSER_BYTES)
+                                );
+                            }
+                        }
+                        e
+                    });
+                (res, kept)
+            })
+            .await
+            .context("Browser result worker")?
+        } else {
+            (host_result.map(|value| (value, None)), None)
+        };
+        // Final lease check after all async processing, before returning any
+        // page-derived value, error, or file path.
+        if !lease_valid() {
+            if let Some(path) = kept_file {
+                let _ = fs::remove_file(path);
+            }
+            bail!("Browser control was revoked");
         }
+        let (mut value, pixels) = final_result?;
         value.as_object_mut().unwrap().remove("req");
         Ok((value, pixels))
     }

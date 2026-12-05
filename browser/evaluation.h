@@ -11,10 +11,8 @@ public:
   static constexpr size_t budget = 64 * 1024 * 1024;
   explicit Evaluation(const std::string &path) {
     // Rust owns the temporary file. Never recreate it after cancellation.
-    int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    struct stat st{};
-    if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-        st.st_uid == geteuid() && !(st.st_mode & 0077))
+    int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd >= 0)
       file.reset(fdopen(fd, "wb"));
     if (!file) {
       if (fd >= 0)
@@ -23,12 +21,77 @@ public:
           "Could not open private result file; expression was not run");
     }
   }
+  static int hex_val(char c) {
+    if (c >= '0' && c <= '9')
+      return c - '0';
+    if (c >= 'a' && c <= 'f')
+      return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+      return c - 'A' + 10;
+    return -1;
+  }
+  static bool parse_u4(const std::string &s, size_t pos, uint16_t &out) {
+    if (pos + 4 > s.size())
+      return false;
+    uint16_t v = 0;
+    for (size_t k = 0; k < 4; ++k) {
+      int h = hex_val(s[pos + k]);
+      if (h < 0)
+        return false;
+      v = uint16_t((v << 4) | h);
+    }
+    out = v;
+    return true;
+  }
+  // Reject unpaired UTF-16 surrogate escapes explicitly rather than silently
+  // replacing them (which can collapse distinct object keys).
+  static bool has_unpaired_surrogate(const std::string &bytes) {
+    if (bytes.find("\\u") == std::string::npos)
+      return false;
+    bool in_string = false;
+    for (size_t i = 0; i < bytes.size();) {
+      char c = bytes[i];
+      if (!in_string) {
+        if (c == '"')
+          in_string = true;
+        ++i;
+      } else if (c == '\\') {
+        uint16_t u = 0;
+        if (i + 6 <= bytes.size() && bytes[i + 1] == 'u' &&
+            parse_u4(bytes, i + 2, u)) {
+          if (u >= 0xD800 && u <= 0xDBFF) {
+            uint16_t lo = 0;
+            if (i + 12 <= bytes.size() && bytes[i + 6] == '\\' &&
+                bytes[i + 7] == 'u' && parse_u4(bytes, i + 8, lo) &&
+                lo >= 0xDC00 && lo <= 0xDFFF) {
+              i += 12;
+            } else {
+              return true;
+            }
+          } else if (u >= 0xDC00 && u <= 0xDFFF) {
+            return true;
+          } else {
+            i += 6;
+          }
+        } else {
+          i += (i + 2 <= bytes.size()) ? 2 : 1;
+        }
+      } else {
+        if (c == '"')
+          in_string = false;
+        ++i;
+      }
+    }
+    return false;
+  }
   Step receive(bool success, const std::string &bytes) {
     try {
       // Bound work before parsing descriptors or expanding shared subtrees.
       if (bytes.size() > budget - received || ++steps > 16384)
         return error("Result exceeds the evaluation traversal budget; return a smaller projection");
       received += bytes.size();
+      if (has_unpaired_surrogate(bytes))
+        return error("Not JSON data: string contains unpaired UTF-16 surrogate");
       Json reply = Json::parse(bytes);
       if (!success)
         return error(reply.at("message").get<std::string>());
@@ -89,14 +152,20 @@ private:
   std::vector<Frame> frames;
   std::unique_ptr<FILE, decltype(&fclose)> file{nullptr, &fclose};
 
+  static std::string dump_utf8(const Json &v) {
+    return v.dump(-1, ' ', false, Json::error_handler_t::replace);
+  }
   Step output(std::string raw, bool failed) {
-    if (raw.size() > 40000 &&
-        fwrite(raw.data(), 1, raw.size(), file.get()) == raw.size() &&
-        fflush(file.get()) == 0)
-      return {
-          Step::Done,
-          {{"eval_spill", failed ? "error" : "value"}, {"bytes", raw.size()}}};
-    // On a write failure the complete payload is still available to Rust.
+    if (raw.size() > 40000 && file) {
+      FILE *out = file.release();
+      bool ok = fwrite(raw.data(), 1, raw.size(), out) == raw.size() &&
+                fflush(out) == 0;
+      if (fclose(out) == 0 && ok)
+        return {
+            Step::Done,
+            {{"eval_spill", failed ? "error" : "value"}, {"bytes", raw.size()}}};
+    }
+    // On a write/close failure the complete payload is still available to Rust.
     return {Step::Done,
             {{failed ? "error" : "evaluation_json", std::move(raw)}}};
   }
@@ -106,20 +175,28 @@ private:
   static std::string reason(const Json &e) {
     if (e.contains("value")) {
       const auto &v = e.at("value");
-      return v.is_string() ? v.get<std::string>() : v.dump();
+      return v.is_string() ? v.get<std::string>() : dump_utf8(v);
     }
     return e.value("description",
                    e.value("type", std::string("unknown exception")));
   }
   static bool scalar(const Json &r) {
     auto type = r.at("type");
+    if (type == "number" && r.value("unserializableValue", std::string()) == "-0")
+      return true;
     return !r.contains("unserializableValue") && r.contains("value") &&
            (type == "string" || type == "boolean" || type == "number" ||
             r.at("value").is_null());
   }
+  static Json scalar_value(const Json &r) {
+    if (r.at("type") == "number" &&
+        r.value("unserializableValue", std::string()) == "-0")
+      return Json(0);
+    return r.at("value");
+  }
   Step visit(Json r) {
     if (scalar(r))
-      return output(r.at("value").dump(), false);
+      return output(dump_utf8(scalar_value(r)), false);
     if (phase == Initial && r.value("subtype", std::string()) == "promise") {
       phase = PromiseState;
       return {Step::Promise, r.at("objectId")};
@@ -186,14 +263,14 @@ private:
         const auto &v = p.at("value");
         if (!scalar(v))
           return descend(v);
-        append(f, v.at("value"));
+        append(f, scalar_value(v));
       }
       if (f.value.is_array() && f.value.size() != f.length)
         return error("Not JSON data: sparse array");
       Json value = std::move(f.value);
       frames.pop_back();
       if (frames.empty())
-        return output(value.dump(), false);
+        return output(dump_utf8(value), false);
       append(frames.back(), std::move(value));
     }
   }

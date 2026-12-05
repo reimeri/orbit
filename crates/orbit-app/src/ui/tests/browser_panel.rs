@@ -51,6 +51,30 @@ async fn outside_mouse_presses_blur_browser_controls() {
     let mut bounds = UiBounds::default();
     ui.operate(&renderer, &mut bounds);
     assert_ne!(bounds.focused.as_ref(), Some(&address));
+
+    // Window unfocus must clear page focus even while a menu disables the surface.
+    ui.operate(
+        &renderer,
+        &mut iced::advanced::widget::operation::focusable::focus::<()>("browser-page".into()),
+    );
+    drop(ui);
+    assert!(app.browser.page_focused());
+    app.browser.menu = Some(browser::Menu::More);
+    let mut ui = UserInterface::build(
+        app.view(),
+        Size::new(app.window_width, app.window_height),
+        Cache::new(),
+        &mut renderer,
+    );
+    let mut messages = Vec::new();
+    ui.update(
+        &[iced::Event::Window(window::Event::Unfocused)],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut messages,
+    );
+    assert!(!app.browser.page_focused());
 }
 
 async fn refresh_frame(app: &mut App) {
@@ -88,7 +112,7 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
                 {
                     return;
                 }
-                let html = r#"<body style="background:#de317a" onmousedown="if(event.button===2)window.right=true"><input style="position:absolute;right:10px;top:10px;width:60px;height:40px" onkeydown="if(event.keyCode===46)window.bad=true; if(event.keyCode===120)window.f9=true; if(event.keyCode===49&amp;&amp;event.shiftKey)window.digit=true" oninput="if(this.value==='!.' &amp;&amp; !window.bad &amp;&amp; window.right &amp;&amp; window.f9 &amp;&amp; window.digit)document.body.style.background='#30c974'"><button style="position:absolute;left:65%;top:70%;width:80px;height:50px" onclick="document.body.style.background=window.hit?'red':'#31429a';window.hit=true">Open</button>"#;
+                let html = r#"<body style="background:#de317a" onmousedown="if(event.button===2)window.right=true"><input style="position:absolute;right:10px;top:10px;width:60px;height:40px" onkeydown="if(event.keyCode===46)window.bad=true; if(event.keyCode===120 && event.code==='F9')window.f9=true; if(event.keyCode===49 && event.code==='Digit1' && event.shiftKey)window.digit=true" oninput="if(this.value==='!.' &amp;&amp; !window.bad &amp;&amp; window.right &amp;&amp; window.f9 &amp;&amp; window.digit)document.body.style.background='#30c974'"><button style="position:absolute;left:65%;top:70%;width:80px;height:50px" onclick="document.body.style.background=window.hit?'red':'#31429a';window.hit=true">Open</button>"#;
                 let _=socket.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html}",html.len()).as_bytes()).await;
             });
         }

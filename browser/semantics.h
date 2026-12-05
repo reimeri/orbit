@@ -18,6 +18,7 @@ class Semantics final : public CefDevToolsMessageObserver {
   struct Call {
     Ticket ticket;
     std::function<void(const Json &)> next;
+    uint64_t ax_doc = 0; // nonzero => offload full AX tree parsing off TID_UI
   };
   B browser;
   CefRefPtr<CefRegistration> observer;
@@ -29,10 +30,12 @@ class Semantics final : public CefDevToolsMessageObserver {
   bool ticking = false, attached = false;
   int serial = 0;
   uint64_t document = 0;
+  int isolated_world = 0;
+  uint64_t world_epoch = 0;
   static constexpr const char *stale = "Stale element reference; inspect again";
 
   void call(Ticket t, const char *method, Json params,
-            std::function<void(const Json &)> next = {}) {
+            std::function<void(const Json &)> next = {}, uint64_t ax_doc = 0) {
     // Count submitted calls until Chromium replies, even after cancellation.
     if (calls.size() >= 16)
       throw std::runtime_error(
@@ -43,7 +46,7 @@ class Semantics final : public CefDevToolsMessageObserver {
             .dump();
     if (!live(t))
       return;
-    calls.emplace(id, Call{t, std::move(next)});
+    calls.emplace(id, Call{t, std::move(next), ax_doc});
     if (!browser->GetHost()->SendDevToolsMessage(wire.data(), wire.size())) {
       calls.erase(id);
       throw std::runtime_error("Browser inspection channel is unavailable");
@@ -127,7 +130,13 @@ class Semantics final : public CefDevToolsMessageObserver {
         }
       }
     }
-    if (!waits.empty())
+    bool more = false;
+    for (const auto &[t, r] : requests)
+      if (r.deadline != Clock::time_point::max()) {
+        more = true;
+        break;
+      }
+    if (more)
       schedule();
   }
 
@@ -188,24 +197,220 @@ class Semantics final : public CefDevToolsMessageObserver {
       finish(t, {{"error", "Inspector response exceeds the evaluation byte budget; return a smaller projection"}});
       return;
     }
-    calls.emplace(id, Call{t, {}});
+    calls.emplace(id, Call{t, {}, 0});
     auto decoder = requests.at(t).evaluation;
     auto work = [self = CefRefPtr<Semantics>(this), t, id, success,
                  bytes = std::string(p, size), decoder] {
       auto reply = decoder->receive(success, bytes);
       CefPostTask(TID_UI,
                   new Work([self, t, id, reply = std::move(reply)]() mutable {
+                    --eval_workers;
                     self->calls.erase(id);
                     try {
                       self->evaluated(t, std::move(reply));
                     } catch (const std::exception &e) {
                       self->finish(t, {{"error", e.what()}});
                     }
+                    maybe_quit();
                   }));
     };
-    if (!CefPostTask(TID_FILE_USER_BLOCKING, new Work(std::move(work)))) {
+    if (CefPostTask(TID_FILE_USER_BLOCKING, new Work(std::move(work)))) {
+      ++eval_workers;
+    } else {
       calls.erase(id);
       finish(t, {{"error", "Evaluation decoder is unavailable"}});
+    }
+  }
+  struct AxOutcome {
+    Json nodes;
+    std::map<std::string, Target> fresh;
+    bool matched = false;
+    std::string error;
+  };
+  static AxOutcome parse_ax_tree(const std::string &bytes, bool inspect,
+                                 const std::string &snapshot,
+                                 const std::string &want_role,
+                                 const std::string &want_name,
+                                 const std::string &want_state) {
+    AxOutcome out;
+    try {
+      Json tree = Json::parse(bytes);
+      // getFullAXTree defaults to the main frame. Walk child IDs (not wire
+      // order) to preserve hierarchy and exclude editable values/iframe trees.
+      const auto &nodes = tree.at("nodes");
+      std::map<std::string, const Json *> index;
+      std::vector<std::pair<const Json *, int>> stack;
+      for (const auto &node : nodes) {
+        index.emplace(node.at("nodeId"), &node);
+        if (!node.contains("parentId"))
+          stack.emplace_back(&node, 0);
+      }
+      // Chromium can compute a control's name from another field's value.
+      // Mark label containers that enclose fields. A normal wrapping label
+      // for the field itself remains usable; an embedded *other* value is not.
+      std::map<int, int> fields;
+      std::set<int> known;
+      for (const auto &n : nodes) {
+        int backend = n.value("backendDOMNodeId", 0);
+        if (!backend)
+          continue;
+        known.insert(backend);
+        if (!n.contains("value"))
+          continue;
+        const Json *ancestor = &n;
+        while (ancestor) {
+          int id = ancestor->value("backendDOMNodeId", 0);
+          if (id) {
+            auto [i, inserted] = fields.emplace(id, backend);
+            if (!inserted) {
+              if (!i->second || i->second == backend)
+                break;
+              i->second = 0;
+            }
+          }
+          auto parent = index.find(ancestor->value("parentId", std::string()));
+          ancestor = parent == index.end() ? nullptr : parent->second;
+        }
+      }
+      out.nodes = Json::array();
+      while (!stack.empty()) {
+        auto [ptr, depth] = stack.back();
+        stack.pop_back();
+        const auto &n = *ptr;
+        std::string role = n.contains("role")
+                               ? n.at("role").value("value", std::string())
+                               : "";
+        std::string name = n.contains("name")
+                               ? n.at("name").value("value", std::string())
+                               : "";
+        const std::string ax_name = name, ax_role = role;
+        int backend = n.value("backendDOMNodeId", 0);
+        auto may_embed_value = [&](int source) {
+          auto field = fields.find(source);
+          return !known.contains(source) ||
+                 (field != fields.end() && field->second != backend);
+        };
+        if (n.contains("name") && n.at("name").contains("sources"))
+          for (const auto &src : n.at("name").at("sources")) {
+            if (src.value("superseded", false))
+              continue;
+            if (src.value("type", std::string()) == "contents" &&
+                may_embed_value(backend))
+              name.clear();
+            for (const auto *k :
+                 {"value", "attributeValue", "nativeSourceValue"})
+              if (src.contains(k) && src.at(k).contains("relatedNodes"))
+                for (const auto &related : src.at(k).at("relatedNodes"))
+                  if (may_embed_value(related.value("backendDOMNodeId", 0)))
+                    name.clear();
+          }
+        bool shown = !n.at("ignored").get<bool>() &&
+                     role != "InlineTextBox" && role != "none" &&
+                     !(role == "generic" && name.empty());
+        Json node;
+        bool editable = role == "textbox" || role == "searchbox" ||
+                        role == "combobox" || role == "spinbutton";
+        if (role == "StaticText")
+          role = "text";
+        if (role == "RootWebArea")
+          role = "document";
+        if (n.contains("properties"))
+          for (const auto &p : n.at("properties")) {
+            auto key = p.at("name").get<std::string>();
+            if (key == "editable")
+              editable = true;
+            if (key == "disabled" || key == "checked" || key == "required" ||
+                key == "expanded" || key == "selected" || key == "readonly" ||
+                key == "level" || key == "pressed")
+              if (p.contains("value") && p.at("value").contains("value"))
+                node[key] = p.at("value").at("value");
+          }
+        if (shown && inspect) {
+          node["depth"] = depth;
+          node["role"] = role;
+          node["name"] = name;
+          if (role != "text" && role != "document" &&
+              n.contains("backendDOMNodeId")) {
+            auto ref = snapshot + ":" + n.at("nodeId").get<std::string>();
+            node["ref"] = ref;
+            out.fresh.emplace(ref, Target{backend, ax_role, ax_name});
+          }
+          out.nodes.push_back(std::move(node));
+        } else if (shown && role == want_role && name == want_name &&
+                   (want_state != "enabled" || node.is_null() ||
+                    !node.value("disabled", false))) {
+          out.matched = true;
+          break;
+        }
+        if (!editable && role != "Iframe" && role != "IframePresentational" &&
+            n.contains("childIds")) {
+          const auto &children = n.at("childIds");
+          for (auto i = children.rbegin(); i != children.rend(); ++i)
+            if (auto found = index.find(i->get<std::string>());
+                found != index.end())
+              stack.emplace_back(found->second, depth + int(shown));
+        }
+      }
+    } catch (const std::exception &e) {
+      out.error = e.what();
+    }
+    return out;
+  }
+  void ax_response(Ticket t, int id, uint64_t doc, const char *p, size_t size) {
+    const auto &j = requests.at(t).args;
+    bool inspect = j.at("op") == "inspect";
+    if (doc != document) {
+      if (inspect)
+        finish(t, {{"error", stale}});
+      else
+        requests.at(t).poll = true;
+      return;
+    }
+    calls.emplace(id, Call{t, {}, doc});
+    std::string snapshot = inspect ? j.at("snapshot").get<std::string>() : "";
+    std::string want_role = inspect ? "" : j.at("role").get<std::string>();
+    std::string want_name = inspect ? "" : j.at("name").get<std::string>();
+    std::string want_state = inspect ? "" : j.at("state").get<std::string>();
+    auto work = [self = CefRefPtr<Semantics>(this), t, id, doc, inspect,
+                 snapshot = std::move(snapshot),
+                 want_role = std::move(want_role),
+                 want_name = std::move(want_name),
+                 want_state = std::move(want_state),
+                 bytes = std::string(p, size)] {
+      auto out = parse_ax_tree(bytes, inspect, snapshot, want_role, want_name,
+                               want_state);
+      CefPostTask(
+          TID_UI,
+          new Work([self, t, id, doc, inspect, out = std::move(out)]() mutable {
+            --eval_workers;
+            self->calls.erase(id);
+            if (self->live(t)) {
+              if (!out.error.empty()) {
+                self->finish(t, {{"error", out.error}});
+              } else if (doc != self->document) {
+                if (inspect)
+                  self->finish(t, {{"error", stale}});
+                else
+                  self->requests.at(t).poll = true;
+              } else if (inspect) {
+                self->refs = std::move(out.fresh);
+                self->finish(t, {{"nodes", std::move(out.nodes)}});
+              } else if (out.matched !=
+                         (self->requests.at(t).args.at("state") ==
+                          "disappeared")) {
+                self->finish(t, Json::object());
+              } else {
+                self->requests.at(t).poll = true;
+              }
+            }
+            maybe_quit();
+          }));
+    };
+    if (CefPostTask(TID_FILE_USER_BLOCKING, new Work(std::move(work)))) {
+      ++eval_workers;
+    } else {
+      calls.erase(id);
+      finish(t, {{"error", "Accessibility worker is unavailable"}});
     }
   }
   void sample(Ticket t) {
@@ -218,152 +423,7 @@ class Semantics final : public CefDevToolsMessageObserver {
         requests.at(t).poll = true;
       return;
     }
-    call(
-        t, "Accessibility.getFullAXTree", Json::object(),
-        [this, t, doc = document](const Json &tree) {
-          const auto &j = requests.at(t).args;
-          bool inspect = j.at("op") == "inspect";
-          if (doc != document) {
-            if (inspect)
-              finish(t, {{"error", stale}});
-            else
-              requests.at(t).poll = true;
-            return;
-          }
-          // getFullAXTree defaults to the main frame. Walk child IDs (not wire
-          // order) to preserve hierarchy and exclude editable values/iframe
-          // trees.
-          const auto &nodes = tree.at("nodes");
-          std::map<std::string, const Json *> index;
-          std::vector<std::pair<const Json *, int>> stack;
-          for (const auto &node : nodes) {
-            index.emplace(node.at("nodeId"), &node);
-            if (!node.contains("parentId"))
-              stack.emplace_back(&node, 0);
-          }
-          // Chromium can compute a control's name from another field's value.
-          // Mark label containers that enclose fields. A normal wrapping label
-          // for the field itself remains usable; an embedded *other* value is
-          // not.
-          std::map<int, int> fields;
-          std::set<int> known;
-          for (const auto &n : nodes) {
-            int backend = n.value("backendDOMNodeId", 0);
-            if (!backend)
-              continue;
-            known.insert(backend);
-            if (!n.contains("value"))
-              continue;
-            const Json *ancestor = &n;
-            while (ancestor) {
-              int id = ancestor->value("backendDOMNodeId", 0);
-              if (id) {
-                auto [i, inserted] = fields.emplace(id, backend);
-                if (!inserted) {
-                  if (!i->second || i->second == backend)
-                    break;
-                  i->second = 0;
-                }
-              }
-              auto parent =
-                  index.find(ancestor->value("parentId", std::string()));
-              ancestor = parent == index.end() ? nullptr : parent->second;
-            }
-          }
-          Json result = Json::array();
-          std::map<std::string, Target> fresh;
-          bool matched = false;
-          while (!stack.empty()) {
-            auto [ptr, depth] = stack.back();
-            stack.pop_back();
-            const auto &n = *ptr;
-            std::string role = n.contains("role")
-                                   ? n.at("role").value("value", std::string())
-                                   : "";
-            std::string name = n.contains("name")
-                                   ? n.at("name").value("value", std::string())
-                                   : "";
-            const std::string ax_name = name, ax_role = role;
-            int backend = n.value("backendDOMNodeId", 0);
-            auto may_embed_value = [&](int source) {
-              auto field = fields.find(source);
-              return !known.contains(source) ||
-                     (field != fields.end() && field->second != backend);
-            };
-            if (n.contains("name") && n.at("name").contains("sources"))
-              for (const auto &src : n.at("name").at("sources")) {
-                if (src.value("superseded", false))
-                  continue;
-                if (src.value("type", std::string()) == "contents" &&
-                    may_embed_value(backend))
-                  name.clear();
-                for (const auto *k :
-                     {"value", "attributeValue", "nativeSourceValue"})
-                  if (src.contains(k) && src.at(k).contains("relatedNodes"))
-                    for (const auto &related : src.at(k).at("relatedNodes"))
-                      if (may_embed_value(related.value("backendDOMNodeId", 0)))
-                        name.clear();
-              }
-            bool shown = !n.at("ignored").get<bool>() &&
-                         role != "InlineTextBox" && role != "none" &&
-                         !(role == "generic" && name.empty());
-            Json node;
-            bool editable = role == "textbox" || role == "searchbox" ||
-                            role == "combobox" || role == "spinbutton";
-            if (role == "StaticText")
-              role = "text";
-            if (role == "RootWebArea")
-              role = "document";
-            if (n.contains("properties"))
-              for (const auto &p : n.at("properties")) {
-                auto key = p.at("name").get<std::string>();
-                if (key == "editable")
-                  editable = true;
-                if (key == "disabled" || key == "checked" ||
-                    key == "required" || key == "expanded" ||
-                    key == "selected" || key == "readonly" || key == "level" ||
-                    key == "pressed")
-                  if (p.contains("value") && p.at("value").contains("value"))
-                    node[key] = p.at("value").at("value");
-              }
-            if (shown && inspect) {
-              node["depth"] = depth;
-              node["role"] = role;
-              node["name"] = name;
-              if (role != "text" && role != "document" &&
-                  n.contains("backendDOMNodeId")) {
-                auto ref = j.at("snapshot").get<std::string>() + ":" +
-                           n.at("nodeId").get<std::string>();
-                node["ref"] = ref;
-                fresh.emplace(ref, Target{backend, ax_role, ax_name});
-              }
-              result.push_back(std::move(node));
-            } else if (shown &&
-                       role == j.at("role").get_ref<const std::string &>() &&
-                       name == j.at("name").get_ref<const std::string &>() &&
-                       (j.at("state") != "enabled" || node.is_null() ||
-                        !node.value("disabled", false))) {
-              matched = true;
-              break;
-            }
-            if (!editable && role != "Iframe" &&
-                role != "IframePresentational" && n.contains("childIds")) {
-              const auto &children = n.at("childIds");
-              for (auto i = children.rbegin(); i != children.rend(); ++i)
-                if (auto found = index.find(i->get<std::string>());
-                    found != index.end())
-                  stack.emplace_back(found->second, depth + int(shown));
-            }
-          }
-          if (inspect) {
-            refs = std::move(fresh);
-            finish(t, {{"nodes", std::move(result)}});
-          } else if (matched != (j.at("state") == "disappeared")) {
-            finish(t, Json::object());
-          } else {
-            requests.at(t).poll = true;
-          }
-        });
+    call(t, "Accessibility.getFullAXTree", Json::object(), {}, document + 1);
   }
   void element(Ticket t) {
     const auto &j = requests.at(t).args;
@@ -390,67 +450,91 @@ class Semantics final : public CefDevToolsMessageObserver {
            throw std::runtime_error(stale);
          });
   }
-  void resolve(Ticket t, int backend) {
+  void resolve_in_world(Ticket t, int backend, int world_id) {
+    requests.at(t).objects = true;
     call(
-        t, "Page.getFrameTree", Json::object(),
-        [this, t, backend](const Json &page) {
-          call(
-              t, "Page.createIsolatedWorld",
-              {{"frameId", page.at("frameTree").at("frame").at("id")},
-               {"worldName", "Orbit browser controls"}},
-              [this, t, backend](const Json &world) {
-                requests.at(t).objects = true;
-                call(
-                    t, "DOM.resolveNode",
-                    {{"backendNodeId", backend},
-                     {"executionContextId", world.at("executionContextId")},
-                     {"objectGroup", std::to_string(t)}},
-                    [this, t](const Json &resolved) {
-                      auto &r = requests.at(t);
-                      bool fill = r.args.at("op") == "fill";
-                      // Both checks and effects run synchronously on the
-                      // resolved node, never on a CSS selector, screen
-                      // coordinate, or subsequently focused field.
-                      static constexpr auto act = R"JS(function(fill,text) {
-            if (!(this instanceof HTMLElement) || !this.isConnected || this.ownerDocument !== document)
+        t, "DOM.resolveNode",
+        {{"backendNodeId", backend},
+         {"executionContextId", world_id},
+         {"objectGroup", std::to_string(t)}},
+        [this, t](const Json &resolved) {
+          auto &r = requests.at(t);
+          bool fill = r.args.at("op") == "fill";
+          // Both checks and effects run synchronously on the resolved node,
+          // never on a CSS selector, screen coordinate, or subsequently focused field.
+          static constexpr auto act = R"JS(function(fill,text) {
+            if (!(this instanceof Element) || !this.isConnected || this.ownerDocument !== document)
               return "Stale element reference; inspect again";
             if (!this.checkVisibility({visibilityProperty:true}) || !this.getClientRects().length || this.matches(':disabled') || this.closest('[inert],[aria-disabled="true"]'))
               return "Element is hidden or disabled";
-            if (!fill) { this.click(); return ""; }
+            if (!fill) {
+              if (typeof this.click === 'function') this.click();
+              else this.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,composed:true}));
+              return "";
+            }
             if (this.readOnly || this.getAttribute('aria-readonly') === 'true')
               return "Field is read-only";
-            if (this instanceof HTMLTextAreaElement || (this instanceof HTMLInputElement && ['text','email','tel','url','password','search'].includes(this.type))) {
-              this.value = text;
+            if (this instanceof HTMLTextAreaElement) {
+              if (typeof this.focus === 'function') this.focus();
+              const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')?.set;
+              if (set) set.call(this, text); else this.value = text;
+            } else if (this instanceof HTMLInputElement && ['text','email','tel','url','password','search','number','date','time','datetime-local','month','week'].includes(this.type)) {
+              if (text !== '' && ['number','date','time','datetime-local','month','week'].includes(this.type)) {
+                const probe = document.createElement('input');
+                probe.type = this.type;
+                probe.value = text;
+                if (probe.value === '')
+                  return "Value is not valid for this " + this.type + " input";
+              }
+              if (typeof this.focus === 'function') this.focus();
+              const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;
+              if (set) set.call(this, text); else this.value = text;
             } else if (this.isContentEditable) {
+              if (typeof this.focus === 'function') this.focus();
               this.textContent = text;
             } else return "Element is not an editable text field";
             this.dispatchEvent(new InputEvent('input',{bubbles:true,composed:true,inputType:'insertReplacementText',data:text}));
             this.dispatchEvent(new Event('change',{bubbles:true}));
             return "";
           })JS";
-                      r.dispatched = true;
-                      call(
-                          t, "Runtime.callFunctionOn",
-                          {{"objectId", resolved.at("object").at("objectId")},
-                           {"functionDeclaration", act},
-                           {"arguments",
-                            Json::array(
-                                {Json{{"value", fill}},
-                                 Json{{"value",
-                                       r.args.value("text", std::string())}}})},
-                           {"returnByValue", true},
-                           {"userGesture", true}},
-                          [this, t](const Json &v) {
-                            if (v.contains("exceptionDetails"))
-                              throw std::runtime_error("Element action failed");
-                            auto error =
-                                v.at("result").at("value").get<std::string>();
-                            finish(t, error.empty() ? Json::object()
-                                                    : Json{{"error", error}});
-                          });
-                    });
+          r.dispatched = true;
+          call(
+              t, "Runtime.callFunctionOn",
+              {{"objectId", resolved.at("object").at("objectId")},
+               {"functionDeclaration", act},
+               {"arguments",
+                Json::array(
+                    {Json{{"value", fill}},
+                     Json{{"value", r.args.value("text", std::string())}}})},
+               {"returnByValue", true},
+               {"userGesture", true}},
+              [this, t](const Json &v) {
+                if (v.contains("exceptionDetails"))
+                  throw std::runtime_error("Element action failed");
+                auto error = v.at("result").at("value").get<std::string>();
+                finish(t,
+                       error.empty() ? Json::object() : Json{{"error", error}});
               });
         });
+  }
+  void resolve(Ticket t, int backend) {
+    if (isolated_world != 0) {
+      resolve_in_world(t, backend, isolated_world);
+      return;
+    }
+    uint64_t epoch = world_epoch;
+    call(t, "Page.getFrameTree", Json::object(),
+         [this, t, backend, epoch](const Json &page) {
+           call(t, "Page.createIsolatedWorld",
+                {{"frameId", page.at("frameTree").at("frame").at("id")},
+                 {"worldName", "Orbit browser controls"}},
+                [this, t, backend, epoch](const Json &world) {
+                  int world_id = world.at("executionContextId").get<int>();
+                  if (epoch == world_epoch)
+                    isolated_world = world_id;
+                  resolve_in_world(t, backend, world_id);
+                });
+         });
   }
 
 public:
@@ -489,12 +573,22 @@ public:
     auto it = calls.find(id);
     if (it == calls.end())
       return;
-    auto [t, next] = std::move(it->second);
+    auto [t, next, ax_doc] = std::move(it->second);
     calls.erase(it);
     if (!live(t))
       return;
     try {
       auto p = static_cast<const char *>(data);
+      if (ax_doc != 0) {
+        if (!success && requests.at(t).args.at("op") == "wait") {
+          requests.at(t).poll = true;
+          return;
+        }
+        if (!success)
+          throw std::runtime_error("Accessibility tree unavailable");
+        ax_response(t, id, ax_doc - 1, p, size);
+        return;
+      }
       if (!next) {
         evaluation_response(t, id, success, p, size);
         return;
@@ -503,12 +597,16 @@ public:
         requests.at(t).poll = true;
         return;
       }
-      if (!success)
+      if (!success) {
+        if (requests.at(t).args.at("op") == "fill" ||
+            requests.at(t).args.at("op") == "activate")
+          isolated_world = 0;
         throw std::runtime_error(requests.at(t).args.at("op") == "fill" ||
                                          requests.at(t).args.at("op") ==
                                              "activate"
                                      ? stale
                                      : "Accessibility tree unavailable");
+      }
       next(Json::parse(p, p + size));
     } catch (const std::exception &e) {
       finish(t, {{"error", e.what()}});
@@ -519,6 +617,8 @@ public:
     refs.clear();
   }
   void new_document() {
+    isolated_world = 0;
+    ++world_epoch;
     navigation();
     std::vector<Ticket> pending;
     for (auto &[t, r] : requests)
@@ -536,12 +636,16 @@ public:
   }
   void close() {
     clear("Tab closed");
+    isolated_world = 0;
+    ++world_epoch;
     observer = nullptr;
     browser = nullptr;
   }
   void OnDevToolsAgentAttached(B) override { attached = true; }
   void OnDevToolsAgentDetached(B) override {
     attached = false;
+    isolated_world = 0;
+    ++world_epoch;
     calls.clear();
     clear("Browser renderer disconnected");
   }

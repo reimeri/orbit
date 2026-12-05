@@ -75,7 +75,8 @@ impl shader::Primitive for Pixels {
             height: self.0.height,
             depth_or_array_layers: 1,
         };
-        if p.surface.as_ref().is_none_or(|(t, _)| t.size() != size) {
+        let recreated = p.surface.as_ref().is_none_or(|(t, _)| t.size() != size);
+        if recreated {
             let texture = device.create_texture(&TextureDescriptor {
                 label: Some("CEF pixels"),
                 size,
@@ -111,16 +112,41 @@ impl shader::Primitive for Pixels {
             p.surface = Some((texture, group));
         }
         let texture = &p.surface.as_ref().unwrap().0;
-        queue.write_texture(
-            texture.as_image_copy(),
-            &self.0.bgra,
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(self.0.width * 4),
-                rows_per_image: None,
-            },
-            size,
-        );
+        let sequential =
+            !recreated && p.uploaded == Some((self.0.key.0, self.0.key.1.wrapping_sub(2)));
+        if sequential && let Some((dx, dy, dw, dh)) = self.0.dirty {
+            let offset = (u64::from(dy) * u64::from(self.0.width) + u64::from(dx)) * 4;
+            queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: Origin3d { x: dx, y: dy, z: 0 },
+                    aspect: TextureAspect::All,
+                },
+                &self.0.bgra,
+                TexelCopyBufferLayout {
+                    offset,
+                    bytes_per_row: Some(self.0.width * 4),
+                    rows_per_image: None,
+                },
+                Extent3d {
+                    width: dw,
+                    height: dh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        } else {
+            queue.write_texture(
+                texture.as_image_copy(),
+                &self.0.bgra,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.0.width * 4),
+                    rows_per_image: None,
+                },
+                size,
+            );
+        }
         p.uploaded = Some(self.0.key);
     }
     fn draw(&self, p: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {

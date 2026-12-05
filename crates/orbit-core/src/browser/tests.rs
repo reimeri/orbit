@@ -60,6 +60,11 @@ fn worktree_profile_uses_registered_checkout_and_relative_project() {
         profile_key(&main).unwrap(),
         profile_key(&main.join("app")).unwrap()
     );
+    let plain = tempfile::tempdir().unwrap();
+    assert_eq!(
+        profile_key(plain.path()).unwrap(),
+        profile_key(plain.path()).unwrap()
+    );
 }
 async fn fixture() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -88,6 +93,7 @@ async fn fixture() -> String {
                     r#"<!DOCTYPE html><style>@media(min-width:500px){#menu{display:none}}</style>
                     <h1 id="metrics"></h1><button id="menu" onclick="document.getElementById('links').hidden=false;this.remove()">Menu</button>
                     <nav id="links" hidden><label>Email<input id="email" value="FORM_VALUE_SECRET"></label>
+                    <label>Quantity<input id="qty" type="number" value="12"></label>
                     <input type="password" aria-label="PIN" value="PASSWORD_SECRET">
                     <button aria-labelledby="email">Alias</button><button id="apply" disabled>Apply</button><a href="/guide">Guide</a>
                     <iframe srcdoc="<button>Frame-only action</button>"></iframe></nav>
@@ -348,6 +354,28 @@ async fn native_browser_responsive_accessibility_and_waits() -> Result<()> {
     for private in ["PASSWORD_SECRET", "Frame-only action"] {
         assert!(!tree.to_string().contains(private));
     }
+    let qty = reference(&tree, "spinbutton", "Quantity");
+    assert!(
+        act(
+            &tab,
+            json!({"action":"fill","ref":qty,"text":"not a number"})
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        act(&tab, json!({"action":"evaluate","expression":"qty.value"}))
+            .await?
+            .0["value"],
+        "12"
+    );
+    act(&tab, json!({"action":"fill","ref":qty,"text":"42"})).await?;
+    assert_eq!(
+        act(&tab, json!({"action":"evaluate","expression":"qty.value"}))
+            .await?
+            .0["value"],
+        "42"
+    );
     let email = reference(&tree, "textbox", "Email");
     act(
         &tab,
@@ -437,11 +465,18 @@ async fn native_browser_main_world_evaluation() -> Result<()> {
     // Use inspector data, not the page's JSON serializer or JS promise machinery.
     let v = act(
         &tab,
-        eval("(()=>{JSON.stringify=()=>'{broken}';return {fraction:1.4000000000000001}})()"),
+        eval("(()=>{JSON.stringify=()=>'{broken}';return {fraction:1.4000000000000001, negZero:-0}})()"),
     )
     .await?
     .0;
     assert_eq!(v["value"]["fraction"].as_f64(), Some(1.4000000000000001));
+    assert_eq!(v["value"]["negZero"], json!(0));
+    // Negative coordinates must be rejected even when scaled.
+    assert!(
+        act(&tab, json!({"action":"click","x":-1,"y":10}))
+            .await
+            .is_err()
+    );
     for (expression, expected) in [
         (
             "(()=>{throw Error('broken calculation')})()",
@@ -456,6 +491,9 @@ async fn native_browser_main_world_evaluation() -> Result<()> {
         "({nested: document.body})",
         "(()=>{const a={};a.self=a;return a})()",
         "[undefined]",
+        "({answer: undefined})",
+        "new Number(42)",
+        "({'\\uD800':'first','\\uD801':'second'})",
     ] {
         assert!(act(&tab, eval(expression)).await.is_err(), "{expression}");
     }

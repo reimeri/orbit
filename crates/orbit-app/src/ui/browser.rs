@@ -78,7 +78,6 @@ pub enum Action {
     Go,
     AddressFocus,
     PageFocus,
-    Input(String, Cmd),
     Nav(Cmd),
     Fit,
     FindFocus,
@@ -176,6 +175,9 @@ impl App {
             return Task::none();
         }
         if let Action::Scale(scale) = a {
+            if (self.browser.scale - scale).abs() < 1e-4 {
+                return Task::none();
+            }
             self.browser.scale = scale;
         }
         let (Some(h), Some(id)) = (&self.harness, self.browser.mounted.clone()) else {
@@ -235,7 +237,6 @@ impl App {
                     scale: self.browser.scale,
                 }
             }
-            Action::Input(owner, op) if owner == id => op,
             Action::PageFocus => {
                 self.browser.location = self.browser.status.url.clone();
                 self.browser.editing = false;
@@ -494,19 +495,29 @@ impl App {
         if let Some(id) = &s.mounted {
             let owner = id.clone();
             let resize = move |size| msg(Action::Size(owner.clone(), size));
+            let target_view = state.viewport.unwrap_or_else(|| s.dip());
+            let target_scale = if state.viewport.is_some() {
+                1.
+            } else {
+                s.scale
+            };
+            let frame_matches = s
+                .frame
+                .as_ref()
+                .is_some_and(|f| f.view == target_view && (f.scale - target_scale).abs() < 1e-4);
+            // Keep the previous fit-mode frame visible while dragging the panel
+            // border to avoid blank flashing, but wait for a matching frame on
+            // fixed-viewport transitions and defer pointer input until the layout matches.
+            let frame = s
+                .frame
+                .as_ref()
+                .filter(|_| state.viewport.is_none() || frame_matches);
             content = content.push(
                 widget::sensor(surface::Surface {
                     id,
                     service: &self.harness.as_ref().unwrap().browser,
-                    frame: s.frame.as_ref().filter(|f| {
-                        f.view == state.viewport.unwrap_or_else(|| s.dip())
-                            && f.scale
-                                == if state.viewport.is_some() {
-                                    1.
-                                } else {
-                                    s.scale
-                                }
-                    }),
+                    frame,
+                    interactive: frame_matches,
                     focus: s.focus.clone(),
                     selection: &state.selection,
                     finding: s.find.is_some(),
@@ -514,7 +525,7 @@ impl App {
                         || self.modal.is_some()
                         || matches!(self.context_menu, Some(ContextMenu::At(..))),
                     fixed: state.viewport,
-                    dip: state.viewport.unwrap_or_else(|| s.dip()),
+                    dip: target_view,
                 })
                 .key(state.surface_id)
                 .on_show(resize.clone())

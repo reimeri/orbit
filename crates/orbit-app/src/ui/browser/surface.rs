@@ -29,6 +29,7 @@ pub(super) struct Surface<'a> {
     pub id: &'a str,
     pub service: &'a orbit_core::browser::Browser,
     pub frame: Option<&'a Frame>,
+    pub interactive: bool,
     pub focus: Focus,
     pub selection: &'a str,
     pub disabled: bool,
@@ -62,7 +63,133 @@ struct Input {
     inside: bool,
     mods: keyboard::Modifiers,
     click: Option<iced::advanced::mouse::Click>,
+    click_count: i32,
     point: Point,
+    suppressed_keys: Vec<i32>,
+}
+/// Linux XKB keycode (evdev scancode + 8) so CEF populates `KeyboardEvent.code`.
+fn native_keycode(physical: keyboard::key::Physical) -> i32 {
+    use keyboard::key::{Code, Physical};
+    let Physical::Code(code) = physical else {
+        return 0;
+    };
+    let evdev = match code {
+        Code::Escape => 1,
+        Code::Digit1 => 2,
+        Code::Digit2 => 3,
+        Code::Digit3 => 4,
+        Code::Digit4 => 5,
+        Code::Digit5 => 6,
+        Code::Digit6 => 7,
+        Code::Digit7 => 8,
+        Code::Digit8 => 9,
+        Code::Digit9 => 10,
+        Code::Digit0 => 11,
+        Code::Minus => 12,
+        Code::Equal => 13,
+        Code::Backspace => 14,
+        Code::Tab => 15,
+        Code::KeyQ => 16,
+        Code::KeyW => 17,
+        Code::KeyE => 18,
+        Code::KeyR => 19,
+        Code::KeyT => 20,
+        Code::KeyY => 21,
+        Code::KeyU => 22,
+        Code::KeyI => 23,
+        Code::KeyO => 24,
+        Code::KeyP => 25,
+        Code::BracketLeft => 26,
+        Code::BracketRight => 27,
+        Code::Enter => 28,
+        Code::ControlLeft => 29,
+        Code::KeyA => 30,
+        Code::KeyS => 31,
+        Code::KeyD => 32,
+        Code::KeyF => 33,
+        Code::KeyG => 34,
+        Code::KeyH => 35,
+        Code::KeyJ => 36,
+        Code::KeyK => 37,
+        Code::KeyL => 38,
+        Code::Semicolon => 39,
+        Code::Quote => 40,
+        Code::Backquote => 41,
+        Code::ShiftLeft => 42,
+        Code::Backslash => 43,
+        Code::KeyZ => 44,
+        Code::KeyX => 45,
+        Code::KeyC => 46,
+        Code::KeyV => 47,
+        Code::KeyB => 48,
+        Code::KeyN => 49,
+        Code::KeyM => 50,
+        Code::Comma => 51,
+        Code::Period => 52,
+        Code::Slash => 53,
+        Code::ShiftRight => 54,
+        Code::NumpadMultiply => 55,
+        Code::AltLeft => 56,
+        Code::Space => 57,
+        Code::CapsLock => 58,
+        Code::F1 => 59,
+        Code::F2 => 60,
+        Code::F3 => 61,
+        Code::F4 => 62,
+        Code::F5 => 63,
+        Code::F6 => 64,
+        Code::F7 => 65,
+        Code::F8 => 66,
+        Code::F9 => 67,
+        Code::F10 => 68,
+        Code::Numpad7 => 71,
+        Code::Numpad8 => 72,
+        Code::Numpad9 => 73,
+        Code::NumpadSubtract => 74,
+        Code::Numpad4 => 75,
+        Code::Numpad5 => 76,
+        Code::Numpad6 => 77,
+        Code::NumpadAdd => 78,
+        Code::Numpad1 => 79,
+        Code::Numpad2 => 80,
+        Code::Numpad3 => 81,
+        Code::Numpad0 => 82,
+        Code::NumpadDecimal => 83,
+        Code::F11 => 87,
+        Code::F12 => 88,
+        Code::NumpadEnter => 96,
+        Code::ControlRight => 97,
+        Code::NumpadDivide => 98,
+        Code::AltRight => 100,
+        Code::Home => 102,
+        Code::ArrowUp => 103,
+        Code::PageUp => 104,
+        Code::ArrowLeft => 105,
+        Code::ArrowRight => 106,
+        Code::End => 107,
+        Code::ArrowDown => 108,
+        Code::PageDown => 109,
+        Code::Insert => 110,
+        Code::Delete => 111,
+        Code::SuperLeft => 125,
+        Code::SuperRight => 126,
+        _ => return 0,
+    };
+    evdev + 8
+}
+fn char_text(m: keyboard::Modifiers, text: Option<&str>) -> String {
+    if m.command() || m.alt() {
+        return String::new();
+    }
+    text.unwrap_or("")
+        .chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\r'),
+            '\r' | '\t' => Some(c),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
 }
 fn keycode(k: &keyboard::Key, physical: keyboard::key::Physical) -> i32 {
     use keyboard::key::{Code, Physical};
@@ -248,31 +375,47 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Surface<'_> {
         if matches!(event, Event::Mouse(_)) {
             state.inside = pos.is_some();
         }
-        let x = (state.point.x * self.dip.0 as f32 / bounds.width) as i32;
-        let y = (state.point.y * self.dip.1 as f32 / bounds.height) as i32;
-        let send = |msg: Cmd| Message::Browser(Action::Input(self.id.to_owned(), msg));
-        if self.disabled || matches!(event, Event::Window(iced::window::Event::Unfocused)) {
+        let (x, y) = if bounds.width > 0. && bounds.height > 0. {
+            (
+                (state.point.x * self.dip.0 as f32 / bounds.width).floor() as i32,
+                (state.point.y * self.dip.1 as f32 / bounds.height).floor() as i32,
+            )
+        } else {
+            (0, 0)
+        };
+        if matches!(event, Event::Window(iced::window::Event::Unfocused)) {
             if state.buttons != 0 {
                 // Losing the drag target is not a click: cancel CEF's capture.
-                shell.publish(send(Cmd::CaptureLost));
+                let _ = self.service.user(self.id, Cmd::CaptureLost);
                 state.buttons = 0;
             }
-            if self.disabled {
-                return;
+            state.suppressed_keys.clear();
+            if self.focus.0.replace(false) {
+                let _ = self.service.user(self.id, Cmd::Focus { focus: false });
             }
+            return;
         }
-        let action = match event {
+        if self.disabled {
+            if state.buttons != 0 {
+                let _ = self.service.user(self.id, Cmd::CaptureLost);
+                state.buttons = 0;
+            }
+            state.suppressed_keys.clear();
+            return;
+        }
+        match event {
             Event::Mouse(mouse::Event::ButtonPressed(button)) => {
                 let Some(flag) = button_flag(*button) else {
                     return;
                 };
                 if pos.is_none() {
+                    state.suppressed_keys.clear();
                     if self.focus.0.replace(false) {
-                        shell.publish(send(Cmd::Focus { focus: false }));
+                        let _ = self.service.user(self.id, Cmd::Focus { focus: false });
                     }
                     return;
                 }
-                if self.frame.is_none() {
+                if !self.interactive {
                     return;
                 }
                 self.focus.focus();
@@ -284,14 +427,19 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Surface<'_> {
                     iced::advanced::mouse::click::Kind::Triple => 3,
                 };
                 state.click = Some(click);
+                state.click_count = count;
                 shell.publish(Message::Browser(Action::PageFocus));
-                send(Cmd::Down {
-                    button: flag,
-                    x,
-                    y,
-                    count,
-                    mods: modifiers(state.mods) | state.buttons,
-                })
+                let _ = self.service.user(
+                    self.id,
+                    Cmd::Down {
+                        button: flag,
+                        x,
+                        y,
+                        count,
+                        mods: modifiers(state.mods) | state.buttons,
+                    },
+                );
+                shell.capture_event();
             }
             Event::Mouse(mouse::Event::ButtonReleased(button)) => {
                 let Some(flag) = button_flag(*button) else {
@@ -301,48 +449,63 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Surface<'_> {
                     return;
                 }
                 state.buttons &= !flag;
-                let up = send(Cmd::Up {
-                    button: flag,
-                    x,
-                    y,
-                    mods: modifiers(state.mods) | state.buttons,
-                });
-                if state.buttons == 0 && pos.is_none() {
-                    shell.publish(up);
-                    send(Cmd::Move {
-                        leave: true,
+                let _ = self.service.user(
+                    self.id,
+                    Cmd::Up {
+                        button: flag,
                         x,
                         y,
-                        mods: modifiers(state.mods),
-                    })
-                } else {
-                    up
+                        count: state.click_count.max(1),
+                        mods: modifiers(state.mods) | state.buttons,
+                    },
+                );
+                if state.buttons == 0 && pos.is_none() {
+                    let _ = self.service.user(
+                        self.id,
+                        Cmd::Move {
+                            leave: true,
+                            x,
+                            y,
+                            mods: modifiers(state.mods),
+                        },
+                    );
                 }
+                shell.capture_event();
             }
             Event::Mouse(mouse::Event::CursorMoved { .. })
                 if pos.is_some() || left || state.buttons != 0 =>
             {
-                send(Cmd::Move {
-                    leave: pos.is_none() && state.buttons == 0,
-                    x,
-                    y,
-                    mods: modifiers(state.mods) | state.buttons,
-                })
+                let _ = self.service.user(
+                    self.id,
+                    Cmd::Move {
+                        leave: pos.is_none() && state.buttons == 0,
+                        x,
+                        y,
+                        mods: modifiers(state.mods) | state.buttons,
+                    },
+                );
+                if pos.is_some() || state.buttons != 0 {
+                    shell.capture_event();
+                }
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta })
-                if pos.is_some() && self.frame.is_some() =>
+                if pos.is_some() && self.interactive =>
             {
                 let (dx, dy) = match delta {
                     mouse::ScrollDelta::Lines { x, y } => (x * 40., y * 40.),
                     mouse::ScrollDelta::Pixels { x, y } => (*x, *y),
                 };
-                send(Cmd::Scroll {
-                    mods: modifiers(state.mods) | state.buttons,
-                    x,
-                    y,
-                    dx: dx.round() as i32,
-                    dy: dy.round() as i32,
-                })
+                let _ = self.service.user(
+                    self.id,
+                    Cmd::Scroll {
+                        mods: modifiers(state.mods) | state.buttons,
+                        x,
+                        y,
+                        dx: dx.round() as i32,
+                        dy: dy.round() as i32,
+                    },
+                );
+                shell.capture_event();
             }
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
@@ -353,49 +516,73 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Surface<'_> {
                 ..
             }) if self.focus.is_focused() => {
                 use keyboard::key::Named;
-                let k = key.as_ref();
-                match (m.command(), k.clone()) {
-                    (_, keyboard::Key::Named(Named::Escape)) if self.finding => {
-                        Message::Browser(Action::EndFind)
+                let vk = keycode(key, *physical_key);
+                let plain_cmd = m.command() && !m.shift() && !m.alt();
+                let plain_alt = m.alt() && !m.command() && !m.shift();
+                let latin = key.to_latin(*physical_key).map(|c| c.to_ascii_lowercase());
+                let suppress = |state: &mut Input| {
+                    if vk != 0 && !state.suppressed_keys.contains(&vk) {
+                        state.suppressed_keys.push(vk);
                     }
-                    (true, keyboard::Key::Character("l")) => Message::Browser(Action::AddressFocus),
-                    (true, keyboard::Key::Character("f")) => Message::Browser(Action::FindFocus),
-                    (true, keyboard::Key::Character("r"))
-                    | (_, keyboard::Key::Named(Named::F5)) => send(Cmd::Reload),
-                    (true, keyboard::Key::Character("a")) => send(Cmd::SelectAll),
-                    (true, keyboard::Key::Character(c @ ("c" | "x"))) => {
-                        if !self.selection.is_empty() {
-                            clip.write(clipboard::Kind::Standard, self.selection.into());
-                        }
-                        if c == "x" {
-                            send(Cmd::Cut)
-                        } else {
-                            shell.capture_event();
-                            return;
-                        }
+                };
+                if matches!(key.as_ref(), keyboard::Key::Named(Named::Escape)) && self.finding {
+                    suppress(state);
+                    shell.publish(Message::Browser(Action::EndFind));
+                } else if plain_cmd && latin == Some('l') {
+                    suppress(state);
+                    shell.publish(Message::Browser(Action::AddressFocus));
+                } else if plain_cmd && latin == Some('f') {
+                    suppress(state);
+                    shell.publish(Message::Browser(Action::FindFocus));
+                } else if (plain_cmd && latin == Some('r'))
+                    || matches!(key.as_ref(), keyboard::Key::Named(Named::F5))
+                {
+                    suppress(state);
+                    let _ = self.service.user(self.id, Cmd::Reload);
+                } else if plain_cmd && latin == Some('a') {
+                    suppress(state);
+                    let _ = self.service.user(self.id, Cmd::SelectAll);
+                } else if plain_cmd && matches!(latin, Some('c' | 'x')) {
+                    suppress(state);
+                    if !self.selection.is_empty() {
+                        clip.write(clipboard::Kind::Standard, self.selection.into());
                     }
-                    (true, keyboard::Key::Character("v")) => {
-                        if let Some(s) = clip.read(clipboard::Kind::Standard) {
-                            send(Cmd::Text { text: s })
+                    let _ = self.service.user(
+                        self.id,
+                        if latin == Some('x') {
+                            Cmd::Cut
                         } else {
-                            shell.capture_event();
-                            return;
-                        }
+                            Cmd::Copy
+                        },
+                    );
+                } else if plain_cmd && latin == Some('v') {
+                    suppress(state);
+                    if let Some(s) = clip.read(clipboard::Kind::Standard) {
+                        let _ = self.service.user(self.id, Cmd::Text { text: s });
                     }
-                    (_, keyboard::Key::Named(Named::ArrowLeft)) if m.alt() => send(Cmd::Back),
-                    (_, keyboard::Key::Named(Named::ArrowRight)) if m.alt() => send(Cmd::Forward),
-                    _ => send(Cmd::Keydown {
-                        code: keycode(key, *physical_key),
-                        mods: modifiers(*m)
-                            | (512 * i32::from(*location == keyboard::Location::Numpad)),
-                        text: (if m.command() {
-                            ""
-                        } else {
-                            text.as_deref().unwrap_or("")
-                        })
-                        .to_owned(),
-                    }),
+                } else if plain_alt
+                    && matches!(key.as_ref(), keyboard::Key::Named(Named::ArrowLeft))
+                {
+                    suppress(state);
+                    let _ = self.service.user(self.id, Cmd::Back);
+                } else if plain_alt
+                    && matches!(key.as_ref(), keyboard::Key::Named(Named::ArrowRight))
+                {
+                    suppress(state);
+                    let _ = self.service.user(self.id, Cmd::Forward);
+                } else {
+                    let _ = self.service.user(
+                        self.id,
+                        Cmd::Keydown {
+                            code: vk,
+                            native: native_keycode(*physical_key),
+                            mods: modifiers(*m)
+                                | (512 * i32::from(*location == keyboard::Location::Numpad)),
+                            text: char_text(*m, text.as_deref()),
+                        },
+                    );
                 }
+                shell.capture_event();
             }
             Event::Keyboard(keyboard::Event::KeyReleased {
                 key,
@@ -403,18 +590,33 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Surface<'_> {
                 location,
                 modifiers: m,
                 ..
-            }) if self.focus.is_focused() => send(Cmd::Keyup {
-                code: keycode(key, *physical_key),
-                mods: modifiers(*m) | (512 * i32::from(*location == keyboard::Location::Numpad)),
-            }),
+            }) => {
+                let vk = keycode(key, *physical_key);
+                if let Some(pos) = state.suppressed_keys.iter().position(|&k| k == vk) {
+                    state.suppressed_keys.swap_remove(pos);
+                    if self.focus.is_focused() {
+                        shell.capture_event();
+                    }
+                } else if self.focus.is_focused() {
+                    let _ = self.service.user(
+                        self.id,
+                        Cmd::Keyup {
+                            code: vk,
+                            native: native_keycode(*physical_key),
+                            mods: modifiers(*m)
+                                | (512 * i32::from(*location == keyboard::Location::Numpad)),
+                        },
+                    );
+                    shell.capture_event();
+                }
+            }
             Event::InputMethod(input_method::Event::Commit(s)) if self.focus.is_focused() => {
-                send(Cmd::Text { text: s.clone() })
+                let _ = self.service.user(self.id, Cmd::Text { text: s.clone() });
+                shell.capture_event();
             }
             Event::InputMethod(input_method::Event::Preedit(s, _)) if self.focus.is_focused() => {
-                send(Cmd::Preedit { text: s.clone() })
-            }
-            Event::Window(iced::window::Event::Unfocused) if self.focus.0.replace(false) => {
-                send(Cmd::Focus { focus: false })
+                let _ = self.service.user(self.id, Cmd::Preedit { text: s.clone() });
+                shell.capture_event();
             }
             Event::Window(iced::window::Event::RedrawRequested(_)) if self.focus.is_focused() => {
                 shell.request_input_method(&InputMethod::<String>::Enabled {
@@ -425,12 +627,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Surface<'_> {
                     purpose: input_method::Purpose::Normal,
                     preedit: None,
                 });
-                return;
             }
-            _ => return,
-        };
-        shell.publish(action);
-        shell.capture_event();
+            _ => {}
+        }
     }
     fn draw(
         &self,

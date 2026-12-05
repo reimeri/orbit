@@ -4,6 +4,7 @@
 #include "include/cef_client.h"
 #include "include/cef_cookie.h"
 #include "include/cef_devtools_message_observer.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cerrno>
@@ -30,7 +31,9 @@ constexpr size_t limit = 4096, capacity = 64 + limit * limit * 4;
 struct Header {
   uint32_t seq, width, height, lease, view_width, view_height;
   float scale;
+  uint32_t dirty_x, dirty_y, dirty_w, dirty_h;
 };
+static_assert(sizeof(Header) <= 64, "Header must fit in reserved 64-byte slot");
 static FILE *events;
 static void emit(const Json &j) {
   std::fprintf(events, "%s\n", j.dump(-1, ' ', false, Json::error_handler_t::replace).c_str());
@@ -44,6 +47,20 @@ public:
   void Execute() override { work(); }
   IMPLEMENT_REFCOUNTING(Work);
 };
+class Tab;
+static std::map<uint64_t, CefRefPtr<Tab>> tabs;
+static bool quitting = false;
+static bool quit_requested = false;
+// TID_UI owns admission; drain all TID_FILE_USER_BLOCKING workers before CefShutdown().
+static int encoders = 0;
+static int eval_workers = 0;
+static void maybe_quit() {
+  if (quitting && !quit_requested && tabs.empty() && encoders == 0 &&
+      eval_workers == 0) {
+    quit_requested = true;
+    CefQuitMessageLoop();
+  }
+}
 #include "evaluation.h"
 #include "semantics.h"
 
@@ -55,11 +72,6 @@ public:
   void OnComplete() override { browser->GetHost()->CloseBrowser(true); }
   IMPLEMENT_REFCOUNTING(Flushed);
 };
-class Tab;
-static std::map<uint64_t, CefRefPtr<Tab>> tabs;
-static bool quitting;
-// TID_UI owns admission; at most two detached paint buffers process-wide.
-static int encoders;
 static void command(Json);
 static bool web(const std::string &u) {
   return u.starts_with("http://") || u.starts_with("https://") ||
@@ -88,17 +100,24 @@ public:
     for (auto &j : std::exchange(deferred, {}))
       command(std::move(j));
   }
-  Header *mem;
+  Header *mem = nullptr;
+  int shm_fd = -1;
+  size_t allocated = 0;
   int w = 960, h = 720;
   float scale = 1;
   bool fixed = false;
   int panel_w = w, panel_h = h;
   float panel_scale = scale;
   bool base_ready = false;
+  bool force_full_repaint = true;
   void size(int width, int height, float density) {
-    if (width == w && height == h && density == scale)
+    if (width == w && height == h && std::abs(density - scale) < 1e-4f)
       return;
     base_ready = false;
+    force_full_repaint = true;
+    popup_pixels.clear();
+    popup_w = 0;
+    popup_h = 0;
     w = width;
     h = height;
     scale = density;
@@ -109,21 +128,41 @@ public:
   }
   bool visible = false, allowed = true, closing = false;
   std::string url = "about:blank", title;
-  std::map<uint64_t, std::string> captures;
+  struct Capture {
+    std::string path;
+    std::chrono::steady_clock::time_point ready_after;
+  };
+  std::map<uint64_t, Capture> captures;
   bool encoding = false;
   CefRect popup;
   bool popup_open = false;
+  std::vector<unsigned char> popup_pixels;
+  int popup_w = 0, popup_h = 0;
   Tab(uint64_t id, const std::string &file) : id(id) {
-    int fd = open(file.c_str(), O_RDWR | O_CLOEXEC);
-    if (fd < 0)
+    shm_fd = open(file.c_str(), O_RDWR | O_CLOEXEC);
+    if (shm_fd < 0)
       throw std::runtime_error("Cannot open browser surface");
+    if (posix_fallocate(shm_fd, 0, 64) != 0) {
+      close(shm_fd);
+      shm_fd = -1;
+      throw std::runtime_error("Not enough /tmp space for browser surface");
+    }
+    allocated = 64;
     mem = (Header *)mmap(nullptr, capacity, PROT_READ | PROT_WRITE, MAP_SHARED,
-                         fd, 0);
-    close(fd);
-    if (mem == MAP_FAILED)
+                         shm_fd, 0);
+    if (mem == MAP_FAILED) {
+      close(shm_fd);
+      shm_fd = -1;
+      mem = nullptr;
       throw std::runtime_error("Cannot map browser surface");
+    }
   }
-  ~Tab() override { munmap(mem, capacity); }
+  ~Tab() override {
+    if (mem)
+      munmap(mem, capacity);
+    if (shm_fd >= 0)
+      close(shm_fd);
+  }
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
@@ -152,14 +191,26 @@ public:
   }
   void OnPopupSize(B b, const CefRect &r) override {
     if (popup_open && (popup.x != r.x || popup.y != r.y ||
-                       popup.width != r.width || popup.height != r.height))
+                       popup.width != r.width || popup.height != r.height)) {
+      force_full_repaint = true;
+      if (popup.width != r.width || popup.height != r.height) {
+        popup_pixels.clear();
+        popup_w = 0;
+        popup_h = 0;
+      }
       b->GetHost()->Invalidate(PET_VIEW); // restore the old popup footprint
+    }
     popup = r;
   }
   void OnPopupShow(B b, bool show) override {
     popup_open = show;
-    if (!show)
+    if (!show) {
+      force_full_repaint = true;
+      popup_pixels.clear();
+      popup_w = 0;
+      popup_h = 0;
       b->GetHost()->Invalidate(PET_VIEW);
+    }
   }
   void refresh_visibility() {
     browser->GetHost()->WasHidden(!visible && captures.empty());
@@ -167,12 +218,31 @@ public:
       browser->GetHost()->Invalidate(PET_VIEW);
   }
   void cancel_captures(const char *why) {
-    for (auto &[req, path] : captures)
+    for (auto &[req, cap] : captures)
       emit({{"req", req}, {"error", why}});
     captures.clear();
   }
-  void OnPaint(B b, PaintElementType type, const RectList &, const void *pixels,
-               int width, int height) override {
+  void blit_popup(unsigned char *dst, uint32_t &ux0, uint32_t &uy0,
+                  uint32_t &ux1, uint32_t &uy1) {
+    if (!popup_open || popup_pixels.empty() || popup_w <= 0 || popup_h <= 0)
+      return;
+    int x = int(std::round(popup.x * scale));
+    int y = int(std::round(popup.y * scale));
+    int left = std::max(0, -x), right = std::min(popup_w, int(mem->width) - x);
+    int top = std::max(0, -y), bottom = std::min(popup_h, int(mem->height) - y);
+    if (right <= left || bottom <= top)
+      return;
+    for (int i = top; i < bottom; i++)
+      memcpy(dst + ((i + y) * mem->width + x + left) * 4,
+             popup_pixels.data() + (size_t(i) * popup_w + left) * 4,
+             size_t(right - left) * 4);
+    ux0 = std::min(ux0, uint32_t(x + left));
+    uy0 = std::min(uy0, uint32_t(y + top));
+    ux1 = std::max(ux1, uint32_t(x + right));
+    uy1 = std::max(uy1, uint32_t(y + bottom));
+  }
+  void OnPaint(B b, PaintElementType type, const RectList &dirtyRects,
+               const void *pixels, int width, int height) override {
     if ((!visible && captures.empty()) || closing || width <= 0 ||
         height <= 0 || width > int(limit) || height > int(limit))
       return;
@@ -184,40 +254,98 @@ public:
     // Compositor callbacks may still describe the old surface after WasResized.
     if ((type == PET_VIEW && (std::abs(width - w * scale) >= 1 ||
                               std::abs(height - h * scale) >= 1)) ||
-        (type == PET_POPUP && !base_ready))
+        (type == PET_POPUP && (!base_ready || !popup_open)))
       return;
+    if (type == PET_VIEW) {
+      size_t needed = 64 + size_t(width) * height * 4;
+      if (needed > allocated) {
+        if (posix_fallocate(shm_fd, 0, needed) != 0) {
+          emit({{"tab", id},
+                {"event", "error"},
+                {"error", "Not enough /tmp space for browser frame"}});
+          return;
+        }
+        allocated = needed;
+      }
+    }
     std::atomic_ref<uint32_t> seq(mem->seq);
     auto dst = reinterpret_cast<unsigned char *>(mem) + 64;
+    uint32_t ux0 = uint32_t(limit), uy0 = uint32_t(limit), ux1 = 0, uy1 = 0;
     seq.fetch_add(1);
     if (type == PET_VIEW) {
+      bool full = force_full_repaint || !base_ready ||
+                  int(mem->width) != width || int(mem->height) != height ||
+                  dirtyRects.empty();
       base_ready = true;
+      force_full_repaint = false;
       mem->view_width = w;
       mem->view_height = h;
       mem->scale = scale;
       mem->width = width;
       mem->height = height;
-      memcpy(dst, pixels, size_t(width) * height * 4);
-    } else if (popup_open) {
-      int x = std::round(popup.x * scale), y = std::round(popup.y * scale);
-      int left = std::max(0, -x), right = std::min(width, int(mem->width) - x);
-      for (int i = std::max(0, -y);
-           right > left && i < std::min(height, int(mem->height) - y); i++)
-        memcpy(dst + ((i + y) * mem->width + x + left) * 4,
-               (const char *)pixels + (i * width + left) * 4,
-               (right - left) * 4);
+      if (full) {
+        memcpy(dst, pixels, size_t(width) * height * 4);
+        ux0 = 0;
+        uy0 = 0;
+        ux1 = uint32_t(width);
+        uy1 = uint32_t(height);
+      } else {
+        auto src = static_cast<const unsigned char *>(pixels);
+        for (const auto &r : dirtyRects) {
+          int rx0 = std::clamp(r.x, 0, width);
+          int ry0 = std::clamp(r.y, 0, height);
+          int rx1 = std::clamp(r.x + r.width, 0, width);
+          int ry1 = std::clamp(r.y + r.height, 0, height);
+          if (rx1 <= rx0 || ry1 <= ry0)
+            continue;
+          size_t row_bytes = size_t(rx1 - rx0) * 4;
+          for (int row = ry0; row < ry1; ++row) {
+            size_t off = (size_t(row) * width + rx0) * 4;
+            memcpy(dst + off, src + off, row_bytes);
+          }
+          ux0 = std::min(ux0, uint32_t(rx0));
+          uy0 = std::min(uy0, uint32_t(ry0));
+          ux1 = std::max(ux1, uint32_t(rx1));
+          uy1 = std::max(uy1, uint32_t(ry1));
+        }
+      }
+      blit_popup(dst, ux0, uy0, ux1, uy1);
+    } else {
+      auto src = static_cast<const unsigned char *>(pixels);
+      popup_w = width;
+      popup_h = height;
+      popup_pixels.assign(src, src + size_t(width) * height * 4);
+      blit_popup(dst, ux0, uy0, ux1, uy1);
+    }
+    if (ux1 > ux0 && uy1 > uy0) {
+      mem->dirty_x = ux0;
+      mem->dirty_y = uy0;
+      mem->dirty_w = ux1 - ux0;
+      mem->dirty_h = uy1 - uy0;
+    } else {
+      mem->dirty_x = 0;
+      mem->dirty_y = 0;
+      mem->dirty_w = 0;
+      mem->dirty_h = 0;
     }
     seq.fetch_add(1);
     if (visible)
       emit({{"tab", id}, {"event", "paint"}});
-    if (type == PET_VIEW && popup_open)
-      b->GetHost()->Invalidate(PET_POPUP);
-    if (captures.empty() || encoding || encoders == 2 || b->IsLoading() ||
-        (type == PET_VIEW && popup_open))
+    if (captures.empty() || encoding || encoders == 2 ||
+        (type == PET_VIEW && popup_open && popup_pixels.empty()))
+      return;
+    auto now = std::chrono::steady_clock::now();
+    bool loading = b->IsLoading();
+    std::map<uint64_t, std::string> jobs;
+    for (const auto &[req, cap] : captures)
+      if (!loading || now >= cap.ready_after)
+        jobs.emplace(req, cap.path);
+    if (jobs.empty())
       return;
     const auto cw = mem->width, ch = mem->height;
     std::vector<unsigned char> frame(dst, dst + size_t(cw) * ch * 4);
-    auto encode = [tab = CefRefPtr<Tab>(this), jobs = captures, page = url,
-                   cw, ch, frame = std::move(frame)]() {
+    auto encode = [tab = CefRefPtr<Tab>(this), jobs = std::move(jobs),
+                   page = url, cw, ch, frame = std::move(frame)]() {
       std::map<uint64_t, Json> results;
       for (const auto &[req, path] : jobs) {
         png_image img{};
@@ -254,6 +382,7 @@ public:
         for (const auto &[id, pending] : tabs)
           if (pending->browser && !pending->encoding && !pending->closing && !pending->captures.empty())
             pending->browser->GetHost()->Invalidate(PET_VIEW);
+        maybe_quit();
       }));
     };
     if (CefPostTask(TID_FILE_USER_BLOCKING, new Work(std::move(encode)))) {
@@ -322,7 +451,10 @@ public:
     return true;
   }
   bool OnOpenURLFromTab(B b, F, const CefString &u,
-                        cef_window_open_disposition_t, bool) override {
+                        cef_window_open_disposition_t disposition,
+                        bool) override {
+    if (disposition == CEF_WOD_CURRENT_TAB)
+      return !web(u.ToString());
     return redirect(b, u);
   }
   bool OnBeforePopup(B b, F, int, const CefString &u, const CefString &,
@@ -352,8 +484,7 @@ public:
     browser = nullptr;
     tabs.erase(id);
     emit({{"tab", id}, {"event", "closed"}});
-    if (quitting && tabs.empty())
-      CefQuitMessageLoop();
+    maybe_quit();
   }
   IMPLEMENT_REFCOUNTING(Tab);
 };
@@ -367,13 +498,12 @@ static void command(Json j) {
     op = j.at("op").get<std::string>();
     if (op == "quit") {
       quitting = true;
-      if (tabs.empty())
-        CefQuitMessageLoop();
       // OnBeforeClose may erase the tab synchronously.
       auto active = tabs;
       for (auto &[key, t] : active)
         if (t->browser)
           t->close_tab();
+      maybe_quit();
       return;
     }
     if (op == "open") {
@@ -493,6 +623,8 @@ static void command(Json j) {
       host->SetFocus(j.at("focus"));
     else if (op == "capture_lost")
       host->SendCaptureLostEvent();
+    else if (op == "copy")
+      frame->Copy();
     else if (op == "cut")
       frame->Cut();
     else if (op == "preedit") {
@@ -505,6 +637,7 @@ static void command(Json j) {
     } else if (op == "keydown" || op == "keyup") {
       CefKeyEvent e;
       e.windows_key_code = j.at("code");
+      e.native_key_code = j.value("native", 0);
       e.modifiers = j.value("mods", 0);
       e.type = op == "keydown" ? KEYEVENT_RAWKEYDOWN : KEYEVENT_KEYUP;
       host->SendKeyEvent(e);
@@ -528,12 +661,14 @@ static void command(Json j) {
       host->SetFocus(true);
       CefKeyEvent e;
       e.windows_key_code = j.at("code");
+      e.native_key_code = j.value("native", 0);
       e.modifiers = j.value("mods", 0);
       e.type = KEYEVENT_RAWKEYDOWN;
       host->SendKeyEvent(e);
       if (e.windows_key_code == 13 || e.windows_key_code == 9) {
         e.type = KEYEVENT_CHAR;
         e.character = e.windows_key_code;
+        e.unmodified_character = e.windows_key_code;
         host->SendKeyEvent(e);
       }
       e.type = KEYEVENT_KEYUP;
@@ -542,13 +677,16 @@ static void command(Json j) {
                op == "scroll") {
       CefMouseEvent e;
       double factor = req ? t->scale : 1.;
-      e.x = j.value("x", 0) / factor;
-      e.y = j.value("y", 0) / factor;
+      double rx = j.value("x", 0) / factor;
+      double ry = j.value("y", 0) / factor;
       e.modifiers = j.value("mods", 0);
-      if (req && (e.x < 0 || e.y < 0 || e.x >= t->w || e.y >= t->h))
+      if (req && (rx < 0 || ry < 0 || rx >= t->w || ry >= t->h))
         throw std::runtime_error("Point is outside the page viewport");
+      e.x = int(std::floor(rx));
+      e.y = int(std::floor(ry));
       if (op == "scroll")
-        host->SendMouseWheelEvent(e, j.value("dx", 0), j.value("dy", 0));
+        host->SendMouseWheelEvent(e, int(std::lround(j.value("dx", 0) / factor)),
+                                  int(std::lround(j.value("dy", 0) / factor)));
       else if (op == "move")
         host->SendMouseMoveEvent(e, j.value("leave", false));
       else {
@@ -562,8 +700,23 @@ static void command(Json j) {
           host->SendMouseClickEvent(e, button, true, j.value("count", 1));
       }
     } else if (op == "screenshot") {
-      t->captures.emplace(req, j.at("file").get<std::string>());
+      bool loading = b->IsLoading();
+      auto ready_after = loading
+                             ? std::chrono::steady_clock::now() +
+                                   std::chrono::seconds(2)
+                             : std::chrono::steady_clock::time_point::min();
+      t->captures.emplace(
+          req, Tab::Capture{j.at("file").get<std::string>(), ready_after});
       t->refresh_visibility();
+      if (loading) {
+        CefPostDelayedTask(
+            TID_UI,
+            new Work([tab = t, req] {
+              if (tab->browser && !tab->closing && tab->captures.contains(req))
+                tab->browser->GetHost()->Invalidate(PET_VIEW);
+            }),
+            2000);
+      }
       return;
     } else if (op == "cancel") {
       if (t->semantics)
