@@ -68,11 +68,35 @@ pub struct Repo {
     pub base: Option<OsString>,
 }
 
-/// Read the branch creation timestamp through Git plumbing so both `files` and
-/// `reftable` ref backends work without inspecting `.git/logs` directly.
-/// Returns `None` if the oldest surviving reflog entry does not establish branch
-/// creation (for example after normal reflog expiry).
-async fn reflog_birth(dir: &Path, branch: &OsStr) -> Option<u64> {
+/// The oldest surviving reflog entry is only a birth date if it records creation.
+async fn reflog_birth(dir: &Path, loose_logs: Option<&Path>, branch: &OsStr) -> Option<u64> {
+    let creation = |subject: &[u8]| {
+        subject.starts_with(b"branch: Created")
+            || subject.starts_with(b"commit (initial):")
+            || subject.starts_with(b"clone:")
+    };
+    if let Some(logs) = loose_logs {
+        use tokio::io::AsyncBufReadExt;
+        // The files backend stores the oldest record first. Don't start Git or
+        // read the remaining history just to sort an unmanaged checkout.
+        let file = tokio::fs::File::open(logs.join(branch)).await.ok()?;
+        let mut first = Vec::new();
+        tokio::io::BufReader::new(file)
+            .read_until(b'\n', &mut first)
+            .await
+            .ok()?;
+        // A committer name can contain tabs. Only the tab after <email>
+        // separates the timestamp/timezone fields from the reflog message.
+        let identity_end = first.iter().position(|&b| b == b'>')?;
+        let mut record = first[identity_end + 1..].splitn(2, |&b| b == b'\t');
+        let header = record.next()?;
+        if !creation(record.next()?) {
+            return None;
+        }
+        let timestamp = header.rsplit(|&b| b == b' ').nth(1)?;
+        return std::str::from_utf8(timestamp).ok()?.parse().ok();
+    }
+    // Reftable has no loose log files; use Git's backend-neutral reader.
     let mut reference = OsString::from("refs/heads/");
     reference.push(branch);
     let out = crate::git::local_command(dir)
@@ -94,10 +118,7 @@ async fn reflog_birth(dir: &Path, branch: &OsStr) -> Option<u64> {
         .rsplit(|&b| b == b'\n')
         .find(|line| !line.is_empty())?;
     let (selector, subject) = std::str::from_utf8(last).ok()?.split_once('\0')?;
-    let is_creation = subject.starts_with("branch: Created")
-        || subject.starts_with("commit (initial):")
-        || subject.starts_with("clone:");
-    if !is_creation {
+    if !creation(subject.as_bytes()) {
         return None;
     }
     let (_, rest) = selector.rsplit_once("@{")?;
@@ -107,7 +128,23 @@ async fn reflog_birth(dir: &Path, branch: &OsStr) -> Option<u64> {
 impl Repo {
     pub async fn read(project: &Path, state: &Path) -> Result<Self> {
         let current = git_path(project, "--show-toplevel").await?;
-        let common = tokio::fs::canonicalize(git_path(project, "--git-common-dir").await?).await?;
+        let info = git(
+            project,
+            [
+                "rev-parse",
+                "--show-ref-format",
+                "--path-format=absolute",
+                "--git-common-dir",
+            ],
+        )
+        .await?;
+        let mut fields = info.splitn(2, |&b| b == b'\n');
+        let files_backend = fields.next() == Some(b"files".as_slice());
+        let path = fields.next().context("Missing common Git directory")?;
+        let common =
+            tokio::fs::canonicalize(OsStr::from_bytes(path.strip_suffix(b"\n").unwrap_or(path)))
+                .await?;
+        let loose_logs = files_backend.then(|| common.join("logs/refs/heads"));
         let key = format!("{:x}", Sha256::digest(common.as_os_str().as_bytes()));
         let managed = tokio::fs::canonicalize(state)
             .await?
@@ -206,7 +243,7 @@ impl Repo {
             if created.is_none()
                 && let Some(branch) = &branch
             {
-                created = reflog_birth(&current, branch).await;
+                created = reflog_birth(&current, loose_logs.as_deref(), branch).await;
             }
             let label = branch
                 .as_ref()
@@ -452,6 +489,7 @@ mod tests {
         use std::process::Command;
         let out = Command::new("git")
             .current_dir(dir)
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
             .args([
                 "-c",
                 "user.name=Test",
@@ -624,7 +662,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checkout_failure_does_not_retry_extra_branches_and_pruned_reflog_has_no_birth() {
+    async fn checkout_birth_requires_a_surviving_creation_entry() {
+        for backend in ["files", "reftable"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            command(
+                root,
+                &[
+                    "init",
+                    "--template=",
+                    &format!("--ref-format={backend}"),
+                    "-b",
+                    "main",
+                ],
+            );
+            command(
+                root,
+                &[
+                    "-c",
+                    "user.name=Tabbed\tName",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "initial",
+                ],
+            );
+            command(root, &["commit", "--allow-empty", "-m", "second"]);
+            let read = async || Repo::read(root, root).await.unwrap().trees[0].created;
+            assert_eq!(read().await, Some(1_700_000_000));
+            command(root, &["reflog", "delete", "main@{1}"]);
+            assert!(read().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn checkout_failure_does_not_retry_extra_branches() {
         let dir = tempfile::tempdir().unwrap();
         let main = dir.path().join("repo");
         let state = dir.path().join("state");
@@ -635,13 +707,6 @@ mod tests {
         fs::write(main.join("data.txt"), "hello\n").unwrap();
         command(&main, &["add", "."]);
         command(&main, &["commit", "-m", "initial"]);
-
-        // Creation entry yields a birth timestamp; expiring it leaves only a
-        // regular commit entry, so birth must become None.
-        assert!(reflog_birth(&main, OsStr::new("main")).await.is_some());
-        command(&main, &["commit", "--allow-empty", "-m", "second"]);
-        command(&main, &["reflog", "delete", "main@{1}"]);
-        assert!(reflog_birth(&main, OsStr::new("main")).await.is_none());
 
         // A failing required smudge filter fails checkout after branch reservation:
         // create must surface the error without spawning extra branches.

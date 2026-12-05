@@ -78,7 +78,7 @@ impl App {
             .expect("selected smoke fixture must contain the tool");
         assert!(
             self.transcript
-                .position(ActivityRow::Activity(index))
+                .position(ActivityRole::Activity.at(index))
                 .is_some(),
             "selected smoke tool must have a projected activity row"
         );

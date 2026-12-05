@@ -150,7 +150,7 @@ async fn pending_transitions_block_stale_edits_autosaves_and_measurements() {
     .await;
     dispatch(
         &mut app,
-        Message::RowSize(old_epoch, ActivityRow::Entry(0), 100000.),
+        Message::RowSize(old_epoch, ActivityRole::Entry.at(0), 100000.),
     )
     .await;
     assert_eq!(app.transcript.offset, offset);

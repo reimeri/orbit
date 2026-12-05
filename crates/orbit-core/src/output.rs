@@ -108,15 +108,15 @@ impl OutputBuffer {
 
     /// Whether appending would write to the spool file (blocking disk I/O).
     pub(crate) fn would_spill(&self, incoming: usize, memory_limit: usize) -> bool {
-        !self.spill_failed && (self.spill.is_some() || self.pending.len() + incoming > memory_limit)
+        !self.spill_failed && self.pending.len() + incoming > memory_limit
     }
 
     pub(crate) fn append(&mut self, bytes: &[u8], memory_limit: usize) {
+        // Batch subsequent writes too; a poll flushes any remaining tail before
+        // publishing the spool, even when the tail is smaller than the limit.
+        let flush = self.would_spill(bytes.len(), memory_limit);
         self.pending.extend_from_slice(bytes);
-        if !self.spill_failed
-            && (self.spill.is_some() || self.pending.len() > memory_limit)
-            && self.flush().is_err()
-        {
+        if flush && self.flush().is_err() {
             self.spill_failed = true;
         }
     }
@@ -279,7 +279,8 @@ mod tests {
     #[test]
     fn streamed_spills_are_complete_immutable_and_consume_only_new_bytes() {
         let mut buffer = OutputBuffer::default();
-        let bytes: Vec<_> = (0..1137)
+        // The last chunk stays buffered after earlier batches have spilled.
+        let bytes: Vec<_> = (0..937)
             .map(|i| b"abcdefghijklmnopqrstuvwxyz0123456789"[(i * 17 + i / 29) % 36])
             .collect();
         for chunk in bytes.chunks(193) {

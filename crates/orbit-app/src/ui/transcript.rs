@@ -27,14 +27,15 @@ impl App {
             .order
             .last()
             .copied()
-            .filter(|row| matches!(row, ActivityRow::Working(_)));
+            .filter(|row| row.role() == ActivityRole::Working);
         if changed.is_none() && previous == working {
             return;
         }
         let start = changed.unwrap_or(session.entries.len());
-        let position = self.transcript.order.partition_point(|&row| {
-            !matches!(row, ActivityRow::Working(_)) && row.source() < start
-        });
+        let position = self
+            .transcript
+            .order
+            .partition_point(|&row| row.role() != ActivityRole::Working && row.source() < start);
         let rows = self.transcript_rows(start, session, working);
         let selection = self.chat_selection.borrow();
         let selected = selection
@@ -43,10 +44,7 @@ impl App {
             .map(|(a, b)| a.entry.min(b.entry)..=a.entry.max(b.entry));
         drop(selection);
         if let Some(selected) = selected {
-            let selected_entry = |row| match row {
-                ActivityRow::Entry(i) if selected.contains(&i) => Some(i),
-                _ => None,
-            };
+            let selected_entry = |row: ActivityRow| row.entry().filter(|i| selected.contains(i));
             if !self.transcript.order[position..]
                 .iter()
                 .copied()
@@ -78,7 +76,7 @@ impl App {
             ConversationStatus::Writing(id) => id != &tail.id,
             _ => false,
         };
-        (waiting && !activity::is_activity(tail)).then_some(ActivityRow::Working(index))
+        (waiting && !activity::is_activity(tail)).then_some(ActivityRole::Working.at(index))
     }
     fn transcript_rows(
         &self,
@@ -110,7 +108,7 @@ impl App {
         let Some(index) = self.current().and_then(|s| s.entries.index_of(entry)) else {
             return Task::none();
         };
-        let Some(pos) = self.transcript.position(ActivityRow::Entry(index)) else {
+        let Some(pos) = self.transcript.position(ActivityRole::Entry.at(index)) else {
             return Task::none();
         };
         // Near the tail the prompt may not reach the top of the pane. Mount
@@ -195,10 +193,7 @@ impl App {
         if let Some(session) = &self.current_session {
             let visible: Vec<_> = self
                 .chat_range()
-                .filter_map(|pos| match self.transcript.order[pos] {
-                    ActivityRow::Entry(i) => Some((pos, i)),
-                    _ => None,
-                })
+                .filter_map(|pos| self.transcript.order[pos].entry().map(|i| (pos, i)))
                 .collect();
             let ids: HashSet<_> = visible
                 .iter()
@@ -398,9 +393,9 @@ impl App {
         let session = self.current().expect("visible transcript");
         let index = projected.source();
         let entry = &session.entries[index];
-        match projected {
-            ActivityRow::Entry(index) => self.entry_view(entry, index),
-            ActivityRow::Working(_) => container(
+        match projected.role() {
+            ActivityRole::Entry => self.entry_view(entry, index),
+            ActivityRole::Working => container(
                 row![
                     crate::status_circle::status_circle(true, self.tick),
                     text("Working…").size(12),
@@ -410,7 +405,7 @@ impl App {
             )
             .padding([6, 2])
             .into(),
-            ActivityRow::Activity(_) => {
+            ActivityRole::Activity => {
                 let block = self.activity.block(index);
                 let summary = block.summary.as_ref().expect("activity summary");
                 let active = block.range.end == session.entries.len() && self.running();
@@ -443,7 +438,7 @@ impl App {
                 .on_press(Message::ToggleGroup(entry.id.clone()))
                 .into()
             }
-            ActivityRow::Execution(_) => {
+            ActivityRole::Execution => {
                 let wrappers = self.activity.block(index).folded.len();
                 container(
                     theme::button(
@@ -465,7 +460,7 @@ impl App {
                 .padding([0, 12])
                 .into()
             }
-            ActivityRow::Thinking(_) => {
+            ActivityRole::Thinking => {
                 let preview = &self.activity.block(index).thinking[&index].1;
                 container(
                     theme::button(

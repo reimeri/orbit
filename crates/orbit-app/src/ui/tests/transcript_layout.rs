@@ -323,7 +323,8 @@ async fn fitting_chat_expansions_keep_prose_mounted_with_real_viewport_feedback(
         assert_eq!(app.transcript.visible(), 0..app.transcript.order.len());
         for &index in &prose {
             assert!(
-                app.transcript.order[app.transcript.visible()].contains(&ActivityRow::Entry(index))
+                app.transcript.order[app.transcript.visible()]
+                    .contains(&ActivityRole::Entry.at(index))
             );
             let rendered = entry_text(&app, index);
             let entry = &app.current().unwrap().entries[index];
@@ -445,17 +446,18 @@ async fn opening_child_at_bottom_measures_offscreen_mounted_rows_without_scrolli
     app.rebuild_transcript();
     let earlier_pos = app
         .transcript
-        .position(ActivityRow::Entry(earlier_entry))
+        .position(ActivityRole::Entry.at(earlier_entry))
         .unwrap();
     assert!(
         app.transcript
-            .position(ActivityRow::Entry(final_entry))
+            .position(ActivityRole::Entry.at(final_entry))
             .is_some()
     );
     // Simulate unmeasured geometry: both tall replies were estimated too short.
-    app.transcript.measure(ActivityRow::Entry(final_entry), 1.);
     app.transcript
-        .measure(ActivityRow::Entry(earlier_entry), 1.);
+        .measure(ActivityRole::Entry.at(final_entry), 1.);
+    app.transcript
+        .measure(ActivityRole::Entry.at(earlier_entry), 1.);
     app.transcript.end();
     app.prepare_visible();
     assert!(app.transcript.visible().contains(&earlier_pos));
@@ -509,7 +511,7 @@ async fn chat_measurements_prepare_newly_exposed_rows_without_a_scroll() {
     let oversized = viewport + CHAT_OVERSCAN + 100.;
     dispatch(
         &mut app,
-        Message::RowSize(epoch, ActivityRow::Entry(0), oversized),
+        Message::RowSize(epoch, ActivityRole::Entry.at(0), oversized),
     )
     .await;
     assert_eq!(app.transcript.visible(), 0..1);
@@ -518,7 +520,7 @@ async fn chat_measurements_prepare_newly_exposed_rows_without_a_scroll() {
     // but must still prepare Markdown for the rows that just became visible.
     dispatch(
         &mut app,
-        Message::RowSize(epoch, ActivityRow::Entry(0), 20.),
+        Message::RowSize(epoch, ActivityRole::Entry.at(0), 20.),
     )
     .await;
     assert_eq!(app.transcript.offset, 0.);
@@ -578,7 +580,8 @@ async fn long_transcript_only_caches_viewport_and_appends_preserve_heights() {
     assert_eq!(app.transcript.order.len(), COUNT);
     assert!(app.markdown.len() <= app.transcript.visible().len() + 2);
     assert!(app.markdown.len() < COUNT / 2);
-    app.transcript.measure(ActivityRow::Entry(COUNT - 1), 333.);
+    app.transcript
+        .measure(ActivityRole::Entry.at(COUNT - 1), 333.);
     let before = app.transcript.total();
     h.edit(&id, |s| {
         s.entries

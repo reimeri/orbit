@@ -144,10 +144,11 @@ async fn user_messages_render_and_copy_literally_after_newline_and_paste() {
 
     // Copy must match the literal display, even after its row is unmounted.
     app.transcript.viewport = 1.;
-    app.transcript.measure(ActivityRow::Entry(assistant), 2000.);
+    app.transcript
+        .measure(ActivityRole::Entry.at(assistant), 2000.);
     app.transcript.end();
     app.prepare_visible();
-    assert!(!app.transcript.order[app.transcript.visible()].contains(&ActivityRow::Entry(0)));
+    assert!(!app.transcript.order[app.transcript.visible()].contains(&ActivityRole::Entry.at(0)));
     {
         let mut selection = app.chat_selection.borrow_mut();
         selection.anchor = Some(Position {
@@ -364,7 +365,7 @@ async fn message_footers_copy_source_and_only_date_recorded_replies() {
     let mut renderer = header_renderer();
     for (i, entry) in session.entries.iter().enumerate() {
         let mut ui = iced_runtime::UserInterface::build(
-            app.message_row(session, entry, ActivityRow::Entry(i)),
+            app.message_row(session, entry, ActivityRole::Entry.at(i)),
             iced::Size::new(600., 160.),
             iced_runtime::user_interface::Cache::new(),
             &mut renderer,

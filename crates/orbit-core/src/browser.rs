@@ -44,12 +44,14 @@ pub struct Status {
     pub isolated: bool,
     pub user_control: bool,
 }
+type PixelPool = Mutex<Option<Vec<Vec<u8>>>>;
+
 /// Recycled BGRA frame storage. Dropping the last `Arc` returns the allocation
 /// to its surface pool so steady-state paints avoid multi-megabyte zero-fills.
 #[derive(Debug)]
 pub struct FramePixels {
     data: Vec<u8>,
-    pool: Weak<Mutex<Vec<Vec<u8>>>>,
+    pool: Weak<PixelPool>,
 }
 impl std::ops::Deref for FramePixels {
     type Target = [u8];
@@ -61,7 +63,8 @@ impl Drop for FramePixels {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.upgrade()
             && self.data.capacity() <= MAX_FRAME_BYTES
-            && let Ok(mut buffers) = pool.lock()
+            && let Ok(mut state) = pool.lock()
+            && let Some(buffers) = state.as_mut()
             && buffers.len() < 2
         {
             buffers.push(std::mem::take(&mut self.data));
@@ -97,9 +100,6 @@ pub enum UserCommand {
     },
     Viewport {
         fixed: Option<(u32, u32)>,
-    },
-    Visible {
-        show: bool,
     },
     Focus {
         focus: bool,
@@ -162,7 +162,7 @@ pub enum UserCommand {
 struct Surface {
     id: u64,
     file: NamedTempFile,
-    pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    pool: Arc<PixelPool>,
 }
 #[derive(Default)]
 struct Tab {
@@ -495,7 +495,7 @@ impl Browser {
         t.surface = Some(Arc::new(Surface {
             id: key,
             file,
-            pool: Arc::new(Mutex::new(Vec::new())),
+            pool: Arc::default(),
         }));
         if deny {
             s.send(json!({"op":"control","tab":key,"allow":false,"epoch":epoch}))?
@@ -505,10 +505,18 @@ impl Browser {
     pub fn show(self: &Arc<Self>, id: &str, project: &Path) -> Result<()> {
         let mut s = self.state.lock().unwrap();
         let key = self.ensure(&mut s, id, project)?;
-        s.send(json!({"op":"visible","tab":key,"show":true}))
+        s.send(json!({"op":"visible","tab":key,"show":true}))?;
+        let surface = s.tabs[id].surface.as_ref().unwrap();
+        surface.pool.lock().unwrap().get_or_insert_with(Vec::new);
+        Ok(())
     }
     pub fn hide(&self, id: &str) {
-        let _ = self.user(id, UserCommand::Visible { show: false });
+        let s = self.state.lock().unwrap();
+        if let Some(surface) = s.tabs.get(id).and_then(|t| t.surface.as_ref()) {
+            // In-flight frames must not return their buffers to a hidden tab.
+            *surface.pool.lock().unwrap() = None;
+            let _ = s.send(json!({"op":"visible","tab":surface.id,"show":false}));
+        }
     }
     pub fn user(&self, id: &str, command: UserCommand) -> Result<()> {
         let mut msg = serde_json::to_value(command)?;
@@ -753,22 +761,21 @@ impl Browser {
             bail!("Invalid CEF frame dimensions");
         }
         let byte_len = (w as usize) * (h as usize) * 4;
-        let mut pixels = f
-            .pool
-            .lock()
-            .unwrap()
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(byte_len));
-        pixels.resize(byte_len, 0);
-        file.read_exact_at(&mut pixels, 64)?;
+        let mut pixels = FramePixels {
+            data: f
+                .pool
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(Vec::pop)
+                .unwrap_or_default(),
+            pool: Arc::downgrade(&f.pool),
+        };
+        pixels.data.resize(byte_len, 0);
+        file.read_exact_at(&mut pixels.data, 64)?;
         let mut end = [0; 4];
         file.read_exact_at(&mut end, 0)?;
         if u32::from_ne_bytes(end) != seq {
-            if let Ok(mut pool) = f.pool.lock()
-                && pool.len() < 2
-            {
-                pool.push(pixels);
-            }
             return Ok(None);
         }
         let dx = u32::from_ne_bytes(header[28..32].try_into()?);
@@ -781,10 +788,7 @@ impl Browser {
             key,
             width: w,
             height: h,
-            bgra: Arc::new(FramePixels {
-                data: pixels,
-                pool: Arc::downgrade(&f.pool),
-            }),
+            bgra: Arc::new(pixels),
             dirty,
             view: (
                 u32::from_ne_bytes(header[16..20].try_into()?),

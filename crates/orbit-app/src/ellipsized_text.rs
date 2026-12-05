@@ -140,22 +140,8 @@ type Plain = paragraph::Plain<<iced::Renderer as text::Renderer>::Paragraph>;
 /// Fit a selectable prefix of the first hard line. The caller renders the
 /// ellipsis separately so it never introduces fictitious source byte offsets.
 pub fn preview_prefix(value: &str, width: f32, size: f32) -> (&str, bool) {
-    use std::{cell::RefCell, num::NonZeroUsize};
-
-    type PreviewKey = (String, u32, u32, bool);
-    type PreviewValue = (usize, bool);
-
-    thread_local! {
-        static CACHE: RefCell<lru::LruCache<PreviewKey, PreviewValue>> =
-            RefCell::new(lru::LruCache::new(NonZeroUsize::new(128).unwrap()));
-    }
-
     let line = &value[crate::chat_selection::hard_lines(value).next().unwrap()];
     let continued = line.len() < value.len();
-    let key = (line.to_owned(), width.to_bits(), size.to_bits(), continued);
-    if let Some((len, ellipsis)) = CACHE.with(|cache| cache.borrow_mut().get(&key).copied()) {
-        return (&line[..len], ellipsis);
-    }
     let mut state = State::default();
     fit_line(&mut state, line, width, size, continued, |p, content| {
         p.update(iced::advanced::Text {
@@ -172,17 +158,13 @@ pub fn preview_prefix(value: &str, width: f32, size: f32) -> (&str, bool) {
         p.min_width()
     });
     let fitted = state.paragraph.content();
-    let (len, ellipsis) = if !continued && fitted == line {
-        (line.len(), false)
+    if !continued && fitted == line {
+        (line, false)
     } else if let Some(prefix) = fitted.strip_suffix('…') {
-        (prefix.len(), true)
+        (&line[..prefix.len()], true)
     } else {
-        (0, false)
-    };
-    CACHE.with(|cache| {
-        cache.borrow_mut().put(key, (len, ellipsis));
-    });
-    (&line[..len], ellipsis)
+        ("", false)
+    }
 }
 
 fn fit(

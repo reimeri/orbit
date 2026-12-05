@@ -151,7 +151,7 @@ impl App {
         projected: ActivityRow,
     ) -> Element<'a, Message> {
         let content = self.activity_row(projected);
-        let ActivityRow::Entry(i) = projected else {
+        let Some(i) = projected.entry() else {
             return content;
         };
         let (user, sent_at) = match entry.kind {

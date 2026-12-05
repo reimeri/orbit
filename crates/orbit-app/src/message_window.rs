@@ -17,7 +17,7 @@ use iced::{
     },
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
     ops::Range,
     rc::Rc,
@@ -348,8 +348,18 @@ pub struct Prompt {
     pub window: Window,
     text: Rc<chat_selection::PromptText>,
     attachment_rows: BTreeMap<usize, usize>,
+    // The source is immutable: keep only the last fit per question, not its text.
+    question_previews: RefCell<HashMap<usize, QuestionPreview>>,
     // First hard line of each questionnaire cell, mapped to its role and byte end.
     cells: BTreeMap<usize, (CellRole, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct QuestionPreview {
+    width: f32,
+    size: f32,
+    len: usize,
+    ellipsis: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -446,6 +456,7 @@ impl Prompt {
         Self {
             cells,
             attachment_rows,
+            question_previews: RefCell::default(),
             window: Window {
                 list,
                 starts,
@@ -486,20 +497,36 @@ impl Prompt {
                 .chunk(bytes, entry, size, Length::Fill, selection, paint)
         } else {
             responsive(move |available| {
-                let (prefix, more) =
-                    crate::ellipsized_text::preview_prefix(question, available.width, size);
+                let width = available.width;
+                let mut previews = self.question_previews.borrow_mut();
+                let fit = previews
+                    .get(&start)
+                    .copied()
+                    .filter(|fit| fit.width == width && fit.size == size)
+                    .unwrap_or_else(|| {
+                        let (prefix, ellipsis) =
+                            crate::ellipsized_text::preview_prefix(question, width, size);
+                        let fit = QuestionPreview {
+                            width,
+                            size,
+                            len: prefix.len(),
+                            ellipsis,
+                        };
+                        previews.insert(start, fit);
+                        fit
+                    });
                 let preview = self.text.chunk(
-                    start..start + prefix.len(),
+                    start..start + fit.len,
                     entry,
                     size,
                     Length::Shrink,
                     selection.clone(),
                     paint.clone(),
                 );
-                if prefix.len() == question.len() {
+                if fit.len == question.len() {
                     return preview;
                 }
-                let preview = if more {
+                let preview = if fit.ellipsis {
                     row![preview, text("…").size(size)].into()
                 } else {
                     preview

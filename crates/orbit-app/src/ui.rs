@@ -27,7 +27,7 @@ mod worktrees;
 
 use sidebar::{CollapsedList, CollapsedSection, SidebarRow};
 
-use crate::activity::{self, Row as ActivityRow};
+use crate::activity::{self, Role as ActivityRole, Row as ActivityRow};
 use crate::editor_history::{Direction, Draft as DraftKey, DraftHistories};
 use crate::io_worker::Lane;
 use crate::scrollbar::scroll;
@@ -96,7 +96,7 @@ enum TranscriptKey {
     Entry {
         session: String,
         entry: String,
-        role: std::mem::Discriminant<ActivityRow>,
+        role: ActivityRole,
     },
     Bottom,
 }
@@ -1062,7 +1062,7 @@ impl App {
                 markdown.sync_window(self.catalog.settings.font_size, from);
                 if was_eager
                     && let Some(window) = &mut markdown.window
-                    && let Some(pos) = self.transcript.position(ActivityRow::Entry(index))
+                    && let Some(pos) = self.transcript.position(ActivityRole::Entry.at(index))
                 {
                     window.restore(
                         markdown
@@ -1156,8 +1156,8 @@ impl App {
         let pos = self.transcript.at(self.transcript.offset);
         if let Some(&row) = self.transcript.order.get(pos) {
             let session = self.current_session.as_ref().expect("mounted transcript");
-            let message = match row {
-                ActivityRow::Entry(i) => {
+            let message = match row.entry() {
+                Some(i) => {
                     let id = &session.entries[i].id;
                     self.markdown
                         .get_mut(id)
@@ -2954,10 +2954,7 @@ impl App {
                     let hi = order.partition_point(|&row| row.source() <= end.entry);
                     let entries = order[lo..hi]
                         .iter()
-                        .filter_map(|&row| match row {
-                            ActivityRow::Entry(i) => Some(i),
-                            _ => None,
-                        })
+                        .filter_map(|row| row.entry())
                         .map(|index| {
                             let entry = &session.entries[index];
                             let blocks = match &entry.kind {
@@ -3988,7 +3985,7 @@ impl App {
                     }
                     _ => content,
                 };
-                let row = if let ActivityRow::Entry(_) = projected
+                let row = if projected.role() == ActivityRole::Entry
                     && let Some(window) = self
                         .markdown
                         .get(&entry.id)
@@ -4015,7 +4012,7 @@ impl App {
                     TranscriptKey::Entry {
                         session: session.id.clone(),
                         entry: entry.id.clone(),
-                        role: std::mem::discriminant(&projected),
+                        role: projected.role(),
                     },
                     column![row, space().height(projected.spacing(&session.entries))].into(),
                 ));

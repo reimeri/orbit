@@ -87,7 +87,7 @@ impl App {
         if let Some(find) = &self.find
             && find.reveal.is_some()
             && let Some(at) = find.position()
-            && let Some(pos) = self.transcript.position(ActivityRow::Entry(at.entry))
+            && let Some(pos) = self.transcript.position(ActivityRole::Entry.at(at.entry))
             && !range.contains(&pos)
         {
             self.transcript

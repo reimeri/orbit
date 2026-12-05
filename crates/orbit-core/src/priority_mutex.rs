@@ -63,7 +63,6 @@ impl<T> PriorityMutex<T> {
                     Priority::Foreground => queue.foreground.push_back(ticket),
                     Priority::Background => queue.background.push_back(ticket),
                 }
-                self.changed.notify_all();
                 while !queue.poisoned && queue.granted != Some(ticket) {
                     queue = self.changed.wait(queue).expect("priority queue lock");
                 }
@@ -144,6 +143,7 @@ impl<T> Drop for PriorityGuard<'_, T> {
                 None => {
                     queue.locked = false;
                     queue.foreground_streak = 0;
+                    return;
                 }
             }
         }

@@ -989,7 +989,7 @@ async fn prompt_rail_browses_independently_and_jumps_across_virtualized_history(
     let i = s.entries.index_of(&target).unwrap();
     let label = s.entries[i].text.clone();
     assert!(matches!(s.entries[i].kind, EntryKind::User { .. }));
-    assert!(!app.transcript.order[app.chat_range()].contains(&ActivityRow::Entry(i)));
+    assert!(!app.transcript.order[app.chat_range()].contains(&ActivityRole::Entry.at(i)));
     // Drive the actual jump and settle the newly mounted row measurements.
     let size = Size::new(app.center_dimensions().1, 700.);
     let mut cache = Cache::new();

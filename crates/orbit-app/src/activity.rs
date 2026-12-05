@@ -10,34 +10,45 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Row {
-    Entry(usize),
-    Activity(usize),
-    Execution(usize),
-    Thinking(usize),
-    Working(usize),
+pub enum Role {
+    Entry,
+    Activity,
+    Execution,
+    Thinking,
+    Working,
+}
+
+/// One machine word per key in the transcript's order and position indexes.
+/// Source indices address actual entries; three low bits distinguish their rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Row(usize);
+impl Role {
+    pub fn at(self, source: usize) -> Row {
+        Row((source << 3) | self as usize)
+    }
 }
 impl Row {
     pub fn source(self) -> usize {
-        match self {
-            Self::Entry(i)
-            | Self::Activity(i)
-            | Self::Execution(i)
-            | Self::Thinking(i)
-            | Self::Working(i) => i,
-        }
+        self.0 >> 3
+    }
+    pub fn role(self) -> Role {
+        use Role::*;
+        [Entry, Activity, Execution, Thinking, Working][self.0 & 7]
+    }
+    pub fn entry(self) -> Option<usize> {
+        (self.role() == Role::Entry).then(|| self.source())
     }
     pub fn spacing(self, entries: &History<Entry>) -> f32 {
-        match self {
-            Self::Entry(i) if !is_activity(&entries[i]) => 8.,
-            Self::Activity(_) | Self::Working(_) => 6.,
+        match self.role() {
+            Role::Entry if !is_activity(&entries[self.source()]) => 8.,
+            Role::Activity | Role::Working => 6.,
             _ => 2.,
         }
     }
     pub fn estimate(self, entries: &History<Entry>, font_size: f32, width: f32) -> f32 {
-        match self {
-            Self::Entry(i) if !is_activity(&entries[i]) => {
-                let text = &entries[i].text;
+        match self.role() {
+            Role::Entry if !is_activity(&entries[self.source()]) => {
+                let text = &entries[self.source()].text;
                 // Coarse wrapping and hard breaks are enough to avoid mounting
                 // screens of unrelated prose. Bound work even for a growing reply.
                 let columns = (width / (font_size * 0.5)).max(1.);
@@ -369,32 +380,32 @@ impl Projection {
         let mut rows = Vec::new();
         for (&head, block) in self.blocks.range(start..) {
             if block.summary.is_none() {
-                rows.push(Row::Entry(head));
+                rows.push(Role::Entry.at(head));
                 continue;
             }
-            rows.push(Row::Activity(head));
+            rows.push(Role::Activity.at(head));
             let id = &self.source[head].id;
             if !groups.contains(id) {
                 continue;
             }
             if !block.folded.is_empty() {
-                rows.push(Row::Execution(head));
+                rows.push(Role::Execution.at(head));
             }
             let mut i = head;
             while i < block.range.end {
                 let entry = &self.source[i];
                 if let Some((range, _)) = block.thinking.get(&i) {
-                    rows.push(Row::Thinking(i));
+                    rows.push(Role::Thinking.at(i));
                     if expanded.contains(&entry.id) {
                         for index in range.clone() {
-                            rows.push(Row::Entry(index));
+                            rows.push(Role::Entry.at(index));
                         }
                     }
                     i = range.end;
                     continue;
                 }
                 if !block.folded.contains(&i) || execution.contains(id) {
-                    rows.push(Row::Entry(i));
+                    rows.push(Role::Entry.at(i));
                 }
                 i += 1;
             }
@@ -586,36 +597,36 @@ mod tests {
         assert_eq!(
             rows(&p, &[], &[], &[]),
             vec![
-                Row::Entry(0),
-                Row::Activity(1),
-                Row::Entry(8),
-                Row::Activity(9),
-                Row::Entry(10)
+                Role::Entry.at(0),
+                Role::Activity.at(1),
+                Role::Entry.at(8),
+                Role::Activity.at(9),
+                Role::Entry.at(10)
             ]
         );
         assert_eq!(
             rows(&p, &["r1", "pure"], &[], &["r1"]),
             vec![
-                Row::Entry(0),
-                Row::Activity(1),
-                Row::Execution(1),
-                Row::Thinking(1),
-                Row::Entry(1),
-                Row::Entry(2),
-                Row::Entry(4),
-                Row::Entry(5),
-                Row::Entry(6),
-                Row::Entry(7),
-                Row::Entry(8),
-                Row::Activity(9),
-                Row::Entry(9),
-                Row::Entry(10)
+                Role::Entry.at(0),
+                Role::Activity.at(1),
+                Role::Execution.at(1),
+                Role::Thinking.at(1),
+                Role::Entry.at(1),
+                Role::Entry.at(2),
+                Role::Entry.at(4),
+                Role::Entry.at(5),
+                Role::Entry.at(6),
+                Role::Entry.at(7),
+                Role::Entry.at(8),
+                Role::Activity.at(9),
+                Role::Entry.at(9),
+                Role::Entry.at(10)
             ]
         );
         let raw = rows(&p, &["r1"], &["r1"], &[]);
-        assert!(raw.contains(&Row::Entry(3)));
+        assert!(raw.contains(&Role::Entry.at(3)));
         assert_eq!(
-            raw.iter().filter(|r| **r == Row::Entry(5)).count(),
+            raw.iter().filter(|r| **r == Role::Entry.at(5)).count(),
             1,
             "failed wrapper is not duplicated in execution details"
         );
@@ -716,7 +727,11 @@ mod tests {
         assert_eq!(p.sync(&source), Some(2));
         assert_eq!(
             rows(&p, &[], &[], &[]),
-            vec![Row::Activity(0), Row::Entry(1), Row::Activity(2)]
+            vec![
+                Role::Activity.at(0),
+                Role::Entry.at(1),
+                Role::Activity.at(2)
+            ]
         );
         assert_eq!(
             p.block(0).summary.as_ref().unwrap().tools,
@@ -750,9 +765,9 @@ mod tests {
             *command_status = Some(status);
             p.sync(&source);
             let group = rows(&p, &["outer"], &[], &[]);
-            assert_eq!(group.contains(&Row::Entry(0)), visible);
-            assert_eq!(group.contains(&Row::Execution(0)), !visible);
-            assert!(rows(&p, &["outer"], &["outer"], &[]).contains(&Row::Entry(0)));
+            assert_eq!(group.contains(&Role::Entry.at(0)), visible);
+            assert_eq!(group.contains(&Role::Execution.at(0)), !visible);
+            assert!(rows(&p, &["outer"], &["outer"], &[]).contains(&Role::Entry.at(0)));
         }
     }
     #[test]
@@ -785,18 +800,18 @@ mod tests {
         p.sync(&source);
         let primary = rows(&p, &["outer", "wait1"], &[], &[]);
         assert!(
-            !primary.contains(&Row::Entry(3)),
+            !primary.contains(&Role::Entry.at(3)),
             "successful wait is only execution detail"
         );
         assert!(
-            primary.contains(&Row::Entry(4)),
+            primary.contains(&Role::Entry.at(4)),
             "failed wait remains visible"
         );
         assert!(
-            primary.contains(&Row::Entry(5)) && primary.contains(&Row::Entry(6)),
+            primary.contains(&Role::Entry.at(5)) && primary.contains(&Role::Entry.at(6)),
             "pure JS and its observations remain inspectable"
         );
-        assert!(rows(&p, &["wait1"], &["wait1"], &[]).contains(&Row::Entry(3)));
+        assert!(rows(&p, &["wait1"], &["wait1"], &[]).contains(&Role::Entry.at(3)));
         assert_eq!(p.block(3).summary.as_ref().unwrap().tools, 2);
         assert_eq!(p.block(3).summary.as_ref().unwrap().failed, 0);
     }

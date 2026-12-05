@@ -69,7 +69,7 @@ async fn formatted_tool_copy_and_raw_disclosure_survive_viewport_eviction() {
         }
         // Evict the rendered tool cache: Copy must reconstruct the same document.
         app.transcript.viewport = 1.;
-        app.transcript.measure(ActivityRow::Entry(1), 2000.);
+        app.transcript.measure(ActivityRole::Entry.at(1), 2000.);
         app.transcript.end();
         app.prepare_visible();
         assert!(!app.outputs.contains_key("formatted-tool"));
