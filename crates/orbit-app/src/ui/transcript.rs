@@ -27,14 +27,12 @@ impl App {
             .order
             .last()
             .copied()
-            .map(ActivityRow::from_id)
             .filter(|row| matches!(row, ActivityRow::Working(_)));
         if changed.is_none() && previous == working {
             return;
         }
         let start = changed.unwrap_or(session.entries.len());
-        let position = self.transcript.order.partition_point(|&id| {
-            let row = ActivityRow::from_id(id);
+        let position = self.transcript.order.partition_point(|&row| {
             !matches!(row, ActivityRow::Working(_)) && row.source() < start
         });
         let rows = self.transcript_rows(start, session, working);
@@ -45,7 +43,7 @@ impl App {
             .map(|(a, b)| a.entry.min(b.entry)..=a.entry.max(b.entry));
         drop(selection);
         if let Some(selected) = selected {
-            let selected_entry = |id| match ActivityRow::from_id(id) {
+            let selected_entry = |row| match row {
                 ActivityRow::Entry(i) if selected.contains(&i) => Some(i),
                 _ => None,
             };
@@ -53,7 +51,7 @@ impl App {
                 .iter()
                 .copied()
                 .filter_map(selected_entry)
-                .eq(rows.iter().map(|(id, _)| *id).filter_map(selected_entry))
+                .eq(rows.iter().map(|(row, _)| *row).filter_map(selected_entry))
             {
                 self.chat_selection.borrow_mut().clear();
             }
@@ -87,7 +85,7 @@ impl App {
         start: usize,
         session: &Session,
         working: Option<ActivityRow>,
-    ) -> Vec<(usize, f32)> {
+    ) -> Vec<(ActivityRow, f32)> {
         let settings = &self.catalog.settings;
         let width = (self.center_dimensions().1 - 2. * self.chat_inset()).min(settings.chat_width);
         self.activity
@@ -100,12 +98,11 @@ impl App {
             .into_iter()
             .chain(working)
             .map(|row| {
-                let id = row.id();
-                let height = self.transcript.position(id).map_or_else(
+                let height = self.transcript.position(row).map_or_else(
                     || row.estimate(&session.entries, settings.font_size, width),
                     |pos| self.transcript.height(pos),
                 );
-                (id, height)
+                (row, height)
             })
             .collect()
     }
@@ -113,7 +110,7 @@ impl App {
         let Some(index) = self.current().and_then(|s| s.entries.index_of(entry)) else {
             return Task::none();
         };
-        let Some(pos) = self.transcript.position(index) else {
+        let Some(pos) = self.transcript.position(ActivityRow::Entry(index)) else {
             return Task::none();
         };
         // Near the tail the prompt may not reach the top of the pane. Mount
@@ -134,17 +131,15 @@ impl App {
     }
     pub(super) fn measure_row(
         &mut self,
-        index: usize,
+        row: ActivityRow,
         height: f32,
         inner: Option<f32>,
     ) -> Task<Message> {
-        let spacing = self
-            .current()
-            .map_or(8., |s| ActivityRow::from_id(index).spacing(&s.entries));
+        let spacing = self.current().map_or(8., |s| row.spacing(&s.entries));
         let visible = self.transcript.visible();
         // Decide which layer owns the anchor using the SAME pre-measurement
         // row bounds, including when a resizing row crosses the viewport edge.
-        let Some(pos) = self.transcript.position(index) else {
+        let Some(pos) = self.transcript.position(row) else {
             return Task::none();
         };
         let height = height + spacing;
@@ -156,7 +151,7 @@ impl App {
         } else {
             0.
         };
-        let corrected = self.transcript.measure(index, height);
+        let corrected = self.transcript.measure(row, height);
         if self.auto_scroll && size_changed {
             self.transcript.end();
             self.prepare_visible();
@@ -200,12 +195,10 @@ impl App {
         if let Some(session) = &self.current_session {
             let visible: Vec<_> = self
                 .chat_range()
-                .filter_map(
-                    |pos| match ActivityRow::from_id(self.transcript.order[pos]) {
-                        ActivityRow::Entry(i) => Some((pos, i)),
-                        _ => None,
-                    },
-                )
+                .filter_map(|pos| match self.transcript.order[pos] {
+                    ActivityRow::Entry(i) => Some((pos, i)),
+                    _ => None,
+                })
                 .collect();
             let ids: HashSet<_> = visible
                 .iter()

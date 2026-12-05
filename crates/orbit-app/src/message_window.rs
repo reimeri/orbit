@@ -175,7 +175,13 @@ impl Window {
         );
     }
 
-    pub fn restore(&mut self, known: Heights, outer: &List, position: usize, follow_end: bool) {
+    pub fn restore<Id: Copy + Eq + std::hash::Hash>(
+        &mut self,
+        known: Heights,
+        outer: &List<Id>,
+        position: usize,
+        follow_end: bool,
+    ) {
         self.list.offset = 0.;
         for (&i, &h) in &known {
             self.list.measure(i, h);

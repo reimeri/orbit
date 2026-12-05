@@ -50,7 +50,7 @@ new file mode 100644
 index 0000000..e0e900b
 --- /dev/null
 +++ b/src/platform_impl/linux/wayland/data_device.rs
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,426 @@
 +//! Ordinary wl_data_device offers for file drops and image paste. Own dropped
 +//! offers until their transfers finish, independently of the next drag/selection.
 +mod uri_list;
@@ -315,7 +315,12 @@ index 0000000..e0e900b
 +        _: &Connection,
 +        _: &QueueHandle<Self>,
 +    ) {
-+        let device = state.data_devices.get_mut(&device.id()).unwrap();
++        let Some(device) = state.data_devices.get_mut(&device.id()) else {
++            if let wl_data_device::Event::DataOffer { id } = event {
++                id.destroy();
++            }
++            return;
++        };
 +        match event {
 +            wl_data_device::Event::DataOffer { id } => {
 +                device.pending.insert(id.id(), Offer(id));
@@ -328,18 +333,16 @@ index 0000000..e0e900b
 +            } => {
 +                device.drag = None;
 +                if let Some(id) = id {
-+                    let offer = device.pending.remove(&id.id()).unwrap();
++                    let Some(offer) = device.pending.remove(&id.id()) else {
++                        return;
++                    };
 +                    let window = make_wid(&surface);
 +                    let supported = state.windows.borrow().contains_key(&window)
 +                        && offer
 +                            .0
 +                            .data::<Mutex<OfferInfo>>()
-+                            .unwrap()
-+                            .lock()
-+                            .unwrap()
-+                            .mimes
-+                            .iter()
-+                            .any(|m| m == URI_MIME);
++                            .and_then(|info| info.lock().ok())
++                            .is_some_and(|info| info.mimes.iter().any(|m| m == URI_MIME));
 +                    offer
 +                        .0
 +                        .accept(serial, supported.then(|| URI_MIME.to_owned()));
@@ -360,7 +363,9 @@ index 0000000..e0e900b
 +                device.drag = None;
 +            }
 +            wl_data_device::Event::Selection { id } => {
-+                device.selection = id.map(|id| Arc::new(device.pending.remove(&id.id()).unwrap()));
++                device.selection = id
++                    .and_then(|id| device.pending.remove(&id.id()))
++                    .map(Arc::new);
 +                if let Some(f) = FOCUS.lock().unwrap().as_mut().filter(|f| f.seat == device.seat) {
 +                    f.selection = device.selection.clone();
 +                }
@@ -371,11 +376,8 @@ index 0000000..e0e900b
 +                        && offer
 +                            .0
 +                            .data::<Mutex<OfferInfo>>()
-+                            .unwrap()
-+                            .lock()
-+                            .unwrap()
-+                            .action
-+                            != DndAction::Copy
++                            .and_then(|info| info.lock().ok())
++                            .is_none_or(|info| info.action != DndAction::Copy)
 +                    {
 +                        return;
 +                    }

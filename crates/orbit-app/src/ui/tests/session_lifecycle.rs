@@ -148,7 +148,11 @@ async fn pending_transitions_block_stale_edits_autosaves_and_measurements() {
         ),
     )
     .await;
-    dispatch(&mut app, Message::RowSize(old_epoch, 0, 100000.)).await;
+    dispatch(
+        &mut app,
+        Message::RowSize(old_epoch, ActivityRow::Entry(0), 100000.),
+    )
+    .await;
     assert_eq!(app.transcript.offset, offset);
     dispatch(&mut app, Message::Select(first.clone())).await;
     assert_eq!(app.editor.text(), "a");

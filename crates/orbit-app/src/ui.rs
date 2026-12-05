@@ -4,11 +4,14 @@ mod capture;
 mod changes;
 mod chat_scrollbar;
 mod composer;
+mod events;
 pub(crate) mod find;
+mod footer;
 mod forks;
 mod imports;
 #[cfg(any(test, feature = "staged-capture"))]
 mod marketing;
+mod modals;
 mod notes;
 mod panel_slide;
 mod panels;
@@ -93,7 +96,7 @@ enum TranscriptKey {
     Entry {
         session: String,
         entry: String,
-        role: usize,
+        role: std::mem::Discriminant<ActivityRow>,
     },
     Bottom,
 }
@@ -108,7 +111,7 @@ struct Disclosures {
 
 // Only keep geometry for the row being read, not an inactive transcript.
 struct ChatPosition {
-    row: usize,
+    row: ActivityRow,
     inside: f32,
     height: f32,
     message: Option<(String, crate::message_window::Heights)>,
@@ -223,6 +226,7 @@ fn transcript_run_key(entry: &Entry) -> Option<RunKey<'_>> {
 }
 
 /// Parts of the displayed frame supplied by the capture instead of the harness.
+#[cfg(any(test, feature = "staged-capture"))]
 #[derive(Default)]
 struct SmokeFixtures {
     questionnaire: Option<String>,
@@ -245,7 +249,7 @@ pub struct App {
     acknowledging_completion: HashSet<String>,
     pruning_activity: bool,
     usage_summary: Option<Result<Arc<orbit_core::store::activity::Summary>, String>>,
-    transcript: crate::virtual_list::List,
+    transcript: crate::virtual_list::List<ActivityRow>,
     activity: activity::Projection,
     details: Disclosures,
     parked_details: HashMap<String, Disclosures>,
@@ -353,6 +357,7 @@ pub struct App {
     launch: crate::Launch,
     #[cfg(any(test, feature = "staged-capture"))]
     smoke_stage: usize,
+    #[cfg(any(test, feature = "staged-capture"))]
     smoke_fixtures: SmokeFixtures,
     #[cfg(any(test, feature = "staged-capture"))]
     screenshot_check: Option<crate::screenshot_check::Check>,
@@ -557,10 +562,10 @@ pub enum Message {
     ChatRail(u64, chat_scrollbar::Action),
     JumpToLatest,
     JumpToPrompt(String),
-    RowSize(u64, usize, f32),
+    RowSize(u64, ActivityRow, f32),
     RowGeometry(
         u64,
-        usize,
+        ActivityRow,
         Arc<Entry>,
         f32,
         Option<crate::message_window::Geometry>,
@@ -761,6 +766,7 @@ impl App {
             launch,
             #[cfg(any(test, feature = "staged-capture"))]
             smoke_stage: 0,
+            #[cfg(any(test, feature = "staged-capture"))]
             smoke_fixtures: SmokeFixtures::default(),
             #[cfg(any(test, feature = "staged-capture"))]
             screenshot_check: None,
@@ -861,7 +867,16 @@ impl App {
         let Some(h) = &self.harness else {
             return;
         };
-        let mut active = self.smoke_fixtures.questionnaire.clone();
+        let mut active: Option<String> = {
+            #[cfg(any(test, feature = "staged-capture"))]
+            {
+                self.smoke_fixtures.questionnaire.clone()
+            }
+            #[cfg(not(any(test, feature = "staged-capture")))]
+            {
+                None
+            }
+        };
         self.questionnaires
             .retain(|id, draft| draft.owner.is_some() || Some(id) == active.as_ref());
         if active.is_none()
@@ -918,7 +933,17 @@ impl App {
         if catalog_revision != self.catalog_revision {
             self.catalog_revision = catalog_revision;
             self.child_statuses = h.child_statuses();
-            if !self.smoke_fixtures.sidebar {
+            let sidebar_fixture = {
+                #[cfg(any(test, feature = "staged-capture"))]
+                {
+                    self.smoke_fixtures.sidebar
+                }
+                #[cfg(not(any(test, feature = "staged-capture")))]
+                {
+                    false
+                }
+            };
+            if !sidebar_fixture {
                 self.sessions = h.summaries();
                 let owners: HashSet<_> = self
                     .sessions
@@ -939,7 +964,17 @@ impl App {
             }
         }
         // Keep the outgoing view mounted until Selected commits the destination.
-        if self.switching_session || self.smoke_fixtures.transcript {
+        let transcript_fixture = {
+            #[cfg(any(test, feature = "staged-capture"))]
+            {
+                self.smoke_fixtures.transcript
+            }
+            #[cfg(not(any(test, feature = "staged-capture")))]
+            {
+                false
+            }
+        };
+        if self.switching_session || transcript_fixture {
             return false;
         }
         let h = self.harness.as_ref().expect("harness");
@@ -1027,7 +1062,7 @@ impl App {
                 markdown.sync_window(self.catalog.settings.font_size, from);
                 if was_eager
                     && let Some(window) = &mut markdown.window
-                    && let Some(pos) = self.transcript.position(index)
+                    && let Some(pos) = self.transcript.position(ActivityRow::Entry(index))
                 {
                     window.restore(
                         markdown
@@ -1121,7 +1156,7 @@ impl App {
         let pos = self.transcript.at(self.transcript.offset);
         if let Some(&row) = self.transcript.order.get(pos) {
             let session = self.current_session.as_ref().expect("mounted transcript");
-            let message = match ActivityRow::from_id(row) {
+            let message = match row {
                 ActivityRow::Entry(i) => {
                     let id = &session.entries[i].id;
                     self.markdown
@@ -1823,10 +1858,13 @@ impl App {
                         self.release_inactive_sessions();
                         // Selection hands the view back to the harness, even when no
                         // catalog revision changed while a fixture owned the sidebar.
-                        if self.smoke_fixtures.sidebar {
-                            self.catalog_revision = u64::MAX;
+                        #[cfg(any(test, feature = "staged-capture"))]
+                        {
+                            if self.smoke_fixtures.sidebar {
+                                self.catalog_revision = u64::MAX;
+                            }
+                            self.smoke_fixtures = SmokeFixtures::default();
                         }
-                        self.smoke_fixtures = SmokeFixtures::default();
                         self.view_epoch = self.view_epoch.wrapping_add(1);
                         self.context_menu = None;
                         if self.current_session.as_ref().map(|s| &s.id) != self.selected.as_ref() {
@@ -2225,7 +2263,10 @@ impl App {
                     if let Some(resolution) = update.resolution {
                         let Some(session) = draft.owner.clone() else {
                             // A staged panel has no stored request to resolve.
-                            self.smoke_fixtures.questionnaire = None;
+                            #[cfg(any(test, feature = "staged-capture"))]
+                            {
+                                self.smoke_fixtures.questionnaire = None;
+                            }
                             self.sync_questionnaires();
                             return Task::none();
                         };
@@ -2909,13 +2950,11 @@ impl App {
                         theme::markdown_style(&self.preset().theme),
                     );
                     let order = &self.transcript.order;
-                    let lo = order
-                        .partition_point(|&id| ActivityRow::from_id(id).source() < start.entry);
-                    let hi =
-                        order.partition_point(|&id| ActivityRow::from_id(id).source() <= end.entry);
+                    let lo = order.partition_point(|&row| row.source() < start.entry);
+                    let hi = order.partition_point(|&row| row.source() <= end.entry);
                     let entries = order[lo..hi]
                         .iter()
-                        .filter_map(|&id| match ActivityRow::from_id(id) {
+                        .filter_map(|&row| match row {
                             ActivityRow::Entry(i) => Some(i),
                             _ => None,
                         })
@@ -3177,257 +3216,7 @@ impl App {
                     },
                 ));
             }
-            Message::Event(event) => match event {
-                iced::Event::Window(window::Event::Rescaled(s)) => {
-                    return self.browser_action(browser::Action::Scale(s));
-                }
-                iced::Event::Window(window::Event::Focused) => {
-                    let was_paused = std::mem::replace(&mut self.poll_paused, false);
-                    self.window_focused = true;
-                    self.acknowledge_focused_completion();
-                    if was_paused && self.current().is_some() {
-                        return self.refresh_git();
-                    }
-                }
-                iced::Event::Window(window::Event::Unfocused) => {
-                    self.window_focused = false;
-                    self.poll_paused = true;
-                    if self.drag.take().is_some() {
-                        self.save_catalog();
-                    }
-                    self.browser.menu = None;
-                    if matches!(
-                        self.context_menu,
-                        Some(ContextMenu::Panels(_) | ContextMenu::At(MenuTarget::Spelling(..), _))
-                    ) {
-                        self.context_menu = None;
-                    }
-                    self.cancel_import_send(
-                        "Pending send cancelled because the window lost focus.",
-                    );
-                    self.histories.active.separate();
-                    if let Some(draft) = self
-                        .active_questionnaire
-                        .as_ref()
-                        .and_then(|id| self.questionnaires.get_mut(id))
-                    {
-                        draft.separate_edits();
-                    }
-                }
-                iced::Event::Window(window::Event::FileDropped(path)) => {
-                    if self.active_questionnaire.is_some() {
-                        self.answer_import(Some(path), false);
-                    } else {
-                        self.import(Some(path));
-                    }
-                }
-                iced::Event::Mouse(mouse::Event::CursorMoved { position })
-                | iced::Event::Touch(iced::touch::Event::FingerMoved { position, .. }) => {
-                    if let Some((right, start, width)) = self.drag {
-                        self.view_epoch = self.view_epoch.wrapping_add(1);
-                        self.sidebar_epoch = self.sidebar_epoch.wrapping_add(1);
-                        let delta = position.x - start;
-                        if right {
-                            let value =
-                                (width - delta).clamp(260., self.max_panel_width().max(260.));
-                            if self.right_panel == Some(RightPanel::Browser) {
-                                self.browser.expanded = false;
-                            }
-                            self.catalog.settings.settings_width = value;
-                            self.settings.settings_width = value;
-                        } else {
-                            let limit = (self.window_width * 0.4).clamp(160., 600.);
-                            let value = (width + delta).clamp(160., limit);
-                            self.catalog.settings.sidebar_width = value;
-                            self.settings.sidebar_width = value;
-                        }
-                    }
-                }
-                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-                | iced::Event::Touch(
-                    iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. },
-                ) => {
-                    if self.drag.take().is_some() {
-                        self.save_catalog();
-                    }
-                }
-                iced::Event::Window(window::Event::Resized(size)) => {
-                    self.view_epoch = self.view_epoch.wrapping_add(1);
-                    self.sidebar_epoch = self.sidebar_epoch.wrapping_add(1);
-                    if (self.window_width - size.width).abs() >= 0.5 {
-                        self.message_heights.clear();
-                    }
-                    self.window_width = size.width;
-                    self.window_height = size.height;
-                }
-                iced::Event::Window(window::Event::CloseRequested) => {
-                    if self.notes.reading_clipboard()
-                        || self
-                            .harness
-                            .as_ref()
-                            .is_some_and(|h| h.all().iter().any(|c| c.is_executing()))
-                    {
-                        self.modal = Some(Modal::Quit);
-                    } else {
-                        return self.quit();
-                    }
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key,
-                    physical_key,
-                    modifiers,
-                    repeat,
-                    ..
-                }) => {
-                    if self.close_requested {
-                        return Task::none();
-                    }
-                    // Holding Escape must not dismiss the next request or stop the agent.
-                    if repeat && key == keyboard::Key::Named(keyboard::key::Named::Escape) {
-                        return Task::none();
-                    }
-                    if let Some(ContextMenu::Panels(cursor)) = self.context_menu {
-                        return self.panel_menu_key(cursor, key, modifiers, repeat);
-                    }
-                    if self.browser.menu.is_some() {
-                        if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
-                            self.browser.menu = None;
-                        }
-                        return Task::none();
-                    }
-                    if self.browser.page_focused()
-                        && self.modal.is_none()
-                        && self.context_menu.is_none()
-                    {
-                        return Task::none();
-                    }
-                    if self.worktrees.popup.is_some() {
-                        return self.worktree_key(key);
-                    }
-                    if self.footer_menu_open {
-                        if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
-                            self.footer_menu_open = false;
-                        }
-                        return Task::none();
-                    }
-                    if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
-                        self.histories.active.separate();
-                        // One central Escape handler preserves modal/search shortcuts
-                        // even when their native text inputs capture the key.
-                        let close_search = if self.find.is_some() {
-                            Some(Message::Find(find::Action::Close))
-                        } else {
-                            self.search_active.then_some(Message::ToggleSearch)
-                        };
-                        if self.file_completion_enabled() && self.file_completion.is_open() {
-                            if let Some(close_search) = close_search {
-                                // Both controls are visible. The composer keeps focus on
-                                // Escape, whereas a native search input releases it.
-                                return widget::operation::is_focused("composer").map(
-                                    move |focused| {
-                                        if focused {
-                                            Message::FileCompletion(
-                                                crate::file_completion::Message::Dismiss,
-                                            )
-                                        } else {
-                                            close_search.clone()
-                                        }
-                                    },
-                                );
-                            }
-                            self.file_completion.dismiss();
-                            return Task::none();
-                        }
-                        if self.context_menu.take().is_some() {
-                        } else if self.modal.is_some() {
-                            return self.update_inner(Message::Dismiss);
-                        } else if self.browser.find_open() {
-                            return self.browser_action(browser::Action::EndFind);
-                        } else if let Some(close_search) = close_search {
-                            return self.update_inner(close_search);
-                        } else if self.right_panel == Some(RightPanel::Worktrees) {
-                            let action = if self.worktrees.bases {
-                                worktrees::Action::Bases
-                            } else if self.worktrees.confirm.is_some() {
-                                worktrees::Action::CancelRemove
-                            } else {
-                                worktrees::Action::Panel
-                            };
-                            return self.worktree_action(action);
-                        } else if self.right_panel == Some(RightPanel::Notes)
-                            && self.notes.cancel_image_confirmation()
-                        {
-                            return Task::none();
-                        } else if self.right_panel.is_some() {
-                            self.set_right_panel(None);
-                        } else if let Some(id) = &self.active_questionnaire {
-                            return self.update_inner(Message::Questionnaire(
-                                id.clone(),
-                                questionnaire::Message {
-                                    question: self.questionnaires[id].current,
-                                    action: questionnaire::Action::Dismiss,
-                                },
-                            ));
-                        } else {
-                            if let (Some(h), Some(id)) = (&self.harness, &self.selected)
-                                && (h.get(id).is_some_and(|s| s.is_executing())
-                                    || h.active_children(id) > 0)
-                            {
-                                self.stop_agent(id.clone());
-                            }
-                            self.acknowledge_selected_attention();
-                        }
-                    } else if key == keyboard::Key::Named(keyboard::key::Named::F4)
-                        && modifiers.is_empty()
-                        && !repeat
-                        && self.modal.is_none()
-                        && self.context_menu.is_none()
-                    {
-                        self.file_completion.dismiss();
-                        self.context_menu = Some(ContextMenu::Panels(Some(0)));
-                    } else if key.as_ref() == keyboard::Key::Character(",")
-                        && modifiers == keyboard::Modifiers::CTRL
-                        && self.modal.is_none()
-                        && self.context_menu.is_none()
-                        && self.active_questionnaire.is_none()
-                    {
-                        if self.right_panel != Some(RightPanel::Settings) {
-                            self.set_right_panel(Some(RightPanel::Settings));
-                        }
-                        return self.update_inner(Message::SettingsTab(SettingsTab::Account));
-                    } else if key.to_latin(physical_key).map(|c| c.to_ascii_lowercase())
-                        == Some('f')
-                        && modifiers == keyboard::Modifiers::CTRL
-                    {
-                        return self.find_action(find::Action::Open);
-                    } else if self.find.is_some()
-                        && self.modal.is_none()
-                        && self.context_menu.is_none()
-                        && key == keyboard::Key::Named(keyboard::key::Named::Enter)
-                        && matches!(
-                            modifiers,
-                            keyboard::Modifiers::NONE | keyboard::Modifiers::SHIFT
-                        )
-                    {
-                        return widget::operation::is_focused("conversation-find").then(
-                            move |focused| {
-                                if focused {
-                                    Task::done(Message::Find(find::Action::Step(modifiers.shift())))
-                                } else {
-                                    Task::none()
-                                }
-                            },
-                        );
-                    } else if self.modal.is_none()
-                        && self.context_menu.is_none()
-                        && modifiers == keyboard::Modifiers::CTRL
-                        && key.to_latin(physical_key).map(|c| c.to_ascii_lowercase()) == Some('n')
-                    {
-                        self.select(Selection::Picker);
-                    }
-                }
-                _ => {}
-            },
+            Message::Event(event) => return self.handle_event(event),
             Message::WindowOpened(id) => {
                 self.window_id = Some(id);
                 return Task::batch([
@@ -4128,156 +3917,6 @@ impl App {
             layers.into()
         }
     }
-    fn resize_handles(&self) -> Element<'_, Message> {
-        let handle = |right| {
-            mouse_area(space().width(DIVIDER_HIT_WIDTH).height(Fill))
-                .on_press(Message::Press(Press::Resize(right)))
-                .interaction(mouse::Interaction::ResizingHorizontally)
-        };
-        // Only the line occupies layout space. Its transparent grab area overlaps both neighbors.
-        let mut handles = row![
-            space().width(self.sidebar_width() - DIVIDER_OVERLAP),
-            handle(false),
-            space().width(Fill)
-        ];
-        if self.right_panel.is_some() && self.panel_motion.is_none() {
-            handles = handles
-                .push(handle(true))
-                .push(space().width(RAIL_WIDTH + self.panel_width() - DIVIDER_OVERLAP));
-        }
-        handles.into()
-    }
-
-    fn parent_id(&self) -> Option<&str> {
-        self.current().map(|s| {
-            s.child
-                .as_ref()
-                .map_or(s.id.as_str(), |c| c.parent_id.as_str())
-        })
-    }
-    fn agent_count(&self) -> usize {
-        self.parent_id()
-            .and_then(|id| self.harness.as_ref().map(|h| h.active_children(id)))
-            .unwrap_or(0)
-    }
-    fn max_panel_width(&self) -> f32 {
-        self.window_width / 2.
-    }
-
-    fn panel_width(&self) -> f32 {
-        if self.presented_panel() == Some(&RightPanel::Browser) && self.presented_browser().expanded
-        {
-            self.max_panel_width()
-        } else {
-            self.catalog
-                .settings
-                .settings_width
-                .min(self.max_panel_width())
-        }
-    }
-
-    fn panel_container<'a>(&self, content: widget::Column<'a, Message>) -> Element<'a, Message> {
-        container(content)
-            .padding(iced::Padding::new(RIGHT_PANEL_PADDING).right(theme::SCROLLBAR_EDGE_INSET))
-            .width(self.panel_width())
-            .height(Fill)
-            .into()
-    }
-
-    fn agents_panel(&self) -> Element<'_, Message> {
-        let colors = &self.preset().colors;
-        let mut content = column![
-            right_panel_header("Agents"),
-            text(format!("{} running", self.agent_count()))
-                .size(12)
-                .style(theme::muted)
-        ]
-        .spacing(14);
-        let runs = self
-            .parent_id()
-            .and_then(|id| self.harness.as_ref().map(|h| h.subagent_runs(id)))
-            .unwrap_or_default();
-        let mut cards = column![].spacing(10);
-        for run in runs {
-            let elapsed = run
-                .finished
-                .unwrap_or_else(orbit_core::store::now)
-                .saturating_sub(run.started);
-            let activity = self
-                .harness
-                .as_ref()
-                .and_then(|h| h.get(&run.session_id))
-                .filter(|_| run.status == orbit_core::agent::subagents::RunStatus::Running)
-                .map(|c| c.status().to_string());
-            let status_color = if run.status.needs_attention() {
-                colors.danger
-            } else if activity.is_some() {
-                colors.accent
-            } else {
-                colors.muted
-            };
-            let status = activity.as_deref().unwrap_or(run.status.label());
-            let config = &run.configuration;
-            let name = model(&config.model).map_or(config.model.as_str(), |m| m.name);
-            let metadata = format!("{name} · {} · {elapsed}s", config.effort);
-            let card_content = column![
-                row![
-                    text(run.profile.label()).size(13),
-                    container(crate::ellipsized_text::shrinking_ellipsized_text(
-                        status,
-                        11.,
-                        Some(status_color)
-                    ))
-                    .align_right(Fill),
-                ]
-                .spacing(10)
-                .align_y(iced::Center),
-                row![
-                    ellipsized_text(&run.title, 13., None),
-                    text(metadata)
-                        .size(10)
-                        .style(theme::muted)
-                        .wrapping(text::Wrapping::None),
-                ]
-                .spacing(10)
-                .align_y(iced::Center),
-            ]
-            .spacing(7);
-            cards = cards.push(
-                theme::button(card_content)
-                    .on_press(Message::Select(run.session_id))
-                    .padding(12)
-                    .width(Fill)
-                    .style(theme::panel_card_button),
-            );
-        }
-        content = content.push(scroll(cards).height(Fill));
-        self.panel_container(content)
-    }
-
-    fn attachment_strip<'a>(
-        &'a self,
-        media: &[orbit_core::chat_attachment::ChatAttachment],
-        owner: Option<imports::Owner>,
-        remove: impl Fn(usize) -> Message,
-    ) -> Option<Element<'a, Message>> {
-        let mut pending = self.imports.tiles(owner).peekable();
-        if media.is_empty() && pending.peek().is_none() {
-            return None;
-        }
-        let tiles = media
-            .iter()
-            .enumerate()
-            .map(|(i, m)| self.image_view.attachment(m, remove(i)))
-            .chain(pending.map(crate::image_view::PendingAttachment::view));
-        Some(
-            column![
-                crate::scrollbar::horizontal(row(tiles).spacing(8)),
-                space().height(10)
-            ]
-            .into(),
-        )
-    }
 
     fn center(&self) -> Element<'_, Message> {
         let colors = &self.preset().colors;
@@ -4327,15 +3966,14 @@ impl App {
             let boundary = session.origin.as_ref().map(|o| {
                 self.transcript
                     .order
-                    .partition_point(|&id| ActivityRow::from_id(id).source() < o.inherited)
+                    .partition_point(|&row| row.source() < o.inherited)
             });
             if self.transcript.order.is_empty()
                 && let Some(o) = &session.origin
             {
                 children.push((TranscriptKey::ForkPoint, self.fork_separator(o)));
             }
-            for (position, &index) in range.clone().zip(&self.transcript.order[range.clone()]) {
-                let projected = ActivityRow::from_id(index);
+            for (position, &projected) in range.clone().zip(&self.transcript.order[range.clone()]) {
                 let entry = &session.entries[projected.source()];
                 // Resize-only sensors measure every mounted row, even outside the
                 // viewport. Adding on_show would gate measurements on visibility,
@@ -4362,7 +4000,7 @@ impl App {
                     window.observe_row(content, expected, move |height, geometry| {
                         Message::RowGeometry(
                             epoch,
-                            index,
+                            projected,
                             session.entries.shared(projected.source()),
                             height,
                             geometry,
@@ -4370,14 +4008,14 @@ impl App {
                     })
                 } else {
                     widget::sensor(content)
-                        .on_resize(move |size| Message::RowSize(epoch, index, size.height))
+                        .on_resize(move |size| Message::RowSize(epoch, projected, size.height))
                         .into()
                 };
                 children.push((
                     TranscriptKey::Entry {
                         session: session.id.clone(),
                         entry: entry.id.clone(),
-                        role: index - projected.source(),
+                        role: std::mem::discriminant(&projected),
                     },
                     column![row, space().height(projected.spacing(&session.entries))].into(),
                 ));
@@ -4648,749 +4286,6 @@ impl App {
         column![chat, self.chat_lane(compose, 0.)]
             .width(Fill)
             .height(Fill)
-            .into()
-    }
-
-    fn sidebar_width(&self) -> f32 {
-        self.catalog
-            .settings
-            .sidebar_width
-            .min(self.window_width * 0.4)
-    }
-
-    fn center_dimensions(&self) -> (f32, f32) {
-        let left = self.sidebar_width() + DIVIDER_LINE_WIDTH;
-        let right = RAIL_WIDTH + self.revealed_panel_width();
-        (left, self.window_width - left - right)
-    }
-
-    fn chat_inset(&self) -> f32 {
-        if self.center_dimensions().1 < 240. {
-            crate::scrollbar::GUTTER
-        } else {
-            24.
-        }
-    }
-
-    fn chat_lane<'a>(
-        &self,
-        content: impl Into<Element<'a, Message>>,
-        reserved_right: f32,
-    ) -> Element<'a, Message> {
-        // The transcript's scroll wrapper has already supplied part of the right inset.
-        let inset = self.chat_inset();
-        container(
-            container(content)
-                .max_width(self.catalog.settings.chat_width)
-                .width(Fill),
-        )
-        .center_x(Fill)
-        .padding(
-            iced::Padding::ZERO
-                .left(inset)
-                .right(inset - reserved_right),
-        )
-        .into()
-    }
-
-    fn model_selector(&self, session: &Session, running: bool) -> Element<'_, Message> {
-        let label = format!(
-            "{} {}",
-            model(&session.model).expect("catalog model").name,
-            effort_name(&session.effort)
-        );
-        let width = (text_width(&label, 12.).ceil() + 28. + if session.fast { 16. } else { 0. })
-            .min(
-                self.center_dimensions().1
-                    - 2. * self.chat_inset()
-                    - 2. * TOOLBAR_INSET
-                    - TOOLBAR_BUTTON_HEIGHT,
-            );
-        let mut contents = row![ellipsized_text(&label, 12., None)]
-            .spacing(4)
-            .height(Fill)
-            .align_y(iced::Center);
-        if session.fast {
-            contents = contents.push(Icon::Zap.view(12.));
-        }
-        let chevron = if self.footer_menu_open {
-            Icon::ChevronUp
-        } else {
-            Icon::ChevronDown
-        };
-        theme::button(contents.push(chevron.view(12.)))
-            .width(width)
-            .height(TOOLBAR_BUTTON_HEIGHT)
-            .padding([4, 6])
-            .style(|theme, status| {
-                if self.footer_menu_open {
-                    return secondary(theme, widget::button::Status::Pressed);
-                }
-                let mut style = secondary(theme, status);
-                if status != widget::button::Status::Pressed {
-                    style.background = None;
-                }
-                style
-            })
-            // The dismiss layer handles a second press; don't reopen on release.
-            .on_press_maybe(
-                (!self.footer_menu_open && !running).then_some(Message::ToggleFooterMenu),
-            )
-            .into()
-    }
-
-    fn session_project_label(
-        &self,
-        checkout: &Path,
-        size: f32,
-    ) -> (String, Element<'static, Message>) {
-        let path = self.catalog.project_origin(checkout);
-        let name = self
-            .catalog
-            .projects
-            .iter()
-            .find(|p| p.path == path)
-            .map(Project::name)
-            .unwrap_or_else(|| {
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned()
-            });
-        let badge = project_badge_sized(path, &name, size);
-        (name, badge)
-    }
-
-    fn project_row(&self, project: &Project) -> Element<'_, Message> {
-        let name = project.name();
-        let open = theme::button(
-            row![
-                project_badge_named(&project.path, &name),
-                ellipsized_text(&name, 13., None),
-            ]
-            .spacing(12)
-            .align_y(iced::Center),
-        )
-        .on_press(Message::Create(project.path.clone()))
-        .padding([6, 10])
-        .width(Fill)
-        .style(theme::text_button);
-        let favorite = icon_tip(
-            theme::button(
-                container(
-                    (if project.favorite {
-                        Icon::StarFilled
-                    } else {
-                        Icon::Star
-                    })
-                    .view(18.),
-                )
-                .center_y(24),
-            )
-            .on_press(Message::Favorite(project.path.clone()))
-            .padding([3, 8])
-            .style(theme::text_button),
-            if project.favorite {
-                "Remove from favorites"
-            } else {
-                "Add to favorites"
-            },
-        );
-        mouse_area(row![open, favorite].align_y(iced::Center))
-            .on_right_press(Message::Press(Press::ProjectMenu(project.path.clone())))
-            .into()
-    }
-
-    fn new_session(&self) -> Element<'_, Message> {
-        widget::responsive(|size| {
-            const INSET: f32 = 24.;
-            const GAP: f32 = 12.;
-            const MIN_PICKER: f32 = 240.;
-            const MAX_PICKER: f32 = 580.;
-            const RAIL_GAP: f32 = 4.;
-            let activity_lane =
-                DIVIDER_OVERLAP + usage_panel::RAIL_WIDTH + RAIL_GAP + usage_panel::WIDTH + GAP;
-            let wide = self.harness.is_some() && size.width >= MIN_PICKER + 2. * activity_lane;
-            // Reserve the expanded lane in both states so the picker doesn't jump.
-            let margin = if wide { activity_lane } else { INSET };
-            let picker_width = (size.width - 2. * margin).clamp(0., MAX_PICKER);
-            let gutter = crate::scrollbar::GUTTER;
-            let mut activity = row![].spacing(RAIL_GAP).align_y(iced::Center);
-            if wide {
-                activity = activity
-                    .padding(iced::Padding::ZERO.left(DIVIDER_OVERLAP))
-                    .push(usage_panel::toggle(self.catalog.usage_collapsed));
-                if !self.catalog.usage_collapsed {
-                    activity = activity.push(
-                        scroll(usage_panel::view(self.usage_summary.as_ref()))
-                            .width(usage_panel::WIDTH + gutter),
-                    );
-                }
-            }
-            row![
-                container(activity).width((size.width - picker_width) / 2.),
-                scroll(self.project_picker()).width(picker_width + gutter)
-            ]
-            .padding([INSET, 0.])
-            .height(Fill)
-            .align_y(iced::Center)
-            .into()
-        })
-        .into()
-    }
-
-    fn project_picker(&self) -> Element<'_, Message> {
-        let mut projects = column![].spacing(2);
-        let mut stashed = column![].spacing(2);
-        let mut ordered: Vec<_> = self.catalog.projects.iter().collect();
-        ordered.sort_by_key(|p| !p.favorite);
-        let stashed_count = ordered.iter().filter(|p| p.stashed).count();
-        for project in ordered {
-            if project.stashed {
-                if self.stashed_open {
-                    stashed = stashed.push(self.project_row(project));
-                }
-            } else {
-                projects = projects.push(self.project_row(project));
-            }
-        }
-        let mut content = column![
-            column![
-                text("New session").size(18),
-                text("Choose a project to get started")
-                    .size(13)
-                    .style(theme::muted),
-            ]
-            .spacing(10),
-            projects,
-            theme::button(Icon::FolderPlus.label("Add project", 13.))
-                .on_press_maybe(self.harness.as_ref().map(|_| Message::AddProject))
-                .padding([6, 10])
-                .style(theme::text_button)
-        ]
-        .spacing(14);
-        if stashed_count > 0 {
-            content = content.push(
-                theme::button(
-                    row![
-                        chevron_icon(self.stashed_open),
-                        text(format!("Stashed projects ({stashed_count})")).size(13)
-                    ]
-                    .spacing(8)
-                    .align_y(iced::Center),
-                )
-                .on_press(Message::ToggleStashed)
-                .padding([6, 10])
-                .style(theme::text_button),
-            );
-            if self.stashed_open {
-                content = content.push(stashed);
-            }
-        }
-        if self.catalog.projects.is_empty() {
-            content=content.push(text("Add a local folder to begin. Orbit can read and edit files and run commands in your projects.").size(13).style(theme::muted));
-        }
-        if self.account.is_none() {
-            content=content.push(container(column![text("Connect your ChatGPT subscription").size(16),text("Sign in from Settings. Your login is saved securely in your private orbit configuration directory.").size(13).style(theme::muted),theme::button(Icon::Settings.label("Open Settings", 16.)).on_press(Message::ToggleSettings).style(theme::text_button)].spacing(10)).padding(18).style(card));
-        }
-        content.width(Fill).into()
-    }
-    fn footer(&self) -> Element<'_, Message> {
-        let footer =
-            widget::responsive(|size| self.footer_content(size.width)).height(FOOTER_HEIGHT);
-        if self.current().is_some() {
-            self.chat_lane(footer, 0.)
-        } else {
-            footer.into()
-        }
-    }
-
-    fn footer_content(&self, width: f32) -> Element<'_, Message> {
-        let colors = &self.preset().colors;
-        let Some(session) = self.current() else {
-            return container(
-                row![
-                    text("Orbit")
-                        .size(11)
-                        .style(theme::muted)
-                        .wrapping(text::Wrapping::None),
-                    space().width(Fill),
-                    text(if self.account.is_some() {
-                        "ChatGPT connected"
-                    } else {
-                        "Not signed in"
-                    })
-                    .size(11)
-                    .style(theme::muted)
-                    .wrapping(text::Wrapping::None),
-                ]
-                .align_y(iced::Center),
-            )
-            .padding([9, 14])
-            .height(36)
-            .into();
-        };
-        let conversation = self.harness.as_ref().and_then(|h| h.get(&session.id));
-        let turn_usage = conversation
-            .as_ref()
-            .map_or(orbit_core::agent::TurnUsage::default(), |c| {
-                *c.turn_usage.lock().expect("turn usage lock")
-            });
-        let seconds = turn_usage.streaming_time.as_secs_f64();
-        let output = turn_usage.output;
-        let rate = if seconds > 0. {
-            output as f64 / seconds
-        } else {
-            0.
-        };
-        let used = session.usage.input;
-        let cache = (session.usage.total_cached as f64 * 100.
-            / session.usage.total_input.max(1) as f64)
-            .round();
-        let tokens = format!(
-            "{} / {} tokens",
-            compact_tokens(used),
-            compact_tokens(self.catalog.settings.context_limit)
-        );
-        let token_details = format!(
-            "Input: {}\nOutput: {}",
-            compact_tokens(session.usage.total_input),
-            compact_tokens(session.usage.total_output),
-        );
-        let rate_details = format!(
-            "Latest turn: {} output tokens\nElapsed: {seconds:.1}s",
-            compact_tokens(output),
-        );
-        let cache_details = format!(
-            "Session cached input: {}\nSession total input: {}",
-            compact_tokens(session.usage.total_cached),
-            compact_tokens(session.usage.total_input),
-        );
-        let (name, badge) = self.session_project_label(&session.project, 16.);
-        let label_width = |label: &str| {
-            let mut widths = self.footer_widths.borrow_mut();
-            if let Some(width) = widths.get(label) {
-                return *width;
-            }
-            let width = text_width(label, 11.).ceil();
-            widths.put(label.to_owned(), width);
-            width
-        };
-        let name_width = label_width(&name).min(160.);
-        let rate_label = format!("TPS: {rate:.0}");
-        let cache_label = format!("{cache:.0}% cache");
-        let draft = self.draft_session.is_some();
-        let branch_icon_size = 12.;
-        let chevron_size = 10.;
-        let icon_gap = 3.;
-        let pill_inset = 6.;
-        let git = self.git_info().map(|git| {
-            let (label, counts) = match git {
-                crate::git::Info::Changes {
-                    branch,
-                    added,
-                    removed,
-                    unreadable,
-                } => (
-                    branch,
-                    (*added != 0 || *removed != 0 || *unreadable != 0).then(|| {
-                        (
-                            if *unreadable == 0 {
-                                format!("+{added}")
-                            } else {
-                                format!("≥+{added}")
-                            },
-                            format!("−{removed}"),
-                        )
-                    }),
-                ),
-                crate::git::Info::Unavailable(message) => (message, None),
-            };
-            let measured_label = label_width(label).min(126.);
-            let pill = matches!(git, crate::git::Info::Changes { .. });
-            let mut width = measured_label;
-            if pill {
-                width += 2. * pill_inset + branch_icon_size + icon_gap;
-                if draft {
-                    width += chevron_size + icon_gap;
-                }
-            }
-            if let Some((added, removed)) = &counts {
-                width += 8. + 2. * pill_inset + label_width(added) + label_width(removed);
-            }
-            (width, measured_label, label, counts, pill, git)
-        });
-
-        // Reserve from most to least important. Once an item doesn't fit, no
-        // lower-priority item may reappear in the remaining gap.
-        let mut remaining = width;
-        let mut reserve = |cost| {
-            remaining -= cost;
-            remaining >= 0.
-        };
-        let context = reserve(label_width(&tokens));
-        let show_git = git.as_ref().is_none_or(|(width, ..)| reserve(10. + width));
-        let project = reserve(10. + 16. + 4. + name_width);
-        let cache = reserve(16. + label_width(&cache_label));
-        let tps = reserve(16. + label_width(&rate_label));
-
-        let mut info = row![].align_y(iced::Center);
-        if project {
-            let badge = row![
-                badge,
-                container(ellipsized_text(&name, 11., Some(colors.muted))).width(name_width),
-            ]
-            .spacing(4)
-            .align_y(iced::Center);
-            info = info
-                .push(footer_tip(badge, session.project.display().to_string()))
-                .push(space().width(10));
-        }
-        if show_git && let Some((width, label_width, label, counts, pill, git)) = git {
-            let label = container(ellipsized_text(label, 11., (!pill).then_some(colors.muted)))
-                .width(label_width);
-            let control: Element<_> = if pill {
-                let open = self.worktrees.popup.is_some();
-                let icon = if open && self.worktrees.slow_popup_load {
-                    Icon::LoaderCircle.spinning(branch_icon_size, true)
-                } else {
-                    Icon::GitFork.view(branch_icon_size)
-                };
-                let content = row![icon, label].spacing(icon_gap).align_y(iced::Center);
-                if draft {
-                    let offset = if project { 30. + name_width } else { 0. };
-                    theme::button(content.push(Icon::ChevronDown.view(chevron_size)))
-                        .padding([2., pill_inset])
-                        .style(if open { secondary } else { theme::text_button })
-                        .on_press_maybe(
-                            (!self.io_busy && !open)
-                                .then_some(Message::Worktree(worktrees::Action::Popup(offset))),
-                        )
-                        .into()
-                } else {
-                    footer_tip(
-                        container(content)
-                            .padding([2., pill_inset])
-                            .style(move |_| container::Style::default().color(colors.muted)),
-                        format!("This chat stays on its original worktree · {git}"),
-                    )
-                }
-            } else {
-                footer_tip(label, git.to_string())
-            };
-            let mut group = row![control].align_y(iced::Center).spacing(4.);
-            if let Some((added, removed)) = counts {
-                group = group.push(
-                    theme::button(
-                        row![
-                            text(added).size(11).color(colors.success),
-                            text(removed).size(11).color(colors.danger)
-                        ]
-                        .spacing(4.),
-                    )
-                    .padding([2., pill_inset])
-                    .style(if self.right_panel == Some(RightPanel::Changes) {
-                        secondary
-                    } else {
-                        theme::text_button
-                    })
-                    .on_press(Message::Changes(changes::Action::Toggle)),
-                );
-            }
-            info = info.push(group.width(width)).push(space().width(10));
-        }
-        info = info.push(space().width(Fill));
-        if context {
-            info = info.push(footer_tip(
-                text(tokens).size(11).style(theme::muted),
-                token_details,
-            ));
-        }
-        for (visible, label, details) in [
-            (tps, rate_label, rate_details),
-            (cache, cache_label, cache_details),
-        ] {
-            if visible {
-                info = info.push(footer_separator()).push(footer_tip(
-                    text(label).size(11).style(theme::muted),
-                    details,
-                ));
-            }
-        }
-        container(info)
-            .center_y(FOOTER_HEIGHT)
-            .padding(iced::Padding::ZERO.bottom(4))
-            .width(Fill)
-            .into()
-    }
-
-    fn footer_options(&self, control: FooterControl) -> Vec<String> {
-        match control {
-            FooterControl::Model => MODELS.iter().map(|m| m.id.to_owned()).collect(),
-            FooterControl::Effort => model(&self.current().expect("footer session").model)
-                .expect("catalog model")
-                .efforts
-                .iter()
-                .map(|value| (*value).into())
-                .collect(),
-        }
-    }
-
-    fn footer_menu_choice(
-        &self,
-        label: &str,
-        checked: bool,
-        highlighted: bool,
-        message: Option<Message>,
-    ) -> Element<'static, Message> {
-        theme::button(
-            row![
-                ellipsized_text(label, FOOTER_MENU_TEXT_SIZE, None),
-                if checked {
-                    Icon::Check.colored(16., self.preset().colors.accent)
-                } else {
-                    space().width(16).height(16).into()
-                },
-            ]
-            .spacing(8)
-            .align_y(iced::Center),
-        )
-        .width(Fill)
-        .height(FOOTER_MENU_ROW_HEIGHT)
-        .padding([6, 8])
-        .on_press_maybe(message)
-        .style(move |theme, status| theme::menu_button(theme, status, highlighted))
-        .into()
-    }
-    fn footer_popup(&self, available_width: f32) -> Element<'_, Message> {
-        let session = self.current().expect("footer menu has a session");
-        let enabled = !self.io_busy && !self.running();
-        let list_height = (self.window_height - 170.).clamp(60., 240.);
-        let heading_height = 28.;
-        let column_spacing = 6.;
-        let choices = |control, title| {
-            let mut options = column![].spacing(FOOTER_MENU_ROW_GAP);
-            for option in self.footer_options(control) {
-                let (label, chosen, message) = match control {
-                    FooterControl::Model => (
-                        model(&option).expect("catalog model").name,
-                        option == session.model,
-                        Message::SessionModel(option.clone()),
-                    ),
-                    FooterControl::Effort => (
-                        effort_name(&option),
-                        option == session.effort,
-                        Message::SessionEffort(option.clone()),
-                    ),
-                };
-                options = options.push(self.footer_menu_choice(
-                    label,
-                    chosen,
-                    chosen,
-                    enabled.then_some(message),
-                ));
-            }
-            column![
-                container(text(title).size(12).style(theme::muted))
-                    .height(heading_height)
-                    .padding([6, 8]),
-                scroll(options).height(list_height),
-            ]
-            .spacing(column_spacing)
-        };
-        let mut speed = row![].spacing(2);
-        for (label, fast) in [("Standard", false), ("Fast", true)] {
-            let chosen = session.fast == fast;
-            let label = if fast {
-                Icon::Zap.label(label, 12.)
-            } else {
-                text(label).size(12).into()
-            };
-            speed = speed.push(
-                theme::button(label)
-                    .padding([5, 8])
-                    .on_press_maybe(enabled.then_some(Message::SessionFast(fast)))
-                    .style(move |theme, status| theme::menu_button(theme, status, chosen)),
-            );
-        }
-        opaque(
-            container(
-                column![
-                    row![
-                        choices(FooterControl::Model, "Model").width(iced::Length::FillPortion(3)),
-                        widget::rule::vertical(1),
-                        choices(FooterControl::Effort, "Reasoning")
-                            .width(iced::Length::FillPortion(2)),
-                    ]
-                    // The fill-height divider must not make this shrink-sized popup
-                    // absorb the overlay's spare height on tall windows.
-                    .height(heading_height + column_spacing + list_height)
-                    .spacing(6),
-                    widget::rule::horizontal(1),
-                    speed,
-                ]
-                .spacing(8),
-            )
-            .padding(6)
-            .width(available_width.min(480.))
-            .style(card),
-        )
-    }
-    fn modal_view(&self, modal: &Modal) -> Element<'_, Message> {
-        let colors = &self.preset().colors;
-        let (title, body, confirm) = match modal {
-            Modal::NoteImage(path) => {
-                return self.image_view.view(
-                    path.display().to_string(),
-                    "Project note image".into(),
-                    self.window_width,
-                    self.window_height,
-                );
-            }
-            Modal::Image(media) => {
-                return self.image_view.view(
-                    media.path.display().to_string(),
-                    format!("{} × {} · {} bytes", media.width, media.height, media.bytes),
-                    self.window_width,
-                    self.window_height,
-                );
-            }
-            Modal::MarkdownImage(image) => {
-                return self.image_view.view(
-                    image.url.clone(),
-                    format!(
-                        "{} × {} · {} bytes",
-                        image.width,
-                        image.height,
-                        image.bytes.len()
-                    ),
-                    self.window_width,
-                    self.window_height,
-                );
-            }
-            Modal::AddProject => (
-                "Add project",
-                "Choose a local folder. Commands run without approval prompts and can access files outside this folder.",
-                "Add project",
-            ),
-            Modal::RenameProject(_) => (
-                "Rename project",
-                "Change the display name in Orbit. The folder on disk is not renamed.",
-                "Rename",
-            ),
-            Modal::DeleteProject(_) => (
-                "Delete project?",
-                "Permanently delete this project from Orbit, its note and pasted images, and all its saved conversations, including those in managed worktrees, subagents and results. Project and worktree files are not deleted. Stop all running sessions first.",
-                "Delete project",
-            ),
-            Modal::Rename(_) => (
-                "Rename session",
-                "Give this conversation a useful title.",
-                "Rename",
-            ),
-            Modal::Delete(_) => (
-                "Delete session?",
-                "This permanently deletes the saved conversation and all its subagent conversations and results. Project files are not deleted. Stop the parent and its children first.",
-                "Delete",
-            ),
-            Modal::UseReset(_) => (
-                "Use this reset?",
-                "This spends the selected reset to restore eligible usage limits. It cannot be undone.",
-                "Use reset",
-            ),
-            Modal::Logout => (
-                "Sign out?",
-                "Remove saved ChatGPT credentials from this Orbit installation. Your sessions are kept.",
-                "Sign out",
-            ),
-            Modal::StopCommandsAndFile(_, kind) => (
-                match kind {
-                    FilingKind::Settled => "Stop running commands and settle?",
-                    FilingKind::Deferred => "Stop running commands and defer?",
-                },
-                "Stop all running shell commands in this session and its subagents? Changes the commands already made won’t be undone.",
-                match kind {
-                    FilingKind::Settled => "Stop commands and settle",
-                    FilingKind::Deferred => "Stop commands and defer",
-                },
-            ),
-            Modal::Quit if self.notes.reading_clipboard() => (
-                "Quit before the paste finishes?",
-                "Quitting cancels unfinished clipboard transfers and running work. Notes already entered are saved.",
-                "Cancel transfer and quit",
-            ),
-            Modal::Quit => (
-                "Stop work and quit?",
-                "Running turns and shell processes will be cancelled. Already completed commands are not undone. Sessions are saved.",
-                "Stop and quit",
-            ),
-            Modal::Link(_) => (
-                "Open link?",
-                "This link came from the conversation. Check its destination before opening it in the default application.",
-                "Open link",
-            ),
-        };
-        let mut content = column![
-            text(title).size(24),
-            text(body).size(14).style(theme::muted)
-        ]
-        .spacing(18);
-        match modal {
-            Modal::AddProject | Modal::Rename(_) | Modal::RenameProject(_) => {
-                content = content.push(
-                    text_input("", &self.modal_input)
-                        .style(theme::input)
-                        .id("modal-input")
-                        .on_input(Message::ModalInput)
-                        .on_submit(Message::Confirm)
-                        .padding(10),
-                );
-                if matches!(modal, Modal::AddProject) {
-                    content = content.push(
-                        theme::button(Icon::FolderOpen.label("Browse folders…", 16.))
-                            .on_press(Message::Browse)
-                            .style(secondary),
-                    );
-                }
-            }
-            Modal::DeleteProject(path) => {
-                if let Some(project) = self.catalog.projects.iter().find(|p| p.path == *path) {
-                    content = content.push(text(project.name()).size(16));
-                }
-                content = content.push(
-                    text(path.display().to_string())
-                        .size(13)
-                        .style(theme::muted),
-                );
-            }
-            Modal::StopCommandsAndFile(id, _) => {
-                if let Some(session) = self.sessions.iter().find(|s| s.id == *id) {
-                    content = content.push(text(session.title.clone()).size(16));
-                }
-            }
-            Modal::Link(url) => content = content.push(text(url.clone()).size(13)),
-            _ => {}
-        }
-        if let Some(error) = &self.error {
-            content = content.push(text(error).size(12).color(colors.danger));
-        }
-        let confirm = if matches!(modal, Modal::Delete(_) | Modal::DeleteProject(_)) {
-            theme::action(confirm).style(theme::danger)
-        } else {
-            theme::primary_action(confirm)
-        };
-        content = content.push(
-            row![
-                space().width(Fill),
-                theme::cancel("Cancel").on_press(Message::Dismiss),
-                confirm.on_press(Message::Confirm)
-            ]
-            .spacing(12),
-        );
-        container(content)
-            .padding(28)
-            .max_width(540)
-            .style(card)
             .into()
     }
 }

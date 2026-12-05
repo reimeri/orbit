@@ -87,7 +87,7 @@ impl App {
         if let Some(find) = &self.find
             && find.reveal.is_some()
             && let Some(at) = find.position()
-            && let Some(pos) = self.transcript.position(at.entry)
+            && let Some(pos) = self.transcript.position(ActivityRow::Entry(at.entry))
             && !range.contains(&pos)
         {
             self.transcript
@@ -224,9 +224,7 @@ impl App {
                                             .transcript
                                             .order
                                             .get(self.transcript.at(y))
-                                            .map_or(results.source.len(), |&i| {
-                                                ActivityRow::from_id(i).source()
-                                            }),
+                                            .map_or(results.source.len(), |&row| row.source()),
                                         block: 0,
                                         byte: 0,
                                     };

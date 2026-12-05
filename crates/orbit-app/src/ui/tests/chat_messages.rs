@@ -144,10 +144,10 @@ async fn user_messages_render_and_copy_literally_after_newline_and_paste() {
 
     // Copy must match the literal display, even after its row is unmounted.
     app.transcript.viewport = 1.;
-    app.transcript.measure(assistant, 2000.);
+    app.transcript.measure(ActivityRow::Entry(assistant), 2000.);
     app.transcript.end();
     app.prepare_visible();
-    assert!(!app.transcript.order[app.transcript.visible()].contains(&0));
+    assert!(!app.transcript.order[app.transcript.visible()].contains(&ActivityRow::Entry(0)));
     {
         let mut selection = app.chat_selection.borrow_mut();
         selection.anchor = Some(Position {

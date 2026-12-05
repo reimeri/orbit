@@ -86,12 +86,12 @@ async fn transcript_layout_work_is_bounded_across_scroll_resize_and_identity_cha
             "only a viewport slice should mount ({} of {TOTAL_ENTRIES})",
             mounted.len()
         );
-        for &index in &app.transcript.order[mounted.clone()] {
+        for &row in &app.transcript.order[mounted.clone()] {
             assert!(
                 bounds
                     .labels
                     .iter()
-                    .any(|(text, _)| text == &app.current().unwrap().entries[index].text),
+                    .any(|(text, _)| text == &app.current().unwrap().entries[row.source()].text),
                 "the current viewport must display the current entries"
             );
         }
@@ -170,7 +170,7 @@ async fn transcript_layout_work_is_bounded_across_scroll_resize_and_identity_cha
     app.view_epoch += 1;
     cache = build(&app, cache, 1280., false);
     cache = build(&app, cache, 900., false);
-    let index = app.transcript.order[app.transcript.visible().start];
+    let index = app.transcript.order[app.transcript.visible().start].source();
     let session = app.current_session.as_mut().unwrap();
     session.entries = session
         .entries
@@ -322,7 +322,9 @@ async fn fitting_chat_expansions_keep_prose_mounted_with_real_viewport_feedback(
         assert_eq!(app.transcript.offset, 0.);
         assert_eq!(app.transcript.visible(), 0..app.transcript.order.len());
         for &index in &prose {
-            assert!(app.transcript.order[app.transcript.visible()].contains(&index));
+            assert!(
+                app.transcript.order[app.transcript.visible()].contains(&ActivityRow::Entry(index))
+            );
             let rendered = entry_text(&app, index);
             let entry = &app.current().unwrap().entries[index];
             if matches!(entry.kind, EntryKind::User { .. }) {
@@ -443,15 +445,17 @@ async fn opening_child_at_bottom_measures_offscreen_mounted_rows_without_scrolli
     app.rebuild_transcript();
     let earlier_pos = app
         .transcript
-        .position(ActivityRow::Entry(earlier_entry).id())
+        .position(ActivityRow::Entry(earlier_entry))
         .unwrap();
-    let final_pos = app
-        .transcript
-        .position(ActivityRow::Entry(final_entry).id())
-        .unwrap();
+    assert!(
+        app.transcript
+            .position(ActivityRow::Entry(final_entry))
+            .is_some()
+    );
     // Simulate unmeasured geometry: both tall replies were estimated too short.
-    app.transcript.measure(final_pos, 1.);
-    app.transcript.measure(earlier_pos, 1.);
+    app.transcript.measure(ActivityRow::Entry(final_entry), 1.);
+    app.transcript
+        .measure(ActivityRow::Entry(earlier_entry), 1.);
     app.transcript.end();
     app.prepare_visible();
     assert!(app.transcript.visible().contains(&earlier_pos));
@@ -503,16 +507,25 @@ async fn chat_measurements_prepare_newly_exposed_rows_without_a_scroll() {
     app.prepare_visible();
     let epoch = app.view_epoch;
     let oversized = viewport + CHAT_OVERSCAN + 100.;
-    dispatch(&mut app, Message::RowSize(epoch, 0, oversized)).await;
+    dispatch(
+        &mut app,
+        Message::RowSize(epoch, ActivityRow::Entry(0), oversized),
+    )
+    .await;
     assert_eq!(app.transcript.visible(), 0..1);
     assert_eq!(entry_text(&app, 0), "Row 0 with λ");
     // Shrinking an entry at the viewport start does not move the anchor,
     // but must still prepare Markdown for the rows that just became visible.
-    dispatch(&mut app, Message::RowSize(epoch, 0, 20.)).await;
+    dispatch(
+        &mut app,
+        Message::RowSize(epoch, ActivityRow::Entry(0), 20.),
+    )
+    .await;
     assert_eq!(app.transcript.offset, 0.);
     assert!(app.transcript.visible().end > 1);
 
-    for &i in &app.transcript.order[app.transcript.visible()] {
+    for &row in &app.transcript.order[app.transcript.visible()] {
+        let i = row.source();
         assert_eq!(entry_text(&app, i), format!("Row {i} with λ"));
     }
     // A scrollbar jump refreshes the narrow window in one update, and end
@@ -533,7 +546,8 @@ async fn chat_measurements_prepare_newly_exposed_rows_without_a_scroll() {
     )
     .await;
     assert!(app.transcript.visible().start > 1);
-    for &i in &app.transcript.order[app.transcript.visible()] {
+    for &row in &app.transcript.order[app.transcript.visible()] {
+        let i = row.source();
         assert_eq!(entry_text(&app, i), format!("Row {i} with λ"));
     }
 
@@ -564,7 +578,7 @@ async fn long_transcript_only_caches_viewport_and_appends_preserve_heights() {
     assert_eq!(app.transcript.order.len(), COUNT);
     assert!(app.markdown.len() <= app.transcript.visible().len() + 2);
     assert!(app.markdown.len() < COUNT / 2);
-    app.transcript.measure(COUNT - 1, 333.);
+    app.transcript.measure(ActivityRow::Entry(COUNT - 1), 333.);
     let before = app.transcript.total();
     h.edit(&id, |s| {
         s.entries

@@ -1,17 +1,29 @@
 //! Variable-height viewport index. Unseen rows use estimates; measured rows update
 //! a Fenwick tree in O(log n), keeping the visible anchor stable during reflow.
-use std::{collections::HashMap, ops::Range};
-#[derive(Default)]
-pub struct List {
-    pub order: Vec<usize>,
-    positions: HashMap<usize, usize>,
+use std::{collections::HashMap, hash::Hash, ops::Range};
+pub struct List<Id = usize> {
+    pub order: Vec<Id>,
+    positions: HashMap<Id, usize>,
     heights: Vec<f32>,
     tree: Vec<f64>,
     pub offset: f32,
     pub viewport: f32,
     overscan: Option<f32>,
 }
-impl List {
+impl<Id> Default for List<Id> {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            positions: HashMap::new(),
+            heights: Vec::new(),
+            tree: Vec::new(),
+            offset: 0.,
+            viewport: 0.,
+            overscan: None,
+        }
+    }
+}
+impl<Id: Copy + Eq + Hash> List<Id> {
     /// Fixed pixel margin for chat; the default keeps viewport-sized overscan.
     pub fn with_overscan(pixels: f32) -> Self {
         Self {
@@ -27,7 +39,7 @@ impl List {
         }
     }
 
-    pub fn reset(&mut self, rows: impl IntoIterator<Item = (usize, f32)>) {
+    pub fn reset(&mut self, rows: impl IntoIterator<Item = (Id, f32)>) {
         let anchor_index = self.at(self.offset);
         let anchor = self
             .order
@@ -63,7 +75,7 @@ impl List {
         }
         self.offset = self.offset.min((self.total() - self.viewport).max(0.));
     }
-    pub fn replace_tail(&mut self, start: usize, rows: impl IntoIterator<Item = (usize, f32)>) {
+    pub fn replace_tail(&mut self, start: usize, rows: impl IntoIterator<Item = (Id, f32)>) {
         let anchor_index = self.at(self.offset);
         let anchor = self
             .order
@@ -90,7 +102,7 @@ impl List {
         }
         self.offset = self.offset.min((self.total() - self.viewport).max(0.));
     }
-    pub fn push(&mut self, id: usize, height: f32) {
+    pub fn push(&mut self, id: Id, height: f32) {
         let index = self.order.len();
         let i = index + 1;
         let value = f64::from(height) + self.sum(index) - self.sum(i - (i & i.wrapping_neg()));
@@ -138,7 +150,7 @@ impl List {
         }
         index.min(self.order.len())
     }
-    pub fn position(&self, id: usize) -> Option<usize> {
+    pub fn position(&self, id: Id) -> Option<usize> {
         self.positions.get(&id).copied()
     }
     pub fn height(&self, position: usize) -> f32 {
@@ -158,7 +170,7 @@ impl List {
         start..end
     }
     /// Returns true when preserving the viewport anchor requires a scroll correction.
-    pub fn measure(&mut self, id: usize, height: f32) -> bool {
+    pub fn measure(&mut self, id: Id, height: f32) -> bool {
         let Some(&index) = self.positions.get(&id) else {
             return false;
         };
