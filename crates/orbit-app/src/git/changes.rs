@@ -567,8 +567,10 @@ mod tests {
         )));
     }
 
-    fn git(dir: &Path, args: &[&str]) {
-        let output = std::process::Command::new("git")
+    fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args([
                 "-c",
                 "user.name=Fixture",
@@ -580,7 +582,11 @@ mod tests {
             .args(args)
             .current_dir(dir)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = git_output(dir, args);
         assert!(output.status.success(), "{output:?}");
     }
 
@@ -687,12 +693,8 @@ mod tests {
         git(root, &["checkout", "-q", "main"]);
         fs::write(root.join(p), "header\nmain\nfooter\n").unwrap();
         git(root, &["commit", "-qam", "main"]);
-        let merge = std::process::Command::new("git")
-            .args(["merge", "side"])
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(!merge.status.success(), "expected merge conflict");
+        let merge = git_output(root, &["merge", "side"]);
+        assert_eq!(merge.status.code(), Some(1), "{merge:?}");
 
         let (_, files) = super::super::capture(root.into(), Default::default(), true).await;
         let files = files.unwrap();
