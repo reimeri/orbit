@@ -31,7 +31,7 @@ fn token_counts_use_three_digits_and_promote_rounded_units() {
 }
 
 #[tokio::test]
-async fn git_refreshes_on_selection_and_idle_ticks() {
+async fn git_refreshes_on_selection_idle_ticks_and_refocus() {
     let mut app = app();
     let repo = tempfile::tempdir().unwrap();
     let output = std::process::Command::new("git")
@@ -55,6 +55,12 @@ async fn git_refreshes_on_selection_and_idle_ticks() {
     ));
 
     std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+    dispatch(
+        &mut app,
+        Message::Event(iced::Event::Window(window::Event::Unfocused)),
+    )
+    .await;
+
     dispatch(&mut app, Message::GitTick).await;
     assert!(matches!(
         app.git_info(),
@@ -64,6 +70,51 @@ async fn git_refreshes_on_selection_and_idle_ticks() {
             ..
         })
     ));
+
+    std::fs::remove_file(file).unwrap();
+    dispatch(
+        &mut app,
+        Message::Event(iced::Event::Window(window::Event::Focused)),
+    )
+    .await;
+    assert!(matches!(
+        app.git_info(),
+        Some(crate::git::Info::Changes { added: 0, .. })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unfocused_checkout_still_polls_at_a_reduced_rate() {
+    use iced::futures::{StreamExt, stream};
+    use iced_runtime::futures::subscription;
+
+    let mut app = app();
+    let path = app.smoke_dir.clone().unwrap();
+    let _ = app.update(Message::Selected(Ok((Selection::Draft(path), None))));
+    for (event, background) in [
+        (window::Event::Focused, false),
+        (window::Event::Unfocused, true),
+    ] {
+        let _ = app.update(Message::Event(iced::Event::Window(event)));
+        let mut ticks = stream::select_all(
+            subscription::into_recipes(app.subscription())
+                .into_iter()
+                .map(|recipe| recipe.stream(stream::pending().boxed())),
+        )
+        .filter(|m| std::future::ready(matches!(m, Message::GitTick)));
+        let tick = ticks.next();
+        tokio::pin!(tick);
+        assert!(iced::futures::poll!(&mut tick).is_pending());
+        tokio::time::advance(GIT_POLL_INTERVAL * 2).await;
+        if background {
+            assert!(iced::futures::poll!(&mut tick).is_pending());
+            tokio::time::advance(BACKGROUND_GIT_POLL_INTERVAL).await;
+        }
+        assert!(matches!(
+            iced::futures::poll!(&mut tick),
+            std::task::Poll::Ready(Some(Message::GitTick))
+        ));
+    }
 }
 
 #[tokio::test]

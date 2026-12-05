@@ -8,16 +8,14 @@ impl App {
                 return self.browser_action(browser::Action::Scale(s));
             }
             iced::Event::Window(window::Event::Focused) => {
-                let was_paused = std::mem::replace(&mut self.poll_paused, false);
-                self.window_focused = true;
+                let was_focused = std::mem::replace(&mut self.window_focused, true);
                 self.acknowledge_focused_completion();
-                if was_paused && self.current().is_some() {
+                if !was_focused {
                     return self.refresh_git();
                 }
             }
             iced::Event::Window(window::Event::Unfocused) => {
                 self.window_focused = false;
-                self.poll_paused = true;
                 if self.drag.take().is_some() {
                     self.save_catalog();
                 }

@@ -159,6 +159,8 @@ const COMPOSER_LINE_HEIGHT_FACTOR: f32 = 1.3;
 const COMPOSER_MIN_LINES: usize = 1;
 const COMPOSER_MAX_LINES: usize = 10;
 const NOTICE_DURATION: Duration = Duration::from_secs(8);
+const GIT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const BACKGROUND_GIT_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const ACTIVITY_INTERVAL: Duration = Duration::from_millis(100);
 
 struct Markdown {
@@ -272,7 +274,6 @@ pub struct App {
     catalog_save_after_delete: Option<bool>,
     catalog_save_serial: Arc<std::sync::atomic::AtomicU64>,
     draft_retry_secs: u64,
-    poll_paused: bool,
     tasks: Vec<Task<Message>>,
     io_busy: bool,
     pending_selection: Option<Selection>,
@@ -681,7 +682,6 @@ impl App {
             catalog_save_after_delete: None,
             catalog_save_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             draft_retry_secs: 1,
-            poll_paused: false,
             tasks: vec![],
             io_busy: false,
             pending_selection: None,
@@ -3531,8 +3531,8 @@ impl App {
                 subscriptions.push(iced::time::every(ACTIVITY_INTERVAL).map(|_| Message::Tick));
             }
         }
-        // Poll mounted checkouts and active Git status only while the window is active.
-        if !self.poll_paused {
+        // Sidebar branch names do not need background polling.
+        if self.window_focused {
             let mut checkouts = HashSet::new();
             for row in mounted_rows {
                 if let SidebarRow::Session(index, _) = row {
@@ -3542,10 +3542,14 @@ impl App {
                     }
                 }
             }
-            if self.current().is_some() {
-                subscriptions
-                    .push(iced::time::every(Duration::from_secs(5)).map(|_| Message::GitTick));
-            }
+        }
+        if self.current().is_some() {
+            let interval = if self.window_focused {
+                GIT_POLL_INTERVAL
+            } else {
+                BACKGROUND_GIT_POLL_INTERVAL
+            };
+            subscriptions.push(iced::time::every(interval).map(|_| Message::GitTick));
         }
         if self.notice.is_some() {
             subscriptions

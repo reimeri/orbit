@@ -252,9 +252,12 @@ require reparsing that block when text arrives.
   retain dedicated worker threads, bounded by the existing per-conversation limits.
   Waiting cells wake on completion, cancellation or their next timer deadline,
   not a 2 ms polling cycle. Output/store size accounting is incremental.
-- Git status refreshes on project selection and every five seconds for the
-  selected session. Captures coalesce per project, run off the UI thread and
-  time out after 15 seconds. Unchanged untracked files reuse cached line counts.
+- Git status for the selected checkout refreshes every five seconds while focused
+  and every 30 seconds while unfocused, including the file list when Changes is
+  open. Project selection, opening Changes and regaining focus request an
+  immediate refresh. Sidebar branch polling stays paused while unfocused.
+  Captures coalesce per project, run off the UI thread and time out after 15
+  seconds. Unchanged untracked files reuse cached line counts.
   For tracked files Git checks membership and object IDs without computing a patch.
   An unchanged dirty checkout can reuse its last numstat result if file versions,
   effective attributes and diff settings still match. The full diff remains the
