@@ -104,7 +104,7 @@ pub(super) fn view(data: Option<&Result<Arc<Summary>, String>>) -> Element<'_, M
         Some(Err(e)) => return panel.push(text(e).size(12).style(theme::muted)).into(),
         Some(Ok(data)) => data,
     };
-    if data.days.iter().all(|day| day.models.is_empty()) {
+    if data.tokens[2].total() == 0 && data.days.iter().all(|day| day.models.is_empty()) {
         return panel
             .push(label("Activity will appear after your next response.").style(theme::muted))
             .into();
@@ -145,7 +145,7 @@ pub(super) fn view(data: Option<&Result<Arc<Summary>, String>>) -> Element<'_, M
     let mut bars = row![];
     const HEIGHT: f32 = 48.;
     let slot = WIDTH / DAYS as f32;
-    for (i, day) in data.days.iter().enumerate() {
+    for day in &data.days {
         let mark = if day.total == 0 {
             container(space())
                 .width(slot - 3.)
@@ -154,7 +154,6 @@ pub(super) fn view(data: Option<&Result<Arc<Summary>, String>>) -> Element<'_, M
         } else {
             bar(slot - 3., (HEIGHT * day.total as f32 / peak as f32).max(2.))
         };
-        let age = DAYS - 1 - i;
         let mut lines = column![pair("Tokens", compact_tokens(day.total))];
         for (model, total) in &day.models {
             lines = lines.push(pair(model, compact_tokens(*total)));
@@ -162,11 +161,7 @@ pub(super) fn view(data: Option<&Result<Arc<Summary>, String>>) -> Element<'_, M
         bars = bars.push(tip(
             container(mark).center_x(slot).align_bottom(HEIGHT),
             160.,
-            if age == 0 {
-                "Last 24 hours".into()
-            } else {
-                format!("{age}–{} days ago", age + 1)
-            },
+            day.date.format("%a, %b %-d").to_string(),
             lines,
         ));
     }
