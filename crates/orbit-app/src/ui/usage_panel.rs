@@ -56,22 +56,13 @@ fn label(value: impl Into<String>) -> widget::Text<'static> {
     text(value.into()).size(12)
 }
 
-fn exact_count(count: u64) -> String {
-    let mut digits = count.to_string();
-    let mut split = digits.len();
-    while split > 3 {
-        split -= 3;
-        digits.insert(split, ',');
-    }
-    digits
-}
-
 fn pair(left: impl Into<String>, right: impl Into<String>) -> widget::Row<'static, Message> {
     row![label(left).style(theme::muted).width(Fill), label(right)].spacing(8)
 }
 
 fn tip<'a>(
     target: impl Into<Element<'a, Message>>,
+    width: f32,
     heading: String,
     lines: widget::Column<'a, Message>,
 ) -> Element<'a, Message> {
@@ -79,7 +70,7 @@ fn tip<'a>(
         target,
         column![label(heading), lines.spacing(4)]
             .spacing(10)
-            .width(200),
+            .width(width),
         tooltip::Position::Top,
     )
     .gap(5)
@@ -135,10 +126,11 @@ pub(super) fn view(data: Option<&Result<Arc<Summary>, String>>) -> Element<'_, M
         };
         tokens = tokens.push(tip(
             pair(name, compact_tokens(count.total())),
+            140.,
             period.into(),
             column![
-                pair("Input", exact_count(count.input)),
-                pair("Output", exact_count(count.output)),
+                pair("Input", compact_tokens(count.input)),
+                pair("Output", compact_tokens(count.output)),
                 pair("Cache hit rate", cache)
             ],
         ));
@@ -163,12 +155,13 @@ pub(super) fn view(data: Option<&Result<Arc<Summary>, String>>) -> Element<'_, M
             bar(slot - 3., (HEIGHT * day.total as f32 / peak as f32).max(2.))
         };
         let age = DAYS - 1 - i;
-        let mut lines = column![pair("Tokens", exact_count(day.total))];
+        let mut lines = column![pair("Tokens", compact_tokens(day.total))];
         for (model, total) in &day.models {
-            lines = lines.push(pair(model, exact_count(*total)));
+            lines = lines.push(pair(model, compact_tokens(*total)));
         }
         bars = bars.push(tip(
             container(mark).center_x(slot).align_bottom(HEIGHT),
+            160.,
             if age == 0 {
                 "Last 24 hours".into()
             } else {
@@ -211,14 +204,14 @@ pub(super) fn view(data: Option<&Result<Arc<Summary>, String>>) -> Element<'_, M
         track = track
             .push(space().width(Fill))
             .push(label(speed.as_deref().unwrap_or("—")));
-        let mut lines = column![pair("Generated tokens", exact_count(g.generated_tokens))];
+        let mut lines = column![pair("Generated tokens", compact_tokens(g.generated_tokens))];
         if let Some(speed) = speed {
             lines = lines.push(pair("Request throughput", speed));
         }
         if let Some(latency) = latency {
             lines = lines.push(pair("Initial response latency", latency));
         }
-        generation = generation.push(tip(track, g.model.clone(), lines));
+        generation = generation.push(tip(track, 200., g.model.clone(), lines));
     }
     if data.generation.is_empty() {
         generation = generation.push(label("No responses in the last 7 days.").style(theme::muted));
