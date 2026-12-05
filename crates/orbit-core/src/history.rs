@@ -41,14 +41,29 @@ impl<T: Record> History<T> {
     }
     pub(crate) fn truncate(&mut self, len: usize) {
         while self.len() > len {
-            let value = self
-                .rows
-                .remove(&(self.len() - 1))
-                .expect("contiguous history");
-            if let Some(id) = value.id() {
+            let removed = self.len() - 1;
+            let value = self.rows.remove(&removed).expect("contiguous history");
+            if let Some(id) = value.id()
+                && self.ids.get(id) == Some(&removed)
+            {
                 self.ids.remove(id);
+                if let Some((earlier, _)) =
+                    self.rows.iter().rev().find(|(_, row)| row.id() == Some(id))
+                {
+                    self.ids.insert(id.to_owned(), *earlier);
+                }
             }
         }
+    }
+    pub fn starts_with(&self, prefix: &Self) -> bool {
+        if self.len() < prefix.len() {
+            return false;
+        }
+        prefix.rows.iter().all(|(i, expected)| {
+            self.rows
+                .get(i)
+                .is_some_and(|actual| Arc::ptr_eq(actual, expected) || actual == expected)
+        })
     }
     pub fn push(&mut self, value: T) {
         let index = self.len();
@@ -125,5 +140,31 @@ impl<T: Record> From<Vec<T>> for History<T> {
 impl<T: Record + Serialize> Serialize for History<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(self.iter())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Item(&'static str, usize);
+    impl Record for Item {
+        fn id(&self) -> Option<&str> {
+            Some(self.0)
+        }
+    }
+
+    #[test]
+    fn truncate_restores_earlier_duplicate_id_and_starts_with_checks_prefix() {
+        let mut h = History::default();
+        h.push(Item("dup", 1));
+        let prefix = h.clone();
+        h.push(Item("dup", 2));
+        assert!(h.starts_with(&prefix));
+        assert_eq!(h.index_of("dup"), Some(1));
+        h.truncate(1);
+        assert_eq!(h.index_of("dup"), Some(0));
+        assert_eq!(h.by_id("dup"), Some(&Item("dup", 1)));
     }
 }

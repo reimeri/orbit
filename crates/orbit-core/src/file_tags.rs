@@ -10,7 +10,7 @@ use std::{
         ffi::{OsStrExt, OsStringExt},
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 pub const INLINE_FILE_BYTES: usize = 64 * 1024;
@@ -321,22 +321,15 @@ fn resolve_path(
         Err(error) => Err(error),
     }
 }
-/// Kernel-enforced containment, including symlink races. Nonblocking prevents FIFO hangs.
-fn open_file(root: &File, relative: &Path) -> Result<Option<File>> {
-    if !relative
-        .components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-    {
-        return Ok(None);
-    }
-    let Some(file) = resolve_path(rustix::fs::openat2(
-        root,
-        relative,
+/// Nonblocking open prevents FIFO hangs while preserving legitimate symlinks and `../` paths.
+fn open_file(root: &Path, relative: &Path) -> Result<Option<File>> {
+    let target = root.join(relative);
+    let Some(file) = resolve_path(rustix::fs::open(
+        &target,
         rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NONBLOCK,
         rustix::fs::Mode::empty(),
-        rustix::fs::ResolveFlags::BENEATH | rustix::fs::ResolveFlags::NO_MAGICLINKS,
     ))
-    .context("Open file inside workspace")?
+    .context("Open tagged file")?
     else {
         return Ok(None);
     };
@@ -356,7 +349,6 @@ pub(crate) fn capture_reusing(
     if paths.is_empty() {
         return Ok(vec![]);
     }
-    let mut root_fd = None;
     let mut seen = HashSet::new();
     let mut attachments = Vec::new();
     let mut remaining = INLINE_MESSAGE_BYTES;
@@ -379,20 +371,7 @@ pub(crate) fn capture_reusing(
                 }
                 return Ok(Some(file));
             }
-            if root_fd.is_none() {
-                root_fd = resolve_path(rustix::fs::open(
-                    root,
-                    rustix::fs::OFlags::RDONLY
-                        | rustix::fs::OFlags::DIRECTORY
-                        | rustix::fs::OFlags::CLOEXEC,
-                    rustix::fs::Mode::empty(),
-                ))
-                .context("Open workspace for file tags")?;
-            }
-            let Some(root_fd) = &root_fd else {
-                return Ok(None);
-            };
-            let Some(source) = open_file(root_fd, &path)? else {
+            let Some(source) = open_file(root, &path)? else {
                 return Ok(None);
             };
             let version = SourceVersion::from(&source.metadata()?);
@@ -433,6 +412,9 @@ fn snapshot_file(
         .create_new(true)
         .mode(0o600)
         .open(&snapshot)?;
+    let cleanup = scopeguard::guard(snapshot.clone(), |path| {
+        let _ = fs::remove_file(path);
+    });
     let mut prefix = Vec::new();
     let mut buffer = [0u8; 64 * 1024];
     let mut bytes = 0;
@@ -462,9 +444,12 @@ fn snapshot_file(
         )
     });
     let image = if image_candidate && bytes <= crate::media::MAX_BYTES as u64 {
-        match crate::media::MediaStore::new(storage.join("images"))
-            .image(&crate::media::read(&snapshot)?)
-        {
+        let image_bytes = if bytes <= INLINE_FILE_BYTES as u64 {
+            std::borrow::Cow::Borrowed(prefix.as_slice())
+        } else {
+            std::borrow::Cow::Owned(crate::media::read(&snapshot)?)
+        };
+        match crate::media::MediaStore::new(storage.join("images")).image(&image_bytes) {
             Ok(media) => Some(media),
             Err(e) if e.is::<crate::media::InvalidImage>() => None,
             Err(e) => return Err(e),
@@ -472,7 +457,7 @@ fn snapshot_file(
     } else {
         None
     };
-    let inline = if !image_candidate
+    let inline = if image.is_none()
         && bytes <= INLINE_FILE_BYTES as u64
         && bytes <= *remaining as u64
         && !prefix.contains(&0)
@@ -484,10 +469,17 @@ fn snapshot_file(
     if let Some(text) = &inline {
         *remaining -= text.len();
     }
+    let snapshot_path = if let Some(media) = &image {
+        // MediaStore already persisted the original image; drop the duplicate raw file.
+        let _ = fs::remove_file(&snapshot);
+        media.path.clone()
+    } else {
+        snapshot
+    };
     let attachment = Attachment {
         name,
         bytes,
-        snapshot,
+        snapshot: snapshot_path,
         inline,
         image,
         source_version: version,
@@ -496,6 +488,7 @@ fn snapshot_file(
     if attachment.inline.is_none() && attachment.image.is_none() {
         attachment.materialize()?;
     }
+    scopeguard::ScopeGuard::into_inner(cleanup);
     Ok(attachment)
 }
 
@@ -619,5 +612,20 @@ mod tests {
                 .unwrap()
                 .contains(&bytes.len().to_string())
         );
+    }
+
+    #[test]
+    fn symlinks_outside_workspace_and_parent_relative_tags_work() {
+        let outer = tempfile::tempdir().unwrap();
+        let workspace = outer.path().join("repo");
+        let store = tempfile::tempdir().unwrap();
+        fs::create_dir(&workspace).unwrap();
+        let external = outer.path().join("shared.txt");
+        fs::write(&external, "outside content").unwrap();
+        std::os::unix::fs::symlink(&external, workspace.join("linked.txt")).unwrap();
+        let files = capture(&workspace, store.path(), "@linked.txt @../shared.txt").unwrap();
+        // Both resolve to the same underlying file, so deduplication keeps one.
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].inline.as_deref(), Some("outside content"));
     }
 }

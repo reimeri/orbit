@@ -189,19 +189,17 @@ impl Reply {
         let mut text = format!("Answers to questionnaire {}:", self.request);
         let mut parts = Vec::new();
         for pair in &self.pairs {
-            write!(
-                text,
-                "\n\n[{}] {}\n{}",
-                pair.id,
-                &display[pair.question.clone()],
-                &display[pair.answer.clone()]
-            )
-            .expect("write to string");
-            if !pair.attachments.is_empty() {
+            let question = display.get(pair.question.clone()).unwrap_or("");
+            let answer = display.get(pair.answer.clone()).unwrap_or("");
+            write!(text, "\n\n[{}] {question}\n{answer}", pair.id).expect("write to string");
+            if !pair.attachments.is_empty()
+                && let Some(slice) = attachments.get(pair.attachments.clone())
+                && !slice.is_empty()
+            {
                 parts.push(
                     serde_json::json!({"type":"input_text", "text":std::mem::take(&mut text)}),
                 );
-                UserMessage::append_attachments(&mut parts, &attachments[pair.attachments.clone()]);
+                UserMessage::append_attachments(&mut parts, slice);
             }
         }
         if parts.is_empty() {

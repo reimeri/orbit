@@ -253,10 +253,7 @@ impl Provider {
                 // in the properties comparison above, but is inherited on a continuation.
                 let mut start = 0;
                 if let Some(c) = &checkpoint
-                    && history.len() >= c.input_and_output.len()
-                    && c.input_and_output
-                        .iter()
-                        .eq(history.iter().take(c.input_and_output.len()))
+                    && history.starts_with(&c.input_and_output)
                 {
                     frame["previous_response_id"] = json!(c.response_id);
                     start = c.input_and_output.len();

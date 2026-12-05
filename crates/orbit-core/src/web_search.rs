@@ -166,15 +166,25 @@ impl WebSearch {
                 credentials.refresh_token.as_bytes(),
             ];
             let mut tail = Vec::new();
-            let mut large = None;
+            let mut large: Option<output::OutputBuffer> = None;
             let failure = loop {
                 match response.chunk().await {
                     Ok(Some(chunk)) => {
                         tail.extend_from_slice(&chunk);
                         if large.is_some() || tail.len() > MAX_RESPONSE {
-                            let spool = large.get_or_insert_with(output::OutputBuffer::default);
+                            let mut spool = large.take().unwrap_or_default();
+                            let mut to_spool = Vec::new();
                             output::redact_prefix(&mut tail, &secrets, false, |part| {
-                                spool.append(part, 0)
+                                to_spool.extend_from_slice(part)
+                            });
+                            large = Some(if to_spool.is_empty() {
+                                spool
+                            } else {
+                                tokio::task::spawn_blocking(move || {
+                                    spool.append(&to_spool, 0);
+                                    spool
+                                })
+                                .await?
                             });
                         }
                     }
@@ -187,8 +197,17 @@ impl WebSearch {
                 }
             };
             if let Some(mut spool) = large {
-                output::redact_prefix(&mut tail, &secrets, true, |part| spool.append(part, 0));
-                let notice = spool.finish_diagnostic();
+                let mut to_spool = Vec::new();
+                output::redact_prefix(&mut tail, &secrets, true, |part| {
+                    to_spool.extend_from_slice(part)
+                });
+                let notice = tokio::task::spawn_blocking(move || {
+                    if !to_spool.is_empty() {
+                        spool.append(&to_spool, 0);
+                    }
+                    spool.finish_diagnostic()
+                })
+                .await?;
                 return Err(Failure::response(failure.unwrap_or_else(|| format!(
                     "Web response ({status}) exceeds the supported size. Complete redacted response preserved in transcript details; do not repeat the request.")),
                     searched_at, notice.as_bytes()).into());
@@ -200,8 +219,12 @@ impl WebSearch {
                     "Web request failed ({status}). Check ChatGPT sign-in and account access, or retry later for rate limits/service failures. No backend fallback or retry of uncertain work was used. Complete diagnostics are in the tool's transcript details."
                 )
             } else if let Ok(response) = serde_json::from_slice::<Response>(&tail) {
+                let output_text = response.output;
+                let text =
+                    tokio::task::spawn_blocking(move || output::preserve_default(&output_text))
+                        .await?;
                 return Ok(ToolResult {
-                    text: output::preserve_default(&response.output),
+                    text,
                     metadata: Metadata::new(searched_at, response.results.unwrap_or_default())?,
                 });
             } else {

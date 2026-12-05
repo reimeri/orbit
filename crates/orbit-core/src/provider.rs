@@ -193,7 +193,13 @@ impl Provider {
         let input = body["input"].as_array_mut().expect("request input");
         input.extend(session.input.iter().map(crate::project_guidance::wire_item));
         input.push(json!({"type":"compaction_trigger"}));
-        if serde_json::to_vec(&body)?.len() as u64 / 3 < context_limit {
+        let (body, native_fits) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let fits = serde_json::to_vec(&body)?.len() as u64 / 3 < context_limit;
+            Ok((body, fits))
+        })
+        .await
+        .context("Compaction size check worker")??;
+        if native_fits {
             match self.request(&session.id, body, cancel, &|_| {}).await {
                 Ok(response) => {
                     account(&response);
@@ -214,45 +220,46 @@ impl Provider {
         }
         // Summarize bounded plaintext chunks when the context is already too large, or the
         // model lacks native compaction. Never cut tool-call/output pairs into invalid input.
-        let max_bytes = (context_limit / 2).min(100_000) as usize;
-        let context_entries = || {
-            session
-                .entries
-                .range(session.summarized_entries)
+        let max_bytes = (context_limit / 2).clamp(4, 100_000) as usize;
+        let entries_snapshot = session.entries.clone();
+        let summarized_entries = session.summarized_entries;
+        let mut summary = session.summary.clone();
+        let initial_summary = summary.clone();
+        // Preserve the JSONL archive off the async runtime without buffering a
+        // second copy of the entire transcript in memory.
+        let archive = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut archive = crate::output::OutputBuffer::default();
+            archive.append(
+                format!(
+                    "Previous continuation summary:\n{initial_summary}\n\nHistorical entries (JSONL):\n"
+                )
+                .as_bytes(),
+                1024 * 1024,
+            );
+            for entry in entries_snapshot
+                .range(summarized_entries)
                 .filter(|entry| !matches!(entry.kind, EntryKind::ReasoningDrops { .. }))
-        };
-        let mut history = context_entries()
-            .filter(|entry| !matches!(entry.kind, EntryKind::Reasoning))
-            .map(|entry| {
-                // Keep references, tool relationships and notices, but never put
-                // display-only backend metadata in a summarizer request.
-                let mut entry = entry.clone();
-                if let crate::store::EntryKind::Tool { web, .. } = &mut entry.kind {
-                    *web = None;
-                }
-                serde_json::to_string(&entry).map(|s| s + "\n")
-            });
+            {
+                let line = serialize_compaction_entry(entry)?;
+                archive.append(line.as_bytes(), 1024 * 1024);
+                archive.append(b"\n", 1024 * 1024);
+            }
+            archive.read(0).context("Could not preserve compaction history. Original context and transcript are unchanged; check /tmp disk space/permissions and retry")
+        })
+        .await
+        .context("Compaction archive worker")??;
+        let mut history = session
+            .entries
+            .range(session.summarized_entries)
+            .filter(|entry| {
+                !matches!(
+                    entry.kind,
+                    EntryKind::ReasoningDrops { .. } | EntryKind::Reasoning
+                )
+            })
+            .map(|entry| serialize_compaction_entry(entry).map(|s| s + "\n"));
         let mut record = String::new();
         let mut position = 0;
-        let mut summary = session.summary.clone();
-        // Preserve the source independently of the model: summaries may omit
-        // file references, especially from nested tools and notifications. Include
-        // the previous checkpoint so references survive repeated compactions.
-        let mut archive = crate::output::OutputBuffer::default();
-        archive.append(
-            format!("Previous continuation summary:\n{summary}\n\nHistorical entries (JSONL):\n")
-                .as_bytes(),
-            1024 * 1024,
-        );
-        for entry in context_entries() {
-            let mut context_entry = entry.clone();
-            if let crate::store::EntryKind::Tool { web, .. } = &mut context_entry.kind {
-                *web = None;
-            }
-            archive.append(&serde_json::to_vec(&context_entry)?, 1024 * 1024);
-            archive.append(b"\n", 1024 * 1024);
-        }
-        let archive = archive.read(0).context("Could not preserve compaction history. Original context and transcript are unchanged; check /tmp disk space/permissions and retry")?;
         // A tools-disabled summarizer cannot open a spilled summary; continue
         // independently after an oversized summary and retain its reference here.
         let mut preserved = Vec::new();
@@ -348,6 +355,18 @@ fn valid_compaction(output: &[Value]) -> bool {
 fn developer_message(text: &str) -> Value {
     json!({"type":"message", "role":"developer", "content":[{"type":"input_text", "text":text}]})
 }
+fn serialize_compaction_entry(entry: &crate::store::Entry) -> Result<String> {
+    if let EntryKind::Tool { web: Some(_), .. } = &entry.kind {
+        let mut stripped = entry.clone();
+        if let EntryKind::Tool { web, .. } = &mut stripped.kind {
+            *web = None;
+        }
+        Ok(serde_json::to_string(&stripped)?)
+    } else {
+        Ok(serde_json::to_string(entry)?)
+    }
+}
+
 fn request_base(session: &Session, instructions: &str) -> Value {
     let mut body = json!({"model":session.model,"input":[developer_message(instructions)],"stream":true,"store":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":session.id});
     if session.fast {
@@ -362,6 +381,7 @@ struct ResponseStream<'a> {
     first_token: Option<Instant>,
     summary_indices: std::collections::HashMap<String, u64>,
     completed_items: std::collections::BTreeMap<usize, Value>,
+    completed_call_ids: std::collections::HashSet<String>,
 }
 /// Output items may omit the (implicit assistant) role. Progress messages
 /// belong in the transcript, never in a final result, title or checkpoint.
@@ -479,6 +499,7 @@ impl ResponseStream<'_> {
             previous_calls: Default::default(),
             summary_indices: Default::default(),
             completed_items: Default::default(),
+            completed_call_ids: Default::default(),
         }
     }
 
@@ -502,13 +523,11 @@ impl ResponseStream<'_> {
             }
             return Ok(());
         }
-        if is_tool_call(&item)
-            && self
-                .completed_items
-                .values()
-                .any(|previous| is_tool_call(previous) && previous["call_id"] == item["call_id"])
-        {
-            bail!("Provider returned duplicate tool call IDs");
+        if is_tool_call(&item) {
+            let call_id = item["call_id"].as_str().expect("validated call");
+            if !self.completed_call_ids.insert(call_id.to_owned()) {
+                bail!("Provider returned duplicate tool call IDs");
+            }
         }
         self.completed_items.insert(index, item.clone());
         emit(Delta::OutputItem { index, item });
@@ -557,12 +576,13 @@ impl ResponseStream<'_> {
                         .context("Reasoning summary delta missing summary index")?;
                     // Deltas within a part concatenate verbatim; distinct parts
                     // need the same separator used by completed-text reconciliation.
-                    if self
-                        .summary_indices
-                        .insert(id.into(), index)
-                        .is_some_and(|previous| previous != index)
-                    {
-                        text.insert(0, '\n');
+                    if let Some(previous) = self.summary_indices.get_mut(id) {
+                        if *previous != index {
+                            *previous = index;
+                            text.insert(0, '\n');
+                        }
+                    } else {
+                        self.summary_indices.insert(id.into(), index);
                     }
                 }
                 emit(Delta::Text {
@@ -586,18 +606,6 @@ impl ResponseStream<'_> {
                     .as_array()
                     .context("Completed response missing output")?
                     .clone();
-                let mut call_ids = std::collections::HashSet::new();
-                for item in &output {
-                    validate_output_item(item)?;
-                    if is_tool_call(item)
-                        && (self
-                            .previous_calls
-                            .contains(item["call_id"].as_str().expect("validated call"))
-                            || !call_ids.insert(item["call_id"].as_str()))
-                    {
-                        bail!("Provider returned duplicate tool call IDs");
-                    }
-                }
                 // Validate the whole reconciliation before releasing any remaining calls.
                 for (&index, item) in &self.completed_items {
                     if output.get(index) != Some(item) {
@@ -606,9 +614,32 @@ impl ResponseStream<'_> {
                         );
                     }
                 }
-                // The final response is also authoritative for items not delivered separately.
+                let mut call_ids = self.completed_call_ids.clone();
+                let mut pending = Vec::new();
                 for (index, item) in output.iter().enumerate() {
-                    self.complete_item(index, item.clone(), emit)?;
+                    if self.completed_items.contains_key(&index) {
+                        continue;
+                    }
+                    validate_output_item(item)?;
+                    if is_tool_call(item) {
+                        let call_id = item["call_id"].as_str().expect("validated call");
+                        if self.previous_calls.contains(call_id)
+                            || !call_ids.insert(call_id.to_owned())
+                        {
+                            bail!("Provider returned duplicate tool call IDs");
+                        }
+                    }
+                    pending.push(index);
+                }
+                // The final response is also authoritative for items not delivered separately.
+                for index in pending {
+                    let item = output[index].clone();
+                    if is_tool_call(&item) {
+                        self.completed_call_ids
+                            .insert(item["call_id"].as_str().expect("validated call").to_owned());
+                    }
+                    self.completed_items.insert(index, item.clone());
+                    emit(Delta::OutputItem { index, item });
                 }
                 // Optional diagnostics must never turn a valid completion into a retry.
                 let reasoning_drops = response["input_transformations"]

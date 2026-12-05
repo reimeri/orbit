@@ -3,12 +3,12 @@ use std::{
     collections::VecDeque,
     fmt,
     ops::{Deref, DerefMut},
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::{self, Thread},
+    sync::{Condvar, Mutex, MutexGuard},
+    thread,
 };
+
+/// After this many consecutive foreground grants, a queued background waiter goes first.
+const MAX_FOREGROUND_STREAK: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Priority {
@@ -16,22 +16,28 @@ pub(crate) enum Priority {
     Background,
 }
 
-struct Waiter {
-    granted: AtomicBool,
-    thread: Thread,
-}
-
 #[derive(Default)]
 struct Queue {
     locked: bool,
-    foreground: VecDeque<Arc<Waiter>>,
-    background: VecDeque<Arc<Waiter>>,
+    poisoned: bool,
+    next_ticket: u64,
+    granted: Option<u64>,
+    foreground_streak: usize,
+    foreground: VecDeque<u64>,
+    background: VecDeque<u64>,
+}
+impl Queue {
+    fn poison(&mut self) {
+        self.poisoned = true;
+        self.locked = false;
+        self.foreground.clear();
+        self.background.clear();
+    }
 }
 
 pub(crate) struct PriorityMutex<T> {
     queue: Mutex<Queue>,
-    #[cfg(test)]
-    queued: std::sync::Condvar,
+    changed: Condvar,
     value: Mutex<T>,
 }
 
@@ -39,54 +45,44 @@ impl<T> PriorityMutex<T> {
     pub(crate) fn new(value: T) -> Self {
         Self {
             queue: Mutex::new(Queue::default()),
-            #[cfg(test)]
-            queued: Default::default(),
+            changed: Condvar::new(),
             value: Mutex::new(value),
         }
     }
 
     pub(crate) fn lock(&self, priority: Priority) -> PriorityGuard<'_, T> {
-        let waiter = {
+        {
             let mut queue = self.queue.lock().expect("priority queue lock");
-            if !queue.locked {
+            assert!(!queue.poisoned, "priority mutex poisoned");
+            if !queue.locked && queue.foreground.is_empty() && queue.background.is_empty() {
                 queue.locked = true;
-                None
             } else {
-                let waiter = Arc::new(Waiter {
-                    granted: AtomicBool::new(false),
-                    thread: thread::current(),
-                });
+                let ticket = queue.next_ticket;
+                queue.next_ticket += 1;
                 match priority {
-                    Priority::Foreground => queue.foreground.push_back(Arc::clone(&waiter)),
-                    Priority::Background => queue.background.push_back(Arc::clone(&waiter)),
+                    Priority::Foreground => queue.foreground.push_back(ticket),
+                    Priority::Background => queue.background.push_back(ticket),
                 }
-                #[cfg(test)]
-                self.queued.notify_all();
-                Some(waiter)
-            }
-        };
-        if let Some(waiter) = waiter {
-            while !waiter.granted.load(Ordering::Acquire) {
-                thread::park();
+                self.changed.notify_all();
+                while !queue.poisoned && queue.granted != Some(ticket) {
+                    queue = self.changed.wait(queue).expect("priority queue lock");
+                }
+                assert!(!queue.poisoned, "priority mutex poisoned");
+                queue.granted = None;
             }
         }
-        let guard = self.value.lock().expect("priority mutex poisoned");
+        // `locked` stays set until this guard drops, so a failure here must poison the queue.
+        let Ok(guard) = self.value.lock() else {
+            self.queue.lock().expect("priority queue lock").poison();
+            self.changed.notify_all();
+            panic!("priority mutex poisoned");
+        };
         PriorityGuard {
             guard: Some(guard),
             mutex: self,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn wait_queued(&self, priority: Priority, count: usize) {
-        let _queue = self
-            .queued
-            .wait_while(self.queue.lock().unwrap(), |q| match priority {
-                Priority::Foreground => q.foreground.len() < count,
-                Priority::Background => q.background.len() < count,
-            })
-            .unwrap();
-    }
     pub(crate) fn foreground(&self) -> PriorityGuard<'_, T> {
         self.lock(Priority::Foreground)
     }
@@ -125,46 +121,57 @@ impl<T> Drop for PriorityGuard<'_, T> {
         let panicking = thread::panicking();
         // Release (and poison on panic) `value` before waking any waiter.
         drop(self.guard.take());
-        let next = {
-            let mut queue = self.mutex.queue.lock().expect("priority queue lock");
-            if panicking {
-                queue.locked = false;
-                let mut waiters =
-                    Vec::with_capacity(queue.foreground.len() + queue.background.len());
-                waiters.extend(queue.foreground.drain(..));
-                waiters.extend(queue.background.drain(..));
-                for waiter in &waiters {
-                    waiter.granted.store(true, Ordering::Release);
-                }
-                drop(queue);
-                for waiter in waiters {
-                    waiter.thread.unpark();
-                }
-                return;
-            }
-            if let Some(waiter) = queue
-                .foreground
-                .pop_front()
-                .or_else(|| queue.background.pop_front())
-            {
-                // Keep `locked = true` for strict handoff so new arrivals cannot barge.
-                waiter.granted.store(true, Ordering::Release);
-                Some(waiter)
+        let mut queue = self.mutex.queue.lock().expect("priority queue lock");
+        if panicking {
+            queue.poison();
+        } else {
+            let background_due = !queue.background.is_empty()
+                && (queue.foreground.is_empty()
+                    || queue.foreground_streak >= MAX_FOREGROUND_STREAK);
+            let next = if background_due {
+                queue.foreground_streak = 0;
+                queue.background.pop_front()
             } else {
-                queue.locked = false;
-                None
+                let next = queue.foreground.pop_front();
+                if next.is_some() {
+                    queue.foreground_streak += 1;
+                }
+                next
+            };
+            // Keep `locked = true` for strict handoff so new arrivals cannot barge.
+            match next {
+                Some(ticket) => queue.granted = Some(ticket),
+                None => {
+                    queue.locked = false;
+                    queue.foreground_streak = 0;
+                }
             }
-        };
-        if let Some(waiter) = next {
-            waiter.thread.unpark();
         }
+        drop(queue);
+        self.mutex.changed.notify_all();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
+
+    fn wait_queued<T>(mutex: &PriorityMutex<T>, priority: Priority, count: usize) {
+        loop {
+            {
+                let queue = mutex.queue.lock().unwrap();
+                let queued = match priority {
+                    Priority::Foreground => queue.foreground.len(),
+                    Priority::Background => queue.background.len(),
+                };
+                if queued >= count {
+                    return;
+                }
+            }
+            thread::yield_now();
+        }
+    }
 
     #[test]
     fn foreground_waiters_preempt_queued_background_waiters_in_fifo_order() {
@@ -180,14 +187,14 @@ mod tests {
         };
 
         let bg1 = spawn(Priority::Background, "bg1");
-        mutex.wait_queued(Priority::Background, 1);
+        wait_queued(&mutex, Priority::Background, 1);
         let bg2 = spawn(Priority::Background, "bg2");
-        mutex.wait_queued(Priority::Background, 2);
+        wait_queued(&mutex, Priority::Background, 2);
 
         let fg1 = spawn(Priority::Foreground, "fg1");
-        mutex.wait_queued(Priority::Foreground, 1);
+        wait_queued(&mutex, Priority::Foreground, 1);
         let fg2 = spawn(Priority::Foreground, "fg2");
-        mutex.wait_queued(Priority::Foreground, 2);
+        wait_queued(&mutex, Priority::Foreground, 2);
 
         drop(guard);
         for handle in [bg1, bg2, fg1, fg2] {
@@ -197,7 +204,37 @@ mod tests {
     }
 
     #[test]
-    fn panic_under_guard_wakes_and_poisons_waiters() {
+    fn a_foreground_streak_cannot_starve_background_waiters() {
+        let mutex = Arc::new(PriorityMutex::new(Vec::<&'static str>::new()));
+        let guard = mutex.foreground();
+        let waiter = |priority: Priority, label: &'static str| {
+            let mutex = Arc::clone(&mutex);
+            thread::spawn(move || mutex.lock(priority).push(label))
+        };
+        let background = waiter(Priority::Background, "background");
+        wait_queued(&mutex, Priority::Background, 1);
+        let foreground: Vec<_> = (0..MAX_FOREGROUND_STREAK + 4)
+            .map(|i| {
+                let handle = waiter(Priority::Foreground, "foreground");
+                wait_queued(&mutex, Priority::Foreground, i + 1);
+                handle
+            })
+            .collect();
+        drop(guard);
+        background.join().unwrap();
+        for handle in foreground {
+            handle.join().unwrap();
+        }
+        let order = mutex.foreground().clone();
+        let position = order
+            .iter()
+            .position(|label| *label == "background")
+            .unwrap();
+        assert!(position <= MAX_FOREGROUND_STREAK, "{order:?}");
+    }
+
+    #[test]
+    fn panic_under_guard_poisons_current_and_future_callers() {
         let mutex = Arc::new(PriorityMutex::new(()));
         let m1 = Arc::clone(&mutex);
         let (locked_tx, locked_rx) = mpsc::channel();
@@ -213,9 +250,18 @@ mod tests {
         let waiter = thread::spawn(move || {
             let _g = m2.background();
         });
-        mutex.wait_queued(Priority::Background, 1);
+        wait_queued(&mutex, Priority::Background, 1);
         panic_tx.send(()).unwrap();
         assert!(holder.join().is_err());
         assert!(waiter.join().is_err());
+        // Later callers must observe the poison rather than hang on a stuck lock.
+        for _ in 0..2 {
+            let later = Arc::clone(&mutex);
+            assert!(
+                thread::spawn(move || drop(later.foreground()))
+                    .join()
+                    .is_err()
+            );
+        }
     }
 }

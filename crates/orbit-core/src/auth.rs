@@ -7,7 +7,10 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -33,7 +36,9 @@ struct LoginState {
 
 pub struct Auth {
     store: Store,
-    credentials: Arc<Mutex<LoginState>>,
+    credentials: Arc<StdMutex<LoginState>>,
+    /// Serializes token refreshes, persistence, and logout without blocking `status()`.
+    refresh: Arc<Mutex<()>>,
     client: Client,
     issuer: String,
     wham: String,
@@ -45,10 +50,11 @@ impl Auth {
             store,
             issuer: ISSUER.into(),
             wham: "https://chatgpt.com/backend-api/wham".into(),
-            credentials: Arc::new(Mutex::new(LoginState {
+            credentials: Arc::new(StdMutex::new(LoginState {
                 current: credentials,
                 needs_save: false,
             })),
+            refresh: Arc::new(Mutex::new(())),
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(60))
@@ -66,7 +72,7 @@ impl Auth {
     pub async fn status(&self) -> Option<String> {
         self.credentials
             .lock()
-            .await
+            .expect("credentials lock")
             .current
             .as_ref()
             .map(|c| c.email.clone().unwrap_or_else(|| "ChatGPT account".into()))
@@ -79,15 +85,19 @@ impl Auth {
     }
     async fn token_inner(&self, rejected: Option<&str>) -> Result<Credentials> {
         // One refresh per account, including concurrent conversations receiving a 401.
-        let mut guard = self.credentials.clone().lock_owned().await;
-        let current = guard
-            .current
-            .as_ref()
-            .context("Sign in to ChatGPT in Settings before sending a message")?;
+        let _refresh = self.refresh.lock().await;
+        let (current, needs_save) = {
+            let state = self.credentials.lock().expect("credentials lock");
+            let current = state
+                .current
+                .as_ref()
+                .context("Sign in to ChatGPT in Settings before sending a message")?
+                .clone();
+            (current, state.needs_save)
+        };
         if current.expires_at > now() + 90 && rejected != Some(current.access_token.as_str()) {
-            let current = current.clone();
-            if guard.needs_save {
-                self.save(guard).await?;
+            if needs_save {
+                self.save_credentials(current.clone()).await?;
             }
             return Ok(current);
         }
@@ -118,30 +128,48 @@ impl Auth {
                 service_error(&redacted)
             );
         }
-        let credentials = parse_tokens(serde_json::from_slice(&bytes)?, Some(current))?;
-        guard.current = Some(credentials.clone());
-        guard.needs_save = true;
-        self.save(guard).await?;
+        let credentials = parse_tokens(serde_json::from_slice(&bytes)?, Some(&current))?;
+        {
+            let mut state = self.credentials.lock().expect("credentials lock");
+            state.current = Some(credentials.clone());
+            state.needs_save = true;
+        }
+        self.save_credentials(credentials.clone()).await?;
         Ok(credentials)
     }
-    async fn save(&self, mut state: tokio::sync::OwnedMutexGuard<LoginState>) -> Result<()> {
+    async fn save_credentials(&self, credentials: Credentials) -> Result<()> {
         let store = self.store.clone();
+        let state = self.credentials.clone();
         tokio::task::spawn_blocking(move || {
-            store.write("auth.json", state.current.as_ref().expect("unsaved credentials"))
+            store.write("auth.json", &credentials)
                 .context("Login is retained in memory but could not be saved. Fix disk space/permissions and retry before quitting")?;
-            state.needs_save = false;
+            let mut guard = state.lock().expect("credentials lock");
+            if guard
+                .current
+                .as_ref()
+                .is_some_and(|c| c.access_token == credentials.access_token)
+            {
+                guard.needs_save = false;
+            }
             Ok(())
-        }).await?
+        })
+        .await?
     }
     pub async fn flush(&self) -> Result<()> {
-        let state = self.credentials.clone().lock_owned().await;
-        if state.needs_save {
-            self.save(state).await?;
+        let _refresh = self.refresh.lock().await;
+        let pending = {
+            let state = self.credentials.lock().expect("credentials lock");
+            state.needs_save.then(|| state.current.clone()).flatten()
+        };
+        if let Some(credentials) = pending {
+            self.save_credentials(credentials).await?;
         }
         Ok(())
     }
     pub async fn logout(&self) -> Result<()> {
-        let mut state = self.credentials.clone().lock_owned().await;
+        let _refresh = self.refresh.lock().await;
+        // Clear in-memory credentials even if deleting auth.json fails so logout always takes effect.
+        *self.credentials.lock().expect("credentials lock") = LoginState::default();
         let path = self.store.root().join("auth.json");
         tokio::task::spawn_blocking(move || {
             match std::fs::remove_file(path) {
@@ -149,7 +177,6 @@ impl Auth {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
-            *state = LoginState::default();
             Ok(())
         })
         .await?
@@ -190,7 +217,7 @@ impl Auth {
         })
     }
     pub async fn finish(&self, login: Login, cancel: CancellationToken) -> Result<String> {
-        let future = async {
+        let exchange = async {
             loop {
                 let (mut socket, _) = login.listener.accept().await?;
                 let mut request = Vec::new();
@@ -229,16 +256,35 @@ impl Auth {
                 let query: std::collections::HashMap<_, _> =
                     url.query_pairs().into_owned().collect();
                 if url.path() != "/auth/callback" || query.get("state") != Some(&login.state) {
-                    let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInvalid login callback").await;
+                    write_http_response(
+                        &mut socket,
+                        "400 Bad Request",
+                        "text/plain; charset=utf-8",
+                        "Invalid login callback",
+                    )
+                    .await;
                     continue;
                 }
                 if let Some(error) = query.get("error") {
-                    socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nLogin declined. Return to Orbit and retry.").await?;
+                    write_http_response(
+                        &mut socket,
+                        "200 OK",
+                        "text/plain; charset=utf-8",
+                        "Login declined. Return to Orbit and retry.",
+                    )
+                    .await;
                     bail!("Login declined: {error}");
                 }
-                let code = query
-                    .get("code")
-                    .context("OAuth callback missing authorization code")?;
+                let Some(code) = query.get("code") else {
+                    write_http_response(
+                        &mut socket,
+                        "400 Bad Request",
+                        "text/plain; charset=utf-8",
+                        "OAuth callback missing authorization code.",
+                    )
+                    .await;
+                    bail!("OAuth callback missing authorization code");
+                };
                 let response = self
                     .client
                     .post(format!("{}/oauth/token", self.issuer))
@@ -254,28 +300,69 @@ impl Auth {
                 let status = response.status();
                 let bytes = response.bytes().await?;
                 if !status.is_success() {
-                    socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nLogin failed. Return to Orbit for details and retry.").await?;
+                    write_http_response(
+                        &mut socket,
+                        "200 OK",
+                        "text/plain; charset=utf-8",
+                        "Login failed. Return to Orbit for details and retry.",
+                    )
+                    .await;
                     bail!(
                         "Login token exchange failed ({status}): {}",
                         service_error(&bytes)
                     );
                 }
                 let credentials = parse_tokens(serde_json::from_slice(&bytes)?, None)?;
-                let label = credentials
-                    .email
-                    .clone()
-                    .unwrap_or_else(|| "ChatGPT account".into());
-                let mut guard = self.credentials.clone().lock_owned().await;
-                guard.current = Some(credentials);
-                guard.needs_save = true;
-                self.save(guard).await?;
-                // Login remains successful even if the browser closes the callback socket.
-                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<h1>Signed in to Orbit</h1><p>You can close this tab and return to Orbit.</p>").await;
-                return Ok(label);
+                return Ok((socket, credentials));
             }
         };
-        tokio::select! { _ = cancel.cancelled() => bail!("Login cancelled"), result = tokio::time::timeout(Duration::from_secs(300), future) => result.context("Login timed out. Click Sign in to try again")? }
+        let (mut socket, credentials) = tokio::select! {
+            _ = cancel.cancelled() => bail!("Login cancelled"),
+            result = tokio::time::timeout(Duration::from_secs(300), exchange) => {
+                result.context("Login timed out. Click Sign in to try again")??
+            }
+        };
+        let _refresh = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Login cancelled"),
+            guard = self.refresh.lock() => guard,
+        };
+        if cancel.is_cancelled() {
+            bail!("Login cancelled");
+        }
+        let label = credentials
+            .email
+            .clone()
+            .unwrap_or_else(|| "ChatGPT account".into());
+        {
+            let mut guard = self.credentials.lock().expect("credentials lock");
+            guard.current = Some(credentials.clone());
+            guard.needs_save = true;
+        }
+        self.save_credentials(credentials).await?;
+        // Login remains successful even if the browser closes the callback socket.
+        write_http_response(
+            &mut socket,
+            "200 OK",
+            "text/html; charset=utf-8",
+            "<h1>Signed in to Orbit</h1><p>You can close this tab and return to Orbit.</p>",
+        )
+        .await;
+        Ok(label)
     }
+}
+async fn write_http_response(
+    socket: &mut tokio::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.shutdown().await;
 }
 #[derive(Debug)]
 pub struct Login {
@@ -348,7 +435,7 @@ pub(crate) fn safe_error(body: &Value) -> String {
         None => crate::output::preserve_text(&body.to_string(), 500),
     }
 }
-fn service_error(bytes: &[u8]) -> String {
+pub(super) fn service_error(bytes: &[u8]) -> String {
     match serde_json::from_slice(bytes) {
         Ok(body) => safe_error(&body),
         Err(_) => crate::output::preserve_bytes(bytes, 500),

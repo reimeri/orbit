@@ -220,8 +220,14 @@ fn main() -> Result<()> {
         Ok(())
     })?;
     // Pending timers should not cause periodic 2ms polling CPU work.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
     let mode = orbit_core::code_mode::CodeMode::new(
-        std::sync::Arc::new(orbit_core::shell::Shell::new(dir.path().into())),
+        std::sync::Arc::new(orbit_core::shell::Shell::with_runtime(
+            dir.path().into(),
+            runtime.handle().clone(),
+        )),
         std::sync::Arc::new(|_| Ok(())),
     );
     let result = mode.exec_output(

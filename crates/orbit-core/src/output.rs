@@ -106,6 +106,11 @@ impl OutputBuffer {
         self.pending.is_empty() && self.spill.is_none()
     }
 
+    /// Whether appending would write to the spool file (blocking disk I/O).
+    pub(crate) fn would_spill(&self, incoming: usize, memory_limit: usize) -> bool {
+        !self.spill_failed && (self.spill.is_some() || self.pending.len() + incoming > memory_limit)
+    }
+
     pub(crate) fn append(&mut self, bytes: &[u8], memory_limit: usize) {
         self.pending.extend_from_slice(bytes);
         if !self.spill_failed
@@ -169,19 +174,20 @@ impl OutputBuffer {
     }
     /// Prepare without consuming: ordered multimodal batches commit all buffers together.
     pub(crate) fn prepare_read(&mut self, characters: usize) -> Result<String> {
-        let text = std::str::from_utf8(&self.pending);
-        let result = if self.spill.is_some()
-            || self.spill_failed
-            || text
-                .as_ref()
-                .map_or(true, |text| text.chars().count() > characters)
-        {
-            self.flush().context("Output is retained for retry. Check /tmp disk space and permissions, then poll again; do not rerun the command")?;
-            self.spill.as_ref().expect("flushed spill file").notice()
+        let inline = if self.spill.is_some() || self.spill_failed {
+            None
         } else {
-            text.expect("validated UTF-8").to_owned()
+            std::str::from_utf8(&self.pending)
+                .ok()
+                .filter(|text| text.chars().count() <= characters)
         };
-        Ok(result)
+        Ok(match inline {
+            Some(text) => text.to_owned(),
+            None => {
+                self.flush().context("Output is retained for retry. Check /tmp disk space and permissions, then poll again; do not rerun the command")?;
+                self.spill.as_ref().expect("flushed spill file").notice()
+            }
+        })
     }
 }
 
@@ -192,9 +198,29 @@ pub(crate) fn preserve_text(text: &str, characters: usize) -> String {
 }
 
 pub(crate) fn preserve_bytes(bytes: &[u8], characters: usize) -> String {
-    let mut output = OutputBuffer::default();
-    output.append(bytes, usize::MAX);
-    match output.read(characters) {
+    if bytes.len() <= characters.saturating_mul(4)
+        && let Ok(text) = std::str::from_utf8(bytes)
+        && text.chars().count() <= characters
+    {
+        return text.to_owned();
+    }
+    let saved = (|| -> Result<String> {
+        let mut spill = Spill::new()?;
+        let mut written = 0;
+        while written < bytes.len() {
+            match spill.file.write(&bytes[written..]) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(n) => {
+                    written += n;
+                    spill.bytes += n as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(spill.notice())
+    })();
+    match saved {
         Ok(result) => result,
         Err(error) => {
             let complete = match std::str::from_utf8(bytes) {

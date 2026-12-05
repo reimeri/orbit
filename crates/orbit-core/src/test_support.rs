@@ -50,6 +50,17 @@ pub async fn until(
     }
 }
 
+/// Wait for durable state, which changes without any in-process notification.
+pub async fn poll_until(mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("condition was not reached");
+}
+
 /// A shell can block on this FIFO until the test writes a byte (or vice versa).
 pub fn fifo(path: &std::path::Path) {
     nix::unistd::mkfifo(

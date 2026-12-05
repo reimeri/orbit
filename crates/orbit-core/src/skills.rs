@@ -77,9 +77,12 @@ pub(crate) fn discover_with_home(cwd: &Path, home: Option<&Path>) -> Result<Cata
             }
         }
     }
+    let canonical_home = home.map(|h| h.canonicalize().unwrap_or_else(|_| h.to_path_buf()));
     let mut roots = vec![];
     for dir in cwd.ancestors() {
-        roots.push((dir.join(".agents/skills"), false));
+        if canonical_home.as_deref() != Some(dir) {
+            roots.push((dir.join(".agents/skills"), false));
+        }
         if dir == root {
             break;
         }
@@ -144,17 +147,24 @@ fn load(path: &Path, file: fs::File, personal: bool) -> Result<Skill> {
         policy: Policy,
     }
 
+    const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
     let mut lines = BufReader::new(file).lines();
-    ensure!(
-        lines.next().transpose()?.as_deref() == Some("---"),
-        "Expected YAML front matter"
-    );
+    let first = lines.next().transpose()?;
+    let first = first
+        .as_deref()
+        .map(|l| l.strip_prefix('\u{feff}').unwrap_or(l).trim_end());
+    ensure!(first == Some("---"), "Expected YAML front matter");
     let mut yaml = String::new();
     loop {
         let line = lines.next().context("Unclosed YAML front matter")??;
-        if line == "---" {
+        let trimmed = line.trim_end();
+        if trimmed == "---" || trimmed == "..." {
             break;
         }
+        ensure!(
+            yaml.len() + line.len() < MAX_FRONTMATTER_BYTES,
+            "YAML front matter exceeds {MAX_FRONTMATTER_BYTES} bytes"
+        );
         yaml.push_str(&line);
         yaml.push('\n');
     }
@@ -197,31 +207,56 @@ pub(crate) fn capture(cwd: &Path, home: Option<&Path>, text: &str) -> Result<Vec
         return Ok(vec![]);
     }
     // Recognize actual Markdown links, not examples inside code spans/blocks.
-    let mut mentions = pulldown_cmark::Parser::new(text)
-        .into_offset_iter()
-        .filter_map(|(event, range)| {
-            if let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) = event
-                && dest_url.starts_with("skill:///")
-                && text[range.clone()].starts_with("[$")
+    let mut mentions = Vec::new();
+    let mut active_link: Option<(String, String, String)> = None;
+    for (event, range) in pulldown_cmark::Parser::new(text).into_offset_iter() {
+        match event {
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. })
+                if dest_url.starts_with("skill:///") =>
             {
-                Some(&text[range])
-            } else {
-                None
+                active_link = Some((
+                    dest_url.into_string(),
+                    String::new(),
+                    text[range].to_owned(),
+                ));
             }
-        })
-        .peekable();
-    if mentions.peek().is_none() {
+            pulldown_cmark::Event::Text(chunk) | pulldown_cmark::Event::Code(chunk) => {
+                if let Some((_, label, _)) = &mut active_link {
+                    label.push_str(&chunk);
+                }
+            }
+            pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Link) => {
+                if let Some((url, label, raw)) = active_link.take()
+                    && label.starts_with('$')
+                {
+                    mentions.push((url, label, raw));
+                }
+            }
+            _ => {}
+        }
+    }
+    if mentions.is_empty() {
         return Ok(vec![]);
     }
     let catalog = discover_with_home(cwd, home)?;
     let mut selected = HashSet::new();
     let mut result = vec![];
-    for mention in mentions {
-        if !selected.insert(mention) {
+    for (dest_url, label, raw) in mentions {
+        let key = (dest_url.clone(), label.clone());
+        if !selected.insert(key) {
             continue;
         }
-        let skill = catalog.skills.iter().find(|s| s.mention() == mention)
-            .with_context(|| format!("Skill {mention} is no longer available. Refresh the picker and reselect it, or remove the mention."))?;
+        let skill = catalog
+            .skills
+            .iter()
+            .find(|s| {
+                s.mention() == raw
+                    || (label.strip_prefix('$') == Some(s.name.as_str())
+                        && reqwest::Url::from_file_path(&s.path)
+                            .ok()
+                            .is_some_and(|u| format!("skill://{}", u.path()) == dest_url))
+            })
+            .with_context(|| format!("Skill {raw} is no longer available. Refresh the picker and reselect it, or remove the mention."))?;
         let mut contents = String::new();
         crate::open_regular(&skill.path)
             .and_then(|mut file| file.read_to_string(&mut contents))
@@ -318,6 +353,27 @@ mod tests {
         assert!(capture(tmp.path(), None, "[$HOME](<file:///home/me>)")?.is_empty());
         fs::remove_file(&catalog.skills[0].path)?;
         assert!(capture(tmp.path(), None, &marker).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn home_workspace_classifies_personal_skills_once_and_accepts_bom_and_unbracketed_links()
+    -> Result<()> {
+        let home = tempdir()?;
+        let dir = home.path().join(".agents/skills/my-skill");
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("SKILL.md"),
+            "\u{feff}---  \nname: my-skill\ndescription: Personal skill\n...\nbody text\n",
+        )?;
+        let catalog = discover_with_home(home.path(), Some(home.path()))?;
+        assert_eq!(catalog.skills.len(), 1);
+        assert!(catalog.skills[0].personal);
+        let url = reqwest::Url::from_file_path(&catalog.skills[0].path).unwrap();
+        let unbracketed = format!("[$my-skill](skill://{})", url.path());
+        let captured = capture(home.path(), Some(home.path()), &unbracketed)?;
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].contains("body text"));
         Ok(())
     }
 }

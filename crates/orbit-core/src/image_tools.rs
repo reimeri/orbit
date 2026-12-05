@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -212,7 +212,8 @@ impl ImageTools {
                 let store = self.media.clone();
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    let media = store.image(&media::read(&path)?)?;
+                    let bytes = media::read(&path)?;
+                    let media = store.image(&bytes)?;
                     let text = format!(
                         "Viewed {}. {}{}",
                         path.display(),
@@ -220,7 +221,7 @@ impl ImageTools {
                         animation_notice(&media)
                     );
                     Ok(ToolResult {
-                        value: json!({"image_url":media.data_url()?}),
+                        value: json!({"image_url":format!("data:{};base64,{}",media.mime,STANDARD.encode(&bytes))}),
                         text,
                         media,
                     })
@@ -237,72 +238,93 @@ impl ImageTools {
         request: &str,
         cancel: &CancellationToken,
     ) -> Result<ToolResult> {
-        let args:Args=serde_json::from_str(args).context("Invalid image_gen__imagegen arguments; prompt and output_path are required. No generation request was sent")?;
-        args.validate()?;
-        let destination =
-            Destination::new(&self.workspace.join(&args.output_path), self.store.root())?;
-        let catalog: Catalog = self
-            .store
-            .read_optional("settings.json")?
-            .unwrap_or_default();
-        let settings = catalog.settings.images;
-        settings.validate()?;
-        let mut images = Vec::new();
-        if let Some(count) = args.num_last_images_to_include {
-            let session = (self.history)()?;
-            // Earlier calls in this response can already have emitted images even
-            // though the model response has not yet been committed to input.
-            let history = session.input.iter().chain(
-                session
-                    .in_progress_response
-                    .iter()
-                    .flat_map(|progress| progress.items.values().chain(progress.results.values())),
-            );
-            for m in media::recent(history.cloned(), count)? {
-                if m.mime == "image/gif" {
-                    bail!(
-                        "Recent image is a GIF. Create and reference a regular-grid spritesheet for GIF editing, not the animation itself. No request was sent"
+        let args_str = args.to_owned();
+        let workspace = self.workspace.clone();
+        let store = self.store.clone();
+        let history_fn = self.history.clone();
+        let codex_endpoint = self.codex_endpoint.clone();
+        let api_endpoint = self.api_endpoint.clone();
+        let (destination, settings, key, model, url, is_gif, body) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let args: Args = serde_json::from_str(&args_str).context("Invalid image_gen__imagegen arguments; prompt and output_path are required. No generation request was sent")?;
+                args.validate()?;
+                let destination =
+                    Destination::new(&workspace.join(&args.output_path), store.root())?;
+                let catalog: Catalog = store.read_optional("settings.json")?.unwrap_or_default();
+                let settings = catalog.settings.images;
+                settings.validate()?;
+                let mut images = Vec::new();
+                if let Some(count) = args.num_last_images_to_include {
+                    let session = (history_fn)()?;
+                    // Earlier calls in this response can already have emitted images even
+                    // though the model response has not yet been committed to input.
+                    let history = session.input.iter().chain(
+                        session
+                            .in_progress_response
+                            .iter()
+                            .flat_map(|progress| {
+                                progress.items.values().chain(progress.results.values())
+                            }),
                     );
+                    for m in media::recent(history.cloned(), count)? {
+                        if m.mime == "image/gif" {
+                            bail!(
+                                "Recent image is a GIF. Create and reference a regular-grid spritesheet for GIF editing, not the animation itself. No request was sent"
+                            );
+                        }
+                        images.push(json!({"image_url":m.data_url()?}));
+                    }
+                } else {
+                    for path in args.referenced_image_paths.as_deref().unwrap_or(&[]) {
+                        let bytes = media::read(path)?;
+                        if image::guess_format(&bytes)? == image::ImageFormat::Gif {
+                            bail!(
+                                "Do not pass a GIF directly as an edit reference. Inspect its frames and create a regular-grid spritesheet, then reference the spritesheet and set gif."
+                            );
+                        }
+                        let (_, format) = media::validated_image(&bytes)?;
+                        images.push(json!({
+                            "image_url": format!("data:{};base64,{}", format.to_mime_type(), STANDARD.encode(&bytes))
+                        }));
+                    }
                 }
-                images.push(json!({"image_url":m.data_url()?}));
-            }
-        } else {
-            for path in args.referenced_image_paths.as_deref().unwrap_or(&[]) {
-                let bytes = media::read(path)?;
-                if image::guess_format(&bytes)? == image::ImageFormat::Gif {
-                    bail!(
-                        "Do not pass a GIF directly as an edit reference. Inspect its frames and create a regular-grid spritesheet, then reference the spritesheet and set gif."
-                    );
+                let edit = !images.is_empty();
+                let model = match settings.backend {
+                    Backend::Codex => CODEX_MODEL.to_owned(),
+                    Backend::Api => settings.model.clone(),
+                };
+                let is_gif = args.gif.is_some();
+                let mut body = json!({
+                    "prompt": args.prompt,
+                    "model": model,
+                    "quality": settings.quality,
+                    "size": "auto",
+                    "background": if args.transparent_background { "transparent" } else { "opaque" },
+                    "n": 1,
+                    "output_format": if is_gif { "gif" } else { "png" }
+                });
+                if edit {
+                    body["images"] = json!(images);
                 }
-                let m = self.media.image(&bytes)?;
-                images.push(json!({"image_url":m.data_url()?}));
-            }
-        }
-        let edit = !images.is_empty();
-        let model = match settings.backend {
-            Backend::Codex => CODEX_MODEL,
-            Backend::Api => &settings.model,
-        };
-        let mut body = json!({"prompt":args.prompt,"model":model,"quality":settings.quality,"size":"auto","background":if args.transparent_background {"transparent"}else{"opaque"},"n":1,"output_format":if args.gif.is_some(){"gif"}else{"png"}});
-        if edit {
-            body["images"] = json!(images);
-        }
-        if let Some(gif) = args.gif {
-            body["frame_count"] = json!(gif.frame_count.unwrap_or(9));
-            body["frame_duration_ms"] = json!(gif.frame_duration_ms.unwrap_or(200));
-        }
-        let endpoint = match settings.backend {
-            Backend::Codex => &self.codex_endpoint,
-            Backend::Api => &self.api_endpoint,
-        };
-        let url = format!("{endpoint}/{}", if edit { "edits" } else { "generations" });
+                if let Some(gif) = args.gif {
+                    body["frame_count"] = json!(gif.frame_count.unwrap_or(9));
+                    body["frame_duration_ms"] = json!(gif.frame_duration_ms.unwrap_or(200));
+                }
+                let endpoint = match settings.backend {
+                    Backend::Codex => codex_endpoint,
+                    Backend::Api => api_endpoint,
+                };
+                let url = format!("{endpoint}/{}", if edit { "edits" } else { "generations" });
+                let key = if settings.backend == Backend::Api {
+                    Some(store.api_key()?.context("Set an OpenAI API key in Settings → Account before using the API image backend. No request was sent")?)
+                } else {
+                    None
+                };
+                Ok((destination, settings, key, model, url, is_gif, body))
+            })
+            .await??;
         let mut credentials = if settings.backend == Backend::Codex {
             Some(self.auth.token(None).await?)
-        } else {
-            None
-        };
-        let key = if settings.backend == Backend::Api {
-            Some(self.store.api_key()?.context("Set an OpenAI API key in Settings → Account before using the API image backend. No request was sent")?)
         } else {
             None
         };
@@ -342,108 +364,121 @@ impl ImageTools {
             }
             break response;
         };
+        // Release potentially hundreds of megabytes of request base64 before buffering the reply.
+        drop(body);
         let status = response.status();
         let mut stream = response.bytes_stream();
-        let mut bytes = Vec::new();
+        let mut raw_bytes = Vec::new();
         loop {
             let next = tokio::select! { biased; _=cancel.cancelled()=>bail!("Generation cancelled while receiving the result. Remote usage may have been consumed; do not blindly repeat the request"), next=stream.next()=>next };
             let Some(chunk) = next else { break };
-            bytes.extend_from_slice(&chunk.context(
+            raw_bytes.extend_from_slice(&chunk.context(
                 "Image response interrupted; outcome uncertain. No automatic retry was made",
             )?);
-            if bytes.len() > media::MAX_BYTES.div_ceil(3) * 4 + 1024 * 1024 {
+            if raw_bytes.len() > media::MAX_BYTES.div_ceil(3) * 4 + 1024 * 1024 {
                 bail!(
                     "Image response exceeds the supported limit; remote usage may have been consumed. No automatic retry was made"
                 );
             }
         }
-        if !status.is_success() {
-            // Redact our secrets even if a service echoes request data in an error.
-            let secrets: Vec<_> = key
-                .iter()
-                .map(String::as_str)
-                .chain(
-                    credentials
-                        .iter()
-                        .flat_map(|c| [c.access_token.as_str(), c.refresh_token.as_str()]),
-                )
-                .map(str::as_bytes)
-                .collect();
-            let mut error = Vec::new();
-            crate::output::redact_prefix(&mut bytes, &secrets, true, |part| {
-                error.extend_from_slice(part)
-            });
-            bail!(
-                "Image backend rejected the request ({status}). Check credentials, account access, model, quality and GIF support. No fallback or further retry was made. {}",
-                crate::output::preserve_bytes(&error, 2000)
-            );
-        }
-        let mut response: Value = serde_json::from_slice(&bytes)
-            .context("Image backend returned invalid JSON. No automatic retry was made")?;
-        let encoded = response["data"]
-            .as_array_mut()
-            .and_then(|a| a.get_mut(0))
-            .and_then(|v| v["b64_json"].take().as_str().map(str::to_owned))
-            .context("Image backend returned no image data; do not blindly regenerate")?;
-        let bytes = STANDARD
-            .decode(encoded)
-            .context("Image backend returned invalid base64; do not blindly regenerate")?;
-        let format = image::guess_format(&bytes).map_err(|e|anyhow::anyhow!("Generation returned invalid image data: {e}. Complete returned bytes retained; do not regenerate blindly:\n{}",crate::output::preserve_bytes(&bytes,0)))?;
-        let expected = if body["output_format"] == "gif" {
-            image::ImageFormat::Gif
-        } else {
-            image::ImageFormat::Png
-        };
-        if format != expected {
-            bail!(
-                "Backend returned {format:?}, but {expected:?} was requested. No format fallback or file publication was performed. Recover the returned bytes without regenerating:\n{}",
-                crate::output::preserve_bytes(&bytes, 0)
-            );
-        }
-        // Keep an independent recoverable result before publishing caller-owned bytes.
-        let media=self.media.image(&bytes).map_err(|error| {
-            let notice=crate::output::preserve_bytes(&bytes,0);
-            anyhow::anyhow!("Generation completed but private media storage failed: {error:#}. Recover the generated bytes without regenerating:\n{notice}")
-        })?;
-        self.publish_result(
-            &destination,
-            media,
-            &bytes,
-            model,
-            &settings.quality,
-            cancel,
-        )
-    }
-    fn publish_result(
-        &self,
-        destination: &Destination,
-        media: Media,
-        bytes: &[u8],
-        model: &str,
-        quality: &str,
-        cancel: &CancellationToken,
-    ) -> Result<ToolResult> {
-        self.media.while_live(|| {
-            if cancel.is_cancelled() {bail!("Generation completed, but publication was cancelled");}
-            destination.publish(bytes)
-        }).map_err(|error| {
-            // This artifact must outlive session deletion, including a deletion that wins
-            // immediately after the private snapshot was prepared.
-            let recovery=crate::output::preserve_bytes(bytes,0);
-            anyhow::anyhow!("Generation completed but output publication did not complete: {error:#}. Check {} (publication may precede a sync error). Recover the generated bytes below; do not regenerate:\n{recovery}",destination.path.display())
-        })?;
-        let hint = format!(
-            "Saved {} (requested model {model}, quality {}).{}",
-            destination.path.display(),
-            quality,
-            animation_notice(&media)
-        );
-        Ok(ToolResult {
-            value: json!({"image_url":format!("data:{};base64,{}",media.mime,STANDARD.encode(bytes)),"output_hint":hint}),
-            text: hint,
-            media,
+        let media_store = self.media.clone();
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || -> Result<ToolResult> {
+            if !status.is_success() {
+                // Redact our secrets even if a service echoes request data in an error.
+                let secrets: Vec<_> = key
+                    .iter()
+                    .map(String::as_str)
+                    .chain(
+                        credentials
+                            .iter()
+                            .flat_map(|c| [c.access_token.as_str(), c.refresh_token.as_str()]),
+                    )
+                    .map(str::as_bytes)
+                    .collect();
+                let mut error = Vec::new();
+                crate::output::redact_prefix(&mut raw_bytes, &secrets, true, |part| {
+                    error.extend_from_slice(part)
+                });
+                bail!(
+                    "Image backend rejected the request ({status}). Check credentials, account access, model, quality and GIF support. No fallback or further retry was made. {}",
+                    crate::output::preserve_bytes(&error, 2000)
+                );
+            }
+            let encoded = {
+                let mut response: Value = serde_json::from_slice(&raw_bytes)
+                    .context("Image backend returned invalid JSON. No automatic retry was made")?;
+                response["data"]
+                    .as_array_mut()
+                    .and_then(|a| a.get_mut(0))
+                    .and_then(|v| v["b64_json"].take().as_str().map(str::to_owned))
+                    .context("Image backend returned no image data; do not blindly regenerate")?
+            };
+            drop(raw_bytes);
+            let bytes = STANDARD
+                .decode(encoded)
+                .context("Image backend returned invalid base64; do not blindly regenerate")?;
+            let format = image::guess_format(&bytes).map_err(|e|anyhow::anyhow!("Generation returned invalid image data: {e}. Complete returned bytes retained; do not regenerate blindly:\n{}",crate::output::preserve_bytes(&bytes,0)))?;
+            let expected = if is_gif {
+                image::ImageFormat::Gif
+            } else {
+                image::ImageFormat::Png
+            };
+            if format != expected {
+                bail!(
+                    "Backend returned {format:?}, but {expected:?} was requested. No format fallback or file publication was performed. Recover the returned bytes without regenerating:\n{}",
+                    crate::output::preserve_bytes(&bytes, 0)
+                );
+            }
+            // Keep an independent recoverable result before publishing caller-owned bytes.
+            let media = media_store.image(&bytes).map_err(|error| {
+                let notice = crate::output::preserve_bytes(&bytes, 0);
+                anyhow::anyhow!("Generation completed but private media storage failed: {error:#}. Recover the generated bytes without regenerating:\n{notice}")
+            })?;
+            publish_result(
+                &media_store,
+                &destination,
+                media,
+                &bytes,
+                &model,
+                &settings.quality,
+                &cancel,
+            )
         })
+        .await?
     }
+}
+fn publish_result(
+    media_store: &MediaStore,
+    destination: &Destination,
+    media: Media,
+    bytes: &[u8],
+    model: &str,
+    quality: &str,
+    cancel: &CancellationToken,
+) -> Result<ToolResult> {
+    media_store.while_live(|| {
+        if cancel.is_cancelled() {
+            bail!("Generation completed, but publication was cancelled");
+        }
+        destination.publish(bytes)
+    }).map_err(|error| {
+        // This artifact must outlive session deletion, including a deletion that wins
+        // immediately after the private snapshot was prepared.
+        let recovery = crate::output::preserve_bytes(bytes, 0);
+        anyhow::anyhow!("Generation completed but output publication did not complete: {error:#}. Check {} (publication may precede a sync error). Recover the generated bytes below; do not regenerate:\n{recovery}", destination.path.display())
+    })?;
+    let hint = format!(
+        "Saved {} (requested model {model}, quality {}).{}",
+        destination.path.display(),
+        quality,
+        animation_notice(&media)
+    );
+    Ok(ToolResult {
+        value: json!({"image_url":format!("data:{};base64,{}",media.mime,STANDARD.encode(bytes)),"output_hint":hint}),
+        text: hint,
+        media,
+    })
 }
 pub fn animation_notice(media: &Media) -> &'static str {
     if media.mime == "image/gif" {
@@ -453,21 +488,23 @@ pub fn animation_notice(media: &Media) -> &'static str {
     }
 }
 
-/// Hold the resolved directory open, then publish with renameat2(NOREPLACE).
+/// Validate destination upfront, then publish atomically with renameat2(NOREPLACE).
 struct Destination {
     path: PathBuf,
-    parent: File,
+    parent_path: PathBuf,
     name: std::ffi::OsString,
 }
 impl Destination {
     fn new(path: &Path, private: &Path) -> Result<Self> {
-        let parent_path=path.parent().context("output_path needs a parent directory")?.canonicalize().context("The output parent directory must already exist. Create it before generation; no request was sent")?;
-        let parent = File::open(&parent_path)?;
-        let resolved = fs::read_link(format!("/proc/self/fd/{}", parent.as_raw_fd()))?;
-        if !parent.metadata()?.is_dir() {
+        let parent_path = path
+            .parent()
+            .context("output_path needs a parent directory")?
+            .canonicalize()
+            .context("The output parent directory must already exist. Create it before generation; no request was sent")?;
+        if !parent_path.is_dir() {
             bail!("Output parent is not a directory");
         }
-        if resolved.starts_with(private.canonicalize()?) {
+        if parent_path.starts_with(private.canonicalize()?) {
             bail!(
                 "output_path cannot point into Orbit-owned storage, including symlink aliases. Choose a caller-owned destination; no request was sent"
             );
@@ -476,40 +513,31 @@ impl Destination {
             .file_name()
             .context("output_path must name a new file")?
             .to_owned();
-        let destination = Self {
-            path: resolved.join(&name),
-            parent,
-            name,
-        };
-        match fs::symlink_metadata(destination.fd_path().join(&destination.name)) {
+        let full = parent_path.join(&name);
+        match fs::symlink_metadata(&full) {
             Ok(_) => bail!(
                 "output_path already exists (files and symlinks are never overwritten). Choose a new path; no request was sent"
             ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        // Detect an unwritable directory before consuming image usage. The held
-        // descriptor prevents a changed parent symlink from redirecting this probe.
-        let probe = destination
-            .fd_path()
-            .join(format!(".orbit-image-{}.tmp", crate::store::id()));
-        let file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&probe).context("Output directory is not writable; choose another destination. No generation request was sent")?;
-        drop(file);
-        fs::remove_file(&probe).context("Could not remove output preflight file; fix directory permissions before generating. No request was sent")?;
-        Ok(destination)
-    }
-    fn fd_path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.parent.as_raw_fd()))
+        rustix::fs::accessat(
+            rustix::fs::CWD,
+            &parent_path,
+            rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+            rustix::fs::AtFlags::EACCESS,
+        )
+        .context("Output directory is not writable; choose another destination. No generation request was sent")?;
+        Ok(Self {
+            path: full,
+            parent_path,
+            name,
+        })
     }
     fn publish(&self, bytes: &[u8]) -> Result<()> {
-        if fs::read_link(self.fd_path())?.as_path() != self.path.parent().expect("resolved parent")
-        {
-            bail!(
-                "Output parent moved during generation; choose a stable destination and recover the saved result"
-            );
-        }
+        let parent = File::open(&self.parent_path)?;
         let name = format!(".orbit-image-{}.tmp", crate::store::id());
-        let temp = self.fd_path().join(&name);
+        let temp = self.parent_path.join(&name);
         let result = (|| {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -519,13 +547,13 @@ impl Destination {
             file.write_all(bytes)?;
             file.sync_all()?;
             nix::fcntl::renameat2(
-                &self.parent,
+                &parent,
                 name.as_str(),
-                &self.parent,
+                &parent,
                 Path::new(&self.name),
                 nix::fcntl::RenameFlags::RENAME_NOREPLACE,
             )?;
-            self.parent.sync_all()?;
+            parent.sync_all()?;
             Ok(())
         })();
         if result.is_err()

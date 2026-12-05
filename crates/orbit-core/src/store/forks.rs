@@ -23,10 +23,19 @@ impl PartialEq for Points {
     fn eq(&self, other: &Self) -> bool {
         // The common save comparison is between shared snapshots. Independently
         // reopened sessions can encode the very same histories differently.
-        self.records == other.records || (self.records.len() == other.records.len() && self.records.iter().all(|(i, p)| {
-            other.records.get(i).is_some_and(|other_point| p.context == other_point.context
-                && matches!((self.histories_at(*i), other.histories_at(*i)), (Ok(a), Ok(b)) if a == b))
-        }))
+        self.records == other.records
+            || (self.records.len() == other.records.len()
+                && self.records.iter().all(|(i, p)| {
+                    other.records.get(i).is_some_and(|other_point| {
+                        Arc::ptr_eq(p, other_point)
+                            || p == other_point
+                            || (p.context == other_point.context
+                                && matches!(
+                                    (self.histories_at(*i), other.histories_at(*i)),
+                                    (Ok(a), Ok(b)) if a == b
+                                ))
+                    })
+                }))
     }
 }
 #[derive(Debug, PartialEq)]

@@ -9,9 +9,16 @@ use std::sync::Arc;
 
 #[test]
 fn cancelled_code_mode_cell_finishes_teardown_and_allows_the_next_cell() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let (entered, ready) = std::sync::mpsc::channel();
     let mode = CodeMode::new(
-        Arc::new(Shell::new(std::env::temp_dir())),
+        Arc::new(Shell::with_runtime(
+            std::env::temp_dir(),
+            runtime.handle().clone(),
+        )),
         Arc::new(move |event| {
             if let Event::Notification { .. } = event {
                 entered.send(()).unwrap();

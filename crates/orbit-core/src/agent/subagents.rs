@@ -390,14 +390,20 @@ impl RunIndex {
             }
         }
         // Updating indexed metadata while traversing the pending index can skip rows.
+        let tx = db.unchecked_transaction()?;
         for (id, metadata) in interrupted {
-            db.execute("UPDATE subagent_runs SET metadata=?2,error=?3 WHERE id=?1", params![id, metadata, "Orbit exited before this assignment finished. Commands are not replayed; continue through the parent after inspecting the workspace."])?;
+            tx.execute("UPDATE subagent_runs SET metadata=?2,error=?3 WHERE id=?1", params![id, metadata, "Orbit exited before this assignment finished. Commands are not replayed; continue through the parent after inspecting the workspace."])?;
         }
+        tx.commit()?;
         Ok((index, warnings))
     }
 }
 
 impl Harness {
+    fn record_run(&self, run: RunInfo) {
+        self.run_index().record(run);
+        self.run_changes.send_replace(());
+    }
     pub(super) fn run_index(&self) -> std::sync::MutexGuard<'_, RunIndex> {
         self.run_index.lock().expect("run index lock")
     }
@@ -576,7 +582,7 @@ impl Harness {
             )?;
             self.make_conversation(session, true);
         }
-        self.run_index().record(run.clone());
+        self.record_run(run.clone());
         // start_inner only schedules work; its worker cannot finish under this lock.
         self.start_inner(self.load(&run.session_id)?, settings)?;
         self.catalog_revision.fetch_add(1, Ordering::Release);
@@ -592,25 +598,35 @@ impl Harness {
         if args.run_ids.is_empty() {
             bail!("Provide at least one run_id");
         }
-        let mut changes = self.subscribe();
+        let mut changes = self.run_changes.subscribe();
         self.runtime.as_ref().expect("live runtime").handle().block_on(async {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(args.timeout_ms.unwrap_or(10_000).min(300_000));
             loop {
                 changes.borrow_and_update();
                 let runs = args.run_ids.iter().map(|id| self.subagent_run(parent, RunKey::Id(id))?.with_context(|| format!("Unknown run_id {id} for this parent"))).collect::<Result<Vec<_>>>()?;
-                if runs.iter().any(|r| r.status != RunStatus::Running) || tokio::time::Instant::now() >= deadline {
+                let any_done = runs.iter().any(|r| r.status != RunStatus::Running);
+                if any_done || tokio::time::Instant::now() >= deadline {
                     let mut results = vec![];
-                    for run in runs {
-                        let mut result = json!({"run_id":run.run_id,"session_id":run.session_id,"status":run.status});
-                        if run.status != RunStatus::Running {
-                            let unsaved = self.family(parent).lock().expect("family lifecycle").unsaved.get(&run.run_id).cloned();
-                            let (text,error) = if let Some(result) = unsaved { result } else {
-                                self.store.read_connection()?.query_row("SELECT result,error FROM subagent_runs WHERE id=?1",[&run.run_id],|r| Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<String>>(1)?)))?
-                            };
-                            if run.status == RunStatus::Completed { result["final_response"] = json!(text.context("Completed assignment result is missing; database preserved. Restore it from a backup or repair it before retrying")?); }
-                            else { result["error"] = json!(error); }
+                    if any_done {
+                        let (_library, family) = self.admit(parent);
+                        let coordinator = family.lock().expect("family lifecycle");
+                        let mut reader = None;
+                        for run in runs {
+                            let mut result = json!({"run_id":run.run_id,"session_id":run.session_id,"status":run.status});
+                            if run.status != RunStatus::Running {
+                                let (text,error) = if let Some(result) = coordinator.unsaved.get(&run.run_id).cloned() { result } else {
+                                    if reader.is_none() { reader = Some(self.store.read_connection()?); }
+                                    reader.as_ref().expect("reader").query_row("SELECT result,error FROM subagent_runs WHERE id=?1",[&run.run_id],|r| Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<String>>(1)?)))?
+                                };
+                                if run.status == RunStatus::Completed { result["final_response"] = json!(text.context("Completed assignment result is missing; database preserved. Restore it from a backup or repair it before retrying")?); }
+                                else { result["error"] = json!(error); }
+                            }
+                            results.push(result);
                         }
-                        results.push(result);
+                    } else {
+                        for run in runs {
+                            results.push(json!({"run_id":run.run_id,"session_id":run.session_id,"status":run.status}));
+                        }
                     }
                     return Ok(crate::output::preserve_default(&serde_json::to_string(&json!({"runs":results}))?));
                 }
@@ -623,6 +639,7 @@ impl Harness {
         child: &Arc<Conversation>,
         result: Result<String>,
         cancelled: bool,
+        generation: u64,
     ) -> Result<()> {
         let parent = child
             .state
@@ -667,18 +684,33 @@ impl Harness {
             }
         };
         run.finished = Some(now());
-        self.run_index().record(run.clone());
+        self.record_run(run.clone());
         coordinator
             .unsaved
             .insert(run.run_id.clone(), (text, error));
-        self.retry_results(&mut coordinator, &parent, Priority::Background)?;
-        self.deliver_notices(&mut coordinator, &run.parent_id, Priority::Background)?;
-        if !coordinator.parent_stopped {
-            let parent = self.load(&run.parent_id)?;
-            let settings = parent.last_settings.lock().expect("settings lock").clone();
-            self.start_inner(parent, settings)?;
+        let delivered = (|| {
+            self.retry_results(&mut coordinator, &parent, Priority::Background)?;
+            self.deliver_notices(&mut coordinator, &run.parent_id, Priority::Background)?;
+            if !coordinator.parent_stopped {
+                let parent = self.load(&run.parent_id)?;
+                // Settings may have changed while the child ran.
+                let settings = self.store.load_catalog()?.settings;
+                self.start_inner(parent, settings)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(error) = &delivered {
+            // Record on the child while its finishing reservation still protects it.
+            let mut state = child.state.lock().expect("session lock");
+            state.entries.push(Entry::new(EntryKind::Notice, format!("Could not save/deliver subagent completion: {error:#}. Result retained in memory; fix storage and retry saving before quitting.")));
+            if child.turn_generation.load(Ordering::Acquire) == generation {
+                child.set_status(ConversationStatus::NeedsAttention);
+            }
+            drop(state);
+            child.changed();
+            let _ = child.save_with_priority(Priority::Background);
         }
-        Ok(())
+        delivered
     }
     pub(super) fn retry_results(
         &self,

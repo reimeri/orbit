@@ -62,6 +62,8 @@ impl Recovery {
         self.notice = None;
     }
     pub(super) fn resumed(&mut self, conversation: &Conversation) {
+        // A completed response proves the connection works; later drops get a fresh budget.
+        self.attempts = 0;
         if self.notice.is_some() {
             self.notice(
                 conversation,

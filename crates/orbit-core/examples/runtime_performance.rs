@@ -17,9 +17,15 @@ fn measure(mut f: impl FnMut() -> Result<()>, label: &str, n: usize) -> Result<(
 }
 
 fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
     let dir = tempfile::tempdir()?;
     let mode = CodeMode::new(
-        Arc::new(Shell::new(dir.path().into())),
+        Arc::new(Shell::with_runtime(
+            dir.path().into(),
+            runtime.handle().clone(),
+        )),
         Arc::new(|_| Ok(())),
     );
     let cancel = CancellationToken::new();

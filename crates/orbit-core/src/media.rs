@@ -144,31 +144,35 @@ impl MediaStore {
         Ok(path)
     }
     pub fn image(&self, bytes: &[u8]) -> Result<Media> {
-        let _decoder = DECODER.lock().expect("image decoder lock");
-        let (mut decoded, format) = validated_image(bytes)?;
-        let (width, height) = (decoded.width(), decoded.height());
+        let (decoded, format, width, height, thumbnail_img) = {
+            let _decoder = DECODER.lock().expect("image decoder lock");
+            let (mut decoded, format) = validated_image(bytes)?;
+            let (width, height) = (decoded.width(), decoded.height());
+            // Codex unified budget: original detail, at most 6000px/10000 32px patches.
+            let scale = (6000. / width.max(height) as f64)
+                .min((MAX_PIXELS as f64 / (width as f64 * height as f64)).sqrt())
+                .min(1.);
+            let (mut w, mut h) = (
+                (width as f64 * scale).floor().max(1.) as u32,
+                (height as f64 * scale).floor().max(1.) as u32,
+            );
+            while u64::from(w.div_ceil(32)) * u64::from(h.div_ceil(32)) > 10_000 {
+                if w >= h { w -= 1 } else { h -= 1 }
+            }
+            if (w, h) != (width, height) {
+                decoded = decoded.resize_exact(w, h, image::imageops::FilterType::Triangle);
+            }
+            let thumbnail_img = decoded.thumbnail(320, 220);
+            (decoded, format, width, height, thumbnail_img)
+        };
         let path = self.save(bytes, extension(format))?;
-        // Codex unified budget: original detail, at most 6000px/10000 32px patches.
-        let scale = (6000. / width.max(height) as f64)
-            .min((MAX_PIXELS as f64 / (width as f64 * height as f64)).sqrt())
-            .min(1.);
-        let (mut w, mut h) = (
-            (width as f64 * scale).floor().max(1.) as u32,
-            (height as f64 * scale).floor().max(1.) as u32,
-        );
-        while u64::from(w.div_ceil(32)) * u64::from(h.div_ceil(32)) > 10_000 {
-            if w >= h { w -= 1 } else { h -= 1 }
-        }
-        if (w, h) != (width, height) {
-            decoded = decoded.resize_exact(w, h, image::imageops::FilterType::Triangle);
-        }
+        // Always re-encode from decoded pixels so private PNG EXIF/text metadata
+        // is never transmitted to the provider (see docs/images.md).
         let mut png = Cursor::new(Vec::new());
         decoded.write_to(&mut png, ImageFormat::Png)?;
         let prepared = self.save(png.get_ref(), "png")?;
         let mut thumb = Cursor::new(Vec::new());
-        decoded
-            .thumbnail(320, 220)
-            .write_to(&mut thumb, ImageFormat::Png)?;
+        thumbnail_img.write_to(&mut thumb, ImageFormat::Png)?;
         let thumbnail = self.save(thumb.get_ref(), "png")?;
         Ok(Media {
             path,
@@ -330,11 +334,12 @@ pub(crate) static DECODER: Mutex<()> = Mutex::new(());
 
 /// Validate the entire animation before accepting an immutable image snapshot.
 pub(crate) fn validated_image(bytes: &[u8]) -> Result<(image::DynamicImage, ImageFormat)> {
-    let decoded = decode_image(bytes).context(InvalidImage)?;
-    if decoded.1 == ImageFormat::Gif {
-        validate_gif(bytes).context(InvalidImage)?;
+    if bytes.len() <= MAX_BYTES && image::guess_format(bytes).ok() == Some(ImageFormat::Gif) {
+        return validate_gif_first_frame(bytes)
+            .context(InvalidImage)
+            .map(|first| (first, ImageFormat::Gif));
     }
-    Ok(decoded)
+    decode_image(bytes).context(InvalidImage)
 }
 
 fn extension(format: ImageFormat) -> &'static str {
@@ -445,66 +450,85 @@ pub fn frames_from_bytes(
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         bail!("Image decoding cancelled");
     }
-    let (first, format) = decode_image(bytes)?;
-    if format != ImageFormat::Gif {
-        let rgba = first.to_rgba8();
-        return Ok(vec![Frame {
-            width: rgba.width(),
-            height: rgba.height(),
-            rgba: rgba.into_raw(),
-            delay: std::time::Duration::ZERO,
-        }]);
-    }
-    drop(first);
-    let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_ANIMATION_BYTES as u64);
-    decoder.set_limits(limits)?;
-    let mut frames = Vec::new();
-    let mut allocated = 0;
-    for frame in decoder.into_frames() {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            bail!("Image decoding cancelled");
+    if bytes.len() <= MAX_BYTES && image::guess_format(bytes).ok() == Some(ImageFormat::Gif) {
+        let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(MAX_ANIMATION_BYTES as u64);
+        decoder.set_limits(limits)?;
+        let (w, h) = decoder.dimensions();
+        if w == 0 || h == 0 {
+            bail!("Image dimensions must be nonzero");
         }
-        let frame = frame?;
-        let (n, d) = frame.delay().numer_denom_ms();
-        let delay =
-            std::time::Duration::from_secs_f64((f64::from(n) / f64::from(d) / 1000.).max(0.02));
-        let rgba = frame.into_buffer();
-        allocated += rgba.len();
-        if allocated > MAX_ANIMATION_BYTES || frames.len() >= MAX_ANIMATION_FRAMES {
-            bail!(
-                "Animation exceeds {MAX_ANIMATION_FRAMES} frames or 256 MiB decoded memory; use a smaller animation"
-            );
+        if u64::from(w) * u64::from(h) > MAX_PIXELS {
+            bail!("Image exceeds {MAX_PIXELS} decoded pixels; resize it first");
         }
-        frames.push(Frame {
-            width: rgba.width(),
-            height: rgba.height(),
-            rgba: rgba.into_raw(),
-            delay,
-        });
+        let mut frames = Vec::new();
+        let mut allocated = 0;
+        for frame in decoder.into_frames() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                bail!("Image decoding cancelled");
+            }
+            let frame = frame?;
+            let (n, d) = frame.delay().numer_denom_ms();
+            let delay =
+                std::time::Duration::from_secs_f64((f64::from(n) / f64::from(d) / 1000.).max(0.02));
+            let rgba = frame.into_buffer();
+            allocated += rgba.len();
+            if allocated > MAX_ANIMATION_BYTES || frames.len() >= MAX_ANIMATION_FRAMES {
+                bail!(
+                    "Animation exceeds {MAX_ANIMATION_FRAMES} frames or 256 MiB decoded memory; use a smaller animation"
+                );
+            }
+            frames.push(Frame {
+                width: rgba.width(),
+                height: rgba.height(),
+                rgba: rgba.into_raw(),
+                delay,
+            });
+        }
+        if frames.is_empty() {
+            bail!("GIF contains no frames");
+        }
+        return Ok(frames);
     }
-    if frames.is_empty() {
-        bail!("GIF contains no frames");
-    }
-    Ok(frames)
+    let (first, _) = decode_image(bytes)?;
+    let rgba = first.to_rgba8();
+    Ok(vec![Frame {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+        delay: std::time::Duration::ZERO,
+    }])
 }
 
-// Validate every frame before accepting an animation, without retaining all its pixels.
-fn validate_gif(bytes: &[u8]) -> Result<()> {
+// Validate every frame in a single pass and return frame 0 without decoding twice.
+fn validate_gif_first_frame(bytes: &[u8]) -> Result<image::DynamicImage> {
     use image::AnimationDecoder;
     let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_ANIMATION_BYTES as u64);
     decoder.set_limits(limits)?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 {
+        bail!("Image dimensions must be nonzero");
+    }
+    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+        bail!("Image exceeds {MAX_PIXELS} decoded pixels; resize it first");
+    }
     let mut total = 0usize;
+    let mut first = None;
     for (index, frame) in decoder.into_frames().enumerate() {
-        total += frame?.buffer().len();
+        let frame = frame?;
+        let buffer = frame.into_buffer();
+        total += buffer.len();
         if index >= MAX_ANIMATION_FRAMES || total > MAX_ANIMATION_BYTES {
             bail!("Animation exceeds {MAX_ANIMATION_FRAMES} frames or 256 MiB decoded memory");
         }
+        if first.is_none() {
+            first = Some(image::DynamicImage::ImageRgba8(buffer));
+        }
     }
-    Ok(())
+    first.context("GIF contains no frames")
 }
 
 /// Codex omits PCM/float WAV clips shorter than 25ms, using actual available samples.
@@ -631,24 +655,60 @@ pub(crate) mod tests {
         assert!(decode_image(&bytes).is_err());
     }
 
+    fn png_with_text_chunk(keyword: &str, value: &str) -> Vec<u8> {
+        let base = png();
+        let iend = base.len() - 12;
+        assert_eq!(&base[iend + 4..iend + 8], b"IEND");
+        let mut data = Vec::with_capacity(keyword.len() + 1 + value.len());
+        data.extend_from_slice(keyword.as_bytes());
+        data.push(0);
+        data.extend_from_slice(value.as_bytes());
+        let mut crc: u32 = 0xffff_ffff;
+        for &byte in b"tEXt".iter().chain(data.iter()) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        let mut out = Vec::with_capacity(base.len() + 12 + data.len());
+        out.extend_from_slice(&base[..iend]);
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(b"tEXt");
+        out.extend_from_slice(&data);
+        out.extend_from_slice(&(!crc).to_be_bytes());
+        out.extend_from_slice(&base[iend..]);
+        out
+    }
+
     #[test]
     fn snapshots_survive_source_changes_and_project_without_private_markers() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.png");
-        fs::write(&source, png()).unwrap();
+        let original = png_with_text_chunk("Comment", "private-metadata");
+        fs::write(&source, &original).unwrap();
         let store = MediaStore::new(dir.path().join("media"));
         let m = store.image(&read(&source).unwrap()).unwrap();
         fs::remove_file(source).unwrap();
         let serialized = serde_json::to_string(&m).unwrap();
         drop(store);
         let m: Media = serde_json::from_str(&serialized).unwrap();
-        assert_eq!(fs::read(&m.path).unwrap(), png());
+        assert_eq!(fs::read(&m.path).unwrap(), original);
         assert_eq!((m.width, m.height), (7, 3));
         let mut wire = json!({"type":"custom_tool_call_output","call_id":"test","output":[{"type":"input_text","text":"before"},{"type":"orbit_media","media":m}]});
         project(&mut wire, false).unwrap();
         assert_eq!(wire["output"][1]["type"], "input_image");
         assert_eq!(wire["output"][1]["detail"], "original");
         let (_, bytes) = parse_data_url(wire["output"][1]["image_url"].as_str().unwrap()).unwrap();
+        assert!(
+            !bytes
+                .windows(b"private-metadata".len())
+                .any(|w| w == b"private-metadata"),
+            "provider payload must not transmit private PNG metadata chunks"
+        );
         assert_eq!(
             decode_image(&bytes).unwrap().0.to_rgba8().get_pixel(2, 1).0,
             [62, 83, 47, 0]

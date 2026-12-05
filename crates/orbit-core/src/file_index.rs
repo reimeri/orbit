@@ -4,10 +4,10 @@ use notify::{RecursiveMode, Watcher};
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering as Cmp,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     os::fd::AsRawFd,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
@@ -108,21 +108,32 @@ impl Snapshot {
             bytes <= SNAPSHOT_BYTES,
             "Workspace file index exceeds its memory budget; narrow the workspace or ignore generated trees. No partial index was published"
         );
-        let arena_capacity = if self.arena.len() + path.len() + 1 > self.arena.capacity() {
-            (self.arena.capacity() * 2).max(self.arena.len() + path.len() + 1)
-        } else {
-            self.arena.capacity()
-        };
+        let fixed = (self.entries.len() + 1) * 3 * std::mem::size_of::<u32>();
+        let arena_min = self.arena.len() + path.len() + 1;
+        let entry_min = self.entries.len() + 1;
+        let max_entries_cap =
+            SNAPSHOT_BYTES.saturating_sub(fixed + arena_min) / std::mem::size_of::<Entry>();
         let entry_capacity = if self.entries.len() == self.entries.capacity() {
-            (self.entries.capacity() * 2).max(1)
+            (self.entries.capacity() * 2)
+                .max(entry_min)
+                .min(max_entries_cap)
         } else {
             self.entries.capacity()
         };
+        let max_arena_cap =
+            SNAPSHOT_BYTES.saturating_sub(fixed + entry_capacity * std::mem::size_of::<Entry>());
+        let arena_capacity = if arena_min > self.arena.capacity() {
+            (self.arena.capacity() * 2)
+                .max(arena_min)
+                .min(max_arena_cap)
+        } else {
+            self.arena.capacity()
+        };
         anyhow::ensure!(
-            arena_capacity
-                + entry_capacity * std::mem::size_of::<Entry>()
-                + (self.entries.len() + 1) * 3 * std::mem::size_of::<u32>()
-                <= SNAPSHOT_BYTES,
+            arena_capacity >= arena_min
+                && entry_capacity >= entry_min
+                && arena_capacity + entry_capacity * std::mem::size_of::<Entry>() + fixed
+                    <= SNAPSHOT_BYTES,
             "Workspace index allocation budget exceeded; narrow the workspace or ignore generated trees"
         );
         self.arena.reserve_exact(arena_capacity - self.arena.len());
@@ -160,12 +171,18 @@ impl Snapshot {
         )?;
         paths.dedup_by(|a, b| self.path(*a) == self.path(*b));
         let mut names = paths.clone();
-        let depth = |id| memchr::memchr_iter(b'/', self.path(id)).count();
+        let depths: Vec<u16> = (0..self.entries.len() as u32)
+            .map(|id| {
+                memchr::memchr_iter(b'/', self.path(id))
+                    .count()
+                    .min(u16::MAX as usize) as u16
+            })
+            .collect();
         sort_ids(
             &mut names,
             |a, b| {
                 fold_cmp(self.name(*a), self.name(*b))
-                    .then_with(|| depth(*a).cmp(&depth(*b)))
+                    .then_with(|| depths[*a as usize].cmp(&depths[*b as usize]))
                     .then_with(|| fold_cmp(self.path(*a), self.path(*b)))
                     .then_with(|| self.path(*a).cmp(self.path(*b)))
             },
@@ -438,15 +455,10 @@ fn search_worker(shared: Arc<Shared>, root: PathBuf) {
                         safe(&dir) && !internal(&dir),
                         "Ignored scope must be a workspace directory"
                     );
-                    let root_fd = File::open(&root)?;
-                    let _scope = rustix::fs::openat2(
-                        &root_fd,
-                        &dir,
-                        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
-                        rustix::fs::Mode::empty(),
-                        rustix::fs::ResolveFlags::BENEATH | rustix::fs::ResolveFlags::NO_SYMLINKS,
-                    )?;
-                    walk_scope(File::from(_scope), dir, &cancelled)
+                    let target = root.join(&dir);
+                    let meta = fs::symlink_metadata(&target)?;
+                    anyhow::ensure!(meta.is_dir(), "Ignored scope must be a directory");
+                    walk_scope(&root, dir, &cancelled)
                 })();
                 match result {
                     Ok(index) => scope_cache = Some((scope.to_vec(), scope_revision, index)),
@@ -543,62 +555,66 @@ fn discovery_walk(root: &Path, cache: &Path) -> ignore::Walk {
         })
         .build()
 }
-// Enumerate explicit ignored directories through pinned descriptors, never re-open
-// the checked scope by a mutable pathname. Directory symlinks are not followed.
+// Enumerate explicit ignored directories without following directory symlinks.
+// Transient ENOENT and unreadable subdirectories are skipped rather than aborting.
 fn visit_scope(
-    directory: File,
+    root: &Path,
     relative: PathBuf,
     cancelled: &impl Fn() -> bool,
     mut visit: impl FnMut(&Path, bool) -> Result<bool>,
 ) -> Result<()> {
-    use std::os::fd::AsRawFd;
+    use std::io::ErrorKind;
     if !visit(&relative, true)? {
         return Ok(());
     }
-    let entries = fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))?;
-    let mut stack = vec![(directory, relative, entries)];
-    while let Some((directory, relative, entries)) = stack.last_mut() {
+    let entries = fs::read_dir(root.join(&relative))?;
+    let mut stack = vec![(relative, entries)];
+    while let Some((relative, entries)) = stack.last_mut() {
         anyhow::ensure!(!cancelled(), "Scoped file discovery cancelled");
         let Some(entry) = entries.next() else {
             stack.pop();
             continue;
         };
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         let name = entry.file_name();
         let path = relative.join(&name);
         if internal(&path) {
             continue;
         }
-        let kind = entry.file_type()?;
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         if kind.is_dir() {
-            let fd = rustix::fs::openat2(
-                &*directory,
-                name.as_os_str(),
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::DIRECTORY
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-                rustix::fs::ResolveFlags::BENEATH | rustix::fs::ResolveFlags::NO_SYMLINKS,
-            )?;
-            let child = File::from(fd);
+            let child_entries = match fs::read_dir(root.join(&path)) {
+                Ok(entries) => entries,
+                Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             if !visit(&path, true)? {
                 return Ok(());
             }
-            let entries = fs::read_dir(format!("/proc/self/fd/{}", child.as_raw_fd()))?;
-            stack.push((child, path, entries));
+            stack.push((path, child_entries));
         } else if kind.is_file() && !visit(&path, false)? {
             return Ok(());
         }
     }
     Ok(())
 }
-fn walk_scope(
-    directory: File,
-    relative: PathBuf,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Snapshot> {
+fn walk_scope(root: &Path, relative: PathBuf, cancelled: &impl Fn() -> bool) -> Result<Snapshot> {
     let mut index = Snapshot::new();
-    visit_scope(directory, relative, cancelled, |path, directory| {
+    visit_scope(root, relative, cancelled, |path, directory| {
         if !directory {
             index.append(path.as_os_str().as_bytes())?;
         }
@@ -737,15 +753,12 @@ fn enumerate_git(
             }
             anyhow::ensure!(!stopped(shared), "File discovery cancelled");
             anyhow::ensure!(path.pop() == Some(0), "Invalid git filename stream");
-            let relative = Path::new(std::ffi::OsStr::from_bytes(&path));
-            if excluded
-                .iter()
-                .any(|path| root.join(relative).starts_with(path))
-            {
+            let full = root.join(Path::new(std::ffi::OsStr::from_bytes(&path)));
+            if excluded.iter().any(|path| full.starts_with(path)) {
                 continue;
             }
             // Deleted tracked paths and submodule directories are not files.
-            match fs::symlink_metadata(root.join(relative)) {
+            match fs::symlink_metadata(&full) {
                 Ok(metadata) if metadata.is_file() => snapshot.append(&path)?,
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -858,16 +871,52 @@ fn load_cache(root: &Path, cache: &Path, cancelled: &impl Fn() -> bool) -> Resul
     }
     snapshot.finish(cancelled)
 }
+const MAX_CACHED_INDEXES: usize = 16;
+
 fn save_cache(root: &Path, cache: &Path, snapshot: &Snapshot) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(cache)?;
     let directory = private_cache(cache)?;
-    let cache = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
-    let mut bytes = identity(root)?;
-    bytes.extend(&snapshot.arena);
-    crate::store::atomic_write(&cache_path(root, &cache), &bytes)
+    let cache_dir = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+    let header = identity(root)?;
+    let target = cache_path(root, &cache_dir);
+    let mut temp = tempfile::Builder::new()
+        .prefix(".index-")
+        .tempfile_in(&cache_dir)?;
+    {
+        let mut writer = BufWriter::new(temp.as_file_mut());
+        writer.write_all(&header)?;
+        writer.write_all(&snapshot.arena)?;
+        writer.flush()?;
+    }
+    temp.persist(&target).map_err(|e| e.error)?;
+    prune_cache_files(cache);
+    Ok(())
+}
+fn prune_cache_files(cache: &Path) {
+    let Ok(entries) = fs::read_dir(cache) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("index") {
+                return None;
+            }
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, path))
+        })
+        .collect();
+    if files.len() <= MAX_CACHED_INDEXES {
+        return;
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, path) in files.into_iter().skip(MAX_CACHED_INDEXES) {
+        let _ = fs::remove_file(path);
+    }
 }
 const MAX_WATCHES: usize = 8192;
 const WATCH_BYTES: usize = 8 * 1024 * 1024;
@@ -950,18 +999,11 @@ fn scope_watch_paths(
     if let Some(scope) = scope {
         let mut complete = true;
         let result = (|| -> Result<()> {
-            let root_fd = File::open(root)?;
-            let scope_fd = rustix::fs::openat2(
-                &root_fd,
-                scope,
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::DIRECTORY
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-                rustix::fs::ResolveFlags::BENEATH | rustix::fs::ResolveFlags::NO_SYMLINKS,
-            )?;
+            let target = root.join(scope);
+            let meta = fs::symlink_metadata(&target)?;
+            anyhow::ensure!(meta.is_dir(), "Scope is not a directory");
             visit_scope(
-                File::from(scope_fd),
+                root,
                 scope.to_path_buf(),
                 &|| stopped(shared),
                 |path, directory| {
@@ -1094,21 +1136,26 @@ fn policy_stamp(root: &Path, shared: &Shared) -> Result<u64> {
 /// Directory ctime covers entry creation/removal/rename, not ordinary file
 /// writes. Check ignore files too: in-place policy edits can change membership.
 /// Compare to the *start* of discovery to cover the gap before watch setup.
-fn watches_unchanged(watched: &HashSet<PathBuf>, started: SystemTime, shared: &Shared) -> bool {
+fn watches_unchanged(
+    watched: &HashMap<PathBuf, (u64, u64)>,
+    started: SystemTime,
+    shared: &Shared,
+) -> bool {
     let Ok(since) = started.duration_since(SystemTime::UNIX_EPOCH) else {
         return false;
     };
     let before_scan = |m: &fs::Metadata| {
         (m.ctime(), m.ctime_nsec()) < (since.as_secs() as i64, i64::from(since.subsec_nanos()))
     };
-    watched.iter().all(|path| {
+    watched.iter().all(|(path, id)| {
         if stopped(shared) {
             return false;
         }
         let Ok(meta) = fs::metadata(path) else {
             return false;
         };
-        before_scan(&meta)
+        (meta.dev(), meta.ino()) == *id
+            && before_scan(&meta)
             && (!meta.is_dir()
                 || [".gitignore", ".ignore", ".rgignore"].iter().all(|name| {
                     match fs::metadata(path.join(name)) {
@@ -1162,7 +1209,7 @@ fn discovery_worker(shared: Arc<Shared>, root: PathBuf, cache: PathBuf, reconcil
         .err()
         .map(|e| format!("Filesystem watching unavailable ({e}); reconciling periodically."));
     let mut watcher = watcher.ok();
-    let mut watched = HashSet::new();
+    let mut watched: HashMap<PathBuf, (u64, u64)> = HashMap::new();
     if let Ok(index) = load_cache(&root, &cache, &|| stopped(&shared)) {
         let mut state = shared.state.lock().expect("file index");
         state.snapshot = Some(Arc::new(index));
@@ -1203,12 +1250,11 @@ fn discovery_worker(shared: Arc<Shared>, root: PathBuf, cache: PathBuf, reconcil
                     }
                     base_paths = watches.paths;
                     base_complete = !watches.incomplete;
+                    baseline = policy.map(|stamp| (started, stamp));
                     if let Err(error) = save_cache(&root, &cache, &index) {
                         discovered_status.push_str(&format!(
                             " Cache unavailable: {error:#}; live search remains available."
                         ));
-                    } else {
-                        baseline = policy.map(|stamp| (started, stamp));
                     }
                     status = discovered_status;
                     replacement = Some(index);
@@ -1227,22 +1273,27 @@ fn discovery_worker(shared: Arc<Shared>, root: PathBuf, cache: PathBuf, reconcil
             .expect("file index")
             .explicit_scope
             .clone();
+        let mut watches_changed = false;
         if let Some(watcher) = &mut watcher {
             let (desired, complete) =
                 scope_watch_paths(&root, scope.as_deref(), &shared, &base_paths);
-            watch_error = update_watches(watcher, &mut watched, desired, rebuild);
+            let reinstall = watch_error.is_some();
+            let (error, changed) = update_watches(watcher, &mut watched, desired, reinstall);
+            watch_error = error;
+            watches_changed = changed;
             if !complete || !base_complete {
                 watch_error = Some("Directory-watch budget/availability exceeded; unwatched directories reconcile periodically.".into());
             }
         }
         let mut state = shared.state.lock().expect("file index");
+        let replaced = replacement.is_some();
         if let Some(index) = replacement {
             state.snapshot = Some(Arc::new(index));
             state.generation += 1;
         }
-        // A scoped search may have run before its watches were installed. Rerun
-        // it to cover that blind interval, without replacing the main snapshot.
-        state.scope_revision += 1;
+        if replaced || watches_changed {
+            state.scope_revision += 1;
+        }
         state.revision += 1;
         state.refreshing = false;
         state.status = status.clone();
@@ -1286,30 +1337,43 @@ fn discovery_worker(shared: Arc<Shared>, root: PathBuf, cache: PathBuf, reconcil
         }
     }
 }
-// Reconciliation reinstalls watches to recover replaced inodes; scope-only
-// updates keep shared/base watches and remove just the obsolete extension.
+// Track (dev, ino) per watched path so replaced directories at the same path
+// re-attach cleanly without tearing down and reinstalling unchanged watches.
 fn update_watches(
     watcher: &mut impl Watcher,
-    watched: &mut HashSet<PathBuf>,
+    watched: &mut HashMap<PathBuf, (u64, u64)>,
     desired: HashSet<PathBuf>,
     reinstall: bool,
-) -> Option<String> {
-    for path in watched.difference(&desired) {
-        let _ = watcher.unwatch(path);
+) -> (Option<String>, bool) {
+    let mut changed = false;
+    let obsolete: Vec<_> = watched
+        .keys()
+        .filter(|path| !desired.contains(*path))
+        .cloned()
+        .collect();
+    for path in obsolete {
+        let _ = watcher.unwatch(&path);
+        watched.remove(&path);
+        changed = true;
     }
-    watched.retain(|path| desired.contains(path));
     let mut error = None;
     for path in desired {
-        if watched.contains(&path) {
-            if !reinstall {
+        let current_id = fs::metadata(&path).ok().map(|m| (m.dev(), m.ino()));
+        if let Some(&old_id) = watched.get(&path) {
+            if !reinstall && current_id == Some(old_id) {
                 continue;
             }
             watched.remove(&path);
             let _ = watcher.unwatch(&path);
+            changed = true;
         }
+        let Some(id) = current_id else {
+            continue;
+        };
         match watcher.watch(&path, RecursiveMode::NonRecursive) {
             Ok(()) => {
-                watched.insert(path);
+                watched.insert(path, id);
+                changed = true;
             }
             Err(e) if path.exists() => {
                 error = Some(format!(
@@ -1319,7 +1383,7 @@ fn update_watches(
             Err(_) => {}
         }
     }
-    error
+    (error, changed)
 }
 /// Disk caches are hints; absence of a cache directory never prevents live search.
 pub fn cache_dir() -> PathBuf {
@@ -1473,16 +1537,30 @@ mod tests {
             fs::write(root.path().join("empty/second"), "body").unwrap();
             service.query(3, b"second".to_vec(), None, false);
             // No explicit refresh: an existing empty directory must be watched.
-            loop {
-                rx.changed().await.unwrap();
-                let r = rx.borrow_and_update().clone();
-                if r.request == 3
+            let found_second = until(&mut rx, |r| {
+                r.request == 3
                     && r.phase != SearchPhase::Pending
                     && r.paths == vec!["@empty/second"]
-                {
-                    break;
-                }
-            }
+            })
+            .await;
+            // Replacing a watched directory at the same path must re-attach its watch.
+            let replacement = root.path().join("replacement");
+            fs::create_dir(&replacement).unwrap();
+            fs::remove_dir_all(root.path().join("empty")).unwrap();
+            fs::rename(&replacement, root.path().join("empty")).unwrap();
+            until(&mut rx, |r| {
+                r.request == 3
+                    && r.phase == SearchPhase::Complete
+                    && r.generation > found_second.generation
+                    && r.paths.is_empty()
+            })
+            .await;
+            fs::write(root.path().join("empty/third"), "body").unwrap();
+            service.query(4, b"third".to_vec(), None, false);
+            until(&mut rx, |r| {
+                r.request == 4 && r.phase != SearchPhase::Pending && r.paths == vec!["@empty/third"]
+            })
+            .await;
         };
         drop(service);
         while rx.changed().await.is_ok() {}

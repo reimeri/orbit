@@ -9,18 +9,31 @@
     const eachTimer = timers.forEach.bind(timers), setTimer = timers.set.bind(timers), removeTimer = timers.delete.bind(timers);
     let timerId = 0;
     const stringify = value => typeof value === 'string' ? value : (encode(value) ?? 'undefined');
+    const emitText = value => __text(stringify(value), false);
     globalThis.exit = () => { __exit(); throw new Error("Execution ended"); };
-    globalThis.text = value => __text(stringify(value), false);
+    globalThis.text = emitText;
     globalThis.notify = value => __notify(stringify(value));
     globalThis.yield_control = () => { __text('', true); return Promise.resolve(); };
     globalThis.store = (key, value) => { if (typeof key !== 'string') throw new TypeError('store key must be a string'); const serialized = encode(value); if (serialized === undefined) throw new TypeError('store value must be serializable'); __store(key, serialized); };
     globalThis.load = key => { const value = __load(key); return value == null ? undefined : decode(value); };
-    globalThis.setTimeout = (callback, delay = 0) => { const id = ++timerId; setTimer(id, { callback, at: now() + min(2147483647, max(0, number(delay) || 0)) }); return id; };
+    globalThis.setTimeout = (callback, delay = 0, ...args) => {
+        if (typeof callback !== 'function') throw new TypeError('setTimeout callback must be a function');
+        const id = ++timerId;
+        setTimer(id, { callback, args, at: now() + min(2147483647, max(0, number(delay) || 0)) });
+        return id;
+    };
     globalThis.clearTimeout = removeTimer;
     const nextTimer = () => { let next = Infinity; eachTimer(timer => {next = min(next, timer.at)}); return finite(next) ? max(0, next - now()) : null; };
     const tick = () => {
         const at = now(), last = timerId;
-        eachTimer((timer, id) => { if (id <= last && timer.at <= at && removeTimer(id)) timer.callback(); });
+        let firstError, hasError = false;
+        eachTimer((timer, id) => {
+            if (id <= last && timer.at <= at && removeTimer(id)) {
+                try { timer.callback(...timer.args); }
+                catch (err) { if (!hasError) { firstError = err; hasError = true; } }
+            }
+        });
+        if (hasError) throw firstError;
     };
     const deliver = (id, output, failed, structured) => { const p = lookup(id); if (!p) return; forget(id); failed ? p.reject(new Error(output)) : p.resolve(structured ? decode(output) : output); };
     const mediaUrl = (value, kind) => {
@@ -34,26 +47,28 @@
         if (typeof mime !== 'string') throw new TypeError(`Invalid ${kind} mimeType`);
         return `data:${mime};base64,${value.data}`;
     };
-    globalThis.image = value => __media(mediaUrl(value, 'image'), false);
-    globalThis.audio = value => {
-        const url=mediaUrl(value,'audio');
-        __media(url,true);
+    const emitImage = value => __media(mediaUrl(value, 'image'), false);
+    const emitAudio = value => {
+        const url = mediaUrl(value, 'audio');
+        __media(url, true);
     };
+    globalThis.image = emitImage;
+    globalThis.audio = emitAudio;
     globalThis.generatedImage = result => {
         if (!result || typeof result !== 'object' || Array.isArray(result)) throw new TypeError('generatedImage expects {image_url, output_hint?}');
-        const hint=result.output_hint;
+        const hint = result.output_hint;
         if (hint !== undefined && typeof hint !== 'string') throw new TypeError('output_hint must be a string');
-        image(result);
-        if (hint !== undefined) text(hint);
+        emitImage(result);
+        if (hint !== undefined) emitText(hint);
     };
     const emitBlock = block => {
         if (!block || typeof block !== 'object' || Array.isArray(block)) throw new TypeError('content expects an MCP content block or iterable of blocks');
         switch (block.type) {
-        case 'text': if (block._meta?.['codex/encryptedContent'] === true) throw new TypeError('content cannot emit encrypted MCP text'); if (typeof block.text !== 'string') throw new TypeError('text block requires text'); text(block.text); break;
-        case 'image': image(block); break;
-        case 'audio': audio(block); break;
-        case 'resource': if (!block.resource || typeof block.resource.uri !== 'string') throw new TypeError('resource block requires resource.uri'); text(encode(block)); break;
-        case 'resource_link': if (typeof block.uri !== 'string' || typeof block.name !== 'string') throw new TypeError('resource_link requires uri and name'); text(encode(block)); break;
+        case 'text': if (block._meta?.['codex/encryptedContent'] === true) throw new TypeError('content cannot emit encrypted MCP text'); if (typeof block.text !== 'string') throw new TypeError('text block requires text'); emitText(block.text); break;
+        case 'image': emitImage(block); break;
+        case 'audio': emitAudio(block); break;
+        case 'resource': if (!block.resource || typeof block.resource.uri !== 'string') throw new TypeError('resource block requires resource.uri'); emitText(encode(block)); break;
+        case 'resource_link': if (typeof block.uri !== 'string' || typeof block.name !== 'string') throw new TypeError('resource_link requires uri and name'); emitText(encode(block)); break;
         default: throw new TypeError('Unsupported content block type: ' + block.type);
         }
     };
@@ -62,7 +77,19 @@
         if (typeof iterator !== 'function') return emitBlock(value);
         for (const block of {[Symbol.iterator]: () => Reflect.apply(iterator, value, [])}) emitBlock(block);
     };
-    globalThis.ALL_TOOLS = Object.freeze(decode(__tools));
-    globalThis.tools = Object.freeze(Object.fromEntries(ALL_TOOLS.map(({name}) => [name, args => new Promise((resolve,reject) => { const id = __call(name, encode(args ?? {})); remember(id, {resolve,reject}); })])));
+    const deepFreeze = value => {
+        if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+            Object.freeze(value);
+            for (const v of Object.values(value)) deepFreeze(v);
+        }
+        return value;
+    };
+    globalThis.ALL_TOOLS = deepFreeze(decode(__tools));
+    globalThis.tools = Object.freeze(Object.fromEntries(ALL_TOOLS.map(({name}) => [name, args => new Promise((resolve, reject) => {
+        const encoded = encode(args ?? {});
+        if (encoded === undefined) throw new TypeError('Tool arguments must be JSON-serializable');
+        const id = __call(name, encoded);
+        remember(id, {resolve, reject});
+    })])));
     return {nextTimer, tick, deliver};
 })();

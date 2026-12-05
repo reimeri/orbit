@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 const CELL_LIMIT: u32 = 32;
 const WORKER_LIMIT: u32 = 64;
+const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 pub const GRAMMAR: &str = "\nstart: pragma_source | plain_source\npragma_source: PRAGMA_LINE NEWLINE SOURCE\nplain_source: SOURCE\n\nPRAGMA_LINE: /[ \\t]*\\/\\/ @exec:[^\\r\\n]*/\nNEWLINE: /\\r?\\n/\nSOURCE: /[\\s\\S]+/\n";
 mod catalog;
@@ -110,6 +111,7 @@ struct Cell {
     calls: Option<Arc<Calls>>,
     state: Arc<(Mutex<State>, tokio::sync::Notify)>,
     cancel: CancellationToken,
+    observing: AtomicBool,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -129,8 +131,6 @@ struct Wait {
 struct Stored {
     values: HashMap<String, String>,
     bytes: usize,
-    #[cfg(test)]
-    updated: tokio::sync::watch::Sender<()>,
 }
 pub struct CodeMode {
     services: Services,
@@ -239,6 +239,7 @@ impl CodeMode {
             calls: calls.cloned(),
             state: Arc::new((Mutex::new(State::default()), tokio::sync::Notify::new())),
             cancel: cancel.child_token(),
+            observing: AtomicBool::new(false),
         });
         cells.insert(cell_id.clone(), cell.clone());
         drop(cells);
@@ -257,20 +258,24 @@ impl CodeMode {
         let services = self.services.clone();
         let stored = self.stored.clone();
         let observer = self.observer.clone();
-        let parent = parent.to_owned();
+        let parent_id = parent.to_owned();
         let worker = cell.clone();
         let workers = self.workers.clone();
-        thread::spawn(move || {
+        let tracked = live.is_some();
+        if let Err(error) = thread::Builder::new().spawn(move || {
             let _active = active;
-            let result = run_cell(
-                code,
-                services,
-                stored,
-                observer.clone(),
-                parent.clone(),
-                workers,
-                &worker,
-            );
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_cell(
+                    code,
+                    services,
+                    stored,
+                    observer.clone(),
+                    parent_id.clone(),
+                    workers,
+                    &worker,
+                )
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Code cell panicked")));
             let status = if result.is_ok() {
                 CommandStatus::Succeeded
             } else if worker.cancel.is_cancelled() {
@@ -278,7 +283,6 @@ impl CodeMode {
             } else {
                 CommandStatus::Failed
             };
-            let tracked = live.is_some();
             drop(live);
             let mut state = worker.state.0.lock().expect("cell state");
             if let Err(error) = result {
@@ -287,10 +291,24 @@ impl CodeMode {
             state.done = true;
             worker.state.1.notify_waiters();
             drop(state);
-            if tracked && let Err(error) = observer(Event::ExecutionStatus { id: parent, status }) {
+            if tracked
+                && let Err(error) = observer(Event::ExecutionStatus {
+                    id: parent_id,
+                    status,
+                })
+            {
                 eprintln!("Could not record code cell exit: {error:#}");
             }
-        });
+        }) {
+            self.cells.lock().expect("cell lock").remove(&cell_id);
+            if tracked {
+                let _ = (self.observer)(Event::ExecutionStatus {
+                    id: parent.to_owned(),
+                    status: CommandStatus::Failed,
+                });
+            }
+            return Err(error).context("Start code cell worker thread");
+        }
         self.observe(
             &cell_id,
             cell,
@@ -345,6 +363,13 @@ impl CodeMode {
         cancel: &CancellationToken,
         stop_wait: &CancellationToken,
     ) -> Result<Output> {
+        anyhow::ensure!(
+            !cell.observing.swap(true, Ordering::AcqRel),
+            "Cell {id} is already being waited on"
+        );
+        let _observing = scopeguard::guard(&cell.observing, |flag| {
+            flag.store(false, Ordering::Release);
+        });
         let interrupted = self.services.shell.runtime().block_on(async {
             let mut deadline = tokio::time::Instant::now() + Duration::from_millis(ms.min(300_000));
             let mut interrupted = false;
@@ -404,27 +429,36 @@ impl CodeMode {
         state.yielded = false;
         state.parts.clear();
         state.output = OutputBuffer::default();
-        let status = if state.done {
+        let (status, done, failed) = if state.done {
             state.collected = true;
-            self.cells.lock().expect("cell lock").remove(id);
-            match &state.error {
+            let status = match &state.error {
                 Some(e) => format!(
                     "Script failed: {}",
                     crate::output::preserve_text(e, character_budget(tokens))
                 ),
                 None if interrupted => "Script cancelled".into(),
                 None => "Script completed".into(),
-            }
+            };
+            (status, true, interrupted || state.error.is_some())
         } else {
-            format!("Script running with cell ID {id}")
+            (
+                format!("Script running with cell ID {id}"),
+                false,
+                interrupted || state.error.is_some(),
+            )
         };
+        drop(state);
+        // Release the cell state lock before acquiring the cells map lock.
+        if done {
+            self.cells.lock().expect("cell lock").remove(id);
+        }
         let mut parts = vec![Part::InputText {
             text: format!("{status}\nOutput:"),
         }];
         parts.extend(pending);
         Ok(Output {
             parts,
-            failed: interrupted || state.error.is_some(),
+            failed,
             cell_id: Some(id.to_owned()),
         })
     }
@@ -574,10 +608,11 @@ fn run_cell(
                 "__text",
                 Function::new(ctx.clone(), move |value: String, immediate: bool| {
                     let mut s = state.0.lock().expect("cell state");
-                    const LIMIT:usize=4*1024*1024;
                     if !value.is_empty() {
-                        if !s.output.is_empty() {s.output.append(b"\n", LIMIT);}
-                        s.output.append(value.as_bytes(), LIMIT);
+                        if !s.output.is_empty() {
+                            s.output.append(b"\n", OUTPUT_LIMIT);
+                        }
+                        s.output.append(value.as_bytes(), OUTPUT_LIMIT);
                     }
                     if immediate {
                         s.yielded = true;
@@ -595,8 +630,8 @@ fn run_cell(
                 let media=tools.media.from_url(&url,audio)?;
                 if audio && crate::media::short_wav(&media.path)? {
                     let mut state=media_state.0.lock().expect("cell state");
-                    if !state.output.is_empty() {state.output.append(b"\n",4*1024*1024);}
-                    state.output.append(b"Audio output omitted because the clip is shorter than 25 ms; use a longer clip.",4*1024*1024);
+                    if !state.output.is_empty() {state.output.append(b"\n",OUTPUT_LIMIT);}
+                    state.output.append(b"Audio output omitted because the clip is shorter than 25 ms; use a longer clip.",OUTPUT_LIMIT);
                     return Ok(());
                 }
                 if audio && !tools.audio_supported()? {bail!("This chat model does not support audio input. Audio was preserved at {}; use text or select a model that supports audio.",media.path.display());}
@@ -604,32 +639,12 @@ fn run_cell(
                 if !state.output.is_empty() {let buffer=std::mem::take(&mut state.output);state.parts.push(BufferedPart::Text(buffer));}
                 let note=crate::image_tools::animation_notice(&media);
                 state.parts.push(BufferedPart::Media(media.clone()));
-                if !note.is_empty() {state.output.append(note.as_bytes(),4*1024*1024);}
+                if !note.is_empty() {state.output.append(note.as_bytes(),OUTPUT_LIMIT);}
                 media_state.1.notify_waiters();
                 Ok(())
             })();
             result.map_err(|e|rquickjs::Error::new_from_js_message("media","output",format!("{e:#}")))
         })).map_err(js_error)?;
-        // Event-driven rendezvous for unit-test cells. Like a pending native
-        // tool, this wait can always be interrupted by Stop.
-        #[cfg(test)]
-        {
-            let values = stored.clone();
-            let runtime = executor.clone();
-            let cancel = cell.cancel.clone();
-            ctx.globals().set("__waitForStore", Function::new(ctx.clone(), move |key: String| -> rquickjs::Result<()> {
-                let mut updates = values.lock().unwrap().updated.subscribe();
-                runtime.block_on(async {
-                    loop {
-                        if values.lock().unwrap().values.contains_key(&key) { return Ok(()); }
-                        tokio::select! {
-                            _ = cancel.cancelled() => return Err(rquickjs::Error::new_from_js_message("gate", "cell", "Cell terminated")),
-                            result = updates.changed() => result.unwrap(),
-                        }
-                    }
-                })
-            })).map_err(js_error)?;
-        }
         let save = stored.clone();
         ctx.globals()
             .set(
@@ -649,8 +664,6 @@ fn run_cell(
                         }
                         stored.bytes=size;
                         stored.values.insert(key, value);
-                        #[cfg(test)]
-                        stored.updated.send_replace(());
                         Ok(())
                     },
                 ),
@@ -716,21 +729,182 @@ fn run_cell(
                         let parent = parent.clone();
                         let on_stop = matches!(name.as_str(), "exec_command" | "write_stdin")
                             .then(|| (stop.clone(), observer.clone(), parent.clone()));
+                        if name == "ask_user_async" {
+                            // Posting is one atomic operation, not a running tool that
+                            // needs separate start and finish checkpoints.
+                            shell.runtime().spawn_blocking(move || {
+                                let _permit = permit;
+                                let _live = live;
+                                let result = observer(Event::PostQuestion {
+                                    id: request.clone(),
+                                    parent,
+                                    input: args,
+                                    cancel: token,
+                                });
+                                let failed = result.is_err();
+                                let output = match result {
+                                    Ok(()) => crate::questionnaire::Pending::ACCEPTED.to_owned(),
+                                    Err(error) => format!("{error:#}"),
+                                };
+                                let _ = tx.send(Completion {
+                                    id: request,
+                                    output,
+                                    failed,
+                                    structured: false,
+                                    on_stop: None,
+                                });
+                            });
+                            return Ok(id);
+                        }
+                        if matches!(
+                            name.as_str(),
+                            "browser" | "web__run" | "view_image" | "image_gen__imagegen"
+                        ) {
+                            let runtime = shell.runtime().clone();
+                            runtime.spawn(async move {
+                                let _permit = permit;
+                                let start_event = Event::Tool(ToolEvent {
+                                    id: request.clone(),
+                                    parent: parent.clone(),
+                                    name: name.clone(),
+                                    input: args.clone(),
+                                    output: None,
+                                    failed: false,
+                                    media: vec![],
+                                    web: None,
+                                });
+                                let start_observer = observer.clone();
+                                let started = tokio::task::spawn_blocking(move || start_observer(start_event))
+                                    .await
+                                    .map_err(anyhow::Error::from)
+                                    .and_then(|r| r);
+                                let mut attachments = Vec::new();
+                                let mut web_metadata = None;
+                                let mut display = None;
+                                let structured = matches!(
+                                    name.as_str(),
+                                    "browser" | "view_image" | "image_gen__imagegen"
+                                );
+                                let result = match started {
+                                    Err(error) => Err(error),
+                                    Ok(()) if token.is_cancelled() || cancellation.is_cancelled() => {
+                                        Err(anyhow::anyhow!("Tool call cancelled before dispatch"))
+                                    }
+                                    Ok(()) => match name.as_str() {
+                                        "browser" => {
+                                            match browser
+                                                .as_ref()
+                                                .expect("validated browser")
+                                                .call(&args, &token)
+                                                .await
+                                            {
+                                                Ok((mut value, png)) => {
+                                                    if value.get("nodes").is_some() {
+                                                        crate::browser::externalize_snapshot(
+                                                            &mut value,
+                                                        );
+                                                    }
+                                                    display = Some(value.to_string());
+                                                    if let Some(png) = png {
+                                                        let media_tools = images
+                                                            .as_ref()
+                                                            .expect("browser media")
+                                                            .clone();
+                                                        match tokio::task::spawn_blocking(
+                                                            move || -> Result<_> {
+                                                                let media =
+                                                                    media_tools.media.image(&png)?;
+                                                                let url = media.data_url()?;
+                                                                Ok((media, url))
+                                                            },
+                                                        )
+                                                        .await
+                                                        .map_err(anyhow::Error::from)
+                                                        .and_then(|r| r)
+                                                        {
+                                                            Ok((media, url)) => {
+                                                                value["image_url"] = json!(url);
+                                                                attachments.push(media);
+                                                                Ok(value.to_string())
+                                                            }
+                                                            Err(error) => Err(error),
+                                                        }
+                                                    } else {
+                                                        Ok(value.to_string())
+                                                    }
+                                                }
+                                                Err(error) => Err(error),
+                                            }
+                                        }
+                                        "web__run" => web
+                                            .as_ref()
+                                            .expect("validated web tool")
+                                            .call(&args, &token)
+                                            .await
+                                            .map(|result| {
+                                                web_metadata = Some(result.metadata);
+                                                result.text
+                                            })
+                                            .inspect_err(|error| {
+                                                if let Some(failure) =
+                                                    error.downcast_ref::<crate::web_search::Failure>()
+                                                {
+                                                    web_metadata = Some(failure.metadata.clone());
+                                                }
+                                            }),
+                                        "view_image" | "image_gen__imagegen" => images
+                                            .as_ref()
+                                            .expect("validated image tool")
+                                            .call(&name, &args, &request, &token)
+                                            .await
+                                            .map(|result| {
+                                                attachments.push(result.media);
+                                                display = Some(result.text);
+                                                result.value.to_string()
+                                            }),
+                                        _ => unreachable!(),
+                                    },
+                                };
+                                drop(live);
+                                let failed = result.is_err();
+                                let output = result.unwrap_or_else(|e| format!("{e:#}"));
+                                let finish_event = Event::Tool(ToolEvent {
+                                    id: request.clone(),
+                                    parent,
+                                    name,
+                                    input: args,
+                                    output: Some(display.clone().unwrap_or_else(|| output.clone())),
+                                    failed,
+                                    media: attachments,
+                                    web: web_metadata,
+                                });
+                                let saved = tokio::task::spawn_blocking(move || observer(finish_event))
+                                    .await
+                                    .map_err(anyhow::Error::from)
+                                    .and_then(|r| r);
+                                let (output, failed) = match saved {
+                                    Ok(()) => (output, failed),
+                                    Err(e) => (
+                                        format!(
+                                            "{}\nCould not save tool result: {e:#}. Side effects may have occurred; do not blindly repeat the command.",
+                                            display.unwrap_or_else(|| output.clone())
+                                        ),
+                                        true,
+                                    ),
+                                };
+                                let _ = tx.send(Completion {
+                                    id: request,
+                                    output,
+                                    failed,
+                                    structured,
+                                    on_stop: None,
+                                });
+                            });
+                            return Ok(id);
+                        }
                         thread::Builder::new()
                             .spawn(move || {
                                 let _permit = permit;
-                                // Posting is one atomic operation, not a running tool that
-                                // needs separate start and finish checkpoints.
-                                if name == "ask_user_async" {
-                                    let result = observer(Event::PostQuestion { id: request.clone(), parent, input: args, cancel: token });
-                                    let failed = result.is_err();
-                                    let output = match result {
-                                        Ok(()) => crate::questionnaire::Pending::ACCEPTED.to_owned(),
-                                        Err(error) => format!("{error:#}"),
-                                    };
-                                    let _ = tx.send(Completion { id: request, output, failed, structured: false, on_stop: None });
-                                    return;
-                                }
                                 let started = observer(Event::Tool(ToolEvent {
                                     id: request.clone(),
                                     parent: parent.clone(),
@@ -741,46 +915,52 @@ fn run_cell(
                                     media: vec![],
                                     web: None,
                                 }));
-                                let mut attachments=Vec::new();
-                                let mut web_metadata=None;
-                                let mut display=None;
-                                let mut command_failed=false;
-                                let structured=matches!(name.as_str(),"browser"|"view_image"|"image_gen__imagegen");
+                                let mut command_failed = false;
                                 let result = started.and_then(|()| {
-                                    if token.is_cancelled() || cancellation.is_cancelled() { bail!("Tool call cancelled before dispatch"); }
-                                    match name.as_str() {
-                                    "browser" => {
-                                        let (mut value,png)=shell.runtime().block_on(browser.as_ref().expect("validated browser").call(&args,&token))?;
-                                        if value.get("nodes").is_some() {
-                                            crate::browser::externalize_snapshot(&mut value);
-                                        }
-                                        display=Some(value.to_string());
-                                        if let Some(png)=png {
-                                            let media=images.as_ref().expect("browser media").media.image(&png)?;
-                                            value["image_url"]=json!(media.data_url()?);
-                                            attachments.push(media);
-                                        }
-                                        Ok(value.to_string())
+                                    if token.is_cancelled() || cancellation.is_cancelled() {
+                                        bail!("Tool call cancelled before dispatch");
                                     }
-                                    "web__run" => shell.runtime().block_on(web.as_ref().expect("validated web tool").call(&args,&token)).map(|result| {web_metadata=Some(result.metadata);result.text}).inspect_err(|error| {if let Some(failure)=error.downcast_ref::<crate::web_search::Failure>() {web_metadata=Some(failure.metadata.clone());}}),
-                                    "view_image"|"image_gen__imagegen" => shell.runtime().block_on(images.as_ref().expect("validated image tool").call(&name,&args,&request,&token)).map(|result| {attachments.push(result.media);display=Some(result.text);result.value.to_string()}),
-                                    "exec_command" => serde_json::from_str(&args)
-                                        .map_err(anyhow::Error::from)
-                                        .and_then(|a| {
-                                            let observer = observer.clone();
-                                            let id = request.clone();
-                                            let command = live.take();
-                                            shell.exec_observed(a, &cancellation, Some((&token, Arc::new(move |status| {
-                                                // Keep the command stoppable after its invocation yields.
-                                                let _keep_alive = &command;
-                                                observer(Event::ExecutionStatus { id: id.clone(), status })
-                                            }))))
-                                        }).map(|result| {command_failed=result.failed;result.text}),
-                                    "write_stdin" => serde_json::from_str(&args)
-                                        .map_err(anyhow::Error::from)
-                                        .and_then(|a| shell.write(a, &token)).map(|result| {command_failed=result.failed;result.text}),
-                                    _ => delegation.as_ref().expect("validated delegation tool")(&name, &args, &request, &token),
-                                }});
+                                    match name.as_str() {
+                                        "exec_command" => serde_json::from_str(&args)
+                                            .map_err(anyhow::Error::from)
+                                            .and_then(|a| {
+                                                let observer = observer.clone();
+                                                let id = request.clone();
+                                                let command = live.take();
+                                                shell.exec_observed(
+                                                    a,
+                                                    &cancellation,
+                                                    Some((
+                                                        &token,
+                                                        Arc::new(move |status| {
+                                                            // Keep the command stoppable after its invocation yields.
+                                                            let _keep_alive = &command;
+                                                            observer(Event::ExecutionStatus {
+                                                                id: id.clone(),
+                                                                status,
+                                                            })
+                                                        }),
+                                                    )),
+                                                )
+                                            })
+                                            .map(|result| {
+                                                command_failed = result.failed;
+                                                result.text
+                                            }),
+                                        "write_stdin" => serde_json::from_str(&args)
+                                            .map_err(anyhow::Error::from)
+                                            .and_then(|a| shell.write(a, &token))
+                                            .map(|result| {
+                                                command_failed = result.failed;
+                                                result.text
+                                            }),
+                                        _ => delegation
+                                            .as_ref()
+                                            .expect("validated delegation tool")(
+                                            &name, &args, &request, &token,
+                                        ),
+                                    }
+                                });
                                 drop(live);
                                 let failed = result.is_err();
                                 let output = result.unwrap_or_else(|e| format!("{e:#}"));
@@ -789,13 +969,27 @@ fn run_cell(
                                     parent,
                                     name,
                                     input: args,
-                                    output: Some(display.clone().unwrap_or_else(||output.clone())),
+                                    output: Some(output.clone()),
                                     failed: failed || command_failed,
-                                    media: attachments,
-                                    web: web_metadata,
+                                    media: vec![],
+                                    web: None,
                                 }));
-                                let (output, failed) = match saved { Ok(()) => (output,failed), Err(e) => (format!("{}\nCould not save tool result: {e:#}. Side effects may have occurred; do not blindly repeat the command.",display.unwrap_or_else(||output.clone())),true) };
-                                let _ = tx.send(Completion { id: request, output, failed, structured, on_stop });
+                                let (output, failed) = match saved {
+                                    Ok(()) => (output, failed),
+                                    Err(e) => (
+                                        format!(
+                                            "{output}\nCould not save tool result: {e:#}. Side effects may have occurred; do not blindly repeat the command."
+                                        ),
+                                        true,
+                                    ),
+                                };
+                                let _ = tx.send(Completion {
+                                    id: request,
+                                    output,
+                                    failed,
+                                    structured: false,
+                                    on_stop,
+                                });
                             })
                             .map_err(|e| {
                                 rquickjs::Error::new_from_js_message("call", "tool", e.to_string())
@@ -812,7 +1006,7 @@ fn run_cell(
         let deliver: Function = scheduler.get("deliver").map_err(js_error)?;
         let promise =
             Module::evaluate(ctx.clone(), "cell", code).map_err(|e| exception(&ctx, e))?;
-        let mut delivering = None;
+        let mut delivering: Option<Completion> = None;
         loop {
             if cell.cancel.is_cancelled() {
                 bail!("Cell terminated");
@@ -830,8 +1024,11 @@ fn run_cell(
             if exited.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            // Promise continuations have now had a chance to observe the last result.
-            drop(delivering.take());
+            // Promise continuations have now had a chance to observe the last result;
+            // disarm stop-recovery before dropping so a later Stop never duplicates it.
+            if let Some(mut reply) = delivering.take() {
+                reply.on_stop = None;
+            }
             if let Some(result) = promise.result::<JsValue>() {
                 return result.map(|_| ()).map_err(|e| exception(&ctx, e));
             }
@@ -1007,7 +1204,7 @@ mod tests {
         assert!(!out.failed);
         assert_eq!(out.media().len(), 1);
         assert!(out.summary().ends_with("saved hint"));
-        let out=mode.exec_output("// @exec: {\"max_output_tokens\": 0}\nimage(load('viewed'));text('first text');await yield_control();__waitForStore('resume-media');image(load('viewed'));text('second text');","yield",&cancel).unwrap();
+        let out=mode.exec_output("// @exec: {\"max_output_tokens\": 0}\nimage(load('viewed'));text('first text');await yield_control();while (!load('resume-media')) await new Promise(r => setTimeout(r, 1));image(load('viewed'));text('second text');","yield",&cancel).unwrap();
         let id = out.cell_id.as_deref().unwrap();
         mode.exec("store('resume-media', true);", "resume", &cancel)
             .unwrap();
@@ -1039,7 +1236,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let id = mode
             .exec_output(
-                "await yield_control(); __waitForStore('go'); text('unread'); store('buffered',true); await new Promise(() => {});",
+                "await yield_control(); while (!load('go')) await new Promise(r => setTimeout(r, 1)); text('unread'); store('buffered',true); await new Promise(() => {});",
                 "outer",
                 &cancel,
             )
@@ -1047,7 +1244,7 @@ mod tests {
             .cell_id
             .unwrap();
         mode.exec(
-            "store('go', true); __waitForStore('buffered');",
+            "store('go', true); while (!load('buffered')) await new Promise(r => setTimeout(r, 1));",
             "release",
             &cancel,
         )
@@ -1326,7 +1523,7 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
         // elapse before the JS worker even starts on a busy test runner.
         let out = mode
             .exec_output(
-                "text('first'); await yield_control(); __waitForStore('resume'); text('last');",
+                "text('first'); await yield_control(); while (!load('resume')) await new Promise(r => setTimeout(r, 1)); text('last');",
                 "p",
                 &cancel,
             )

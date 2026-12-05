@@ -30,23 +30,29 @@ pub fn queued() -> Option<Instant> {
 pub fn run<T, E>(queued: Option<Instant>, submit: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let Some(start) = queued else { return submit() };
     let now = Instant::now();
-    ACTIVE.set(Some(Timings {
+    let previous = ACTIVE.replace(Some(Timings {
         phase: "workspace check",
         since: now,
         elapsed: vec![("storage queue", now - start)],
     }));
+    let restore = scopeguard::guard(previous, |prev| {
+        ACTIVE.set(prev);
+    });
     let result = submit();
-    let mut times = ACTIVE.take().expect("active send trace");
-    let now = Instant::now();
-    times.finish_phase(now);
-    // Emit after releasing DB/lifecycle guards, including on a failed acceptance.
-    let status = if result.is_ok() { "ok" } else { "error" };
-    let _ = writeln!(
-        io::stderr().lock(),
-        "orbit send ({status}, total {:?}): {:?}",
-        now - start,
-        times.elapsed
-    );
+    let times = ACTIVE.take();
+    drop(restore);
+    if let Some(mut times) = times {
+        let now = Instant::now();
+        times.finish_phase(now);
+        // Emit after releasing DB/lifecycle guards, including on a failed acceptance.
+        let status = if result.is_ok() { "ok" } else { "error" };
+        let _ = writeln!(
+            io::stderr().lock(),
+            "orbit send ({status}, total {:?}): {:?}",
+            now - start,
+            times.elapsed
+        );
+    }
     result
 }
 
@@ -57,4 +63,29 @@ pub(crate) fn phase(name: &'static str) {
             times.phase = name;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reentrant_and_panicking_runs_restore_thread_local_state() {
+        let outer = run(Some(Instant::now()), || {
+            phase("outer");
+            let inner: Result<(), ()> = run(Some(Instant::now()), || {
+                phase("inner");
+                Ok(())
+            });
+            assert!(inner.is_ok());
+            phase("outer-after");
+            Ok::<_, ()>(())
+        });
+        assert!(outer.is_ok());
+        let panicked = std::panic::catch_unwind(|| {
+            let _: Result<(), ()> = run(Some(Instant::now()), || panic!("boom"));
+        });
+        assert!(panicked.is_err());
+        assert!(ACTIVE.with_borrow(|active| active.is_none()));
+    }
 }

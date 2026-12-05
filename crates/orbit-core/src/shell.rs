@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicI32, AtomicUsize, Ordering},
     },
     thread,
@@ -23,6 +23,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const BUFFER_LIMIT: usize = 1024 * 1024;
+const SESSION_LIMIT: usize = 64;
 fn exec_yield() -> u64 {
     10_000
 }
@@ -75,6 +76,11 @@ struct Output {
     stopped: bool,
     readers: usize,
 }
+impl Output {
+    fn complete(&self) -> bool {
+        self.exit.is_some() && self.readers == 0
+    }
+}
 enum Read<'a> {
     Start(&'a CancellationToken),
     Poll,
@@ -89,8 +95,7 @@ struct Process {
 }
 impl Process {
     fn is_running(&self) -> bool {
-        let state = self.output.0.lock().expect("output lock");
-        state.exit.is_none() || state.readers > 0
+        !self.output.0.lock().expect("output lock").complete()
     }
     async fn wait_for_exit(&self) {
         loop {
@@ -105,7 +110,7 @@ impl Process {
     }
     fn stop(&self) -> bool {
         let mut state = self.output.0.lock().expect("output lock");
-        if state.stopped || (state.exit.is_some() && state.readers == 0) {
+        if state.stopped || state.complete() {
             return false;
         }
         state.stopped = true;
@@ -148,7 +153,7 @@ impl Process {
                 "Wait stopped. Use write_stdin with session_id {id} to collect remaining output."
             );
         }
-        let complete = output.exit.is_some() && output.readers == 0;
+        let complete = output.complete();
         let exit = output.exit.clone();
         let stopped = output.stopped;
         let body = output
@@ -188,18 +193,49 @@ impl Process {
     }
 }
 type SharedOutput = Arc<(Mutex<Output>, tokio::sync::Notify)>;
-fn append(output: &SharedOutput, bytes: &[u8]) {
-    let mut state = output.0.lock().expect("output lock");
-    state.buffer.append(bytes, BUFFER_LIMIT);
+/// Output past the in-memory limit is spooled to /tmp; keep that disk I/O off async workers.
+async fn append(output: &SharedOutput, bytes: &[u8]) {
+    {
+        let mut state = output.0.lock().expect("output lock");
+        if !state.buffer.would_spill(bytes.len(), BUFFER_LIMIT) {
+            state.buffer.append(bytes, BUFFER_LIMIT);
+            return;
+        }
+    }
+    let output = output.clone();
+    let chunk = bytes.to_vec();
+    tokio::task::spawn_blocking(move || {
+        output
+            .0
+            .lock()
+            .expect("output lock")
+            .buffer
+            .append(&chunk, BUFFER_LIMIT)
+    })
+    .await
+    .expect("output spool worker");
 }
-fn finish_reader(output: &SharedOutput, error: Option<std::io::Error>) {
+async fn finish_reader(output: &SharedOutput, error: Option<std::io::Error>) {
     if let Some(e) = error
         && e.raw_os_error() != Some(5)
     {
-        append(output, format!("\n[Output read failed: {e}]").as_bytes());
+        append(output, format!("\n[Output read failed: {e}]").as_bytes()).await;
     }
     output.0.lock().expect("output lock").readers -= 1;
     output.1.notify_waiters();
+}
+/// Keep the leader (even as an unreaped zombie) pinned while any descendant still
+/// holds its output: its process-group ID is what `Process::stop` signals.
+async fn wait_for_readers(output: &SharedOutput) {
+    loop {
+        let notified = output.1.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if output.0.lock().expect("output lock").readers == 0 {
+            return;
+        }
+        notified.await;
+    }
 }
 async fn pipe_reader(mut source: impl tokio::io::AsyncRead + Unpin, output: SharedOutput) {
     use tokio::io::AsyncReadExt;
@@ -207,12 +243,12 @@ async fn pipe_reader(mut source: impl tokio::io::AsyncRead + Unpin, output: Shar
     let error = loop {
         match source.read(&mut buffer).await {
             Ok(0) => break None,
-            Ok(n) => append(&output, &buffer[..n]),
+            Ok(n) => append(&output, &buffer[..n]).await,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => break Some(e),
         }
     };
-    finish_reader(&output, error);
+    finish_reader(&output, error).await;
 }
 async fn pty_reader(source: Arc<Async<FileDescriptor>>, output: SharedOutput) {
     let mut buffer = [0; 8192];
@@ -224,16 +260,17 @@ async fn pty_reader(source: Arc<Async<FileDescriptor>>, output: SharedOutput) {
             .await
         {
             Ok(0) => break None,
-            Ok(n) => append(&output, &buffer[..n]),
+            Ok(n) => append(&output, &buffer[..n]).await,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => break Some(e),
         }
     };
     drop(source);
-    finish_reader(&output, error);
+    finish_reader(&output, error).await;
 }
+#[cfg(test)]
 fn shared_runtime() -> tokio::runtime::Handle {
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
@@ -247,38 +284,32 @@ fn shared_runtime() -> tokio::runtime::Handle {
 
 // Keep the conversation resident until its final process status has been saved,
 // even if a concurrent poll already removed the process from the session map.
-struct PendingStatus(
-    Arc<AtomicUsize>,
-    #[cfg(test)] tokio::sync::watch::Sender<()>,
-);
+struct PendingStatus(Arc<AtomicUsize>);
 impl Drop for PendingStatus {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
-        #[cfg(test)]
-        self.1.send_replace(());
     }
 }
 
 pub struct Shell {
     pending_status: Arc<AtomicUsize>,
-    #[cfg(test)]
-    status_changes: tokio::sync::watch::Sender<()>,
     cwd: PathBuf,
-    processes: Mutex<HashMap<i32, Arc<Process>>>,
+    slots: Arc<tokio::sync::Semaphore>,
+    processes: Mutex<HashMap<i32, (Arc<Process>, tokio::sync::OwnedSemaphorePermit)>>,
     next: AtomicI32,
     runtime: tokio::runtime::Handle,
 }
 impl Shell {
-    pub fn new(cwd: PathBuf) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(cwd: PathBuf) -> Self {
         Self::with_runtime(cwd, shared_runtime())
     }
     pub fn with_runtime(cwd: PathBuf, runtime: tokio::runtime::Handle) -> Self {
         Self {
-            #[cfg(test)]
-            status_changes: Default::default(),
             pending_status: Arc::new(AtomicUsize::new(0)),
             runtime,
             cwd,
+            slots: Arc::new(tokio::sync::Semaphore::new(SESSION_LIMIT)),
             processes: Mutex::new(HashMap::new()),
             next: AtomicI32::new(rand::random_range(1_000..i32::MAX / 2)),
         }
@@ -302,15 +333,12 @@ impl Shell {
         if cancel.is_cancelled() || stop.is_cancelled() {
             bail!("Execution cancelled");
         }
-        let mut processes = self.processes.lock().expect("process lock");
-        if cancel.is_cancelled() || stop.is_cancelled() {
-            bail!("Execution cancelled");
-        }
-        if processes.len() >= 64 {
-            bail!(
-                "64 command sessions are open. Poll existing sessions to collect their results before starting more."
-            );
-        }
+        // Reserve a session slot before spawning so admission never rejects a command that ran.
+        let slot = self.slots.clone().try_acquire_owned().map_err(|_| {
+            anyhow::anyhow!(
+                "{SESSION_LIMIT} command sessions are open. Poll existing sessions to collect their results before starting more."
+            )
+        })?;
         let cwd = args
             .workdir
             .map(|p| self.cwd.join(p))
@@ -359,7 +387,9 @@ impl Shell {
             self.runtime.spawn(pty_reader(pty.clone(), output.clone()));
             drop(pair.slave);
             let state = output.clone();
+            let runtime = self.runtime.clone();
             thread::spawn(move || {
+                runtime.block_on(wait_for_readers(&state));
                 let status = child
                     .wait()
                     .map(|s| (s.exit_code().to_string(), !s.success()))
@@ -398,6 +428,7 @@ impl Shell {
             ));
             let state = output.clone();
             self.runtime.spawn(async move {
+                wait_for_readers(&state).await;
                 let status = child
                     .wait()
                     .await
@@ -432,15 +463,13 @@ impl Shell {
             });
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        processes.insert(id, process.clone());
-        drop(processes);
+        self.processes
+            .lock()
+            .expect("process lock")
+            .insert(id, (process.clone(), slot));
         if let Some((_, observer)) = tracking {
             self.pending_status.fetch_add(1, Ordering::AcqRel);
-            let pending = PendingStatus(
-                self.pending_status.clone(),
-                #[cfg(test)]
-                self.status_changes.clone(),
-            );
+            let pending = PendingStatus(self.pending_status.clone());
             if let Err(error) = observer(CommandStatus::Running) {
                 process.stop();
                 self.processes.lock().expect("process lock").remove(&id);
@@ -469,8 +498,11 @@ impl Shell {
                         CommandStatus::Succeeded
                     }
                 };
-                if let Err(error) = observer(status) {
-                    eprintln!("Could not record command exit: {error:#}");
+                // Recording the exit is a synchronous SQLite write.
+                match tokio::task::spawn_blocking(move || observer(status)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => eprintln!("Could not record command exit: {error:#}"),
+                    Err(error) => eprintln!("Command exit recorder failed: {error}"),
                 }
             });
         }
@@ -503,7 +535,7 @@ impl Shell {
             .lock()
             .expect("process lock")
             .get(&args.session_id)
-            .cloned()
+            .map(|(process, _)| process.clone())
             .context("Unknown or already closed command session; start a new command")?;
         if !args.chars.is_empty() {
             let stdin = process.stdin.as_ref().context(
@@ -557,14 +589,23 @@ impl Shell {
     }
     #[cfg(test)]
     pub(crate) async fn settled(&self) {
-        let processes: Vec<_> = self.processes.lock().unwrap().values().cloned().collect();
+        let processes: Vec<_> = self
+            .processes
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(process, _)| process.clone())
+            .collect();
         for process in processes {
             process.wait_for_exit().await;
         }
-        crate::test_support::until(self.status_changes.subscribe(), || {
-            self.pending_status.load(Ordering::Acquire) == 0
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.pending_status.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         })
-        .await;
+        .await
+        .expect("command statuses settle");
     }
 
     pub fn is_executing(&self) -> bool {
@@ -575,7 +616,7 @@ impl Shell {
             .lock()
             .expect("process lock")
             .values()
-            .any(|p| p.is_running())
+            .any(|(p, _)| p.is_running())
     }
     /// Signal only live groups. Keep the session handles and their unread output.
     pub(crate) fn stop_running_commands(&self) -> impl Future<Output = Result<()>> + use<> {
@@ -584,8 +625,8 @@ impl Shell {
             .lock()
             .expect("process lock")
             .values()
-            .filter(|p| p.is_running())
-            .cloned()
+            .filter(|(p, _)| p.is_running())
+            .map(|(p, _)| p.clone())
             .collect();
         for process in &running {
             process.stop();
@@ -604,7 +645,7 @@ impl Shell {
         !self.processes.lock().expect("process lock").is_empty()
     }
     pub fn stop_all(&self) {
-        for process in self.processes.lock().expect("process lock").values() {
+        for (process, _) in self.processes.lock().expect("process lock").values() {
             process.stop();
         }
     }

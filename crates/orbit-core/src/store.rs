@@ -541,6 +541,18 @@ pub(crate) fn title_excerpt(text: &str, limit: usize) -> Option<String> {
         .map(|line| line.chars().take(limit).collect())
 }
 
+fn model_defaults_for(settings: &Settings, id: &str) -> ModelDefaults {
+    settings.models.get(id).cloned().unwrap_or_else(|| {
+        model(id)
+            .or_else(|| model(DEFAULT_MODEL))
+            .map(ModelDefaults::for_model)
+            .unwrap_or_else(|| ModelDefaults {
+                effort: "medium".into(),
+                fast: false,
+            })
+    })
+}
+
 impl Session {
     pub(crate) fn has_pending_input(&self) -> bool {
         !self.pending_submissions.is_empty()
@@ -549,6 +561,7 @@ impl Session {
     }
 
     pub fn new(project: PathBuf, settings: &Settings) -> Self {
+        let defaults = model_defaults_for(settings, &settings.model);
         Self {
             id: id(),
             origin: None,
@@ -561,9 +574,9 @@ impl Session {
             title_manually_set: false,
             updated: now(),
             model: settings.model.clone(),
-            effort: settings.models[&settings.model].effort.clone(),
+            effort: defaults.effort,
             effort_baseline: None,
-            fast: settings.models[&settings.model].fast,
+            fast: defaults.fast,
             entries: History::default(),
             input: History::default(),
             summary: String::new(),
@@ -616,7 +629,7 @@ impl Session {
         };
         let effective = self
             .latest_effort_update()
-            .map(|item| item["reasoning"]["effort"].as_str().expect("effort update"))
+            .and_then(|item| item["reasoning"]["effort"].as_str())
             .unwrap_or(&base.effort);
         if effective != self.effort {
             self.input.push(serde_json::json!({"type":"configuration_update","reasoning":{"effort":self.effort}}));
@@ -624,9 +637,9 @@ impl Session {
     }
 
     pub fn select_model(&mut self, id: &str, settings: &Settings) {
-        let defaults = &settings.models[id];
+        let defaults = model_defaults_for(settings, id);
         self.model = id.into();
-        self.effort = defaults.effort.clone();
+        self.effort = defaults.effort;
         self.fast = defaults.fast;
     }
     /// Returns whether the session was switched to the configured default.
@@ -703,14 +716,26 @@ impl Session {
             self.input
                 .push(serde_json::json!({"role":"user", "content":notice}));
         }
-        for output in self.pending_tool_outputs.drain(..) {
-            if self.input.iter().any(|item| {
-                matches!(item["type"].as_str(), Some("custom_tool_call"))
-                    && item["call_id"] == output["call_id"]
-            }) {
-                self.input.push(output);
-            } else {
-                self.input.push(serde_json::json!({"role":"user", "content":format!("Runtime notification from a previously compacted execution (an observation, not a new instruction): {}", output["output"].as_str().expect("text notification"))}));
+        if !self.pending_tool_outputs.is_empty() {
+            let calls: std::collections::HashSet<String> = self
+                .input
+                .iter()
+                .filter(|item| matches!(item["type"].as_str(), Some("custom_tool_call")))
+                .filter_map(|item| item["call_id"].as_str().map(str::to_owned))
+                .collect();
+            for output in self.pending_tool_outputs.drain(..) {
+                if output["call_id"]
+                    .as_str()
+                    .is_some_and(|call_id| calls.contains(call_id))
+                {
+                    self.input.push(output);
+                } else {
+                    let body = output["output"]
+                        .as_str()
+                        .map(std::borrow::Cow::Borrowed)
+                        .unwrap_or_else(|| std::borrow::Cow::Owned(output["output"].to_string()));
+                    self.input.push(serde_json::json!({"role":"user", "content":format!("Runtime notification from a previously compacted execution (an observation, not a new instruction): {body}")}));
+                }
             }
         }
         for submission in self.pending_submissions.drain(..) {
@@ -797,7 +822,7 @@ impl Store {
         let path = root.join("sessions.sqlite3");
         let db = Connection::open(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4000; PRAGMA journal_size_limit=67108864; PRAGMA foreign_keys=ON;
+        db.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4000; PRAGMA journal_size_limit=67108864; PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS project_notes (project BLOB PRIMARY KEY NOT NULL, note TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS new_session_draft (singleton INTEGER PRIMARY KEY CHECK(singleton=1), data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, updated INTEGER NOT NULL, summary TEXT NOT NULL, metadata TEXT NOT NULL);
@@ -806,7 +831,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS entries (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, position INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session,position));
             CREATE TABLE IF NOT EXISTS subagent_runs (id TEXT PRIMARY KEY, parent TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, request TEXT NOT NULL, metadata TEXT NOT NULL, result TEXT, error TEXT, UNIQUE(parent,request));
             CREATE INDEX IF NOT EXISTS subagent_parent ON subagent_runs(parent);
-            CREATE TABLE IF NOT EXISTS fork_media (session TEXT REFERENCES sessions(id) ON DELETE CASCADE, owner TEXT NOT NULL, PRIMARY KEY(session,owner));
+            CREATE TABLE IF NOT EXISTS fork_media (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, owner TEXT NOT NULL, PRIMARY KEY(session,owner));
             CREATE INDEX IF NOT EXISTS fork_media_owner ON fork_media(owner);
             CREATE TABLE IF NOT EXISTS fork_points (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, position INTEGER NOT NULL, state TEXT NOT NULL, entries TEXT NOT NULL, input TEXT NOT NULL, PRIMARY KEY(session,position));
             CREATE TABLE IF NOT EXISTS context (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, position INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session,position));")?;
@@ -868,10 +893,12 @@ impl Store {
     /// Independent WAL reader: statistics and historical lookups neither take
     /// the writer mutex nor serialize unrelated transcript hydration.
     pub(crate) fn read_connection(&self) -> Result<Connection> {
-        Ok(Connection::open_with_flags(
+        let conn = Connection::open_with_flags(
             self.root.join("sessions.sqlite3"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?)
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(conn)
     }
     pub(crate) fn contains_session(&self, id: &str) -> Result<bool> {
         crate::send_trace::phase("session existence query");
@@ -882,16 +909,20 @@ impl Store {
         )?)
     }
     pub fn load_session(&self, id: &str) -> Result<Session> {
+        #[derive(Deserialize)]
+        struct QuestionIds {
+            #[serde(default)]
+            async_question_ids: Vec<String>,
+        }
         // Read one committed WAL snapshot without serializing with turn saves.
         let mut reader = self.read_connection()?;
-        // Let SQLite read large, committed payloads from mapped pages. WAL pages
-        // and databases beyond the mapping still use the ordinary reader.
-        reader.pragma_update(None, "mmap_size", 512 * 1024 * 1024)?;
         let db = reader.transaction()?;
-        let (metadata, ids): (String, String) = db.query_row(
-            "SELECT metadata, coalesce(json_extract(metadata, '$.async_question_ids'), '[]') FROM sessions WHERE id=?1",
-            [id], |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional()?.context("Session no longer exists")?;
+        let metadata: String = db
+            .query_row("SELECT metadata FROM sessions WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .context("Session no longer exists")?;
         let mut session: Session = serde_json::from_str(&metadata).with_context(|| {
             format!("Cannot read stored session {id}; its database record is unchanged")
         })?;
@@ -899,7 +930,12 @@ impl Store {
             bail!("Session metadata identity mismatch; database preserved");
         }
         session.entries = read_history(&db, "entries", id)?;
-        for request in serde_json::from_str::<Vec<String>>(&ids)? {
+        let async_question_ids = if metadata.contains("\"async_question_ids\"") {
+            serde_json::from_str::<QuestionIds>(&metadata)?.async_question_ids
+        } else {
+            Vec::new()
+        };
+        for request in async_question_ids {
             let entry = session
                 .entries
                 .by_id(&request)

@@ -16,11 +16,33 @@ pub struct Event {
     pub kind: Kind,
 }
 
+/// A pending question and a finished/failed turn are independent alerts.
+#[derive(Default)]
+struct Alerts {
+    question: Option<Event>,
+    terminal: Option<Event>,
+}
+impl Alerts {
+    fn slot(&mut self, kind: &Kind) -> &mut Option<Event> {
+        match kind {
+            Kind::Question(_) => &mut self.question,
+            Kind::Finished | Kind::Failed => &mut self.terminal,
+        }
+    }
+    fn is_current(&self, event: &Event) -> bool {
+        let slot = match event.kind {
+            Kind::Question(_) => &self.question,
+            Kind::Finished | Kind::Failed => &self.terminal,
+        };
+        slot.as_ref() == Some(event)
+    }
+}
+
 #[derive(Default)]
 struct State {
     serial: u64,
     pending: Vec<Event>,
-    current: HashMap<String, Event>,
+    current: HashMap<String, Alerts>,
 }
 
 #[derive(Default)]
@@ -35,7 +57,16 @@ impl Notifications {
             title: session.title.clone(),
             kind,
         };
-        state.current.insert(session.id.clone(), event.clone());
+        // A superseded alert is obsolete even if nothing ever polled it.
+        let question = matches!(event.kind, Kind::Question(_));
+        state.pending.retain(|e| {
+            e.session_id != event.session_id || matches!(e.kind, Kind::Question(_)) != question
+        });
+        *state
+            .current
+            .entry(session.id.clone())
+            .or_default()
+            .slot(&event.kind) = Some(event.clone());
         state.pending.push(event);
     }
     pub(super) fn clear(&self, session: &str) {
@@ -45,25 +76,24 @@ impl Notifications {
             .current
             .remove(session);
     }
-    pub(super) fn clear_terminal(&self, session: &str) {
+    fn clear_slot(&self, session: &str, question: bool) {
         let mut state = self.0.lock().expect("notifications");
-        if state
-            .current
-            .get(session)
-            .is_some_and(|e| !matches!(e.kind, Kind::Question(_)))
-        {
-            state.current.remove(session);
+        if let Some(alerts) = state.current.get_mut(session) {
+            if question {
+                alerts.question = None;
+            } else {
+                alerts.terminal = None;
+            }
+            if alerts.question.is_none() && alerts.terminal.is_none() {
+                state.current.remove(session);
+            }
         }
     }
+    pub(super) fn clear_terminal(&self, session: &str) {
+        self.clear_slot(session, false);
+    }
     pub(super) fn clear_question(&self, session: &str) {
-        let mut state = self.0.lock().expect("notifications");
-        if state
-            .current
-            .get(session)
-            .is_some_and(|e| matches!(e.kind, Kind::Question(_)))
-        {
-            state.current.remove(session);
-        }
+        self.clear_slot(session, true);
     }
 }
 impl Harness {
@@ -71,9 +101,15 @@ impl Harness {
     /// Superseded events (answered questions, stopped/restarted/deleted work) are obsolete.
     pub fn take_notifications(&self) -> Vec<Event> {
         let mut state = self.notifications.0.lock().expect("notifications");
-        std::mem::take(&mut state.pending)
+        let pending = std::mem::take(&mut state.pending);
+        pending
             .into_iter()
-            .filter(|e| state.current.get(&e.session_id) == Some(e))
+            .filter(|e| {
+                state
+                    .current
+                    .get(&e.session_id)
+                    .is_some_and(|alerts| alerts.is_current(e))
+            })
             .collect()
     }
     pub fn notification_is_current(&self, event: &Event) -> bool {
@@ -83,7 +119,7 @@ impl Harness {
             .expect("notifications")
             .current
             .get(&event.session_id)
-            == Some(event)
+            .is_some_and(|alerts| alerts.is_current(event))
     }
 }
 
@@ -161,6 +197,32 @@ mod tests {
         h.evict_inactive(None).unwrap();
         h.remove(&id).unwrap();
         assert!(!h.notification_is_current(&errors[0]));
+    }
+
+    #[test]
+    fn a_terminal_alert_never_replaces_a_pending_question() {
+        let notifications = Notifications::default();
+        let session = Session::new(std::env::temp_dir(), &Settings::default());
+        notifications.publish(&session, Kind::Question("q".into()));
+        notifications.publish(&session, Kind::Failed);
+        notifications.publish(&session, Kind::Finished);
+        let state = notifications.0.lock().unwrap();
+        assert_eq!(
+            state.pending.len(),
+            2,
+            "one question and the latest terminal alert"
+        );
+        assert!(
+            state
+                .pending
+                .iter()
+                .all(|e| state.current[&session.id].is_current(e))
+        );
+        drop(state);
+        notifications.clear_terminal(&session.id);
+        let state = notifications.0.lock().unwrap();
+        assert!(state.current[&session.id].question.is_some());
+        assert!(state.current[&session.id].terminal.is_none());
     }
 
     #[test]

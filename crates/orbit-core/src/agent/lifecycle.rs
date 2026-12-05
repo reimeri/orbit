@@ -164,6 +164,7 @@ impl Harness {
         for parent in &parents {
             self.run_index().forget_family(parent);
         }
+        self.run_changes.send_replace(());
         drop(_saved);
         drop(loading);
         for state in &mut reservations {

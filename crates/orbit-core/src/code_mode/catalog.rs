@@ -2,7 +2,13 @@
 use rustix::fs::{Access, AtFlags, CWD, accessat};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{borrow::Cow, env, ffi::OsStr, path::Path};
+use std::{
+    borrow::Cow,
+    env,
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct Capabilities {
@@ -64,11 +70,36 @@ fn shell_description(workspace: &Path, path: Option<&OsStr>) -> String {
     description
 }
 
+type CachedShellDescription = (OsString, Option<PathBuf>, String);
+
+fn cached_shell_description(workspace: &Path) -> String {
+    static CACHE: Mutex<Option<CachedShellDescription>> = Mutex::new(None);
+    let Some(path) = env::var_os("PATH") else {
+        return String::from("Execute a shell command.");
+    };
+    let workspace_key = env::split_paths(&path)
+        .any(|dir| dir.is_relative())
+        .then(|| workspace.to_path_buf());
+    {
+        let cache = CACHE.lock().expect("shell description cache");
+        if let Some((cached_path, cached_ws, description)) = cache.as_ref()
+            && *cached_path == path
+            && *cached_ws == workspace_key
+        {
+            return description.clone();
+        }
+    }
+    let description = shell_description(workspace, Some(&path));
+    *CACHE.lock().expect("shell description cache") =
+        Some((path, workspace_key, description.clone()));
+    description
+}
+
 pub(super) fn definitions(capabilities: Capabilities, workspace: &Path) -> Vec<Tool> {
     let mut tools = vec![
         Tool {
             name: "exec_command",
-            description: shell_description(workspace, env::var_os("PATH").as_deref()).into(),
+            description: cached_shell_description(workspace).into(),
             input_schema: json!({"type":"object","properties":{
                 "cmd":{"type":"string","description":"Shell command to execute."},
                 "workdir":{"type":"string","description":"Working directory; defaults to the workspace."},

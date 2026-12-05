@@ -98,9 +98,11 @@ impl Store {
     }
 
     pub fn paste_note_image(&self, project: &Path, original: &[u8]) -> Result<PublishedImage> {
-        let _decoder = crate::media::DECODER.lock().expect("image decoder lock");
-        let (decoded, format) = crate::media::validated_image(original)?;
-        let preview = decoded.thumbnail(160, 120);
+        let (preview, format) = {
+            let _decoder = crate::media::DECODER.lock().expect("image decoder lock");
+            let (decoded, format) = crate::media::validated_image(original)?;
+            (decoded.thumbnail(160, 120), format)
+        };
         let root = self.note_image_dir(project);
         for dir in [root.parent().expect("image store"), &root] {
             match fs::create_dir(dir) {

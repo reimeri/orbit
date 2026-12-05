@@ -60,16 +60,9 @@ impl Harness {
                     while let Some(row) = rows.next()? {
                         let rowid: i64 = row.get("rowid")?;
                         match RunInfo::from_row(row) {
-                            Ok(mut run) => {
+                            Ok(run) => {
                                 rowids.push(rowid);
-                                if self
-                                    .run_index()
-                                    .run(&attention.parent, &run.run_id)
-                                    .is_some()
-                                {
-                                    run.attention_acknowledged = true;
-                                    resident.push(run);
-                                }
+                                resident.push(run);
                             }
                             Err(error) => skipped.push(format!("row {rowid}: {error}")),
                         }
@@ -83,11 +76,16 @@ impl Harness {
                 tx.commit()?;
             }
             let mut index = self.run_index();
-            for run in resident {
-                index.record(run);
+            // Cold history only needed its stored flag; resident runs mirror it.
+            for mut run in resident {
+                if index.run(&attention.parent, &run.run_id).is_some() {
+                    run.attention_acknowledged = true;
+                    index.record(run);
+                }
             }
             index.acknowledged(&attention.parent, &attention.ranges);
             drop(index);
+            self.run_changes.send_replace(());
             self.catalog_revision.fetch_add(1, Ordering::Release);
             self.changes.send_replace(());
         }
@@ -118,7 +116,11 @@ impl Harness {
                 c.changed();
             }
             // As with edits, retain unsaved changes in memory if storage fails.
-            c.save_locked(&mut saved, Priority::Background)?;
+            return match (c.save_locked(&mut saved, Priority::Background), result) {
+                (Ok(()), result) => result,
+                (Err(error), Ok(())) => Err(error),
+                (Err(error), Err(damaged)) => Err(anyhow::anyhow!("{damaged:#} Also: {error:#}")),
+            };
         }
         result
     }

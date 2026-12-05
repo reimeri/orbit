@@ -82,8 +82,6 @@ pub struct Conversation {
     pub id: String,
     notifications: Arc<notifications::Notifications>,
     front_question: Mutex<Option<String>>,
-    #[cfg(test)]
-    checkpoints: tokio::sync::watch::Sender<()>,
     revision: AtomicU64,
     changes: tokio::sync::watch::Sender<()>,
     pub state: Mutex<Session>,
@@ -183,8 +181,26 @@ impl Conversation {
             crate::store::Checkpoint::Save(&[]),
             priority,
         )?;
+        let candidate_entries = candidate.entries.len();
         *saved = Some(candidate);
-        edit(&mut self.state.lock().expect("session lock"));
+        let resync = {
+            let mut state = self.state.lock().expect("session lock");
+            edit(&mut state);
+            (state.entries.len() != candidate_entries).then(|| state.clone())
+        };
+        if let Some(synced) = resync {
+            let _ = self
+                .store
+                .save_session_transaction(
+                    saved.as_ref(),
+                    &synced,
+                    crate::store::Checkpoint::Save(&[]),
+                    priority,
+                )
+                .map(|()| {
+                    *saved = Some(synced);
+                });
+        }
         Ok(())
     }
 
@@ -252,9 +268,6 @@ impl Conversation {
             return Err(error);
         }
         *saved = Some(snapshot);
-        // Durable-state assertions must not race the earlier in-memory change.
-        #[cfg(test)]
-        self.checkpoints.send_replace(());
         Ok(())
     }
     pub fn save(&self) -> Result<()> {
@@ -412,6 +425,8 @@ pub struct Harness {
     home: Option<std::path::PathBuf>,
     notifications: Arc<notifications::Notifications>,
     changes: tokio::sync::watch::Sender<()>,
+    /// Assignment status changes only: waiters must not wake for every streamed token.
+    run_changes: tokio::sync::watch::Sender<()>,
     pub store: Store,
     pub auth: Arc<Auth>,
     provider: Provider,
@@ -472,6 +487,7 @@ impl Harness {
             run_index: Mutex::new(run_index),
             startup_warnings,
             changes: tokio::sync::watch::channel(()).0,
+            run_changes: tokio::sync::watch::channel(()).0,
             store,
             auth,
             provider,
@@ -671,8 +687,6 @@ impl Harness {
             Conversation {
                 id: id.clone(),
                 notifications: self.notifications.clone(),
-                #[cfg(test)]
-                checkpoints: tokio::sync::watch::channel(()).0,
                 revision: AtomicU64::new(0),
                 changes: self.changes.clone(),
                 last_settings: Mutex::new(Settings::default()),
@@ -910,12 +924,25 @@ impl Harness {
     }
     pub fn flush(&self) -> Result<()> {
         let _library = self.library.write().expect("library lock");
-        let results = self.flush_results();
+        // One failing session must not keep the others (or the WAL checkpoint) from being saved.
+        let mut errors = Vec::new();
+        errors.extend(self.flush_results().err());
         for c in self.all() {
-            c.save_with_priority(Priority::Foreground)?;
+            errors.extend(c.save_with_priority(Priority::Foreground).err());
         }
-        let checkpoint = self.store.checkpoint_wal();
-        results.and(checkpoint)
+        errors.extend(self.store.checkpoint_wal().err());
+        match errors.len() {
+            0 => Ok(()),
+            1 => Err(errors.remove(0)),
+            _ => bail!(
+                "{}",
+                errors
+                    .iter()
+                    .map(|error| format!("{error:#}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        }
     }
     pub fn get(&self, id: &str) -> Option<Arc<Conversation>> {
         self.conversations
@@ -933,10 +960,15 @@ impl Harness {
             .collect()
     }
     pub fn reconcile_model(&self, id: &str, settings: &Settings) -> Result<bool> {
+        let (_library, family) = self.admit(id);
+        let _coordinator = family.lock().expect("family lifecycle");
         let body = self.load_gate(id);
         let loading = body.lock().expect("loading lock");
         let conversation = self.load_locked(id)?;
-        if crate::models::model(&conversation.state.lock().expect("session lock").model).is_some() {
+        if conversation.is_running()
+            || crate::models::model(&conversation.state.lock().expect("session lock").model)
+                .is_some()
+        {
             return Ok(false);
         }
         let mut saved = conversation.persisted.foreground();
@@ -952,6 +984,7 @@ impl Harness {
             .expect("session lock")
             .select_model(&session.model, settings);
         *saved = Some(session);
+        self.catalog_revision.fetch_add(1, Ordering::Release);
         conversation.changed();
         Ok(true)
     }
@@ -1285,24 +1318,33 @@ impl Harness {
                 );
                 self.store.save_changes(saved.as_ref(), &candidate)?;
                 crate::send_trace::phase("publish acceptance");
+                let candidate_entries = candidate.entries.len();
                 *saved = Some(candidate);
-                let mut state = conversation.state.lock().expect("session lock");
-                if let Some(points) = checkpoint {
-                    state.points = points;
+                let resync = {
+                    let mut state = conversation.state.lock().expect("session lock");
+                    if let Some(points) = checkpoint {
+                        state.points = points;
+                    }
+                    state.accept_submission_at(
+                        submission.to_owned(),
+                        message,
+                        steering,
+                        accepted_at,
+                        answered_question,
+                    );
+                    if let Some(message) = naming_message {
+                        self.name_session(&conversation, message);
+                    }
+                    conversation.submissions.fetch_add(1, Ordering::Release);
+                    self.catalog_revision.fetch_add(1, Ordering::Release);
+                    conversation.changed();
+                    (state.entries.len() != candidate_entries).then(|| state.clone())
+                };
+                if let Some(synced) = resync
+                    && self.store.save_changes(saved.as_ref(), &synced).is_ok()
+                {
+                    *saved = Some(synced);
                 }
-                state.accept_submission_at(
-                    submission.to_owned(),
-                    message,
-                    steering,
-                    accepted_at,
-                    answered_question,
-                );
-                if let Some(message) = naming_message {
-                    self.name_session(&conversation, message);
-                }
-                conversation.submissions.fetch_add(1, Ordering::Release);
-                self.catalog_revision.fetch_add(1, Ordering::Release);
-                conversation.changed();
                 true
             }
         };
@@ -1348,7 +1390,7 @@ impl Harness {
     }
     fn start_turn(self: &Arc<Self>, conversation: Arc<Conversation>, settings: Settings) {
         *conversation.last_settings.lock().expect("settings lock") = settings.clone();
-        let (cancel, after_stop) = {
+        let (cancel, after_stop, is_child, generation) = {
             let mut state = conversation.state.lock().expect("session lock");
             if conversation.is_running() {
                 // A stopping tool may itself need family admission to settle.
@@ -1378,98 +1420,121 @@ impl Harness {
             conversation.set_status(ConversationStatus::Connecting);
             // cancel() takes the same state lock: it cannot cancel an obsolete
             // token between publishing a running turn and installing its token.
-            conversation.turn_generation.fetch_add(1, Ordering::Release);
+            let generation = conversation.turn_generation.fetch_add(1, Ordering::AcqRel) + 1;
             state.unchecked_completion = false;
             // All starts, including automatic child-completion wakeups, return
             // the conversation to the main list before publishing active work.
             state.filing = None;
             conversation.running.store(true, Ordering::Release);
             conversation.notifications.clear_terminal(&conversation.id);
-            (cancel, after_stop)
+            (cancel, after_stop, state.child.is_some(), generation)
         };
         conversation.changed();
         self.catalog_revision.fetch_add(1, Ordering::Release);
-        let is_child = conversation.snapshot().child.is_some();
-        let generation = conversation.turn_generation.load(Ordering::Acquire);
         let harness = self.clone();
         let activity = conversation.activity_guard(generation);
-        self.runtime.as_ref().expect("live runtime").spawn(async move {
-            if after_stop {
-                // Don't take the next request snapshot ahead of a stopped shell read
-                // that has consumed its bytes but not yet published their recovery.
-                tokio::select! {
-                    _ = conversation.code.settle_stopped_calls() => {}
-                    _ = cancel.cancelled() => {}
-                }
-            }
-            let mut recovery = execution::Recovery::default();
-            loop {
-                let submission = conversation.submissions.load(Ordering::Acquire);
-                let result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                    harness.run(&conversation, &settings, &cancel, &mut recovery)
-                )).await.unwrap_or_else(|_| Err(anyhow::anyhow!("Turn worker panicked. Inspect tool results before retrying.")));
-                if result.is_err() || cancel.is_cancelled() {
-                    harness.provider.discard_continuation(&conversation.id);
-                    recovery.stopped(&conversation, cancel.is_cancelled());
-                }
-                let c = conversation.clone();
-                let token = cancel.clone();
-                let Some((result, save_result)) = tokio::task::spawn_blocking(move || {
-                    c.finish_turn(result, submission, generation, &token)
-                }).await.expect("turn checkpoint worker") else {
-                    continue;
-                };
-                if !is_child {
-                    let failed = result.is_err() || save_result.is_err();
-                    let harness = harness.clone();
-                    let conversation = conversation.clone();
-                    let cancel = cancel.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let (_library, family) = harness.admit(&conversation.id);
-                        let _coordinator = family.lock().expect("family lifecycle");
-                        let mut state = conversation.state.lock().expect("session lock");
-                        if conversation.turn_generation.load(Ordering::Acquire) == generation {
-                            if !cancel.is_cancelled() {
-                                if failed {
-                                    conversation.notifications.publish(&state, notifications::Kind::Failed);
-                                } else if state.async_questions.is_empty()
-                                    && harness.active_children(&conversation.id) == 0
-                                {
-                                    // This sidebar hint uses ordinary session saves (eviction,
-                                    // edits, shutdown), not a separate completion transaction.
-                                    state.unchecked_completion = true;
-                                    state.updated = crate::store::now();
-                                    conversation.notifications.publish(&state, notifications::Kind::Finished);
-                                }
-                            }
-                            // A newer turn may already be finishing. An old task must
-                            // not clear its eviction/deletion guard after releasing this lock.
-                            conversation.finishing.store(false, Ordering::Release);
-                            drop(state);
-                            if conversation.restart_after_stop.swap(false, Ordering::AcqRel) {
-                                let settings = conversation.last_settings.lock().expect("settings lock").clone();
-                                harness.start_turn(conversation.clone(), settings);
-                            }
-                        }
-                    }).await.expect("parent completion worker");
-                } else {
-                    let finish_harness = harness.clone();
-                    let child = conversation.clone();
-                    let cancelled = cancel.is_cancelled();
-                    if let Err(error) = tokio::task::spawn_blocking(move || finish_harness.finish_assignment(&child, result, cancelled)).await.expect("assignment completion worker") {
-                        let mut state = conversation.state.lock().expect("session lock");
-                        state.entries.push(Entry::new(EntryKind::Notice, format!("Could not save/deliver subagent completion: {error:#}. Result retained in memory; fix storage and retry saving before quitting.")));
-                        if conversation.turn_generation.load(Ordering::Acquire) == generation {
-                            conversation.set_status(ConversationStatus::NeedsAttention);
-                        }
+        self.runtime
+            .as_ref()
+            .expect("live runtime")
+            .spawn(async move {
+                if after_stop {
+                    // Don't take the next request snapshot ahead of a stopped shell read
+                    // that has consumed its bytes but not yet published their recovery.
+                    tokio::select! {
+                        _ = conversation.code.settle_stopped_calls() => {}
+                        _ = cancel.cancelled() => {}
                     }
                 }
-                harness.catalog_revision.fetch_add(1, Ordering::Release);
-                conversation.changed();
-                break;
-            }
-            scopeguard::ScopeGuard::into_inner(activity);
-        });
+                let mut recovery = execution::Recovery::default();
+                loop {
+                    let submission = conversation.submissions.load(Ordering::Acquire);
+                    let result =
+                        futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                            harness.run(&conversation, &settings, &cancel, &mut recovery),
+                        ))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(anyhow::anyhow!(
+                                "Turn worker panicked. Inspect tool results before retrying."
+                            ))
+                        });
+                    if result.is_err() || cancel.is_cancelled() {
+                        harness.provider.discard_continuation(&conversation.id);
+                        recovery.stopped(&conversation, cancel.is_cancelled());
+                    }
+                    let c = conversation.clone();
+                    let token = cancel.clone();
+                    let Some((result, save_result)) = tokio::task::spawn_blocking(move || {
+                        c.finish_turn(result, submission, generation, &token)
+                    })
+                    .await
+                    .expect("turn checkpoint worker") else {
+                        continue;
+                    };
+                    if !is_child {
+                        let failed = result.is_err() || save_result.is_err();
+                        let harness = harness.clone();
+                        let conversation = conversation.clone();
+                        let cancel = cancel.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let (_library, family) = harness.admit(&conversation.id);
+                            let _coordinator = family.lock().expect("family lifecycle");
+                            let mut state = conversation.state.lock().expect("session lock");
+                            if conversation.turn_generation.load(Ordering::Acquire) == generation {
+                                if !cancel.is_cancelled() {
+                                    if failed {
+                                        conversation
+                                            .notifications
+                                            .publish(&state, notifications::Kind::Failed);
+                                    } else if state.async_questions.is_empty()
+                                        && harness.active_children(&conversation.id) == 0
+                                    {
+                                        // This sidebar hint uses ordinary session saves (eviction,
+                                        // edits, shutdown), not a separate completion transaction.
+                                        state.unchecked_completion = true;
+                                        state.updated = crate::store::now();
+                                        conversation
+                                            .notifications
+                                            .publish(&state, notifications::Kind::Finished);
+                                    }
+                                }
+                                // A newer turn may already be finishing. An old task must
+                                // not clear its eviction/deletion guard after releasing this lock.
+                                conversation.finishing.store(false, Ordering::Release);
+                                drop(state);
+                                if conversation
+                                    .restart_after_stop
+                                    .swap(false, Ordering::AcqRel)
+                                {
+                                    let settings = conversation
+                                        .last_settings
+                                        .lock()
+                                        .expect("settings lock")
+                                        .clone();
+                                    harness.start_turn(conversation.clone(), settings);
+                                }
+                            }
+                        })
+                        .await
+                        .expect("parent completion worker");
+                    } else {
+                        let finish_harness = harness.clone();
+                        let child = conversation.clone();
+                        let cancelled = cancel.is_cancelled();
+                        // A delivery failure is recorded on the child inside finish_assignment.
+                        tokio::task::spawn_blocking(move || {
+                            finish_harness.finish_assignment(&child, result, cancelled, generation)
+                        })
+                        .await
+                        .expect("assignment completion worker")
+                        .ok();
+                    }
+                    harness.catalog_revision.fetch_add(1, Ordering::Release);
+                    conversation.changed();
+                    break;
+                }
+                scopeguard::ScopeGuard::into_inner(activity);
+            });
     }
     /// Compact the current context without accepting a submission or starting an agent turn.
     pub fn compact(self: &Arc<Self>, id: &str, settings: Settings) -> Result<()> {
@@ -1481,7 +1546,7 @@ impl Harness {
             "Wait for session activity to finish before compacting"
         );
         let cancel = CancellationToken::new();
-        {
+        let generation = {
             let state = conversation.state.lock().expect("session lock");
             anyhow::ensure!(state.child.is_none(), "Child sessions are read-only");
             anyhow::ensure!(
@@ -1493,18 +1558,18 @@ impl Harness {
                 "Resume the pending work before compacting"
             );
             *conversation.cancel.lock().expect("cancel lock") = cancel.clone();
-            conversation.turn_generation.fetch_add(1, Ordering::Release);
+            let generation = conversation.turn_generation.fetch_add(1, Ordering::AcqRel) + 1;
             conversation
                 .manual_compaction
                 .store(true, Ordering::Release);
             conversation.set_status(ConversationStatus::CompactingContext);
-        }
+            generation
+        };
         self.catalog_revision.fetch_add(1, Ordering::Release);
         conversation.changed();
         let harness = self.clone();
         let runtime = self.runtime.as_ref().expect("live runtime");
-        let activity =
-            conversation.activity_guard(conversation.turn_generation.load(Ordering::Acquire));
+        let activity = conversation.activity_guard(generation);
         runtime.spawn(async move {
             let result = async {
                 let instructions = harness.prepare_context(&conversation, &cancel).await?;
@@ -1580,14 +1645,16 @@ impl Harness {
                 session.child.as_ref().map(|child| child.profile),
             )
         };
-        let project_guidance = crate::project_guidance::read(&cwd)?;
-        let skill_dir = cwd.clone();
+        let workspace = cwd.clone();
         let home = self.home.clone();
-        let catalog = tokio::select! {
+        let (project_guidance, catalog) = tokio::select! {
             _ = cancel.cancelled() => bail!("Turn cancelled"),
-            result = tokio::task::spawn_blocking(move || crate::skills::discover_with_home(&skill_dir, home.as_deref())) => {
-                result.context("Skill discovery worker")??.developer_text()
-            }
+            result = tokio::task::spawn_blocking(move || -> Result<_> {
+                Ok((
+                    crate::project_guidance::read(&workspace)?,
+                    crate::skills::discover_with_home(&workspace, home.as_deref())?.developer_text(),
+                ))
+            }) => result.context("Project context worker")??,
         };
         {
             let mut s = conversation.state.lock().expect("session lock");

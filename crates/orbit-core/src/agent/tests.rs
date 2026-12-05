@@ -525,14 +525,11 @@ fn command_status_tracks_yielded_processes_without_polling() {
         c.code
             .shell()
             .runtime()
-            .block_on(crate::test_support::until(
-                c.checkpoints.subscribe(),
-                || {
-                    let saved = store.load_session(&c.id).unwrap();
-                    matches!(&saved.entries.by_id(&entry_id).unwrap().kind,
+            .block_on(crate::test_support::poll_until(|| {
+                let saved = store.load_session(&c.id).unwrap();
+                matches!(&saved.entries.by_id(&entry_id).unwrap().kind,
                 EntryKind::Tool { command_status: Some(status), .. } if *status == expected)
-                },
-            ));
+            }));
         assert!(
             matches!(&c.snapshot().entries.by_id(&entry_id).unwrap().kind,
             EntryKind::Tool { complete: true, failed: false, output, .. } if output == &original_output),
@@ -928,7 +925,7 @@ fn evicting_transcript_keeps_completed_cell_results_and_shared_store() {
         "preserved history",
     ));
     let c = h.insert(session);
-    let result=c.code.exec("store('key','retained'); await yield_control(); __waitForStore('release');text('unread result');","parent",&CancellationToken::new()).unwrap();
+    let result=c.code.exec("store('key','retained'); await yield_control(); while (!load('release')) await new Promise(r => setTimeout(r, 1));text('unread result');","parent",&CancellationToken::new()).unwrap();
     let cell = result
         .lines()
         .find_map(|l| l.strip_prefix("Script running with cell ID "))

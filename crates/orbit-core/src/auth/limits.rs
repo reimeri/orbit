@@ -168,7 +168,23 @@ impl Auth {
                 refreshed = true;
                 continue;
             }
-            return Ok(response.error_for_status()?);
+            let status = response.status();
+            if !status.is_success() {
+                let bytes = response.bytes().await.unwrap_or_default();
+                let secrets = [
+                    credentials.access_token.as_bytes(),
+                    credentials.refresh_token.as_bytes(),
+                ];
+                let mut redacted = Vec::new();
+                crate::output::redact_prefix(&mut bytes.to_vec(), &secrets, true, |part| {
+                    redacted.extend_from_slice(part)
+                });
+                anyhow::bail!(
+                    "Account request failed ({status}): {}",
+                    super::service_error(&redacted)
+                );
+            }
+            return Ok(response);
         }
     }
 }

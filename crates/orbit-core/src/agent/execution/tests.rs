@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::{StreamingRequest, completed, streaming_server, until};
+use crate::test_support::{StreamingRequest, completed, poll_until, streaming_server, until};
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -274,7 +274,7 @@ fn result(session: &Session, id: &str) -> Option<String> {
             _ => None,
         })
 }
-const HOLD: &str = "__waitForStore('release');";
+const HOLD: &str = "while (!load('release')) await new Promise(r => setTimeout(r, 1));";
 
 #[tokio::test]
 async fn context_limit_recovery_keeps_the_request_and_later_steering_in_order() {
@@ -503,7 +503,7 @@ async fn calls_execute_before_response_completion_exclusively_and_commit_in_mode
         ),
     );
     stream.reply.send(done(0, &a)).unwrap();
-    until(f.c.checkpoints.subscribe(), || {
+    poll_until(|| {
         f.saved()
             .pending_tool_outputs
             .iter()
@@ -522,7 +522,7 @@ async fn calls_execute_before_response_completion_exclusively_and_commit_in_mode
             done(2, &b)
         ))
         .unwrap();
-    until(f.c.checkpoints.subscribe(), || {
+    poll_until(|| {
         f.saved()
             .in_progress_response
             .as_ref()
@@ -533,7 +533,7 @@ async fn calls_execute_before_response_completion_exclusively_and_commit_in_mode
     .await;
     assert!(f.c.snapshot().entries.by_id("b").is_none());
     f.release_cell().await;
-    until(f.c.checkpoints.subscribe(), || {
+    poll_until(|| {
         f.saved()
             .in_progress_response
             .as_ref()
@@ -575,7 +575,7 @@ async fn missing_earlier_items_cannot_reverse_execution_order() {
     let a = call("a", "store('ordered', 'first call finished');");
     let b = call("b", "text(load('ordered'));");
     stream.reply.send(done(1, &b)).unwrap();
-    until(f.c.checkpoints.subscribe(), || {
+    poll_until(|| {
         f.saved()
             .in_progress_response
             .as_ref()
@@ -611,7 +611,7 @@ async fn yielding_releases_the_invocation_slot_without_stopping_the_cell() {
         .reply
         .send(format!("{}{}", done(0, &a), done(1, &b)))
         .unwrap();
-    until(f.c.checkpoints.subscribe(), || {
+    poll_until(|| {
         f.saved()
             .in_progress_response
             .as_ref()
@@ -660,7 +660,7 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
             "text(await tools.exec_command({cmd:\"printf 'once\\n' >> effects; printf 'saved result'\",login:false}));",
         );
         stream.reply.send(done(0, &a)).unwrap();
-        until(f.c.checkpoints.subscribe(), || {
+        poll_until(|| {
             f.saved()
                 .in_progress_response
                 .as_ref()
@@ -676,7 +676,7 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
             ),
         );
         stream.reply.send(done(1, &b)).unwrap();
-        until(f.c.checkpoints.subscribe(), || {
+        poll_until(|| {
             f.saved()
                 .pending_tool_outputs
                 .iter()
@@ -688,7 +688,7 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
             "text(await tools.exec_command({cmd:'touch forbidden',login:false}));",
         );
         stream.reply.send(format!("{}{}\n\n", done(2, &c), json!({"type":"response.custom_tool_call_input.delta","item_id":"partial","delta":"text('never execute partial input')"}))).unwrap();
-        until(f.c.checkpoints.subscribe(), || {
+        poll_until(|| {
             f.saved()
                 .in_progress_response
                 .as_ref()
@@ -745,10 +745,7 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
                     .reply
                     .send(completed(json!([a, b, c, reasoning])))
                     .unwrap();
-                until(f.c.checkpoints.subscribe(), || {
-                    f.saved().usage.total_output > 0
-                })
-                .await;
+                poll_until(|| f.saved().usage.total_output > 0).await;
                 let checkpoint = f.saved();
                 completed_output = Some(checkpoint.usage.total_output);
                 assert_eq!(
@@ -932,10 +929,7 @@ async fn panel_stop_wait_leaves_yielded_cell_and_its_unread_output_intact() {
         ),
     );
     stream.reply.send(done(0, &owner)).unwrap();
-    until(f.c.checkpoints.subscribe(), || {
-        result(&f.saved(), "owner").is_some()
-    })
-    .await;
+    poll_until(|| result(&f.saved(), "owner").is_some()).await;
     let original = result(&f.saved(), "owner").unwrap();
     let session = f.saved();
     let EntryKind::Tool {
@@ -964,15 +958,12 @@ async fn panel_stop_wait_leaves_yielded_cell_and_its_unread_output_intact() {
     })
     .await;
     f.c.stop_tool("just-waiting");
-    until(f.c.checkpoints.subscribe(), || {
-        result(&f.saved(), "just-waiting").is_some()
-    })
-    .await;
+    poll_until(|| result(&f.saved(), "just-waiting").is_some()).await;
     assert!(result(&f.saved(), "just-waiting").unwrap().contains(cell));
     assert_eq!(f.c.tool_stop_state("owner"), Some(ToolStop::Available));
     f.c.stop_tool("owner");
     until(f.h.subscribe(), || f.c.tool_stop_state("owner").is_none()).await;
-    until(f.c.checkpoints.subscribe(), || {
+    poll_until(|| {
         matches!(
             f.saved().entries.by_id("owner").unwrap().kind,
             EntryKind::Tool {
@@ -1018,7 +1009,7 @@ text(await tools.write_stdin({session_id:id,yield_time_ms:300000}));
 "#,
     );
     stream.reply.send(done(0, &outer)).unwrap();
-    until(f.c.checkpoints.subscribe(), || {
+    poll_until(|| {
         f.saved()
             .entries
             .iter()
@@ -1046,17 +1037,14 @@ text(await tools.write_stdin({session_id:id,yield_time_ms:300000}));
     std::fs::write(f.dir.path().join("go"), "").unwrap();
     assert_eq!(std::fs::read(f.dir.path().join("ready")).unwrap(), b"x");
     f.c.stop_tool(&poll);
-    until(f.c.checkpoints.subscribe(), || {
-        result(&f.saved(), &poll).is_some()
-    })
-    .await;
+    poll_until(|| result(&f.saved(), &poll).is_some()).await;
     assert!(matches!(
         &f.saved().entries.by_id(&poll).unwrap().kind,
         EntryKind::Tool { failed: true, .. }
     ));
     assert_eq!(f.c.tool_stop_state(&command), Some(ToolStop::Available));
     f.c.stop_tool(&command);
-    until(f.c.checkpoints.subscribe(), || {
+    poll_until(|| {
         matches!(
             &f.saved().entries.by_id(&command).unwrap().kind,
             EntryKind::Tool {
