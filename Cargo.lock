@@ -2806,7 +2806,7 @@ dependencies = [
 
 [[package]]
 name = "orbit"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-core"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-io",
