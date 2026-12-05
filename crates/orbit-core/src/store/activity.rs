@@ -49,7 +49,10 @@ impl Sample {
             input: response.usage.input,
             output: response.usage.output,
             cached: response.usage.cached,
-            stream_seconds: response.streaming_time.as_secs_f64(),
+            // Store the request duration in two parts so latency remains separately reportable.
+            stream_seconds: (response.request_time
+                - response.first_output_latency.unwrap_or_default())
+            .as_secs_f64(),
             latency_seconds: response.first_output_latency.map(|d| d.as_secs_f64()),
         }
     }
@@ -155,7 +158,7 @@ impl Store {
         let mut samples = BTreeMap::<(String, bool), (Vec<f64>, Vec<f64>, u64)>::new();
         {
             let db = self.read_connection()?;
-            let mut stmt = db.prepare("SELECT completed, model, fast, input, output, cached, stream_seconds, latency_seconds
+            let mut stmt = db.prepare("SELECT completed, model, fast, input, output, cached, stream_seconds + COALESCE(latency_seconds, 0), latency_seconds
                 FROM response_activity WHERE completed > ?1 AND completed <= ?2")?;
             let mut rows = stmt.query(params![at as i64 - WINDOW as i64, at])?;
             while let Some(row) = rows.next()? {
@@ -177,10 +180,10 @@ impl Store {
                 if age < 7 {
                     let (rates, latencies, generated_tokens) =
                         samples.entry((model, row.get(2)?)).or_default();
-                    let stream: f64 = row.get(6)?;
-                    if stream > 0. && output > 0 {
+                    let request_seconds: f64 = row.get(6)?;
+                    if request_seconds > 0. && output > 0 {
                         *generated_tokens += output;
-                        rates.push(output as f64 / stream);
+                        rates.push(output as f64 / request_seconds);
                     }
                     latencies.extend(row.get::<_, Option<f64>>(7)?);
                 }
@@ -228,7 +231,7 @@ mod tests {
         // Reads exclude expired rows even before the periodic deletion.
         add(0, "alpha", false, 90, 18, 45, 2., Some(1.));
         add(DAY - 1, "beta", false, 5, 7, 0, 0., None);
-        add(DAY, "alpha", true, 71, 20, 40, 0.5, Some(0.2));
+        add(DAY, "alpha", true, 71, 20, 40, 0.5, Some(0.125));
         add(7 * DAY - 1, "alpha", false, 8, 30, 1, 1., Some(2.));
         add(7 * DAY, "alpha", false, 9, 10, 4, 0.1, Some(0.01));
         add(30 * DAY - 1, "beta", false, 24, 2, 0, 0., None);
@@ -256,8 +259,8 @@ mod tests {
                 ))
                 .collect::<Vec<_>>(),
             [
-                ("alpha", false, 48, Some(19.5), Some(1.5)),
-                ("alpha", true, 20, Some(40.), Some(0.2)),
+                ("alpha", false, 48, Some(8.), Some(1.5)),
+                ("alpha", true, 20, Some(32.), Some(0.125)),
                 ("beta", false, 0, None, None),
             ]
         );

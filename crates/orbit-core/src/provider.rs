@@ -63,7 +63,7 @@ pub enum Delta {
 pub struct Response {
     pub reasoning_drops: Vec<ReasoningDrop>,
     pub first_output_latency: Option<Duration>,
-    pub streaming_time: Duration,
+    pub request_time: Duration,
     pub output: Vec<Value>,
     pub usage: Usage,
 }
@@ -667,7 +667,7 @@ impl ResponseStream<'_> {
                 return Ok(Some(Response {
                     reasoning_drops,
                     first_output_latency: self.first_token.map(|first| first - self.sent_at),
-                    streaming_time: self.first_token.map_or(Duration::ZERO, |start| now - start),
+                    request_time: now - self.sent_at,
                     output,
                     usage: Usage {
                         input: response["usage"]["input_tokens"].as_u64().unwrap_or(0),
@@ -1121,7 +1121,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_time_starts_at_content_not_metadata_and_includes_tool_calls() {
+    fn request_time_includes_the_wait_for_first_output() {
         let start = Instant::now();
         let completed = json!({"type":"response.completed","response":{
             "status":"completed", "output":[], "usage":{"input_tokens":37,"output_tokens":11}
@@ -1161,14 +1161,14 @@ mod tests {
                 .event(completed.clone(), &|_| {}, start + Duration::from_secs(15))
                 .unwrap()
                 .unwrap();
-            assert_eq!(response.streaming_time, Duration::from_secs(5), "{kind}");
+            assert_eq!(response.request_time, Duration::from_secs(15), "{kind}");
             assert_eq!(response.first_output_latency, Some(Duration::from_secs(10)));
         }
         let response = ResponseStream::new(start)
-            .event(completed, &|_| {}, start)
+            .event(completed, &|_| {}, start + Duration::from_secs(8))
             .unwrap()
             .unwrap();
-        assert_eq!(response.streaming_time, Duration::ZERO);
+        assert_eq!(response.request_time, Duration::from_secs(8));
         assert_eq!(response.first_output_latency, None);
     }
 

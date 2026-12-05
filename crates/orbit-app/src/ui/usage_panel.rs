@@ -213,7 +213,7 @@ pub(super) fn view(data: Option<&Result<Arc<Summary>, String>>) -> Element<'_, M
             .push(label(speed.as_deref().unwrap_or("—")));
         let mut lines = column![pair("Generated tokens", exact_count(g.generated_tokens))];
         if let Some(speed) = speed {
-            lines = lines.push(pair("Generation speed", speed));
+            lines = lines.push(pair("Request throughput", speed));
         }
         if let Some(latency) = latency {
             lines = lines.push(pair("Initial response latency", latency));

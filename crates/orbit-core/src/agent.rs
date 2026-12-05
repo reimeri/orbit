@@ -391,17 +391,17 @@ impl Conversation {
         self.manual_compaction.load(Ordering::Acquire)
     }
 }
-/// Usage and streaming time from completed model responses in the current turn.
+/// Usage and request time from completed model responses in the current turn.
 /// Keeping these together prevents TPS from changing during tools or idle time.
 #[derive(Clone, Copy, Default)]
 pub struct TurnUsage {
     pub output: u64,
-    pub streaming_time: Duration,
+    pub request_time: Duration,
 }
 impl TurnUsage {
     fn record_response(&mut self, response: &crate::provider::Response) {
         self.output += response.usage.output;
-        self.streaming_time += response.streaming_time;
+        self.request_time += response.request_time;
     }
 }
 

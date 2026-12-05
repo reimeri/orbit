@@ -308,7 +308,7 @@ impl App {
             .map_or(orbit_core::agent::TurnUsage::default(), |c| {
                 *c.turn_usage.lock().expect("turn usage lock")
             });
-        let seconds = turn_usage.streaming_time.as_secs_f64();
+        let seconds = turn_usage.request_time.as_secs_f64();
         let output = turn_usage.output;
         let rate = if seconds > 0. {
             output as f64 / seconds
@@ -330,7 +330,7 @@ impl App {
             compact_tokens(session.usage.total_output),
         );
         let rate_details = format!(
-            "Latest turn: {} output tokens\nElapsed: {seconds:.1}s",
+            "Latest turn: {} output tokens\nModel request time: {seconds:.1}s",
             compact_tokens(output),
         );
         let cache_details = format!(
