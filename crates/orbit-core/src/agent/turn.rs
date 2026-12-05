@@ -332,7 +332,12 @@ impl Harness {
         if let Some(profile) = profile {
             instructions.push_str(profile.instructions());
         } else {
-            instructions.push_str("Use explore subagents for project exploration and contained research tasks, explore subagents are around junior developer level. For larger changes, run a review subagent on the diff and address its findings before handoff.\n");
+            instructions.push_str(
+                "Answer narrow codebase questions directly when a targeted search and a few reads are likely to suffice. \
+                 Use an explore subagent for a distinct investigation. Once delegated, don't investigate the same question in parallel: \
+                 work on something independent, or wait for the result. Follow up on specific gaps rather than repeating the search.\n",
+            );
+            instructions.push_str("For larger changes, run a review subagent on the diff and address its findings before handoff.\n");
             instructions.push_str(crate::questionnaire::INSTRUCTIONS);
         }
         Ok(instructions)
