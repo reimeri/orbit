@@ -2841,7 +2841,7 @@ impl App {
                 if epoch != self.view_epoch {
                     return Task::none();
                 }
-                // Shrinking content (for example, removing Working…) can move
+                // Shrinking content (for example, removing the Working row) can move
                 // the bottom toward a paused reader. Only resume following if
                 // the reader moved toward it, not just because it got closer.
                 // Bookmark restoration and row measurements already set the

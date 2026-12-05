@@ -398,7 +398,7 @@ impl App {
             ActivityRole::Working => container(
                 row![
                     crate::status_circle::status_circle(true, self.tick),
-                    text("Working…").size(12),
+                    ellipsized_text("Working", 12., None),
                 ]
                 .spacing(8)
                 .align_y(iced::Center),

@@ -12,45 +12,40 @@ async fn working_line_follows_quiet_turn_gaps_not_streaming_or_real_activity() {
     app.refresh();
 
     // Exercise status-only updates without changing the source history.
+    let has_working_tail = |app: &App| {
+        let rows = &app.transcript.order;
+        let mut working = rows
+            .iter()
+            .filter(|row| row.role() == ActivityRole::Working);
+        let Some(row) = working.next() else {
+            return false;
+        };
+        assert_eq!(Some(row), rows.last());
+        assert_eq!(row.source() + 1, app.current().unwrap().entries.len());
+        assert!(working.next().is_none());
+        true
+    };
     let update = |app: &mut App, status| {
         app.current_status = status;
         app.append_transcript();
-        app.prepare_visible();
-        chat_text(app)
+        has_working_tail(app)
     };
-    let working = "Working…";
-    let chat = update(&mut app, ConversationStatus::Connecting);
-    assert_eq!(
-        chat.split_once("Review this change")
-            .unwrap()
-            .1
-            .matches(working)
-            .count(),
-        1
-    );
+    assert!(update(&mut app, ConversationStatus::Connecting));
     for status in [
         ConversationStatus::Stopping,
         ConversationStatus::NeedsAttention,
         ConversationStatus::CompactingContext,
         ConversationStatus::Completed,
     ] {
-        assert!(!update(&mut app, status).contains(working));
+        assert!(!update(&mut app, status));
     }
 
     let reply = Entry::new(EntryKind::Reply { final_at: None }, "Checking the tests.");
     let writing = ConversationStatus::Writing(reply.id.clone());
     h.edit(&id, |s| s.entries.push(reply)).unwrap();
     app.refresh();
-    assert!(!update(&mut app, writing).contains(working));
-    let chat = update(&mut app, ConversationStatus::Thinking);
-    assert_eq!(
-        chat.split_once("Checking the tests.")
-            .unwrap()
-            .1
-            .matches(working)
-            .count(),
-        1
-    );
+    assert!(!update(&mut app, writing));
+    assert!(update(&mut app, ConversationStatus::Thinking));
 
     // A real group replaces the tail even when the changed source starts
     // *after* the entry that anchored the placeholder.
@@ -60,9 +55,11 @@ async fn working_line_follows_quiet_turn_gaps_not_streaming_or_real_activity() {
     })
     .unwrap();
     app.refresh();
-    let chat = update(&mut app, ConversationStatus::Thinking);
-    assert!(chat.contains("Inspecting the fixture"));
-    assert!(!chat.contains(working));
+    assert!(!update(&mut app, ConversationStatus::Thinking));
+    assert_eq!(
+        app.transcript.order.last().unwrap().role(),
+        ActivityRole::Activity
+    );
 
     h.edit(&id, |s| {
         s.entries
@@ -70,9 +67,9 @@ async fn working_line_follows_quiet_turn_gaps_not_streaming_or_real_activity() {
     })
     .unwrap();
     app.refresh();
-    assert!(update(&mut app, ConversationStatus::Connecting).contains(working));
+    assert!(update(&mut app, ConversationStatus::Connecting));
     stored_session(&mut app, path).await;
-    assert!(!chat_text(&app).contains(working));
+    assert!(!has_working_tail(&app));
 }
 
 #[tokio::test]
