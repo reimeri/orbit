@@ -3,6 +3,7 @@ mod agent_icon;
 mod attachments;
 mod chat_selection;
 mod chevron_icon;
+mod code_highlight;
 mod conversation_find;
 mod editor_history;
 mod ellipsized_text;

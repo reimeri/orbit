@@ -153,7 +153,10 @@ async fn opening_at_bottom_mounts_rendered_markdown_not_an_offset_into_its_sourc
 async fn a_single_fence_windows_its_lines_but_copies_the_whole_selection() {
     let mut lines: Vec<_> = (0..2000).map(|i| format!("let line_{i} = {i};")).collect();
     lines[12] = "one very wide code line ".repeat(120);
-    lines[23] = "a Unicode comment: 界".into();
+    lines[23] = "/* a Unicode comment: 界".into();
+    lines[1996] = "let token = 7;".into();
+    lines[1997] = "*/".into();
+    lines[1998] = lines[1996].clone();
     let code = lines.join("\n");
     let mut app = fixture(&format!("```rust\n{code}\n```"));
     app.auto_scroll = true;
@@ -165,6 +168,27 @@ async fn a_single_fence_windows_its_lines_but_copies_the_whole_selection() {
     let mut top = None;
     for jump in [0., 1., 0.] {
         settle(&mut app, &mut renderer, &mut cache, size, Some(jump)).await;
+        // Let the real worker finish for this viewport before hit testing and
+        // copying. Moving away and back exercises distant pages of the same fence.
+        let mut work = Task::batch(app.tasks.drain(..));
+        while let Some(mut stream) = iced_runtime::task::into_stream(work) {
+            work = Task::none();
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(message @ Message::CodeHighlight(_)) = action {
+                    work = app.update_inner(message);
+                }
+            }
+        }
+        let visible_line = if jump == 0. { 0 } else { lines.len() - 1 };
+        let fences = &app.markdown.values().next().unwrap().fences;
+        assert!(fences.line(0, visible_line).is_some());
+        if jump == 1. {
+            // Same Rust token inside and outside a comment opened far above the viewport.
+            assert_ne!(
+                fences.line(0, 1996).unwrap()[0].color,
+                fences.line(0, 1998).unwrap()[0].color
+            );
+        }
         let mut ui = UserInterface::build(
             app.center(),
             size,

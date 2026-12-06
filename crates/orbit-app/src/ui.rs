@@ -168,6 +168,7 @@ const ACTIVITY_INTERVAL: Duration = Duration::from_millis(100);
 struct Markdown {
     source: Arc<Entry>,
     content: markdown::Content,
+    fences: crate::code_highlight::Fences,
     images: HashMap<String, (usize, usize)>,
     window: Option<crate::message_window::Window>,
     // Small eager replies can cross the threshold mid-stream while being read.
@@ -181,6 +182,7 @@ impl Markdown {
         } else {
             font_size
         };
+        self.fences.invalidate(from);
         crate::message_window::Window::sync(&mut self.window, self.content.items(), from, size);
     }
 
@@ -294,6 +296,7 @@ pub struct App {
     image_view: crate::image_view::Viewer,
     markdown_images: crate::markdown_images::Cache,
     equations: crate::equations::Cache,
+    code_highlights: crate::code_highlight::Cache,
     transcript_copy: copy::Feedback,
     api_key_draft: String,
     api_key_configured: bool,
@@ -427,6 +430,7 @@ pub enum Message {
     OpenImageFrom(Box<Message>, crate::image_transition::Source),
     MarkdownImage(crate::markdown_images::Message),
     RequestEquation(String),
+    CodeHighlight(crate::code_highlight::Event),
     CopyTranscript {
         entry_id: String,
         part: copy::Part,
@@ -706,6 +710,7 @@ impl App {
             image_view: Default::default(),
             markdown_images: Default::default(),
             equations: Default::default(),
+            code_highlights: Default::default(),
             transcript_copy: Default::default(),
             api_key_draft: String::new(),
             api_key_configured: false,
@@ -1673,6 +1678,10 @@ impl App {
                     self.prepare_visible();
                 }
             }
+            Message::CodeHighlight(event) => {
+                self.code_highlights.update(event);
+                return self.prepare_code_highlights();
+            }
             Message::RequestEquation(source) => {
                 return self
                     .equations
@@ -2619,6 +2628,7 @@ impl App {
                 self.settings.theme = name.to_owned();
                 self.catalog.settings.theme = name.to_owned();
                 self.save_catalog();
+                return self.prepare_code_highlights();
             }
             Message::Font(value) => {
                 if (self.catalog.settings.font_size - value).abs() < f32::EPSILON {

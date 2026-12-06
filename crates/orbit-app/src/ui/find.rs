@@ -66,6 +66,12 @@ impl Find {
     fn position(&self) -> Option<Position> {
         Some(self.results.as_ref()?.at(self.active?).0)
     }
+    pub(super) fn reveal_block(&self, entry: &Entry) -> Option<usize> {
+        self.reveal?;
+        let results = self.results.as_ref()?;
+        let (position, hit) = results.at(self.active?);
+        std::ptr::eq(&results.source[position.entry], entry).then_some(hit.block)
+    }
     fn expand_prompt(&self, disclosures: &mut Disclosures) {
         if self.reveal.is_some()
             && let (Some(results), Some(n)) = (&self.results, self.active)

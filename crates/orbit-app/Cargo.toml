@@ -8,6 +8,7 @@ rust-version.workspace = true
 staged-capture = []
 
 [dependencies]
+iced_highlighter = "0.14"
 tempfile = "3"
 im = "15.1"
 regex = "1"

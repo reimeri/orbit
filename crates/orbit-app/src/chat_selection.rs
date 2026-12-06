@@ -322,6 +322,7 @@ pub struct Viewer<'a> {
     pub find: Paint,
     images: Option<&'a crate::markdown_images::Cache>,
     controls: Option<(&'a crate::equations::Cache, EntryCopy<'a>)>,
+    fences: Option<&'a crate::code_highlight::Fences>,
     next_code: Cell<usize>,
     selection: Shared,
     entry: usize,
@@ -335,6 +336,7 @@ impl<'a> Viewer<'a> {
             find: Paint::default(),
             images: None,
             controls: None,
+            fences: None,
             next_code: Cell::new(0),
             selection,
             entry,
@@ -352,6 +354,10 @@ impl<'a> Viewer<'a> {
     }
     pub fn start_code(&self, code: usize) {
         self.next_code.set(code);
+    }
+    pub fn with_fences(mut self, fences: &'a crate::code_highlight::Fences) -> Self {
+        self.fences = Some(fences);
+        self
     }
     pub fn with_controls(
         mut self,
@@ -448,7 +454,9 @@ impl<'a> Viewer<'a> {
             ..settings.style
         };
         self.block(
-            line.spans(style),
+            self.fences
+                .and_then(|f| f.line(self.next_code.get(), i))
+                .unwrap_or_else(|| line.spans(style)),
             settings.code_size,
             settings.style.code_block_font,
             if i == 0 { "\n\n" } else { "\n" },
@@ -467,11 +475,11 @@ impl<'a> Viewer<'a> {
             .width(Length::Fill)
             .padding(inset.right(inset.right + COPY_SIZE))
             .style(theme::code_block);
+        let index = self.next_code.get();
+        self.next_code.set(index + 1);
         let Some((_, entry)) = self.controls else {
             return frame.into();
         };
-        let index = self.next_code.get();
-        self.next_code.set(index + 1);
         let copy = entry.button(Part::Code(index), code, |icon| {
             theme::button(container(icon.view(16.)).center(COPY_SIZE)).padding(0)
         });

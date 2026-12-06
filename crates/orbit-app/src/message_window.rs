@@ -232,29 +232,8 @@ impl Window {
             let item = if let Item::CodeBlock { code, lines, .. } = &items[i]
                 && let Some(widths) = self.fences.get(&i)
             {
-                let pitch = iced::widget::text::LineHeight::default()
-                    .to_absolute(settings.code_size)
-                    .0;
-                let top = self.list.prefix(i) + settings.code_size.0 * 1.25;
-                let height = self.list.viewport_height();
-                let mut offset = self.list.offset - top;
-                if let Some(line) = reveal.and_then(|block| block.checked_sub(self.starts[i]))
-                    && line < lines.len()
-                    && !(offset..offset + height).contains(&(line as f32 * pitch))
-                {
-                    offset = line as f32 * pitch - height / 2.;
-                }
-                let span = ((height + 2. * OVERSCAN) / pitch).ceil() as usize + 1;
-                let first =
-                    (((offset - OVERSCAN) / pitch) as usize).min(lines.len().saturating_sub(span));
-                viewer.windowed_code(
-                    settings,
-                    code,
-                    lines,
-                    first..(first + span).min(lines.len()),
-                    widths,
-                    pitch,
-                )
+                let (range, pitch) = self.fence_lines(i, lines.len(), settings.code_size, reveal);
+                viewer.windowed_code(settings, code, lines, range, widths, pitch)
             } else {
                 markdown::item(viewer, settings, &items[i], i)
             };
@@ -269,7 +248,39 @@ impl Window {
         })
     }
 
-    fn range(&self, reveal: Option<usize>) -> Range<usize> {
+    pub fn first_code(&self, item: usize) -> usize {
+        self.code_starts[item]
+    }
+
+    pub fn is_windowed_fence(&self, item: usize) -> bool {
+        self.fences.contains_key(&item)
+    }
+
+    pub fn fence_lines(
+        &self,
+        item: usize,
+        count: usize,
+        size: iced::Pixels,
+        reveal: Option<usize>,
+    ) -> (Range<usize>, f32) {
+        let pitch = iced::widget::text::LineHeight::default()
+            .to_absolute(size)
+            .0;
+        let top = self.list.prefix(item) + size.0 * 1.25;
+        let height = self.list.viewport_height();
+        let mut offset = self.list.offset - top;
+        if let Some(line) = reveal.and_then(|block| block.checked_sub(self.starts[item]))
+            && line < count
+            && !(offset..offset + height).contains(&(line as f32 * pitch))
+        {
+            offset = line as f32 * pitch - height / 2.;
+        }
+        let span = ((height + 2. * OVERSCAN) / pitch).ceil() as usize + 1;
+        let first = (((offset - OVERSCAN) / pitch) as usize).min(count.saturating_sub(span));
+        (first..(first + span).min(count), pitch)
+    }
+
+    pub fn range(&self, reveal: Option<usize>) -> Range<usize> {
         let range = self.visible();
         if let Some(at) = reveal {
             let item = self.starts.partition_point(|&start| start <= at) - 1;

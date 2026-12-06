@@ -18,7 +18,8 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
   - Subagents
 - [File tags](docs/file-tags.md) and [pasted or dropped attachments](docs/images.md#attach-files-to-chat)
 - Spell checking
-- Markdown and LaTEX rendering. Image rendering from local and remote files also supported
+- Markdown and LaTeX rendering, with syntax highlighting for language-tagged code blocks
+- Image rendering from local and remote files
 - Git worktrees for parallel sessions
 - Skill support
 - Durable sessions which allow resuming even after a crash

@@ -329,6 +329,7 @@ impl App {
                     let markdown = self.markdown.entry(entry.id.clone()).or_insert_with(|| {
                         let content = markdown::Content::parse(&entry.text);
                         let mut markdown = Markdown {
+                            fences: Default::default(),
                             eager_heights: Default::default(),
                             images: HashMap::new(),
                             window: None,
@@ -381,6 +382,8 @@ impl App {
                 }
             }
         }
+        let highlight = self.prepare_code_highlights();
+        self.tasks.push(highlight);
         self.tasks.push(
             self.markdown_images
                 .prepare(
@@ -397,6 +400,42 @@ impl App {
                 .prepare(&mut self.recent_previews, &visible_media)
                 .map(Message::Image),
         );
+    }
+    pub(super) fn prepare_code_highlights(&mut self) -> Task<Message> {
+        let theme = &self.preset().theme;
+        let surface = self.preset().colors.code;
+        let style = theme::markdown_style(theme);
+        for md in self.markdown.values_mut() {
+            let reasoning = matches!(md.source.kind, EntryKind::Reasoning);
+            let reveal = self
+                .find
+                .as_ref()
+                .filter(|_| !reasoning)
+                .and_then(|f| f.reveal_block(&md.source));
+            let size = markdown::Settings::with_text_size(
+                if reasoning {
+                    12.
+                } else {
+                    self.catalog.settings.font_size
+                },
+                style,
+            )
+            .code_size;
+            md.fences.prepare(
+                &mut self.code_highlights,
+                &md.source.id,
+                md.content.items(),
+                crate::code_highlight::View {
+                    window: md.window.as_ref(),
+                    reveal,
+                    size,
+                    surface,
+                },
+            );
+        }
+        self.code_highlights
+            .schedule(self.markdown.values().map(|md| &md.fences))
+            .map(Message::CodeHighlight)
     }
     pub(super) fn activity_row(&self, projected: ActivityRow) -> Element<'_, Message> {
         let colors = &self.preset().colors;
@@ -767,6 +806,7 @@ impl App {
                         ),
                         &chat_selection::Viewer::new(self.chat_selection.clone(), index)
                             .with_images(&self.markdown_images)
+                            .with_fences(&markdown.fences)
                             .with_controls(&self.equations, self.transcript_copy.entry(&entry.id)),
                     )
                 } else {
@@ -830,6 +870,7 @@ impl App {
                     let mut viewer =
                         chat_selection::Viewer::new(self.chat_selection.clone(), index)
                             .with_images(&self.markdown_images)
+                            .with_fences(&markdown.fences)
                             .with_controls(&self.equations, self.transcript_copy.entry(&entry.id));
                     viewer.find = paint;
                     content = content.push(markdown.view(

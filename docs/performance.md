@@ -203,7 +203,11 @@ For state file locations, see [Directories & Configuration](../README.md#directo
   that reading position; chats left at the bottom still follow new messages.
   Long top-level code fences mount nearby lines and the few lines that determine
   the horizontal extent, all in one scrollable. Find and copy still address every
-  source line. Fences with embedded paragraph breaks or many lines of uncertain
+  source line. Fences render as plain monospace immediately. A single background
+  worker colors language-tagged fences in the mounted item range, carrying grammar
+  state across lines. Recent small fences reuse their colors on remount; obsolete
+  work stops between lines instead of building a queue behind a fast scroll.
+  Fences with embedded paragraph breaks or many lines of uncertain
   width keep native layout. A giant paragraph or nested structure can still
   be expensive to lay out; see the [long-reply measurements](benchmarks/session-and-rendering.md#layout-within-a-long-markdown-reply).
 - User prompts show at most ten wrapped lines by default. Expand a prompt to read
