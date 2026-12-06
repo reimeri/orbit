@@ -4,6 +4,7 @@ mod capture;
 mod changes;
 mod chat_scrollbar;
 mod composer;
+pub(crate) mod copy;
 mod events;
 pub(crate) mod find;
 mod footer;
@@ -293,7 +294,7 @@ pub struct App {
     image_view: crate::image_view::Viewer,
     markdown_images: crate::markdown_images::Cache,
     equations: crate::equations::Cache,
-    copied_messages: HashMap<String, std::time::Instant>,
+    transcript_copy: copy::Feedback,
     api_key_draft: String,
     api_key_configured: bool,
     forks: forks::Index,
@@ -428,7 +429,7 @@ pub enum Message {
     RequestEquation(String),
     CopyTranscript {
         entry_id: String,
-        equation_block: Option<usize>,
+        part: copy::Part,
         source: String,
     },
     ClearCopyFeedback(std::time::Instant),
@@ -705,7 +706,7 @@ impl App {
             image_view: Default::default(),
             markdown_images: Default::default(),
             equations: Default::default(),
-            copied_messages: HashMap::new(),
+            transcript_copy: Default::default(),
             api_key_draft: String::new(),
             api_key_configured: false,
             forks: Default::default(),
@@ -984,7 +985,7 @@ impl App {
             if self.current_session.take().is_some() {
                 self.details = Default::default();
                 self.equations.leave_session();
-                self.copied_messages.clear();
+                self.transcript_copy = Default::default();
                 self.current_status = ConversationStatus::Ready;
                 self.find = None;
                 self.transcript = crate::virtual_list::List::with_overscan(CHAT_OVERSCAN);
@@ -1012,7 +1013,7 @@ impl App {
         let snapshot = conversation.snapshot();
         if previous.is_none() {
             self.equations.leave_session();
-            self.copied_messages.clear();
+            self.transcript_copy = Default::default();
             self.hold_prompt_at_bottom = false;
             self.outputs.clear();
             self.historical_runs.clear();
@@ -3058,20 +3059,15 @@ impl App {
             }
             Message::CopyTranscript {
                 entry_id,
-                equation_block,
+                part,
                 source,
             } => {
                 let (until, timeout) = copy_feedback_timer();
-                if let Some(block) = equation_block {
-                    self.equations.mark_copied(entry_id, block, until);
-                } else {
-                    self.copied_messages.insert(entry_id, until);
-                }
+                self.transcript_copy.mark(entry_id, part, until);
                 return Task::batch([iced::clipboard::write(source), timeout]);
             }
             Message::ClearCopyFeedback(until) => {
-                self.equations.clear_copied(until);
-                self.copied_messages.retain(|_, expiry| *expiry > until);
+                self.transcript_copy.expire(until);
                 self.notes.copied_images.retain(|_, expiry| *expiry > until);
             }
             Message::Copy(value) => return iced::clipboard::write(value),

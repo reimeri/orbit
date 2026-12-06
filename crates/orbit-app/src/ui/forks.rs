@@ -193,19 +193,9 @@ impl App {
                 .style(theme::text_button)
         };
         let copy = || {
-            let (icon, label) = if self.copied_messages.contains_key(eid) {
-                (Icon::Check, "Copied")
-            } else {
-                (Icon::Copy, "Copy message")
-            };
-            icon_tip(
-                icon_button(icon).on_press_with(|| Message::CopyTranscript {
-                    entry_id: eid.clone(),
-                    equation_block: None,
-                    source: entry.text.clone(),
-                }),
-                label,
-            )
+            self.transcript_copy
+                .entry(eid)
+                .button(copy::Part::Message, &entry.text, icon_button)
         };
         let controls: Element<'_, Message> = if user {
             let mut controls =

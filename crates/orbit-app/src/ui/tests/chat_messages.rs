@@ -417,7 +417,7 @@ async fn message_footers_copy_source_and_only_date_recorded_replies() {
                 assert!(bounds.labels.len() > 1, "user prompt should include a date");
                 assert!(copy_messages.iter().any(|m| matches!(
                     m,
-                    Message::CopyTranscript { entry_id, equation_block: None, source }
+                    Message::CopyTranscript { entry_id, part: copy::Part::Message, source }
                         if entry_id == &entry.id && source == &entry.text
                 )));
             }
@@ -445,7 +445,7 @@ async fn message_footers_copy_source_and_only_date_recorded_replies() {
                 );
                 assert!(copy_messages.iter().any(|m| matches!(
                     m,
-                    Message::CopyTranscript { entry_id, equation_block: None, source }
+                    Message::CopyTranscript { entry_id, part: copy::Part::Message, source }
                         if entry_id == &entry.id && source == "A **new reply**"
                 )));
             }

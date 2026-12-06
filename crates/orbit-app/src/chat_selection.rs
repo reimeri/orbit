@@ -2,7 +2,11 @@
 //! Only mounted text is shaped; copy reconstructs the selected entries on demand.
 use crate::conversation_find::Paint;
 use crate::scrollbar::horizontal;
-use crate::ui::Message;
+use crate::theme;
+use crate::ui::{
+    Message,
+    copy::{EntryCopy, Part},
+};
 use iced::{
     Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Vector,
     advanced::{
@@ -12,7 +16,7 @@ use iced::{
         text::{self, Paragraph as _, Span},
         widget::{Operation, Tree, tree},
     },
-    widget::{column, container, markdown},
+    widget::{column, container, hover, markdown},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -317,7 +321,8 @@ pub fn copy_blocks(
 pub struct Viewer<'a> {
     pub find: Paint,
     images: Option<&'a crate::markdown_images::Cache>,
-    equations: Option<(&'a crate::equations::Cache, &'a str)>,
+    controls: Option<(&'a crate::equations::Cache, EntryCopy<'a>)>,
+    next_code: Cell<usize>,
     selection: Shared,
     entry: usize,
     next: Cell<usize>,
@@ -329,7 +334,8 @@ impl<'a> Viewer<'a> {
         Self {
             find: Paint::default(),
             images: None,
-            equations: None,
+            controls: None,
+            next_code: Cell::new(0),
             selection,
             entry,
             next: Cell::new(0),
@@ -344,12 +350,15 @@ impl<'a> Viewer<'a> {
     pub fn start_block(&self, block: usize) {
         self.next.set(block);
     }
-    pub fn with_equations(
+    pub fn start_code(&self, code: usize) {
+        self.next_code.set(code);
+    }
+    pub fn with_controls(
         mut self,
         equations: &'a crate::equations::Cache,
-        entry_id: &'a str,
+        entry: EntryCopy<'a>,
     ) -> Self {
-        self.equations = Some((equations, entry_id));
+        self.controls = Some((equations, entry));
         self
     }
     pub fn with_images(mut self, images: &'a crate::markdown_images::Cache) -> Self {
@@ -389,6 +398,7 @@ impl<'a> Viewer<'a> {
     pub(crate) fn windowed_code(
         &self,
         settings: markdown::Settings,
+        code: &'a str,
         lines: &[markdown::Text],
         range: Range<usize>,
         widths: &[usize],
@@ -423,7 +433,7 @@ impl<'a> Viewer<'a> {
             ));
         }
         self.start_block(start + lines.len());
-        code_frame(settings, crate::keyed_column::keyed_column(rows))
+        self.code_frame(settings, code, crate::keyed_column::keyed_column(rows))
     }
 
     fn code_line(
@@ -444,14 +454,32 @@ impl<'a> Viewer<'a> {
             if i == 0 { "\n\n" } else { "\n" },
         )
     }
-}
-fn code_frame(settings: markdown::Settings, body: Element<'_, Message>) -> Element<'_, Message> {
-    let size = settings.code_size;
-    container(horizontal(container(body).padding(size)))
-        .width(Length::Fill)
-        .padding(size / 4)
-        .style(crate::theme::code_block)
-        .into()
+    fn code_frame(
+        &self,
+        settings: markdown::Settings,
+        code: &'a str,
+        body: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        const COPY_SIZE: f32 = 24.;
+        let size = settings.code_size;
+        let inset = iced::Padding::new(size.0 / 4.);
+        let frame = container(horizontal(container(body).padding(size)))
+            .width(Length::Fill)
+            .padding(inset.right(inset.right + COPY_SIZE))
+            .style(theme::code_block);
+        let Some((_, entry)) = self.controls else {
+            return frame.into();
+        };
+        let index = self.next_code.get();
+        self.next_code.set(index + 1);
+        let copy = entry.button(Part::Code(index), code, |icon| {
+            theme::button(container(icon.view(16.)).center(COPY_SIZE)).padding(0)
+        });
+        hover(
+            frame,
+            container(copy).align_right(Length::Fill).padding(inset),
+        )
+    }
 }
 
 impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
@@ -482,10 +510,8 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         if !self.find.block(block).is_empty() {
             return literal;
         }
-        match self.equations {
-            Some((cache, entry_id)) => {
-                cache.view((entry_id, block), source, settings.text_size, literal)
-            }
+        match self.controls {
+            Some((cache, entry)) => cache.view(entry, block, source, settings.text_size, literal),
             None => literal,
         }
     }
@@ -517,11 +543,12 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         &self,
         settings: markdown::Settings,
         _language: Option<&'a str>,
-        _code: &'a str,
+        code: &'a str,
         lines: &'a [markdown::Text],
     ) -> Element<'a, Message> {
-        code_frame(
+        self.code_frame(
             settings,
+            code,
             column(
                 lines
                     .iter()

@@ -98,6 +98,8 @@ pub struct Window {
     list: List,
     // Logical starts: Markdown block ordinals or literal prompt byte offsets.
     starts: Vec<usize>,
+    // Code ordinals also count empty fences, which have no selectable lines.
+    code_starts: Vec<usize>,
     pub known: Heights,
     // Keep width-defining lines mounted so vertical scrolling never moves the
     // horizontal scrollbar. Keys here and in the height index are item ordinals.
@@ -133,6 +135,7 @@ impl Window {
         let window = window.get_or_insert_with(|| Self {
             list: List::with_overscan(OVERSCAN),
             starts: vec![0],
+            code_starts: vec![0],
             known: Heights::new(),
             fences: BTreeMap::new(),
             pending: Cell::new(None),
@@ -140,6 +143,8 @@ impl Window {
         let from = from.min(window.list.order.len());
         window.fences.split_off(&from);
         window.starts.truncate(from + 1);
+        window.code_starts.truncate(from + 1);
+        let mut code = window.code_starts[from];
         let mut next = window.starts[from];
         if items.len() < window.list.order.len() {
             window.known.retain(|&i, _| i < items.len());
@@ -157,11 +162,15 @@ impl Window {
                 visit_leaves(std::slice::from_ref(item), &mut |leaf| {
                     next += match leaf {
                         Item::Rule => 0,
-                        Item::CodeBlock { lines, .. } => lines.len(),
+                        Item::CodeBlock { lines, .. } => {
+                            code += 1;
+                            lines.len()
+                        }
                         _ => 1,
                     };
                 });
                 window.starts.push(next);
+                window.code_starts.push(code);
                 let lines = match item {
                     Item::Table { rows, .. } => 1 + rows.len(),
                     _ => (next - start).max(1),
@@ -218,8 +227,9 @@ impl Window {
         let range = self.range(reveal);
         let has_fence = self.fences.range(range.clone()).next().is_some();
         viewer.start_block(self.starts[range.start]);
+        viewer.start_code(self.code_starts[range.start]);
         self.rows(range, has_fence, |i| {
-            let item = if let Item::CodeBlock { lines, .. } = &items[i]
+            let item = if let Item::CodeBlock { code, lines, .. } = &items[i]
                 && let Some(widths) = self.fences.get(&i)
             {
                 let pitch = iced::widget::text::LineHeight::default()
@@ -239,6 +249,7 @@ impl Window {
                     (((offset - OVERSCAN) / pitch) as usize).min(lines.len().saturating_sub(span));
                 viewer.windowed_code(
                     settings,
+                    code,
                     lines,
                     first..(first + span).min(lines.len()),
                     widths,
@@ -492,6 +503,7 @@ impl Prompt {
             window: Window {
                 list,
                 starts,
+                code_starts: Vec::new(),
                 known: Heights::new(),
                 fences: BTreeMap::new(),
                 pending: Cell::new(None),

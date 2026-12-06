@@ -757,30 +757,31 @@ impl App {
                 container(block).padding(12).style(card).into()
             }
             EntryKind::Reasoning => {
-                let content: Element<'_, Message> =
-                    if let Some(markdown) = self.markdown.get(&entry.id) {
-                        markdown.view(
-                            markdown::Settings::with_text_size(
-                                12.,
-                                theme::markdown_style(&self.preset().theme),
-                            ),
-                            &chat_selection::Viewer::new(self.chat_selection.clone(), index)
-                                .with_images(&self.markdown_images)
-                                .with_equations(&self.equations, &entry.id),
-                        )
-                    } else {
-                        chat_selection::plain(
-                            &entry.text,
+                let content: Element<'_, Message> = if let Some(markdown) =
+                    self.markdown.get(&entry.id)
+                {
+                    markdown.view(
+                        markdown::Settings::with_text_size(
                             12.,
-                            Some(colors.muted),
-                            self.chat_selection.clone(),
-                            Position {
-                                entry: index,
-                                block: 0,
-                                byte: 0,
-                            },
-                        )
-                    };
+                            theme::markdown_style(&self.preset().theme),
+                        ),
+                        &chat_selection::Viewer::new(self.chat_selection.clone(), index)
+                            .with_images(&self.markdown_images)
+                            .with_controls(&self.equations, self.transcript_copy.entry(&entry.id)),
+                    )
+                } else {
+                    chat_selection::plain(
+                        &entry.text,
+                        12.,
+                        Some(colors.muted),
+                        self.chat_selection.clone(),
+                        Position {
+                            entry: index,
+                            block: 0,
+                            byte: 0,
+                        },
+                    )
+                };
                 container(content)
                     .padding([6, 24])
                     .style(card)
@@ -829,7 +830,7 @@ impl App {
                     let mut viewer =
                         chat_selection::Viewer::new(self.chat_selection.clone(), index)
                             .with_images(&self.markdown_images)
-                            .with_equations(&self.equations, &entry.id);
+                            .with_controls(&self.equations, self.transcript_copy.entry(&entry.id));
                     viewer.find = paint;
                     content = content.push(markdown.view(
                         markdown::Settings::with_text_size(

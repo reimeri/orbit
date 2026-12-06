@@ -1,10 +1,11 @@
 //! Display TeX only. All persistent/chat/clipboard data stays Markdown source.
+use crate::ui::copy::{EntryCopy, Part};
 use iced::{
     Element, Pixels, Task,
     widget::{container, svg, tooltip},
 };
 use lru::LruCache;
-use std::{collections::VecDeque, num::NonZeroUsize, time::Instant};
+use std::{collections::VecDeque, num::NonZeroUsize};
 
 const MAX_SOURCE: usize = 8192;
 const CACHE_ENTRIES: usize = 64;
@@ -67,7 +68,6 @@ pub struct Cache {
     completed: std::cell::RefCell<LruCache<String, Option<Formula>>>,
     queue: VecDeque<String>,
     active: Option<String>,
-    copied: Option<(String, usize, Instant)>,
 }
 impl Default for Cache {
     fn default() -> Self {
@@ -75,7 +75,6 @@ impl Default for Cache {
             completed: LruCache::new(NonZeroUsize::new(CACHE_ENTRIES).unwrap()).into(),
             queue: VecDeque::new(),
             active: None,
-            copied: None,
         }
     }
 }
@@ -126,45 +125,18 @@ impl Cache {
     }
     pub fn leave_session(&mut self) {
         self.queue.clear();
-        self.copied = None;
-    }
-
-    pub fn mark_copied(&mut self, entry_id: String, block: usize, until: Instant) {
-        self.copied = Some((entry_id, block, until));
-    }
-
-    pub fn clear_copied(&mut self, until: Instant) {
-        // A previous click's timeout must not shorten the current confirmation.
-        if self
-            .copied
-            .as_ref()
-            .is_some_and(|(_, _, expiry)| *expiry == until)
-        {
-            self.copied = None;
-        }
-    }
-
-    fn copy_label(&self, at: (&str, usize)) -> &'static str {
-        if self
-            .copied
-            .as_ref()
-            .is_some_and(|(id, block, _)| (id.as_str(), *block) == at)
-        {
-            "Copied"
-        } else {
-            "Copy LaTeX"
-        }
     }
 
     pub fn view<'a>(
         &self,
-        at: (&'a str, usize),
+        entry: EntryCopy<'a>,
+        block: usize,
         source: &'a str,
         size: Pixels,
         literal: Element<'a, crate::ui::Message>,
     ) -> Element<'a, crate::ui::Message> {
         match self.completed.borrow_mut().get(source) {
-            Some(Some(formula)) => formula.view(source, size, at, self.copy_label(at)),
+            Some(Some(formula)) => formula.view(source, size, entry, block),
             Some(None) => literal,
             None if source.len() <= MAX_SOURCE && self.queue.len() < CACHE_ENTRIES => {
                 iced::widget::sensor(literal)
@@ -183,8 +155,8 @@ impl Formula {
         &self,
         source: &'a str,
         size: Pixels,
-        (entry_id, block): (&'a str, usize),
-        label: &'static str,
+        entry: EntryCopy<'a>,
+        block: usize,
     ) -> Element<'a, crate::ui::Message> {
         // Rasterization happens before clipping. Limit the logical surface area
         // as well as the em bounds (256k logical pixels = 4 MiB RGBA at 2x).
@@ -198,14 +170,14 @@ impl Formula {
         let copy = crate::theme::button(glyph)
             .padding(4)
             .style(iced::widget::button::text)
-            .on_press_with(move || crate::ui::Message::CopyTranscript {
-                entry_id: entry_id.to_owned(),
-                equation_block: Some(block),
-                source: source.to_owned(),
-            });
+            .on_press_with(move || entry.message(Part::Equation(block), source));
         container(crate::scrollbar::horizontal(
-            tooltip(copy, label, tooltip::Position::FollowCursor)
-                .style(crate::theme::footer_surface),
+            tooltip(
+                copy,
+                entry.label(Part::Equation(block)),
+                tooltip::Position::FollowCursor,
+            )
+            .style(crate::theme::footer_surface),
         ))
         .width(iced::Fill)
         .into()
@@ -308,8 +280,9 @@ $$"]
         let formula = typeset(source).unwrap();
         let size = Size::new(800., 120.);
         let mut renderer = crate::test_renderer::new(16.);
+        let copies = crate::ui::copy::Feedback::default();
         let mut ui = UserInterface::build(
-            formula.view(source, Pixels(16.), ("entry", 0), "Copy LaTeX"),
+            formula.view(source, Pixels(16.), copies.entry("entry"), 0),
             size,
             user_interface::Cache::new(),
             &mut renderer,
