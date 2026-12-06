@@ -332,7 +332,7 @@ impl RunIndex {
     pub fn load(store: &Store) -> Result<(Self, Vec<String>)> {
         let mut index = Self::default();
         let mut warnings = Vec::new();
-        let db = store.db.foreground();
+        let db = store.writer(Priority::Foreground);
         let mut skipped = HashSet::new();
         let mut decode = |row: &rusqlite::Row<'_>| -> Result<Option<RunInfo>> {
             match RunInfo::from_row(row) {
@@ -733,7 +733,7 @@ impl Harness {
                 })
                 .collect::<Result<_>>()?
         };
-        let mut db = self.store.db.lock(priority);
+        let mut db = self.store.writer(priority);
         let tx = db.transaction()?;
         {
             let mut update = tx.prepare_cached(

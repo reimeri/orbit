@@ -8,10 +8,12 @@ limits. Execution limits remain per conversation; no global admission cap was ad
 
 - `sessions.sqlite3` is the session store. Metadata, ordered transcript records,
   and ordered provider context commit in one SQLite transaction (WAL mode,
-  `synchronous=NORMAL`, periodic passive WAL checkpoints on `Lane::Maintenance`
-  and shutdown). JSON serialization and persistent tree/fork diffs run before
-  acquiring the database writer lock. A draft update does not serialize or
-  rewrite historical entries or provider input.
+  `synchronous=NORMAL`, `wal_autocheckpoint=0` on the writer connection, and
+  periodic passive WAL checkpoints on a separate connection via
+  `Lane::Maintenance` and shutdown when new writes have committed). JSON
+  serialization and persistent tree/fork diffs run before acquiring the database
+  writer lock. A draft update does not serialize or rewrite historical entries or
+  provider input.
 - `Store.db` and `Conversation.persisted` use two-tier priority locks (foreground
   interactive sends/edits ahead of background agent/tool saves and housekeeping,
   FIFO within each tier) so bursts of concurrent `code_mode` tool saves cannot

@@ -290,7 +290,7 @@ impl Browser {
         }))
     }
     fn save_policy(&self, id: &str, isolated: bool, user: bool) -> Result<()> {
-        self.store.db.foreground().execute("INSERT INTO browser_policy(session,isolated,user_control) VALUES (?1,?2,?3) ON CONFLICT(session) DO UPDATE SET isolated=excluded.isolated,user_control=excluded.user_control",rusqlite::params![id,isolated,user])?;
+        self.store.writer(crate::priority_mutex::Priority::Foreground).execute("INSERT INTO browser_policy(session,isolated,user_control) VALUES (?1,?2,?3) ON CONFLICT(session) DO UPDATE SET isolated=excluded.isolated,user_control=excluded.user_control",rusqlite::params![id,isolated,user])?;
         Ok(())
     }
     pub fn subscribe(&self) -> watch::Receiver<()> {

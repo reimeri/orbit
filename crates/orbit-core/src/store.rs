@@ -7,7 +7,7 @@ use crate::{
     agent::subagents::Profile,
     history::{History, Record},
     models::{DEFAULT_MODEL, MODELS, model},
-    priority_mutex::{Priority, PriorityMutex},
+    priority_mutex::{Priority, PriorityGuard, PriorityMutex},
 };
 use anyhow::{Context, Result, bail};
 pub use forks::ForkOrigin;
@@ -19,7 +19,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::ops::{Deref, DerefMut};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -797,10 +801,41 @@ pub(crate) enum Checkpoint<'a> {
     ),
 }
 
+#[derive(Debug)]
+struct WalState {
+    written: AtomicU64,
+    checkpointed: Mutex<u64>,
+}
+
+pub(crate) struct WriterGuard<'a> {
+    guard: Option<PriorityGuard<'a, Connection>>,
+    written: &'a AtomicU64,
+}
+impl Deref for WriterGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.guard.as_deref().expect("live writer guard")
+    }
+}
+impl DerefMut for WriterGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.guard.as_deref_mut().expect("live writer guard")
+    }
+}
+impl Drop for WriterGuard<'_> {
+    fn drop(&mut self) {
+        // Release the SQLite writer before advancing the generation so a concurrent
+        // checkpointer that observes it sees the committed WAL frames.
+        drop(self.guard.take());
+        self.written.fetch_add(1, Ordering::Release);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
     pub(crate) db: Arc<PriorityMutex<Connection>>,
+    wal: Arc<WalState>,
     activity_changes: tokio::sync::watch::Sender<()>,
     _lock: Arc<nix::fcntl::Flock<File>>,
 }
@@ -822,7 +857,7 @@ impl Store {
         let path = root.join("sessions.sqlite3");
         let db = Connection::open(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        db.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4000; PRAGMA journal_size_limit=67108864; PRAGMA foreign_keys=ON;
+        db.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0; PRAGMA journal_size_limit=67108864; PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS project_notes (project BLOB PRIMARY KEY NOT NULL, note TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS new_session_draft (singleton INTEGER PRIMARY KEY CHECK(singleton=1), data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, updated INTEGER NOT NULL, summary TEXT NOT NULL, metadata TEXT NOT NULL);
@@ -845,6 +880,10 @@ impl Store {
         Ok(Self {
             root,
             db: Arc::new(PriorityMutex::new(db)),
+            wal: Arc::new(WalState {
+                written: AtomicU64::new(1),
+                checkpointed: Mutex::new(0),
+            }),
             activity_changes: tokio::sync::watch::channel(()).0,
             _lock: Arc::new(lock),
         })
@@ -990,8 +1029,15 @@ impl Store {
         Ok(note.unwrap_or_default())
     }
 
+    pub(crate) fn writer(&self, priority: Priority) -> WriterGuard<'_> {
+        WriterGuard {
+            guard: Some(self.db.lock(priority)),
+            written: &self.wal.written,
+        }
+    }
+
     pub fn save_project_note(&self, project: &Path, note: &str) -> Result<()> {
-        let db = self.db.background();
+        let db = self.writer(Priority::Background);
         let key = project.as_os_str().as_bytes();
         if note.is_empty() {
             db.execute("DELETE FROM project_notes WHERE project=?1", [key])?;
@@ -1031,21 +1077,47 @@ impl Store {
         priority: Priority,
     ) -> Result<()> {
         let json = serde_json::to_string(draft)?;
-        self.db.lock(priority).execute(
+        self.writer(priority).execute(
             "INSERT INTO new_session_draft VALUES (1,?1) ON CONFLICT(singleton) DO UPDATE SET data=excluded.data",
             [json],
         )?;
         Ok(())
     }
-    /// Passively fold WAL frames into the main database outside interactive writes.
+    /// Passively fold WAL frames into the main database on a separate connection
+    /// so checkpoints never block interactive writers on `Store.db`.
     pub fn checkpoint_wal(&self) -> Result<()> {
-        let wal = self.root.join("sessions.sqlite3-wal");
-        if fs::metadata(&wal).map_or(true, |m| m.len() == 0) {
+        let mut checkpointed = self.wal.checkpointed.lock().expect("wal checkpoint lock");
+        let target = self.wal.written.load(Ordering::Acquire);
+        if *checkpointed == target {
             return Ok(());
         }
-        self.db
-            .background()
-            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+        let wal = self.root.join("sessions.sqlite3-wal");
+        match fs::metadata(&wal) {
+            Ok(metadata) if metadata.len() == 0 => {
+                *checkpointed = target;
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                *checkpointed = target;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let conn = Connection::open_with_flags(
+            self.root.join("sessions.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0; PRAGMA journal_size_limit=67108864;",
+        )?;
+        let (busy, log, done): (i64, i64, i64) =
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        if busy == 0 && done >= log {
+            *checkpointed = target;
+        }
         Ok(())
     }
     /// Commit the first message and consume its shared draft in one transaction.
@@ -1093,7 +1165,7 @@ impl Store {
             Checkpoint::ConsumeDraft | Checkpoint::StartRun(_) => &[],
         };
         crate::send_trace::phase("database mutex");
-        let mut db = self.db.lock(priority);
+        let mut db = self.writer(priority);
         crate::send_trace::phase("SQLite transaction body");
         let tx = db.transaction()?;
         tx.execute("INSERT INTO sessions VALUES (?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,summary=excluded.summary,metadata=excluded.metadata",
@@ -1132,7 +1204,7 @@ impl Store {
         ids: &std::collections::HashSet<String>,
         deleted_project: Option<&Path>,
     ) -> Result<Vec<String>> {
-        let mut db = self.db.foreground();
+        let mut db = self.writer(Priority::Foreground);
         let tx = db.transaction()?;
         let mut candidates = ids.clone();
         for id in ids {
@@ -1403,6 +1475,88 @@ mod tests {
                 "committed"
             );
         });
+    }
+
+    #[test]
+    fn wal_checkpoint_runs_without_writer_lock_and_retries_after_reader_pin() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().into()).unwrap();
+        let mut first = Session::new(root.path().into(), &Settings::default());
+        first.accept("first".into());
+        store.save_session(&first).unwrap();
+
+        let main_db_contains = |id: &str| {
+            let copy = tempfile::tempdir().unwrap();
+            let path = copy.path().join("sessions.sqlite3");
+            fs::copy(root.path().join("sessions.sqlite3"), &path).unwrap();
+            let conn =
+                Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let has_table: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            has_table
+                && conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                        [id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap()
+        };
+
+        // Writer commits must not trigger inline auto-checkpoints.
+        let autocheckpoint: i64 = store
+            .db
+            .foreground()
+            .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(autocheckpoint, 0);
+        assert!(!main_db_contains(&first.id));
+
+        // Passive checkpoints must complete while the writer mutex and transaction are held.
+        std::thread::scope(|scope| {
+            let mut db = store.db.foreground();
+            let writer = db.transaction().unwrap();
+            writer
+                .execute("DELETE FROM entries WHERE session=?1", [&first.id])
+                .unwrap();
+            let (done, result) = std::sync::mpsc::channel();
+            let store = &store;
+            scope.spawn(move || {
+                let _ = done.send(store.checkpoint_wal());
+            });
+            let checkpoint = result.recv();
+            writer.rollback().unwrap();
+            drop(db);
+            checkpoint
+                .expect("checkpoint before writer release")
+                .unwrap();
+        });
+        assert!(main_db_contains(&first.id));
+
+        // If a reader snapshot blocks folding a later write, a subsequent checkpoint retries
+        // once the reader finishes even without another write.
+        let mut reader = store.read_connection().unwrap();
+        let read_tx = reader.transaction().unwrap();
+        let count: i64 = read_tx
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let mut second = Session::new(root.path().into(), &Settings::default());
+        second.accept("second".into());
+        store.save_session(&second).unwrap();
+        store.checkpoint_wal().unwrap();
+        assert!(!main_db_contains(&second.id));
+
+        read_tx.commit().unwrap();
+        drop(reader);
+        store.checkpoint_wal().unwrap();
+        assert!(main_db_contains(&second.id));
     }
 
     #[test]

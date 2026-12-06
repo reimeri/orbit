@@ -151,7 +151,7 @@ impl Store {
             [at as i64 - RETENTION as i64],
             |r| r.get::<_, bool>(0),
         )? {
-            prune(&self.db.background(), at)?;
+            prune(&self.writer(super::Priority::Background), at)?;
         }
         Ok(())
     }

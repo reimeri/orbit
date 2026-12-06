@@ -42,7 +42,7 @@ impl Harness {
             self.retry_results(&mut coordinator, &attention.parent, Priority::Background)?;
             let mut resident = Vec::new();
             {
-                let mut db = self.store.db.background();
+                let mut db = self.store.writer(Priority::Background);
                 let tx = db.transaction()?;
                 let mut query = tx.prepare(&format!(
                     "SELECT {RUN_COLUMNS} FROM subagent_runs
