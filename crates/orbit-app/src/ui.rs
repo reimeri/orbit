@@ -155,6 +155,7 @@ const FOOTER_MENU_TEXT_SIZE: f32 = 12.;
 const FOOTER_MENU_ROW_HEIGHT: f32 = 30.;
 const FOOTER_MENU_ROW_GAP: f32 = 2.;
 const CHAT_VERTICAL_PADDING: f32 = 20.;
+const ATTACHMENT_GAP: f32 = 10.;
 const CHAT_FOLLOW_DISTANCE: f32 = 40.;
 const CHAT_OVERSCAN: f32 = 120.;
 const COMPOSER_LINE_HEIGHT_FACTOR: f32 = 1.3;
@@ -2886,12 +2887,18 @@ impl App {
                         && view.offset > old.offset
                         && (self.transcript.offset == 0. || offset > self.transcript.offset)
                 });
+                let grew_below = self.chat_scroll.is_some_and(|(last_epoch, old)| {
+                    last_epoch == epoch
+                        && old.offset == view.offset
+                        && view.content_height > old.content_height
+                });
                 self.chat_scroll = Some((epoch, view));
                 let at_bottom =
                     view.offset + view.height >= view.content_height - CHAT_FOLLOW_DISTANCE;
                 // Composer growth can leave the old absolute offset above the
                 // new bottom without the reader having scrolled away.
-                let follow_resize = self.auto_scroll && view.height < self.transcript.viewport;
+                let follow_resize =
+                    self.auto_scroll && (view.height < self.transcript.viewport || grew_below);
                 // A jump to a recent prompt can be clamped to the bottom. That
                 // geometry report isn't a request to follow a growing reply.
                 self.hold_prompt_at_bottom &= at_bottom && !self.auto_scroll;
@@ -3957,6 +3964,49 @@ impl App {
             self.current_status,
             ConversationStatus::CompactingContext | ConversationStatus::RecoveringContext
         );
+        let questionnaire = self
+            .active_questionnaire
+            .as_ref()
+            .and_then(|id| self.questionnaires.get(id).map(|draft| (id, draft)));
+        let strip = if session.child.is_some() {
+            None
+        } else if let Some((id, draft)) = questionnaire {
+            if draft.collapsed {
+                None
+            } else {
+                self.attachment_strip(
+                    draft.attachments(),
+                    Some(imports::Owner::Answer(id.clone(), draft.current)),
+                    |index| {
+                        Message::Questionnaire(
+                            id.clone(),
+                            questionnaire::Message {
+                                question: draft.current,
+                                action: questionnaire::Action::RemoveAttachment(
+                                    index,
+                                    draft.attachment_epoch(),
+                                ),
+                            },
+                        )
+                    },
+                )
+                .map(|strip| {
+                    crate::keyed_column::keyed_column(vec![((id.clone(), draft.current), strip)])
+                })
+            }
+        } else {
+            self.attachment_strip(
+                &self.attachments,
+                self.draft_key().map(imports::Owner::Composer),
+                |index| Message::RemoveAttachment(index, self.attachment_epoch),
+            )
+        };
+        // Float the tiles over history, but let the final message scroll fully above them.
+        let clearance = if strip.is_some() {
+            crate::image_view::ATTACHMENT_SIDE + ATTACHMENT_GAP
+        } else {
+            0.
+        };
         let chat: Element<'_, Message> = if !compacting
             && session.entries.is_empty()
             && session.child.is_none()
@@ -4068,11 +4118,15 @@ impl App {
             let transcript = crate::keyed_column::keyed_column(children);
             let content = crate::transcript_viewport::observe(
                 self.chat_lane(
-                    container(transcript).padding([CHAT_VERTICAL_PADDING, 0.]),
+                    container(transcript).padding(
+                        iced::Padding::ZERO
+                            .top(CHAT_VERTICAL_PADDING)
+                            .bottom(CHAT_VERTICAL_PADDING + clearance),
+                    ),
                     crate::scrollbar::GUTTER,
                 ),
                 epoch,
-                self.find.as_ref().map(|f| f.frame.clone()),
+                self.find.as_ref().map(|f| (f.frame.clone(), clearance)),
                 move |view| Message::Scroll(epoch, view),
             );
             scroll(content)
@@ -4083,8 +4137,9 @@ impl App {
                 .height(Fill)
                 .into()
         };
-        // Keep the scrollable at the base of the same stack even when Find is closed.
-        let mut chat = stack![chat].width(Fill).height(Fill);
+        // Stable layers preserve transcript scroll and Find focus as attachments change.
+        let attachments = container(self.chat_lane(column(strip), 0.)).align_bottom(Fill);
+        let mut chat = stack![chat, attachments].width(Fill).height(Fill);
         if let Some(find) = &self.find {
             chat = chat.push(find.popup());
         }
@@ -4100,7 +4155,7 @@ impl App {
                 .on_press(Message::JumpToLatest);
             chat = chat.push(
                 container(footer_tip(jump, "Jump to latest".into()))
-                    .padding(8)
+                    .padding(iced::Padding::new(8.).bottom(8. + clearance))
                     .center_x(Fill)
                     .align_bottom(Fill),
             );
@@ -4181,36 +4236,8 @@ impl App {
                 .height(Fill)
                 .into();
         }
-        if let Some(id) = &self.active_questionnaire
-            && let Some(draft) = self.questionnaires.get(id)
-        {
+        if let Some((id, draft)) = questionnaire {
             let id = id.clone();
-            let strip = (!draft.collapsed)
-                .then(|| {
-                    self.attachment_strip(
-                        draft.attachments(),
-                        Some(imports::Owner::Answer(id.clone(), draft.current)),
-                        |index| {
-                            Message::Questionnaire(
-                                id.clone(),
-                                questionnaire::Message {
-                                    question: draft.current,
-                                    action: questionnaire::Action::RemoveAttachment(
-                                        index,
-                                        draft.attachment_epoch(),
-                                    ),
-                                },
-                            )
-                        },
-                    )
-                })
-                .flatten();
-            let strip = crate::keyed_column::keyed_column(
-                strip
-                    .into_iter()
-                    .map(|strip| ((id.clone(), draft.current), strip))
-                    .collect(),
-            );
             let panel = draft
                 .view(
                     self.catalog.settings.font_size,
@@ -4235,7 +4262,7 @@ impl App {
             return column![
                 chat,
                 container(
-                    container(column![strip, panel])
+                    container(panel)
                         .max_width(self.catalog.settings.chat_width)
                         .width(Fill)
                 )
@@ -4246,12 +4273,7 @@ impl App {
             .height(Fill)
             .into();
         }
-        let gap = 10;
-        let mut above_editor = column(self.attachment_strip(
-            &self.attachments,
-            self.draft_key().map(imports::Owner::Composer),
-            |index| Message::RemoveAttachment(index, self.attachment_epoch),
-        ));
+        let mut above_editor = column![];
         if self.file_completion.is_open() && self.file_completion_enabled() {
             above_editor = above_editor
                 .push(
@@ -4259,7 +4281,7 @@ impl App {
                         .view(colors)
                         .map(Message::FileCompletion),
                 )
-                .push(space().height(gap));
+                .push(space().height(10));
         }
         let manual_compaction = self
             .harness

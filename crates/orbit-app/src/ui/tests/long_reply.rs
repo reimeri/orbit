@@ -642,8 +642,10 @@ async fn image_paste_preserves_tail_following_and_scrolled_up_position() {
         )
         .await;
         settle(&mut app, &mut renderer, &mut cache, size, None).await;
-        let shrink = full_height - app.transcript.viewport;
-        assert!(shrink > 0., "the image strip must shrink the chat viewport");
+        assert!(
+            app.transcript.viewport >= full_height,
+            "a floating attachment must not shorten the transcript viewport"
+        );
         assert_eq!(app.auto_scroll, following);
         if following {
             let mut ui = UserInterface::build(
@@ -656,10 +658,14 @@ async fn image_paste_preserves_tail_following_and_scrolled_up_position() {
             let mut viewport = Viewport::default();
             ui.operate(&renderer, &mut labels);
             ui.operate(&renderer, &mut viewport);
-            let tail = labels.label("Paragraph 59").center() - iced::Vector::new(0., viewport.dy);
+            let tail = labels.label("Paragraph 59") - iced::Vector::new(0., viewport.dy);
             assert!(
-                viewport.bounds.contains(tail),
-                "tail paragraph must stay visible when following"
+                tail.y >= viewport.bounds.y
+                    && tail.y + tail.height
+                        <= viewport.bounds.y + viewport.bounds.height
+                            - crate::image_view::ATTACHMENT_SIDE
+                            - ATTACHMENT_GAP,
+                "tail paragraph must stay visible above the attachment when following"
             );
             cache = ui.into_cache();
         } else {

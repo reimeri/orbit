@@ -123,9 +123,18 @@ impl App {
         // Near the tail the prompt may not reach the top of the pane. Mount
         // the rows for the reachable viewport: if already at the bottom, iced
         // won't report any scroll change to correct an overshooting row window.
-        let max_scroll = (self.transcript.total() + 2. * CHAT_VERTICAL_PADDING
-            - self.transcript.viewport)
-            .max(0.);
+        // Use the scrollable's actual extent, including any floating attachment clearance.
+        let max_scroll = self
+            .chat_scroll
+            .filter(|(epoch, _)| *epoch == self.view_epoch)
+            .map_or_else(
+                || {
+                    (self.transcript.total() + 2. * CHAT_VERTICAL_PADDING
+                        - self.transcript.viewport)
+                        .max(0.)
+                },
+                |(_, view)| view.content_height - view.height,
+            );
         let scroll_y = (self.transcript.prefix(pos) + CHAT_VERTICAL_PADDING).min(max_scroll);
         if let Some(find) = &mut self.find {
             find.reveal = None;

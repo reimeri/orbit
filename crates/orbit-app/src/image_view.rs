@@ -124,7 +124,7 @@ const INFO_PADDING: f32 = 8.;
 const INFO_TITLE_SIZE: f32 = 14.;
 const INFO_DETAIL_SIZE: f32 = 12.;
 const INFO_LINE_SPACING: f32 = 2.;
-const ATTACHMENT_SIDE: f32 = 72.;
+pub(crate) const ATTACHMENT_SIDE: f32 = 72.;
 
 /// File drops have a basename; a raw clipboard attachment may only identify its MIME type.
 fn file_icon(name: &str, mime: Option<&str>) -> Icon {

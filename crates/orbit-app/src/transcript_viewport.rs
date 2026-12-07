@@ -24,7 +24,7 @@ pub struct Geometry {
 pub fn observe<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     epoch: u64,
-    frame: Option<std::rc::Rc<crate::conversation_find::Frame>>,
+    frame: Option<(std::rc::Rc<crate::conversation_find::Frame>, f32)>,
     on_change: impl Fn(Geometry) -> Message + 'a,
 ) -> Element<'a, Message> {
     Element::new(Viewport {
@@ -53,7 +53,7 @@ enum Observer<'a, Message> {
     Layout(Box<Probe<'a, Message>>),
 }
 struct Viewport<'a, Message> {
-    frame: Option<std::rc::Rc<crate::conversation_find::Frame>>,
+    frame: Option<(std::rc::Rc<crate::conversation_find::Frame>, f32)>,
     content: Element<'a, Message>,
     observer: Observer<'a, Message>,
 }
@@ -112,8 +112,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Viewport<'_, Mess
     ) {
         let redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_)));
         if redraw && let Observer::Viewport(epoch, on_change) = &self.observer {
-            if let Some(frame) = &self.frame {
-                frame.viewport.set(*viewport);
+            if let Some((frame, bottom_inset)) = &self.frame {
+                frame.viewport.set(Rectangle {
+                    height: (viewport.height - bottom_inset).max(0.),
+                    ..*viewport
+                });
                 frame.visible.set(None);
             }
             let bounds = layout.bounds();

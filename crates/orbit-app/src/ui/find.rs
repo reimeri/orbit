@@ -413,7 +413,10 @@ impl Operation for Reveal {
         state: &mut dyn Scrollable,
     ) {
         let viewport = bounds + translation;
-        if self.y != 0. && id == Some(&"chat".into()) && viewport == self.chat {
+        // Find measures visibility above floating attachments, but scrolling uses
+        // the full viewport. Its origin still identifies the sampled scroll position.
+        if self.y != 0. && id == Some(&"chat".into()) && viewport.position() == self.chat.position()
+        {
             state.scroll_by(
                 scrollable::AbsoluteOffset { x: 0., y: self.y },
                 bounds,

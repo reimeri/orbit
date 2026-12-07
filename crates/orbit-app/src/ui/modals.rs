@@ -152,8 +152,8 @@ impl App {
             .chain(pending.map(crate::image_view::PendingAttachment::view));
         Some(
             column![
-                crate::scrollbar::horizontal(row(tiles).spacing(8)),
-                space().height(10)
+                opaque(crate::scrollbar::horizontal(row(tiles).spacing(8))),
+                space().height(ATTACHMENT_GAP)
             ]
             .into(),
         )
