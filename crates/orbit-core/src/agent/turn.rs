@@ -189,7 +189,7 @@ impl Harness {
     }
 
     /// Compact the current context without accepting a submission or starting an agent turn.
-    pub fn compact(self: &Arc<Self>, id: &str, settings: Settings) -> Result<()> {
+    pub fn compact(self: &Arc<Self>, id: &str) -> Result<()> {
         let (_library, family) = self.admit(id);
         let _coordinator = family.lock().expect("family lifecycle");
         let conversation = self.load(id)?;
@@ -227,13 +227,7 @@ impl Harness {
                 let instructions = harness.prepare_context(&conversation, &cancel).await?;
                 let snapshot = conversation.snapshot();
                 harness
-                    .compact_context(
-                        &conversation,
-                        &snapshot,
-                        &instructions,
-                        settings.context_limit,
-                        &cancel,
-                    )
+                    .compact_context(&conversation, &snapshot, &instructions, &cancel)
                     .await
             }
             .await;
@@ -381,14 +375,8 @@ impl Harness {
                 conversation.set_status(ConversationStatus::CompactingContext);
                 conversation.changed();
                 compacted_size = Some(
-                    self.compact_context(
-                        conversation,
-                        &snapshot,
-                        &instructions,
-                        settings.context_limit,
-                        cancel,
-                    )
-                    .await?,
+                    self.compact_context(conversation, &snapshot, &instructions, cancel)
+                        .await?,
                 );
                 continue;
             }
@@ -433,14 +421,8 @@ impl Harness {
                     conversation.set_status(ConversationStatus::RecoveringContext);
                     conversation.changed();
                     compacted_size = Some(
-                        self.compact_context(
-                            conversation,
-                            &snapshot,
-                            &instructions,
-                            (settings.context_limit / 2).max(8000),
-                            cancel,
-                        )
-                        .await?,
+                        self.compact_context(conversation, &snapshot, &instructions, cancel)
+                            .await?,
                     );
                     continue;
                 }
@@ -474,13 +456,12 @@ impl Harness {
         conversation: &Arc<Conversation>,
         snapshot: &Session,
         instructions: &str,
-        limit: u64,
         cancel: &CancellationToken,
     ) -> Result<usize> {
         let manual = conversation.is_manually_compacting();
-        let input = self
+        let (input, omitted) = self
             .provider
-            .compact(snapshot, instructions, limit, cancel, &|response| {
+            .compact(snapshot, instructions, cancel, &|response| {
                 let mut session = conversation.state.lock().expect("session lock");
                 session.usage.total_input += response.usage.input;
                 session.usage.total_cached += response.usage.cached;
@@ -492,18 +473,16 @@ impl Harness {
                         .expect("turn usage lock")
                         .record_response(response);
                 }
-                conversation.changed();
             })
             .await?;
         let size = {
             let mut session = conversation.state.lock().expect("session lock");
             anyhow::ensure!(!cancel.is_cancelled(), "Compaction cancelled");
-            session.input = input.input.into();
+            session.input = input.into();
             session.reported_drops = Default::default();
             if let Some(update) = snapshot.latest_effort_update() {
                 session.input.push(update.clone());
             }
-            // Both native compaction and fallback summaries start a new context window.
             for fragment in [
                 crate::project_guidance::Fragment::Skills,
                 crate::project_guidance::Fragment::Project,
@@ -521,19 +500,19 @@ impl Harness {
                         .expect("accepted submission")
                         .user_input()
                 }));
-            if let Some(summary) = input.summary {
-                session.summary = summary;
-                session.summarized_entries = input.summarized_entries;
-            }
             session.usage.input = 0;
-            session.entries.push(Entry::new(
-                EntryKind::Notice,
-                if manual {
-                    "Context compacted. The complete transcript is preserved."
-                } else {
-                    "Context compacted automatically. The complete transcript is preserved."
-                },
-            ));
+            let mut notice = if manual {
+                String::from("Context compacted.")
+            } else {
+                String::from("Context compacted automatically.")
+            };
+            if omitted > 0 {
+                notice.push_str(&format!(
+                    " The server's context limit required omitting {omitted} older context items."
+                ));
+            }
+            notice.push_str(" The complete transcript is preserved.");
+            session.entries.push(Entry::new(EntryKind::Notice, notice));
             conversation.set_status(if manual {
                 ConversationStatus::Ready
             } else {

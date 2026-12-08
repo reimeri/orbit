@@ -278,7 +278,7 @@ These measurements do not include live model latency, eight simultaneous real
 model streams, or a full frame-time/allocation profile. Loading one huge selected
 body still takes time off the UI thread; formatting one enormous indivisible
 Markdown block may still be expensive, since virtualization is at message level.
-Compaction still requires sequential model calls for its new chunks. Resource use
+Resource use
 can grow with deliberately retained runtime results/JS store data across many
 conversations because the requested policy has no global cap.
 

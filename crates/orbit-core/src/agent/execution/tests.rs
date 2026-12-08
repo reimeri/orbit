@@ -224,7 +224,7 @@ async fn anonymous_reasoning_drops_only_reset_when_context_is_replaced() -> Resu
         if boundary == "account change" {
             f.h.edit(&id, |s| s.context_account = Some("previous account".into()))?;
         } else {
-            f.h.compact(&id, settings.clone())?;
+            f.h.compact(&id)?;
             let req = f.request().await;
             req.reply.send(if boundary == "failed compaction" {
                 json!({"type":"response.failed","response":{"error":{"message":"fixture failure"}}})
@@ -298,9 +298,6 @@ async fn context_limit_recovery_keeps_the_request_and_later_steering_in_order() 
         "compaction_trigger"
     );
     native.reply.send(completed(json!([]))).unwrap();
-    let summary = f.request().await;
-    assert_eq!(summary.body["tool_choice"], "none");
-    summary.reply.send(completed(json!([{"type":"message","content":[{"type":"refusal","refusal":"No summary available."}]}]))).unwrap();
     until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     assert_eq!(f.c.status(), ConversationStatus::NeedsAttention);
     let id = f.c.id.clone();
@@ -313,9 +310,16 @@ async fn context_limit_recovery_keeps_the_request_and_later_steering_in_order() 
         .reply
         .send(json!({"type":"error","error":{"code":"context_length_exceeded"}}).to_string())
         .unwrap();
-    f.request().await.reply.send(completed(json!([]))).unwrap();
-    let summary = f.request().await;
-    assert_eq!(summary.body["tool_choice"], "none");
+    let compact = f.request().await;
+    compact
+        .reply
+        .send(json!({"type":"error","error":{"code":"context_length_exceeded"}}).to_string())
+        .unwrap();
+    let reduced = f.request().await;
+    assert!(
+        reduced.body["input"].as_array().unwrap().len()
+            < compact.body["input"].as_array().unwrap().len()
+    );
     f.h.send(
         &f.c.id,
         "two",
@@ -323,10 +327,10 @@ async fn context_limit_recovery_keeps_the_request_and_later_steering_in_order() 
         Settings::default(),
     )
     .unwrap();
-    summary
+    reduced
         .reply
         .send(completed(
-            json!([{"type":"message","content":[{"type":"output_text","text":"Earlier work."}]}]),
+            json!([{"type":"compaction","encrypted_content":"opaque"}]),
         ))
         .unwrap();
     let retry = f.request().await;
@@ -395,15 +399,12 @@ async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
     let mut f = Fixture::new().await;
     let id = f.c.id.clone();
     let settings = Settings::default();
-    assert!(
-        f.h.compact(&id, settings.clone()).is_err(),
-        "a turn is active"
-    );
+    assert!(f.h.compact(&id).is_err(), "a turn is active");
     f.finish().await;
     let before = f.saved();
     let turn_output = f.c.turn_usage.lock().unwrap().output;
 
-    f.h.compact(&id, settings.clone()).unwrap();
+    f.h.compact(&id).unwrap();
     let request = f.request().await;
     assert_eq!(
         request.body["input"].as_array().unwrap().last().unwrap()["type"],
@@ -455,7 +456,7 @@ async fn failed_manual_compaction_is_not_hidden_by_an_earlier_acknowledgement() 
     f.h.edit(&f.c.id, |s| s.needs_attention = true).unwrap();
     let acknowledgement = f.h.attention(&f.c.id).unwrap();
     f.h.auth.logout().await.unwrap();
-    f.h.compact(&f.c.id, Settings::default()).unwrap();
+    f.h.compact(&f.c.id).unwrap();
     until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     f.h.acknowledge_attention(acknowledgement).unwrap();
 
@@ -470,18 +471,23 @@ async fn stopping_manual_compaction_preserves_context_for_the_next_turn() {
     let mut f = Fixture::new().await;
     f.finish().await;
     let before = f.saved();
-    f.h.compact(&f.c.id, Settings::default()).unwrap();
-    let _request = f.request().await;
+    f.h.compact(&f.c.id).unwrap();
+    f.request()
+        .await
+        .reply
+        .send(json!({"type":"error","error":{"code":"context_length_exceeded"}}).to_string())
+        .unwrap();
+    let _retry = f.request().await;
     f.h.stop(&f.c.id);
     until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     assert_eq!(f.c.status(), ConversationStatus::Stopped);
     let saved = f.saved();
     assert!(saved.input.iter().eq(before.input.iter()));
-    assert_eq!(saved.summary, before.summary);
     assert!(matches!(
         saved.entries[saved.entries.len() - 1].kind,
         EntryKind::Notice
     ));
+    assert!(f.requests.try_recv().is_err());
     f.h.send(
         &f.c.id,
         "after-stop",

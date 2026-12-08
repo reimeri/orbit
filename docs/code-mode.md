@@ -138,12 +138,7 @@ run on a subsequent tick so resolved modules can finish. Tool-start persistence
 must succeed before commands launch. Session switching can release transcript
 bodies without discarding process/cell IDs, unread results or shared `store` values.
 
-Fallback context compaction preserves oversized generated summaries in `/tmp`
-instead of clipping them. It also archives the previous checkpoint and the new
-transcript entries (including nested tools and notifications) so file references
-remain accessible even if the summarizer omits them. The final continuation includes
-these references and is itself saved to a file if it exceeds the inline budget.
-Service error details also use complete-file references when oversized. If saving
+Service error details use complete-file references when oversized. If saving
 one-shot diagnostics fails, Orbit reports the failure and returns the complete data
 inline (hexadecimal for non-UTF-8 bytes), rather than silently discarding it.
 

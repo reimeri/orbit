@@ -35,6 +35,12 @@ pub(crate) fn read(cwd: &Path) -> Result<Option<String>> {
     }
 }
 
+pub(crate) fn is_fragment(item: &Value) -> bool {
+    [Fragment::Project, Fragment::Skills]
+        .iter()
+        .any(|fragment| item["type"] == fragment.kind())
+}
+
 pub(crate) fn wire_item(item: &Value) -> Value {
     if item["type"] == Fragment::Skills.kind() {
         return json!({"type":"message","role":"developer","content":item["text"].as_str().unwrap_or("No skills are currently advertised. This replaces any earlier skill catalog.")});

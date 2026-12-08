@@ -71,8 +71,6 @@ impl PointHistory {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct ContextState {
     effort_baseline: Option<EffortBaseline>,
-    summary: String,
-    summarized_entries: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unanswered_submissions: Vec<String>,
     account: Option<String>,
@@ -130,8 +128,6 @@ impl Session {
                 history: PointHistory::Live((boundary.entries, boundary.input)),
                 context: ContextState {
                     effort_baseline: self.effort_baseline.clone(),
-                    summary: self.summary.clone(),
-                    summarized_entries: self.summarized_entries,
                     unanswered_submissions: boundary.unanswered_submissions,
                     account: self.context_account.clone(),
                     reported_drops: self.reported_drops.clone(),
@@ -178,8 +174,6 @@ impl Session {
         (fork.entries, fork.input) = self.points.histories_at(index)?.clone();
         fork.effort_baseline
             .clone_from(&point.context.effort_baseline);
-        fork.summary.clone_from(&point.context.summary);
-        fork.summarized_entries = point.context.summarized_entries;
         fork.unanswered_submissions
             .clone_from(&point.context.unanswered_submissions);
         fork.context_account.clone_from(&point.context.account);
@@ -398,13 +392,10 @@ mod tests {
                 id: Some("rs_seen".into()),
                 reason: None,
             }]);
-            source.summary = "past summary".into();
-            source.summarized_entries = source.entries.len();
             source.checkpoint()?;
             source.accept_submission("second".into(), "different".into(), false);
             source.consume_pending();
             source.input = vec![json!({"content":"future"})].into();
-            source.summary = "future summary".into();
             db.save_changes(Some(&saved), &source)?;
         }
         let db = Store::open(root.path().into())?;
@@ -422,7 +413,6 @@ mod tests {
         assert_eq!(fork.input.len(), 1);
         assert_eq!(fork.input[0], compact);
         assert_eq!(fork.context_account.as_deref(), Some("prior"));
-        assert_eq!(fork.summary, "past summary");
         assert_eq!(fork.entries[1].text, "updated tool status");
         assert!(fork.entries.by_id("second").is_none());
         assert!(fork.pending_submissions.is_empty() && !fork.interrupted);

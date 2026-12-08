@@ -32,6 +32,14 @@ agent's chain. For a drop *during* generation see
 [tool execution and recovery](code-mode.md#early-execution-and-recovery);
 the provider does not simply resend a request that may have caused side effects.
 
+Manual and automatic compaction both send the full provider history with a
+`compaction_trigger`. Only a server context-limit error triggers a shorter
+request: Orbit keeps the newest 90%, 80%, and so on by **input item count**, not
+estimated tokens. Cuts keep tool calls with their results and never send empty
+history. If even the smallest usable suffix fails, the original context stays in
+place. Successful compaction replaces only provider context; the transcript stays
+on disk, and its compaction notice records whether older items were omitted.
+
 Local WebSocket fixtures cover these paths. To check live payload savings with
 an authorized subscription, compare frame sizes for an image prompt, its tool
 result and a later user message without logging content. Only the first frame

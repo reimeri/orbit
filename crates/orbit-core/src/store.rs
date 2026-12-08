@@ -510,8 +510,6 @@ pub struct Session {
     pub entries: History<Entry>,
     #[serde(skip)]
     pub input: History<Value>,
-    pub summary: String,
-    pub summarized_entries: usize,
     pub usage: Usage,
     pub draft: String,
     pub draft_attachments: Vec<crate::chat_attachment::ChatAttachment>,
@@ -583,8 +581,6 @@ impl Session {
             fast: defaults.fast,
             entries: History::default(),
             input: History::default(),
-            summary: String::new(),
-            summarized_entries: 0,
             usage: Usage::default(),
             draft: String::new(),
             draft_attachments: vec![],

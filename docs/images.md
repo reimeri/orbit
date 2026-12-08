@@ -223,9 +223,8 @@ JavaScript sees Codex-shaped result objects. Rust, SQLite and UI snapshots use
 ordered typed text/media parts and private file references, not repeated base64
 strings. Provider projection materializes bytes at the request boundary. Text
 budgets still preserve complete oversize output under `/tmp`; they never stringify
-or discard image/audio parts. Yields consume emitted content once. Fallback
-compaction archives full transcript metadata and media paths independently of
-model summaries.
+or discard image/audio parts. Yields consume emitted content once. Compaction changes the provider context,
+not the transcript or its media references.
 
 Private originals, prepared images and thumbnails live in `media/<session-id>/`
 under the existing **orbit storage root**. They survive restart and source-file

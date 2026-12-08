@@ -70,10 +70,9 @@ limits. Execution limits remain per conversation; no global admission cap was ad
   logarithmic/hashed rather than full-transcript searches. Tree differences skip
   unchanged shared subtrees. Provider input is shared, not deeply copied into each
   UI snapshot.
-- Fallback compaction persists its plaintext summary and transcript checkpoint;
-  later fallbacks summarize only subsequent records. It builds bounded chunks and
-  does not copy the original provider input into each summary request. Native
-  compaction remains the preferred path. WebSocket continuations select the new input before
+- Compaction sends provider history directly to the server without a client-side
+  token estimate. Only a context-limit rejection triggers a smaller history request.
+  WebSocket continuations select the new input before
   materializing saved media, and inbound event sizes are bounded.
 
 ## Durability and recovery

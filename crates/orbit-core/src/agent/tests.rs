@@ -750,7 +750,7 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
     let rebuilt_text: String = parts.iter().filter_map(|p| p["text"].as_str()).collect();
     assert!(rebuilt_text.contains(&early.id) && rebuilt_text.contains(answer));
     assert!(!rebuilt_text.contains("not an attachment"));
-    // The queued multimodal answer must also survive automatic fallback compaction.
+    // The queued multimodal answer must also survive automatic compaction.
     let mut completion: Value = serde_json::from_str(&completed(json!([])))?;
     completion["response"]["usage"]["input_tokens"] = json!(settings.context_limit);
     working.reply.send(completion.to_string())?;
@@ -759,10 +759,9 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
         native.body["input"].as_array().unwrap().last().unwrap()["type"],
         "compaction_trigger"
     );
-    native.reply.send(completed(json!([])))?;
-    let summary = requests.recv().await.unwrap();
-    assert_eq!(summary.body["tools"], json!([]));
-    summary.reply.send(completed(json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Continue the report."}]}])))?;
+    native.reply.send(completed(
+        json!([{"type":"compaction","encrypted_content":"opaque"}]),
+    ))?;
     let steered = requests.recv().await.unwrap();
     let inputs = steered.body["input"].as_array().unwrap();
     let answers: Vec<_> = inputs
