@@ -22,7 +22,11 @@ impl App {
                 self.browser.menu = None;
                 if matches!(
                     self.context_menu,
-                    Some(ContextMenu::Panels(_) | ContextMenu::At(MenuTarget::Spelling(..), _))
+                    Some(
+                        ContextMenu::Panels(_)
+                            | ContextMenu::Preview
+                            | ContextMenu::At(MenuTarget::Spelling(..), _)
+                    )
                 ) {
                     self.context_menu = None;
                 }
@@ -109,6 +113,12 @@ impl App {
                 }
                 if let Some(ContextMenu::Panels(cursor)) = self.context_menu {
                     return self.panel_menu_key(cursor, key, modifiers, repeat);
+                }
+                if matches!(self.context_menu, Some(ContextMenu::Preview)) {
+                    if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
+                        self.context_menu = None;
+                    }
+                    return Task::none();
                 }
                 if self.browser.menu.is_some() {
                     if key == keyboard::Key::Named(keyboard::key::Named::Escape) {

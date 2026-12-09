@@ -292,12 +292,19 @@ impl Viewer {
     ) -> Element<'_, crate::ui::Message> {
         match attachment {
             ChatAttachment::Image(image) => self.thumbnail(image),
-            ChatAttachment::File(file) => file_row(
+            ChatAttachment::File(file) => theme::button(file_row(
                 &file.name,
                 file.mime.as_deref(),
                 format!("{} · {} bytes", file.name, file.bytes),
                 muted,
-            ),
+            ))
+            .padding(0)
+            .style(theme::text_button)
+            .on_press(crate::ui::Message::PreviewAttachment(
+                file.snapshot.clone(),
+                file.name.clone().into(),
+            ))
+            .into(),
         }
     }
 

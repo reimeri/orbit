@@ -853,18 +853,18 @@ impl App {
                         }
                     }
                     for file in tagged_files {
-                        // A quoted workspace tag ends with a syntax delimiter, not a filename byte.
-                        let name = file
-                            .name
-                            .strip_prefix("@\"")
-                            .and_then(|s| s.strip_suffix('"'))
-                            .unwrap_or(&file.name);
-                        content = content.push(crate::image_view::file_row(
-                            name,
-                            None,
-                            format!("{} · {} bytes captured", file.name, file.bytes),
-                            colors.muted,
-                        ));
+                        let name = file.filename();
+                        content = content.push(
+                            theme::button(crate::image_view::file_row(
+                                &name.to_string_lossy(),
+                                None,
+                                format!("{} · {} bytes captured", file.name, file.bytes),
+                                colors.muted,
+                            ))
+                            .padding(0)
+                            .style(theme::text_button)
+                            .on_press(Message::PreviewAttachment(file.snapshot.clone(), name)),
+                        );
                         if let Some(image) = &file.image {
                             content = content.push(self.image_view.thumbnail(image));
                         }

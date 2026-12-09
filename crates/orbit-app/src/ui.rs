@@ -16,6 +16,7 @@ mod modals;
 mod notes;
 mod panel_slide;
 mod panels;
+mod preview;
 mod transcript;
 use panels::RightPanel;
 mod prompt_rail;
@@ -303,6 +304,7 @@ pub struct App {
     api_key_configured: bool,
     forks: forks::Index,
     right_panel: Option<RightPanel>,
+    preview: Option<preview::State>,
     panel_mount: u64,
     panel_motion: Option<panels::Motion>,
     notes: notes::State,
@@ -389,6 +391,7 @@ enum FooterControl {
 }
 #[derive(Clone, Debug)]
 enum ContextMenu {
+    Preview,
     At(MenuTarget, iced::Point),
     Panels(Option<usize>),
 }
@@ -422,6 +425,9 @@ pub enum Selection {
 }
 #[derive(Clone, Debug)]
 pub enum Message {
+    Preview(preview::Action),
+    PreviewAttachment(PathBuf, OsString),
+    OpenExternalFile(PathBuf),
     Browser(browser::Action),
     Find(find::Action),
     FileCompletion(crate::file_completion::Message),
@@ -717,6 +723,7 @@ impl App {
             api_key_configured: false,
             forks: Default::default(),
             right_panel: None,
+            preview: None,
             panel_mount: 0,
             panel_motion: None,
             notes: notes::State::default(),
@@ -1410,6 +1417,11 @@ impl App {
         let task = self.update_inner(message);
         self.sync_browser();
         self.sync_notes();
+        if self.right_panel == Some(RightPanel::Preview)
+            && self.preview.as_ref().expect("mounted preview").owner != self.selected
+        {
+            self.set_right_panel(None);
+        }
         self.advance_imports();
         if let Some(RightPanel::Forks(panel)) = &self.right_panel
             && self.fork_family() != Some(panel.family.as_str())
@@ -1458,7 +1470,12 @@ impl App {
         {
             self.context_menu = None;
         }
-        if self.modal.is_some() && matches!(self.context_menu, Some(ContextMenu::Panels(_))) {
+        if self.modal.is_some()
+            && matches!(
+                self.context_menu,
+                Some(ContextMenu::Panels(_) | ContextMenu::Preview)
+            )
+        {
             self.context_menu = None;
         }
         if self.modal.is_some() || self.context_menu.is_some() {
@@ -2979,8 +2996,20 @@ impl App {
                 }
             }
 
+            Message::Link(url) if url.starts_with('#') => {
+                self.notice = Some((
+                    "This link points inside the conversation, not to a file.".into(),
+                    std::time::Instant::now(),
+                ));
+            }
             Message::Link(url) => {
-                self.modal = Some(Modal::Link(url));
+                let base = self.current().map(|s| s.project.as_path());
+                return self.follow_link(link_destination(&url, base));
+            }
+            Message::OpenExternalFile(path) => return external(path),
+            Message::Preview(action) => return self.preview_action(action),
+            Message::PreviewAttachment(path, name) => {
+                return self.open_preview(path, Some(name), preview::Mode::Rendered);
             }
             Message::CopySelection => {
                 if let Some(session) = self.current()
@@ -3084,6 +3113,9 @@ impl App {
                 return Task::batch([iced::clipboard::write(source), timeout]);
             }
             Message::ClearCopyFeedback(until) => {
+                if let Some(preview) = &mut self.preview {
+                    preview.copied_until.take_if(|expiry| *expiry <= until);
+                }
                 self.transcript_copy.expire(until);
                 self.notes.copied_images.retain(|_, expiry| *expiry > until);
             }
@@ -3409,10 +3441,7 @@ impl App {
             Some(Modal::Quit) => return self.quit(),
             Some(Modal::Link(url)) => {
                 self.modal = None;
-                match link_destination(&url, self.current().map(|s| s.project.as_path())) {
-                    Ok(destination) => return external(destination),
-                    Err(error) => self.error = Some(error),
-                }
+                return external(url);
             }
             None => {}
         }
@@ -3622,7 +3651,11 @@ impl App {
                 || self.worktrees.popup.is_some()
                 || matches!(
                     self.context_menu,
-                    Some(ContextMenu::Panels(_) | ContextMenu::At(MenuTarget::Spelling(..), _))
+                    Some(
+                        ContextMenu::Panels(_)
+                            | ContextMenu::Preview
+                            | ContextMenu::At(MenuTarget::Spelling(..), _)
+                    )
                 ),
             self.chat_selection.clone(),
         )
@@ -3727,6 +3760,7 @@ impl App {
         let surface = move |_: &Theme| container::background(colors.panel.scale_alpha(reveal));
         if let Some(panel) = self.presented_panel() {
             let panel = match panel {
+                RightPanel::Preview => self.preview_panel(),
                 RightPanel::Browser => self.browser_panel(),
                 RightPanel::Settings => self.settings_panel(),
                 RightPanel::Changes => self.changes_panel(),
@@ -3827,6 +3861,11 @@ impl App {
             layers
                 .push(dismiss_layer(Message::CloseMenu))
                 .push(positioned)
+                .into()
+        } else if let Some(ContextMenu::Preview) = self.context_menu {
+            layers
+                .push(opaque(dismiss_layer(Message::CloseMenu)))
+                .push(self.preview_popup())
                 .into()
         } else if let Some(ContextMenu::At(target, position)) = &self.context_menu {
             const VISIBLE_SUGGESTIONS: usize = 5;
@@ -4564,8 +4603,17 @@ fn age(updated: u64) -> String {
         format!("{}d", seconds / 86400)
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+enum LinkDestination {
+    Web(String),
+    File(PathBuf, Option<usize>),
+}
+
 /// Resolve Markdown destinations without letting arbitrary URI schemes reach xdg-open.
-fn link_destination(destination: &str, workspace: Option<&Path>) -> Result<OsString, String> {
+fn link_destination(
+    destination: &str,
+    workspace: Option<&Path>,
+) -> Result<LinkDestination, String> {
     if destination.is_empty() {
         return Err("The link destination is empty.".into());
     }
@@ -4585,38 +4633,49 @@ fn link_destination(destination: &str, workspace: Option<&Path>) -> Result<OsStr
         Err(error) => return Err(format!("Invalid link destination: {error}")),
     };
     match url.scheme() {
-        "http" | "https" => Ok(url.as_str().into()),
+        "http" | "https" => Ok(LinkDestination::Web(url.into())),
         "file" => url
             .to_file_path()
-            .map(PathBuf::into_os_string)
+            .map(|path| {
+                let line = url.fragment().and_then(line_anchor);
+                LinkDestination::File(path, line)
+            })
             .map_err(|()| "Only local file:// URLs can be opened.".into()),
         _ => Err("Use a local path, file:// URL, or http/https link.".into()),
     }
 }
 
+fn line_anchor(fragment: &str) -> Option<usize> {
+    fragment
+        .strip_prefix('L')?
+        .split('-')
+        .next()?
+        .parse()
+        .ok()
+        .filter(|&n| n > 0)
+}
+
 fn external(destination: impl Into<OsString>) -> Task<Message> {
-    let destination = destination.into();
-    Task::perform(
-        async move {
-            let recovery = format!(
-                "Open {} manually, or check its default application with xdg-open.",
-                destination.to_string_lossy()
-            );
-            // Some desktop openers stay alive until the document is closed. Wait
-            // asynchronously so exiting Orbit drops the wait, not the external app.
-            let status = tokio::process::Command::new("xdg-open")
-                .arg(destination)
-                .status()
-                .await
-                .map_err(|error| format!("Could not launch xdg-open: {error}. {recovery}"))?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(format!("xdg-open failed ({status}). {recovery}"))
-            }
-        },
-        Message::External,
-    )
+    Task::perform(open_external(destination.into()), Message::External)
+}
+
+async fn open_external(destination: OsString) -> Result<(), String> {
+    let recovery = format!(
+        "Open {} manually, or check its default application with xdg-open.",
+        destination.to_string_lossy()
+    );
+    // Some desktop openers stay alive until the document is closed. Wait
+    // asynchronously so exiting Orbit drops the wait, not the external app.
+    let status = tokio::process::Command::new("xdg-open")
+        .arg(destination)
+        .status()
+        .await
+        .map_err(|error| format!("Could not launch xdg-open: {error}. {recovery}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("xdg-open failed ({status}). {recovery}"))
+    }
 }
 
 fn effort_name(effort: &str) -> &'static str {

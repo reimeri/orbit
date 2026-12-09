@@ -27,7 +27,8 @@ pub mod web_search;
 
 use std::path::{Path, PathBuf};
 
-pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+/// Open a regular file for reading without blocking on pipes.
+pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     use std::{fs, io, os::unix::fs::OpenOptionsExt};
     let file = fs::File::options()
         .read(true)

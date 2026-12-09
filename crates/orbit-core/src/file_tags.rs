@@ -47,6 +47,19 @@ impl From<&fs::Metadata> for SourceVersion {
     }
 }
 impl Attachment {
+    /// Original basename, without the mention syntax or display escaping.
+    pub fn filename(&self) -> std::ffi::OsString {
+        let bytes = decode(
+            self.name.strip_prefix('@').expect("captured file tag"),
+            false,
+        )
+        .expect("captured filename encoding");
+        Path::new(&std::ffi::OsString::from_vec(bytes))
+            .file_name()
+            .expect("captured regular file")
+            .to_owned()
+    }
+
     pub fn content(&self) -> serde_json::Value {
         if let Some(image) = &self.image {
             serde_json::json!({"type":"orbit_media", "media":image})
@@ -520,6 +533,12 @@ mod tests {
         std::os::unix::fs::symlink("a", root.path().join("alias")).unwrap();
         let files = capture(root.path(), store.path(), "@a @alias").unwrap();
         assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename(), "a");
+        let escaped = std::ffi::OsStr::from_bytes(b"note \xff.md");
+        fs::create_dir(root.path().join("docs")).unwrap();
+        fs::write(root.path().join("docs").join(escaped), "note").unwrap();
+        let quoted = capture(root.path(), store.path(), r#"@"docs/note \xff.md""#).unwrap();
+        assert_eq!(quoted[0].filename(), escaped);
         fs::write(root.path().join("a"), "new").unwrap();
         assert!(files[0].project().unwrap().contains("original λ"));
         assert!(

@@ -354,7 +354,7 @@ impl App {
                         text(format!("Complete patch · {bytes} bytes")).size(12),
                         text(path.to_string_lossy()).size(11).style(theme::muted),
                         theme::button(text("Open patch").size(12))
-                            .on_press(Message::Link(path.display().to_string()))
+                            .on_press(Message::OpenExternalFile(path.clone()))
                     ]
                     .spacing(4)
                     .into(),

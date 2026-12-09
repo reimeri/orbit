@@ -1,0 +1,36 @@
+# File previews
+
+Click a local Markdown link in chat to open the file in the right-hand panel.
+Relative links resolve against the conversation's workspace, including its Git
+worktree. Absolute paths and local `file://` URLs work too. For example,
+`[implementation](src/main.rs#L12)` opens the source at line 12 if that line
+is in the preview. Web links still ask for confirmation before opening externally.
+
+Hover over the filename in the header to see the full path and file size. Click
+the filename to copy the path. **↗** opens the file in its default app; **⋯**
+opens **Reload** and the source/preview switch for Markdown, SVG, and tables.
+
+- **Text and code:** scroll, select, and copy UTF-8 source. Recognized code
+  extensions get syntax highlighting.
+- **Markdown:** read the formatted document or choose **⋯ → Show source** to select
+  and copy the original text. Links resolve relative to the document. Choose
+  **Show image** to expand local images independently and **Hide image** to
+  collapse one. Remote image links ask for confirmation; opening the document
+  does not fetch them.
+- **PNG, JPEG, WebP, GIF:** see a fitted image, using the first frame for
+  animations. Clicking an inline image thumbnail in *chat* still opens the
+  existing full-size viewer.
+- **SVG:** view the static diagram or its source. If rendering fails, readable
+  source is still available. External image references and scripts are not run.
+- **CSV and TSV:** scroll a table or switch to its raw source. Quoted delimiters,
+  escaped quotes and multiline fields are supported. Large tables and text
+  files show a labeled sample; the file on disk is unchanged.
+
+Click a sent attachment's file row to preview its captured snapshot, even if
+the original has moved. **Open in default app** opens the whole file, including
+unsupported formats. For captured attachments, Orbit opens a separate temporary
+copy so edits in another app cannot change the conversation.
+
+Use **⋯ → Reload** after changing or restoring a file. Reload keeps the current
+source/preview mode without repeating an earlier line jump. Click another link to
+replace the preview, or use the right rail's **×** to close it.

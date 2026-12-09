@@ -104,7 +104,7 @@ async fn drive_ui_messages(
     }
 }
 
-async fn copied_text(task: Task<Message>) -> String {
+pub(super) async fn copied_text(task: Task<Message>) -> String {
     use iced::futures::StreamExt;
     let mut stream = iced_runtime::task::into_stream(task).expect("copy action");
     let mut copied = None;

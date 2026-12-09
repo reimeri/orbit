@@ -3,6 +3,7 @@ use std::time::Instant;
 
 #[derive(PartialEq, Eq)]
 pub(super) enum RightPanel {
+    Preview,
     Agents,
     Browser,
     Changes,
@@ -231,6 +232,9 @@ impl App {
             let moving = previous.is_none() || self.panel_motion.is_some();
             self.finish_panel_motion();
             self.panel_mount = self.panel_mount.wrapping_add(1);
+            if previous == Some(RightPanel::Preview) {
+                self.preview = None;
+            }
             if previous == Some(RightPanel::Changes) {
                 self.changes.clear();
             }
@@ -241,12 +245,21 @@ impl App {
                 self.panel_motion = Some(Motion::new(width, velocity, None));
             }
         } else if let Some(panel) = previous {
+            if panel == RightPanel::Preview {
+                self.preview
+                    .as_ref()
+                    .expect("mounted preview")
+                    .stop_loading();
+            }
             if panel == RightPanel::Changes {
                 self.changes.stop_loading();
             }
             self.panel_motion = Some(Motion::new(width, velocity, Some(panel)));
         }
-        if matches!(self.context_menu, Some(ContextMenu::Panels(_))) {
+        if matches!(
+            self.context_menu,
+            Some(ContextMenu::Panels(_) | ContextMenu::Preview)
+        ) {
             self.context_menu = None;
         }
         self.worktrees.popup = None;
@@ -277,6 +290,9 @@ impl App {
 
     fn finish_panel_motion(&mut self) {
         if let Some(closing) = self.panel_motion.take().and_then(|motion| motion.closing) {
+            if closing.panel == RightPanel::Preview {
+                self.preview = None;
+            }
             if closing.panel == RightPanel::Changes {
                 self.changes.clear();
             }

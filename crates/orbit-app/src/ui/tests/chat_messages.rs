@@ -220,13 +220,17 @@ fn chat_link_destinations_resolve_local_paths_and_restrict_schemes() {
     ] {
         assert_eq!(
             link_destination(link, Some(project)).unwrap(),
-            OsString::from(expected),
+            if expected.starts_with("http") {
+                LinkDestination::Web(expected.into())
+            } else {
+                LinkDestination::File(expected.into(), None)
+            },
             "{link}"
         );
     }
     assert_eq!(
         link_destination("/tmp/absolute.txt", None).unwrap(),
-        OsString::from("/tmp/absolute.txt")
+        LinkDestination::File("/tmp/absolute.txt".into(), None)
     );
     assert!(link_destination("relative.txt", None).is_err());
     for link in [
