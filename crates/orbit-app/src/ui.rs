@@ -4606,7 +4606,7 @@ fn age(updated: u64) -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum LinkDestination {
     Web(String),
-    File(PathBuf, Option<usize>),
+    File(PathBuf, preview::Mode),
 }
 
 /// Resolve Markdown destinations without letting arbitrary URI schemes reach xdg-open.
@@ -4637,8 +4637,20 @@ fn link_destination(
         "file" => url
             .to_file_path()
             .map(|path| {
-                let line = url.fragment().and_then(line_anchor);
-                LinkDestination::File(path, line)
+                let mode = url
+                    .fragment()
+                    .and_then(|f| {
+                        if let Some(page) = f.strip_prefix("page=") {
+                            page.parse()
+                                .ok()
+                                .filter(|&n| n > 0)
+                                .map(preview::Mode::Page)
+                        } else {
+                            line_anchor(f).map(preview::Mode::Line)
+                        }
+                    })
+                    .unwrap_or(preview::Mode::Rendered);
+                LinkDestination::File(path, mode)
             })
             .map_err(|()| "Only local file:// URLs can be opened.".into()),
         _ => Err("Use a local path, file:// URL, or http/https link.".into()),

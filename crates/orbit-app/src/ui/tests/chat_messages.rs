@@ -223,14 +223,14 @@ fn chat_link_destinations_resolve_local_paths_and_restrict_schemes() {
             if expected.starts_with("http") {
                 LinkDestination::Web(expected.into())
             } else {
-                LinkDestination::File(expected.into(), None)
+                LinkDestination::File(expected.into(), preview::Mode::Rendered)
             },
             "{link}"
         );
     }
     assert_eq!(
         link_destination("/tmp/absolute.txt", None).unwrap(),
-        LinkDestination::File("/tmp/absolute.txt".into(), None)
+        LinkDestination::File("/tmp/absolute.txt".into(), preview::Mode::Rendered)
     );
     assert!(link_destination("relative.txt", None).is_err());
     for link in [

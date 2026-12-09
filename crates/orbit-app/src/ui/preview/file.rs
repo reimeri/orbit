@@ -22,6 +22,9 @@ pub struct File {
 }
 #[derive(Debug)]
 pub enum Content {
+    Pdf {
+        pages: u32,
+    },
     Picture(Handle),
     Document {
         source: String,
@@ -43,6 +46,7 @@ pub enum View {
 
 // Sniff and prepare ordinary documents without queueing behind image decodes.
 enum Prepared {
+    Pdf(PathBuf, u64),
     Ready(File),
     Image {
         reader: BufReader<std::fs::File>,
@@ -71,6 +75,9 @@ pub async fn load(
         let head = reader.fill_buf()?;
         let raster = raster_signature(head)
             || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif");
+        if head.starts_with(b"%PDF-") || ext == "pdf" {
+            return Ok(Prepared::Pdf(path, bytes));
+        }
         if raster || ext == "svg" {
             return Ok::<_, anyhow::Error>(Prepared::Image {
                 reader,
@@ -78,17 +85,19 @@ pub async fn load(
                 svg: !raster,
             });
         }
-        let content = if head.starts_with(b"%PDF-") {
-            Content::Unsupported
-        } else {
-            let mut data = Vec::new();
-            reader.take(TEXT_BYTES as u64 + 1).read_to_end(&mut data)?;
-            document(&data, &ext, TEXT_BYTES, theme)?
-        };
+        let mut data = Vec::new();
+        reader.take(TEXT_BYTES as u64 + 1).read_to_end(&mut data)?;
+        let content = document(&data, &ext, TEXT_BYTES, theme)?;
         Ok(Prepared::Ready(File { bytes, content }))
     })
     .await??;
     match prepared {
+        Prepared::Pdf(path, bytes) => Ok(File {
+            bytes,
+            content: Content::Pdf {
+                pages: super::pdf::pages(&path).await?,
+            },
+        }),
         Prepared::Ready(file) => Ok(file),
         Prepared::Image {
             reader,

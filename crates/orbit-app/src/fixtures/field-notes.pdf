@@ -1,0 +1,45 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 2 /Kids [3 0 R 5 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 360 180] /Resources << /Font << /F1 7 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 182 >>
+stream
+q 0.06 0.30 0.31 rg 0 0 360 180 re f Q
+BT /F1 10 Tf 1 1 1 rg 20 156 Td (FIELD NOTES  /  1) Tj 0 -35 Td /F1 20 Tf (The footbridge) Tj 0 -22 Td /F1 11 Tf (Water at dawn: 11.8 C) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 220 320] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>
+endobj
+6 0 obj
+<< /Length 184 >>
+stream
+q 0.26 0.19 0.32 rg 0 0 220 320 re f Q
+BT /F1 10 Tf 1 1 1 rg 20 296 Td (FIELD NOTES  /  2) Tj 0 -35 Td /F1 20 Tf (The mill pond) Tj 0 -22 Td /F1 11 Tf (Water at sunrise: 13.1 C) Tj ET
+endstream
+endobj
+7 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000121 00000 n 
+0000000247 00000 n 
+0000000479 00000 n 
+0000000605 00000 n 
+0000000839 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+909
+%%EOF

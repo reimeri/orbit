@@ -20,6 +20,13 @@ opens **Reload** and the source/preview switch for Markdown, SVG, and tables.
 - **PNG, JPEG, WebP, GIF:** see a fitted image, using the first frame for
   animations. Clicking an inline image thumbnail in *chat* still opens the
   existing full-size viewer.
+- **PDF:** use **←** and **→** in the header to move between pages. Orbit fits
+  the selected page to the panel and renders only that page. Links such as
+  `[chart](report.pdf#page=3)` open a specific page. **Reload** refreshes the
+  current page, or the last page if the document has become shorter. For text
+  selection, search, or password entry, use **Open in default app**. The Nix
+  build includes Poppler. For the AppImage, install `poppler-utils` (Ubuntu,
+  Debian, Fedora) or `poppler` (Arch) if prompted, then choose **⋯ → Reload**.
 - **SVG:** view the static diagram or its source. If rendering fails, readable
   source is still available. External image references and scripts are not run.
 - **CSV and TSV:** scroll a table or switch to its raw source. Quoted delimiters,

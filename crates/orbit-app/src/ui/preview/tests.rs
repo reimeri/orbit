@@ -169,3 +169,61 @@ async fn extensionless_attachment_uses_its_name_for_static_svg_or_tsv() {
     assert!(matches!(load(None).await.unwrap().content,
         Content::Document { source, view: View::Text(_), .. } if source == "P1 fix the preview"));
 }
+
+#[tokio::test]
+async fn pdf_link_renders_the_requested_page_and_reloads_after_replacement() {
+    use iced::futures::StreamExt;
+    let dir = tempfile::tempdir().unwrap();
+    // An attachment or extensionless agent artifact still has a PDF signature.
+    let path = dir.path().join("field notes");
+    let bytes = include_bytes!("../../fixtures/field-notes.pdf");
+    fs::write(&path, bytes).unwrap();
+    let mut link = url::Url::from_file_path(&path).unwrap();
+    link.set_fragment(Some("page=2"));
+    let mut app = app();
+    dispatch(&mut app, Message::Link(link.into())).await;
+    let dimensions = |app: &App| {
+        let p = app.preview.as_ref().unwrap();
+        let image::Handle::Rgba { width, height, .. } =
+            p.page_image.as_ref().unwrap().as_ref().unwrap()
+        else {
+            panic!("expected a rendered page")
+        };
+        (*width, *height)
+    };
+    let p = app.preview.as_ref().unwrap();
+    assert!(matches!(
+        p.loaded.as_ref().unwrap().as_ref().unwrap().content,
+        Content::Pdf { pages: 2 }
+    ));
+    let (w, h) = dimensions(&app);
+    assert!(w < h, "second page is portrait");
+    dispatch(&mut app, msg(Action::Page(1))).await;
+    let (w, h) = dimensions(&app);
+    assert!(w > h, "first page is landscape");
+    // A render can already be in the event queue when the user leaves a page
+    // and returns to it. Its page number alone no longer identifies the request.
+    let task = app.update(msg(Action::Page(2)));
+    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+    let Some(iced_runtime::Action::Output(stale)) = stream.next().await else {
+        panic!("expected rendered page");
+    };
+    dispatch(&mut app, msg(Action::Page(1))).await;
+    let current = app.update(msg(Action::Page(2)));
+    dispatch(&mut app, stale).await;
+    assert!(app.preview.as_ref().unwrap().page_image.is_none());
+    crate::ui::tests::drain(&mut app, current).await;
+    dispatch(&mut app, msg(Action::Reload)).await;
+    assert_eq!(app.preview.as_ref().unwrap().mode, Mode::Page(2));
+    fs::write(&path, b"%PDF-1.4\nbroken").unwrap();
+    dispatch(&mut app, msg(Action::Reload)).await;
+    assert!(matches!(
+        &app.preview.as_ref().unwrap().loaded,
+        Some(Err(_))
+    ));
+    fs::write(path, bytes).unwrap();
+    dispatch(&mut app, msg(Action::Reload)).await;
+    assert_eq!(app.preview.as_ref().unwrap().mode, Mode::Page(2));
+    let (w, h) = dimensions(&app);
+    assert!(w < h);
+}

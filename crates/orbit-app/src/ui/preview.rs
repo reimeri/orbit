@@ -1,6 +1,7 @@
 //! Transient, read-only local file previews. The chat transcript owns no preview data.
 mod file;
 mod highlight;
+mod pdf;
 
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,8 @@ pub enum Action {
     Thumbnail(u64, String, Result<image::Handle, String>),
     Follow(String),
     Editor(text_editor::Action),
+    Page(u32),
+    PageRendered(u64, u64, Result<image::Handle, String>),
     CopyPath,
     Menu,
     ToggleSource,
@@ -26,8 +29,9 @@ pub enum Action {
     External,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
+    Page(u32),
     Rendered,
     Source,
     Line(usize),
@@ -42,6 +46,8 @@ pub(super) struct State {
     loaded: Option<Result<Arc<file::File>, String>>,
     editor: text_editor::Content,
     visible_lines: usize,
+    page_image: Option<Result<image::Handle, String>>,
+    page_request: u64,
     markdown: markdown::Content,
     inline: HashMap<String, InlineImage>,
     snapshot: bool,
@@ -63,9 +69,7 @@ impl App {
         destination: Result<LinkDestination, String>,
     ) -> Task<Message> {
         match destination {
-            Ok(LinkDestination::File(path, line)) => {
-                return self.open_preview(path, None, line.map_or(Mode::Rendered, Mode::Line));
-            }
+            Ok(LinkDestination::File(path, mode)) => return self.open_preview(path, None, mode),
             Ok(LinkDestination::Web(url)) => self.modal = Some(Modal::Link(url)),
             Err(error) => self.error = Some(error),
         }
@@ -114,6 +118,8 @@ impl App {
             loaded: None,
             editor: text_editor::Content::new(),
             visible_lines: 0,
+            page_image: None,
+            page_request: 0,
             markdown: markdown::Content::new(),
             inline: HashMap::new(),
             snapshot,
@@ -149,6 +155,31 @@ impl App {
                     }
                 }
                 preview.loaded = Some(result);
+                if let Some(Ok(file)) = &preview.loaded
+                    && let Content::Pdf { pages } = file.content
+                {
+                    let page = match preview.mode {
+                        Mode::Page(n) => n.min(pages),
+                        _ => 1,
+                    };
+                    return preview.render_page(id, page);
+                }
+                if matches!(preview.loaded, Some(Ok(_))) && matches!(preview.mode, Mode::Page(_)) {
+                    preview.mode = Mode::Rendered;
+                }
+            }
+            Action::Page(page) => {
+                if let Some(Ok(file)) = &preview.loaded
+                    && let Content::Pdf { pages } = file.content
+                    && (1..=pages).contains(&page)
+                {
+                    return preview.render_page(self.panel_mount, page);
+                }
+            }
+            Action::PageRendered(id, request, result)
+                if id == self.panel_mount && request == preview.page_request =>
+            {
+                preview.page_image = Some(result);
             }
             Action::ShowImage(url) => {
                 let destination = link_destination(&url, preview.path.parent());
@@ -217,10 +248,9 @@ impl App {
             }
             Action::Reload => {
                 // Anchors apply when following a link, not each time its file is reread.
-                let mode = if preview.mode == Mode::Rendered {
-                    Mode::Rendered
-                } else {
-                    Mode::Source
+                let mode = match preview.mode {
+                    Mode::Line(_) => Mode::Source,
+                    mode => mode,
                 };
                 let (path, name) = (preview.path.clone(), preview.name.clone());
                 return self.open_preview(path, name, mode);
@@ -288,6 +318,37 @@ impl App {
                 .size(13)
                 .into(),
             Some(Ok(file)) => match &file.content {
+                Content::Pdf { pages } => {
+                    let Mode::Page(page) = p.mode else {
+                        unreachable!("PDF page selected on load")
+                    };
+                    let nav = |icon: Icon, label: &'static str, target: Option<u32>| {
+                        icon_tip(
+                            theme::button(container(icon.view(16.)).center(HEADER_HEIGHT))
+                                .padding(0)
+                                .style(theme::text_button)
+                                .on_press_maybe(target.map(|n| msg(Action::Page(n)))),
+                            label,
+                        )
+                    };
+                    header = header
+                        .push(nav(
+                            Icon::ArrowLeft,
+                            "Previous page",
+                            (page > 1).then(|| page - 1),
+                        ))
+                        .push(text(format!("{page} / {pages}")).size(12))
+                        .push(nav(
+                            Icon::ArrowRight,
+                            "Next page",
+                            (page < *pages).then(|| page + 1),
+                        ));
+                    match &p.page_image {
+                        Some(Ok(handle)) => picture(handle),
+                        Some(Err(error)) => text(format!("Could not render page {page}: {error}. Reload the PDF or open it in its default app.")).size(13).into(),
+                        None => text(format!("Loading page {page}…")).size(13).style(theme::muted).into(),
+                    }
+                }
                 Content::Picture(handle) => picture(handle),
                 Content::Unsupported => text("No built-in preview for this file.")
                     .size(13)
@@ -458,6 +519,21 @@ fn picture(handle: &image::Handle) -> Element<'_, Message> {
 }
 
 impl State {
+    fn render_page(&mut self, mount: u64, page: u32) -> Task<Message> {
+        self.mode = Mode::Page(page);
+        self.page_request += 1;
+        let request = self.page_request;
+        self.page_image = None;
+        let path = self.path.clone();
+        let (task, handle) = Task::perform(
+            async move { pdf::render(&path, page).await.map_err(|e| format!("{e:#}")) },
+            move |result| msg(Action::PageRendered(mount, request, result)),
+        )
+        .abortable();
+        self.task = handle.abort_on_drop();
+        task
+    }
+
     pub(super) fn stop_loading(&self) {
         self.task.abort();
         for image in self.inline.values() {

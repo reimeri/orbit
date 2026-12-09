@@ -19,7 +19,7 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
 - [File tags](docs/file-tags.md) and [pasted or dropped attachments](docs/images.md#attach-files-to-chat)
 - Spell checking
 - Markdown and LaTeX rendering, with syntax highlighting for language-tagged code blocks
-- File previews
+- [File previews](docs/file-previews.md) for PDF, text/code, Markdown, images, SVG, and CSV
 - Image rendering from local and remote files
 - Git worktrees for parallel sessions
 - Skill support
@@ -38,6 +38,9 @@ In the download directory, using the filenames for your release:
 chmod +x Orbit-*-x86_64.AppImage
 ./Orbit-*-x86_64.AppImage
 ```
+
+For PDF previews, the AppImage uses the system’s Poppler utilities
+(`poppler-utils` on Debian/Ubuntu/Fedora, `poppler` on Arch).
 
 ### Nix
 

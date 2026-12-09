@@ -77,6 +77,7 @@
         doCheck = true;
         nativeCheckInputs = [ pkgs.git pkgs.valgrind pkgs.dbus pkgs.mesa ];
         ORBIT_TEST_VULKAN_ICD = testVulkanIcd;
+        ORBIT_PDF_TOOLS = "${pkgs.poppler-utils}/bin";
         ORBIT_DICTIONARY_DIR = spellingData;
         ORBIT_TEST_DICTIONARY_DIR = spellingData;
         preCheck = ''
@@ -107,6 +108,7 @@
         '';
         postFixup = ''
           wrapProgram "$out/bin/orbit" \
+            --set ORBIT_PDF_TOOLS "${pkgs.poppler-utils}/bin" \
             --set ORBIT_BROWSER_HOST "${browser}/libexec/orbit/orbit-browser" \
             --prefix LD_LIBRARY_PATH : ${runtimePath} \
             --prefix PATH : ${lib.makeBinPath [ pkgs.git pkgs.xdg-utils ]} \
@@ -169,6 +171,7 @@
         FONTCONFIG_FILE = fontConfig;
         # Expose the test driver path, but do not select it for cargo run/the app.
         ORBIT_TEST_VULKAN_ICD = testVulkanIcd;
+        ORBIT_PDF_TOOLS = "${pkgs.poppler-utils}/bin";
         ORBIT_DICTIONARY_DIR = spellingData;
         ORBIT_TEST_DICTIONARY_DIR = spellingData;
         ORBIT_BROWSER_HOST = "${browser}/libexec/orbit/orbit-browser";
