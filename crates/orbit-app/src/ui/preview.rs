@@ -1,6 +1,7 @@
 //! Transient, read-only local file previews. The chat transcript owns no preview data.
 mod file;
 mod highlight;
+mod numbers;
 mod pdf;
 
 #[cfg(test)]
@@ -506,7 +507,11 @@ impl App {
                     }
                     if source {
                         use text_editor::Binding;
+                        let padding = iced::Padding::new(5.);
+                        let digits = p.visible_lines.max(1).ilog10() + 1;
+                        let gutter_width = digits as f32 * self.catalog.settings.font_size * 0.7;
                         let editor = text_editor(&p.editor)
+                            .padding(padding.left(gutter_width + 2. * padding.left))
                             .font(iced::Font::MONOSPACE)
                             .size(self.catalog.settings.font_size)
                             .height(Fill)
@@ -524,7 +529,7 @@ impl App {
                                 })
                             })
                             .on_action(move |a| msg(Action::Editor(a)));
-                        if let View::Text(Some(_)) = view {
+                        let editor: Element<'_, Message> = if let View::Text(Some(_)) = view {
                             let editor = editor.highlight_with::<highlight::Prepared>(
                                 p.highlight.clone(),
                                 |format, theme| {
@@ -553,7 +558,14 @@ impl App {
                             )
                         } else {
                             editor.into()
-                        }
+                        };
+                        let numbers = widget::canvas(numbers::Gutter {
+                            content: &p.editor,
+                            count: p.visible_lines,
+                        })
+                        .width(gutter_width)
+                        .height(Fill);
+                        widget::stack![editor, container(numbers).padding(padding)].into()
                     } else {
                         match view {
                             View::Markdown => scroll(markdown::view_with(

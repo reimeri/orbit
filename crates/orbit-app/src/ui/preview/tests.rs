@@ -157,6 +157,14 @@ async fn code_is_selectable_before_colors_and_keeps_selection_across_batches() {
         cache = ui.into_cache();
         messages
     };
+    let numbers = |app: &App| {
+        let p = current(app);
+        p.editor.with_editor(|e| {
+            numbers::numbered_rows(e.buffer(), p.visible_lines)
+                .map(|(number, _)| number)
+                .collect::<Vec<_>>()
+        })
+    };
     let spans = |app: &App, row: usize| {
         current(app).editor.with_editor(|e| {
             e.buffer().lines[row]
@@ -170,6 +178,7 @@ async fn code_is_selectable_before_colors_and_keeps_selection_across_batches() {
         .into_iter()
         .find(|msg| matches!(msg, Message::Preview(_, Action::StartHighlight(_))))
         .unwrap();
+    assert!(numbers(&app).contains(&anchor));
     assert!(spans(&app, anchor - 1).is_empty());
     let task = app.update(shown);
     let mut stream = iced_runtime::task::into_stream(task).unwrap();
@@ -199,6 +208,7 @@ async fn code_is_selectable_before_colors_and_keeps_selection_across_batches() {
     // Earlier, previously offscreen rows must get painted when scrolling back.
     click(&mut app, Action::Follow("#L2".into())).await;
     redraw(&app);
+    assert_eq!(numbers(&app).iter().filter(|&&n| n == 2).count(), 1);
     // Wheel down within the wrapped comment. Rows immediately below it
     // are now on screen, even though its logical index has not changed.
     let rows = current(&app)
@@ -217,6 +227,7 @@ async fn code_is_selectable_before_colors_and_keeps_selection_across_batches() {
         (b.scroll().line, b.layout_runs().last().unwrap().line_i)
     });
     assert!(visible.0 == 1 && visible.1 > 2);
+    assert_eq!(numbers(&app), (3..=visible.1 + 1).collect::<Vec<_>>());
     assert_eq!(spans(&app, visible.1), comment);
 }
 
