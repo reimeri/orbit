@@ -247,7 +247,7 @@ impl App {
         } else if let Some(panel) = previous {
             if panel == RightPanel::Preview {
                 self.preview
-                    .as_ref()
+                    .as_mut()
                     .expect("mounted preview")
                     .stop_loading();
             }

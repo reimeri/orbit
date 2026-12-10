@@ -40,4 +40,6 @@ copy so edits in another app cannot change the conversation.
 
 Use **⋯ → Reload** after changing or restoring a file. Reload keeps the current
 source/preview mode without repeating an earlier line jump. Click another link to
-replace the preview, or use the right rail's **×** to close it.
+replace the preview, or use the right rail's **×** to close it. While a replacement
+loads, the current file stays visible and its controls still apply to it. Hover
+over the spinner in the header to see which file is opening.

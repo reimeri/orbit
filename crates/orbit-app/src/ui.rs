@@ -305,6 +305,7 @@ pub struct App {
     forks: forks::Index,
     right_panel: Option<RightPanel>,
     preview: Option<preview::State>,
+    preview_request: u64,
     panel_mount: u64,
     panel_motion: Option<panels::Motion>,
     notes: notes::State,
@@ -425,7 +426,7 @@ pub enum Selection {
 }
 #[derive(Clone, Debug)]
 pub enum Message {
-    Preview(preview::Action),
+    Preview(u64, preview::Action),
     PreviewAttachment(PathBuf, OsString),
     OpenExternalFile(PathBuf),
     Browser(browser::Action),
@@ -724,6 +725,7 @@ impl App {
             forks: Default::default(),
             right_panel: None,
             preview: None,
+            preview_request: 0,
             panel_mount: 0,
             panel_motion: None,
             notes: notes::State::default(),
@@ -3007,7 +3009,7 @@ impl App {
                 return self.follow_link(link_destination(&url, base));
             }
             Message::OpenExternalFile(path) => return external(path),
-            Message::Preview(action) => return self.preview_action(action),
+            Message::Preview(id, action) => return self.preview_action(id, action),
             Message::PreviewAttachment(path, name) => {
                 return self.open_preview(path, Some(name), preview::Mode::Rendered);
             }
@@ -3114,7 +3116,10 @@ impl App {
             }
             Message::ClearCopyFeedback(until) => {
                 if let Some(preview) = &mut self.preview {
-                    preview.copied_until.take_if(|expiry| *expiry <= until);
+                    preview
+                        .current
+                        .copied_until
+                        .take_if(|expiry| *expiry <= until);
                 }
                 self.transcript_copy.expire(until);
                 self.notes.copied_images.retain(|_, expiry| *expiry > until);

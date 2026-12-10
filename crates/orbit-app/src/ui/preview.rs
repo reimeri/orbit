@@ -14,14 +14,15 @@ const HEADER_HEIGHT: f32 = 32.;
 
 #[derive(Clone, Debug)]
 pub enum Action {
-    Loaded(u64, Result<Arc<file::File>, String>),
+    Loaded(Result<Arc<file::File>, String>),
+    ImageReady(Result<iced_runtime::image::Allocation, String>),
     ShowImage(String),
     HideImage(String),
-    Thumbnail(u64, String, Result<image::Handle, String>),
+    Thumbnail(String, Result<image::Handle, String>),
     Follow(String),
     Editor(text_editor::Action),
     Page(u32),
-    PageRendered(u64, u64, Result<image::Handle, String>),
+    PageRendered(u64, Result<image::Handle, String>),
     CopyPath,
     Menu,
     ToggleSource,
@@ -39,6 +40,12 @@ pub(super) enum Mode {
 
 pub(super) struct State {
     pub owner: Option<String>,
+    pub(super) current: Preview,
+    opening: Option<Preview>,
+}
+
+pub(super) struct Preview {
+    id: u64,
     pub(super) copied_until: Option<std::time::Instant>,
     path: PathBuf,
     name: Option<OsString>,
@@ -48,6 +55,7 @@ pub(super) struct State {
     visible_lines: usize,
     page_image: Option<Result<image::Handle, String>>,
     page_request: u64,
+    allocation: Option<Result<iced_runtime::image::Allocation, String>>,
     markdown: markdown::Content,
     inline: HashMap<String, InlineImage>,
     snapshot: bool,
@@ -57,10 +65,6 @@ pub(super) struct State {
 struct InlineImage {
     result: Option<Result<image::Handle, String>>,
     task: iced::task::Handle,
-}
-
-fn msg(action: Action) -> Message {
-    Message::Preview(action)
 }
 
 impl App {
@@ -82,8 +86,8 @@ impl App {
         name: Option<OsString>,
         mode: Mode,
     ) -> Task<Message> {
-        self.set_right_panel(Some(RightPanel::Preview));
-        let generation = self.panel_mount;
+        self.preview_request += 1;
+        let id = self.preview_request;
         let input = path.clone();
         let filename = name.clone();
         let background = self.preset().theme.palette().background;
@@ -101,7 +105,7 @@ impl App {
                     .map(Arc::new)
                     .map_err(|e| format!("{e:#}"))
             },
-            move |result| msg(Action::Loaded(generation, result)),
+            move |result| Message::Preview(id, Action::Loaded(result)),
         )
         .abortable();
         let snapshot = name.is_some()
@@ -109,32 +113,51 @@ impl App {
                 let root = h.store.root();
                 path.starts_with(root.join("attachments")) || path.starts_with(root.join("media"))
             });
-        self.preview = Some(State {
+        let next = Preview {
+            id,
             path,
             name,
             mode,
-            owner: self.selected.clone(),
             copied_until: None,
             loaded: None,
             editor: text_editor::Content::new(),
             visible_lines: 0,
             page_image: None,
             page_request: 0,
+            allocation: None,
             markdown: markdown::Content::new(),
             inline: HashMap::new(),
             snapshot,
             task: handle.abort_on_drop(),
-        });
+        };
+        if self.right_panel == Some(RightPanel::Preview)
+            && let Some(panel) = &mut self.preview
+            && panel.current.loaded.is_some()
+        {
+            // Leave the displayed widget tree (including scroll and selection) alone.
+            panel.opening = Some(next);
+            self.context_menu = None;
+        } else {
+            self.set_right_panel(Some(RightPanel::Preview));
+            self.preview = Some(State {
+                owner: self.selected.clone(),
+                current: next,
+                opening: None,
+            });
+        }
         task
     }
 
-    pub(super) fn preview_action(&mut self, action: Action) -> Task<Message> {
+    pub(super) fn preview_action(&mut self, id: u64, action: Action) -> Task<Message> {
         if self.right_panel != Some(RightPanel::Preview) {
             return Task::none();
         }
-        let preview = self.preview.as_mut().expect("mounted preview");
+        let panel = self.preview.as_mut().expect("mounted preview");
+        let Some(preview) = panel.request_mut(id) else {
+            return Task::none();
+        };
         match action {
-            Action::Loaded(id, result) if id == self.panel_mount => {
+            Action::Loaded(result) => {
                 if let Ok(file) = &result
                     && let Content::Document {
                         source,
@@ -162,35 +185,40 @@ impl App {
                         Mode::Page(n) => n.min(pages),
                         _ => 1,
                     };
-                    return preview.render_page(id, page);
+                    return preview.render_page(page);
                 }
                 if matches!(preview.loaded, Some(Ok(_))) && matches!(preview.mode, Mode::Page(_)) {
                     preview.mode = Mode::Rendered;
                 }
+                return self.prepare_preview_swap(id);
             }
             Action::Page(page) => {
                 if let Some(Ok(file)) = &preview.loaded
                     && let Content::Pdf { pages } = file.content
                     && (1..=pages).contains(&page)
                 {
-                    return preview.render_page(self.panel_mount, page);
+                    return preview.render_page(page);
                 }
             }
-            Action::PageRendered(id, request, result)
-                if id == self.panel_mount && request == preview.page_request =>
-            {
-                preview.page_image = Some(result);
+            Action::PageRendered(request, result) => {
+                if request == preview.page_request {
+                    preview.page_image = Some(result);
+                    return self.prepare_preview_swap(id);
+                }
+            }
+            Action::ImageReady(result) => {
+                preview.allocation = Some(result);
+                self.swap_preview();
             }
             Action::ShowImage(url) => {
                 let destination = link_destination(&url, preview.path.parent());
                 let Ok(LinkDestination::File(path, _)) = destination else {
                     return self.follow_link(destination);
                 };
-                let id = self.panel_mount;
                 let key = url.clone();
                 let (task, handle) = Task::perform(
                     async move { file::thumbnail(path).await.map_err(|e| format!("{e:#}")) },
-                    move |result| msg(Action::Thumbnail(id, key, result)),
+                    move |result| Message::Preview(id, Action::Thumbnail(key, result)),
                 )
                 .abortable();
                 preview.inline.insert(
@@ -205,7 +233,7 @@ impl App {
             Action::HideImage(url) => {
                 preview.inline.remove(&url);
             }
-            Action::Thumbnail(id, url, result) if id == self.panel_mount => {
+            Action::Thumbnail(url, result) => {
                 if let Some(inline) = preview.inline.get_mut(&url) {
                     inline.result = Some(result);
                 }
@@ -276,14 +304,60 @@ impl App {
         Task::none()
     }
 
+    fn prepare_preview_swap(&mut self, id: u64) -> Task<Message> {
+        let panel = self.preview.as_mut().expect("mounted preview");
+        let Some(next) = panel.opening.as_mut().filter(|p| p.id == id) else {
+            return Task::none();
+        };
+        // A decoded handle is not necessarily drawable in the next frame.
+        let image = match next
+            .loaded
+            .as_ref()
+            .expect("load completed")
+            .as_ref()
+            .map(|f| &f.content)
+        {
+            Ok(Content::Picture(handle)) => Some(handle),
+            Ok(Content::Document {
+                view: View::Svg(Ok((handle, _))),
+                ..
+            }) if next.mode == Mode::Rendered => Some(handle),
+            Ok(Content::Pdf { .. }) => next
+                .page_image
+                .as_ref()
+                .expect("page rendered")
+                .as_ref()
+                .ok(),
+            _ => None,
+        };
+        if let Some(image) = image {
+            let (task, handle) = iced_runtime::image::allocate(image.clone())
+                .map(move |result| {
+                    Message::Preview(id, Action::ImageReady(result.map_err(|e| e.to_string())))
+                })
+                .abortable();
+            next.task = handle.abort_on_drop();
+            return task;
+        }
+        self.swap_preview();
+        Task::none()
+    }
+
+    fn swap_preview(&mut self) {
+        let panel = self.preview.as_mut().expect("mounted preview");
+        panel.current = panel.opening.take().expect("pending preview");
+        self.panel_mount += 1;
+        if matches!(self.context_menu, Some(ContextMenu::Preview)) {
+            self.context_menu = None;
+        }
+    }
+
     pub(super) fn preview_panel(&self) -> Element<'_, Message> {
-        let p = self.preview.as_ref().expect("mounted preview");
-        let name = p
-            .name
-            .as_deref()
-            .or_else(|| p.path.file_name())
-            .unwrap_or(p.path.as_os_str())
-            .to_string_lossy();
+        let panel = self.preview.as_ref().expect("mounted preview");
+        let p = &panel.current;
+        let id = p.id;
+        let msg = move |action| Message::Preview(id, action);
+        let name = p.filename();
         let tip = if p.copied_until.is_some() {
             column![text("Path copied").size(12)]
         } else {
@@ -344,12 +418,12 @@ impl App {
                             (page < *pages).then(|| page + 1),
                         ));
                     match &p.page_image {
-                        Some(Ok(handle)) => picture(handle),
+                        Some(Ok(handle)) => p.picture(handle),
                         Some(Err(error)) => text(format!("Could not render page {page}: {error}. Reload the PDF or open it in its default app.")).size(13).into(),
                         None => text(format!("Loading page {page}…")).size(13).style(theme::muted).into(),
                     }
                 }
-                Content::Picture(handle) => picture(handle),
+                Content::Picture(handle) => p.picture(handle),
                 Content::Unsupported => text("No built-in preview for this file.")
                     .size(13)
                     .style(theme::muted)
@@ -406,7 +480,7 @@ impl App {
                                     )
                                 })
                             })
-                            .on_action(|a| msg(Action::Editor(a)));
+                            .on_action(move |a| msg(Action::Editor(a)));
                         if let View::Text(Some(lines)) = view {
                             editor
                                 .highlight_with::<highlight::Prepared>(
@@ -432,10 +506,10 @@ impl App {
                                     theme::markdown_style(&self.preset().theme),
                                 ),
                                 &DocumentViewer(&p.inline),
-                            ))
+                            ).map(msg))
                             .height(Fill)
                             .into(),
-                            View::Svg(Ok((handle, size))) => container(container(picture(handle)).max_width(size.width).max_height(size.height)).center(Fill).into(),
+                            View::Svg(Ok((handle, size))) => container(container(p.picture(handle)).max_width(size.width).max_height(size.height)).center(Fill).into(),
                             View::Svg(Err(error)) => text(format!("Could not render SVG: {error}. Choose ⋯ → Show source to inspect it.")).size(13).into(),
                             View::Table { rows, .. } => csv_table(rows),
                             View::Text(_) => unreachable!("text always uses source view"),
@@ -453,7 +527,18 @@ impl App {
                 label,
             )
         };
+        let activity: Element<'_, Message> = match &panel.opening {
+            Some(next) => tooltip(
+                container(Icon::LoaderCircle.spinning(16., true)).center(HEADER_HEIGHT),
+                text(format!("Opening {}…", next.filename())).size(12),
+                tooltip::Position::Bottom,
+            )
+            .style(theme::footer_surface)
+            .into(),
+            None => space().width(HEADER_HEIGHT).into(),
+        };
         let header = header
+            .push(activity)
             .push(control(
                 Icon::ArrowUpRight,
                 if p.snapshot {
@@ -469,7 +554,9 @@ impl App {
     }
 
     pub(super) fn preview_popup(&self) -> Element<'_, Message> {
-        let p = self.preview.as_ref().expect("mounted preview");
+        let p = &self.preview.as_ref().expect("mounted preview").current;
+        let id = p.id;
+        let msg = move |action| Message::Preview(id, action);
         let choice = |icon: Icon, label: &'static str, action| {
             theme::button(icon.label(label, 13.))
                 .width(Fill)
@@ -510,35 +597,63 @@ impl App {
     }
 }
 
-fn picture(handle: &image::Handle) -> Element<'_, Message> {
-    image(handle.clone())
-        .width(Fill)
-        .height(Fill)
-        .content_fit(iced::ContentFit::Contain)
-        .into()
+impl State {
+    fn request_mut(&mut self, id: u64) -> Option<&mut Preview> {
+        if self.current.id == id {
+            Some(&mut self.current)
+        } else {
+            self.opening.as_mut().filter(|p| p.id == id)
+        }
+    }
+
+    pub(super) fn stop_loading(&mut self) {
+        self.opening = None;
+        self.current.task.abort();
+        for image in self.current.inline.values() {
+            image.task.abort();
+        }
+    }
 }
 
-impl State {
-    fn render_page(&mut self, mount: u64, page: u32) -> Task<Message> {
+impl Preview {
+    fn picture(&self, handle: &image::Handle) -> Element<'_, Message> {
+        if let Some(Err(error)) = &self.allocation {
+            return text(format!(
+                "Could not display image: {error}. Reload to retry."
+            ))
+            .size(13)
+            .into();
+        }
+        image(handle.clone())
+            .width(Fill)
+            .height(Fill)
+            .content_fit(iced::ContentFit::Contain)
+            .into()
+    }
+
+    fn filename(&self) -> std::borrow::Cow<'_, str> {
+        self.name
+            .as_deref()
+            .or_else(|| self.path.file_name())
+            .unwrap_or(self.path.as_os_str())
+            .to_string_lossy()
+    }
+
+    fn render_page(&mut self, page: u32) -> Task<Message> {
+        let id = self.id;
         self.mode = Mode::Page(page);
         self.page_request += 1;
         let request = self.page_request;
         self.page_image = None;
+        self.allocation = None;
         let path = self.path.clone();
         let (task, handle) = Task::perform(
             async move { pdf::render(&path, page).await.map_err(|e| format!("{e:#}")) },
-            move |result| msg(Action::PageRendered(mount, request, result)),
+            move |result| Message::Preview(id, Action::PageRendered(request, result)),
         )
         .abortable();
         self.task = handle.abort_on_drop();
         task
-    }
-
-    pub(super) fn stop_loading(&self) {
-        self.task.abort();
-        for image in self.inline.values() {
-            image.task.abort();
-        }
     }
 
     fn display_path(&self) -> std::borrow::Cow<'_, str> {
@@ -571,9 +686,9 @@ impl State {
 }
 
 struct DocumentViewer<'a>(&'a HashMap<String, InlineImage>);
-impl<'a> markdown::Viewer<'a, Message> for DocumentViewer<'a> {
-    fn on_link_click(url: String) -> Message {
-        msg(Action::Follow(url))
+impl<'a> markdown::Viewer<'a, Action> for DocumentViewer<'a> {
+    fn on_link_click(url: String) -> Action {
+        Action::Follow(url)
     }
     fn image(
         &self,
@@ -581,10 +696,10 @@ impl<'a> markdown::Viewer<'a, Message> for DocumentViewer<'a> {
         url: &'a String,
         _: &'a str,
         alt: &markdown::Text,
-    ) -> Element<'a, Message> {
+    ) -> Element<'a, Action> {
         let active = self.0.get(url);
-        let action = msg(Action::ShowImage(url.clone()));
-        let body: Element<'_, Message> = match active.map(|i| &i.result) {
+        let action = Action::ShowImage(url.clone());
+        let body: Element<'_, Action> = match active.map(|i| &i.result) {
             Some(Some(Ok(handle))) => {
                 let picture = theme::button(
                     container(image(handle.clone()).content_fit(iced::ContentFit::ScaleDown))
@@ -595,7 +710,7 @@ impl<'a> markdown::Viewer<'a, Message> for DocumentViewer<'a> {
                 .on_press(Self::on_link_click(url.clone()));
                 let hide = theme::button(text("Hide image").size(12))
                     .style(theme::text_button)
-                    .on_press(msg(Action::HideImage(url.clone())));
+                    .on_press(Action::HideImage(url.clone()));
                 return column![picture, hide].spacing(3).into();
             }
             Some(Some(Err(e))) => text(format!("Could not show image: {e} · Retry")).into(),
