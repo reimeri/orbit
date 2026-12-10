@@ -19,9 +19,9 @@ opens **Reload** and the source/preview switch for Markdown, SVG, and tables.
   **Show image** to expand local images independently and **Hide image** to
   collapse one. Remote image links ask for confirmation; opening the document
   does not fetch them.
-- **PNG, JPEG, WebP, GIF:** see a fitted image, using the first frame for
-  animations. Clicking an inline image thumbnail in *chat* still opens the
-  existing full-size viewer.
+- **PNG, JPEG, WebP, GIF:** images fit the panel. Multi-frame GIFs play
+  automatically; other raster formats show a still image. Inline chat thumbnails
+  stay still. Click one to open the full-size viewer.
 - **PDF:** use **←** and **→** in the header to move between pages. Orbit fits
   the selected page to the panel and renders only that page. Links such as
   `[chart](report.pdf#page=3)` open a specific page. **Reload** refreshes the

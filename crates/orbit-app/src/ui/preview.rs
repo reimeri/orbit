@@ -11,12 +11,15 @@ use super::*;
 use file::{Content, View};
 use iced::widget::{column, image, table};
 
+use tokio::time::Instant;
+
 const HEADER_HEIGHT: f32 = 32.;
 
 #[derive(Clone, Debug)]
 pub enum Action {
     Loaded(Result<Arc<file::File>, String>),
     ImageReady(Result<iced_runtime::image::Allocation, String>),
+    GifFrame(usize, Result<iced_runtime::image::Allocation, String>),
     ShowImage(String),
     HideImage(String),
     Thumbnail(String, Result<image::Handle, String>),
@@ -193,6 +196,11 @@ impl App {
                 if matches!(preview.loaded, Some(Ok(_))) && matches!(preview.mode, Mode::Page(_)) {
                     preview.mode = Mode::Rendered;
                 }
+                if let Some(Ok(file)) = &preview.loaded
+                    && let Content::Animation(frames) = &file.content
+                {
+                    return preview.upload_frame(0, Instant::now(), frames[0].1.clone());
+                }
                 return self.prepare_preview_swap(id);
             }
             Action::Page(page) => {
@@ -208,6 +216,36 @@ impl App {
                     preview.page_image = Some(result);
                     return self.prepare_preview_swap(id);
                 }
+            }
+            Action::GifFrame(index, result) => {
+                let next = match result {
+                    Ok(frame) => {
+                        preview.allocation = Some(Ok(frame));
+                        let file = preview.loaded.as_ref().unwrap().as_ref().unwrap();
+                        let Content::Animation(frames) = &file.content else {
+                            unreachable!("GIF upload for another file")
+                        };
+                        // Time from presentation so even a late upload gets its full delay.
+                        let end = Instant::now() + frames[index].0;
+                        let next = (index + 1) % frames.len();
+                        preview.upload_frame(next, end, frames[next].1.clone())
+                    }
+                    Err(error) if preview.allocation.is_some() => {
+                        self.notice = Some((
+                            format!("GIF playback stopped: {error}. Reload the preview to retry."),
+                            std::time::Instant::now(),
+                        ));
+                        Task::none()
+                    }
+                    Err(error) => {
+                        preview.allocation = Some(Err(error));
+                        Task::none()
+                    }
+                };
+                if panel.opening.as_ref().is_some_and(|p| p.id == id) {
+                    self.swap_preview();
+                }
+                return next;
             }
             Action::ImageReady(result) => {
                 preview.allocation = Some(result);
@@ -462,12 +500,13 @@ impl App {
                             (page < *pages).then(|| page + 1),
                         ));
                     match &p.page_image {
-                        Some(Ok(handle)) => p.picture(handle),
+                        Some(Ok(handle)) => p.picture(Some(handle)),
                         Some(Err(error)) => text(format!("Could not render page {page}: {error}. Reload the PDF or open it in its default app.")).size(13).into(),
                         None => text(format!("Loading page {page}…")).size(13).style(theme::muted).into(),
                     }
                 }
-                Content::Picture(handle) => p.picture(handle),
+                Content::Picture(handle) => p.picture(Some(handle)),
+                Content::Animation(_) => p.picture(None),
                 Content::Unsupported => text("No built-in preview for this file.")
                     .size(13)
                     .style(theme::muted)
@@ -578,7 +617,7 @@ impl App {
                             ).map(msg))
                             .height(Fill)
                             .into(),
-                            View::Svg(Ok((handle, size))) => container(container(p.picture(handle)).max_width(size.width).max_height(size.height)).center(Fill).into(),
+                            View::Svg(Ok((handle, size))) => container(container(p.picture(Some(handle))).max_width(size.width).max_height(size.height)).center(Fill).into(),
                             View::Svg(Err(error)) => text(format!("Could not render SVG: {error}. Choose ⋯ → Show source to inspect it.")).size(13).into(),
                             View::Table { rows, .. } => csv_table(rows),
                             View::Text(_) => unreachable!("text always uses source view"),
@@ -685,14 +724,45 @@ impl State {
 }
 
 impl Preview {
-    fn picture(&self, handle: &image::Handle) -> Element<'_, Message> {
-        if let Some(Err(error)) = &self.allocation {
-            return text(format!(
-                "Could not display image: {error}. Reload to retry."
-            ))
-            .size(13)
-            .into();
-        }
+    // Keep the displayed frame pinned while uploading just its successor. A
+    // large frame may not be drawable until the GPU allocation completes.
+    fn upload_frame(
+        &mut self,
+        index: usize,
+        target: Instant,
+        handle: image::Handle,
+    ) -> Task<Message> {
+        let id = self.id;
+        let (task, abort) = iced_runtime::image::allocate(handle)
+            .and_then(move |allocation| {
+                Task::perform(tokio::time::sleep_until(target), move |()| Ok(allocation))
+            })
+            .map(move |result| {
+                Message::Preview(
+                    id,
+                    Action::GifFrame(index, result.map_err(|e| e.to_string())),
+                )
+            })
+            .abortable();
+        self.task = abort.abort_on_drop();
+        task
+    }
+
+    fn picture(&self, fallback: Option<&image::Handle>) -> Element<'_, Message> {
+        let handle = match &self.allocation {
+            Some(Ok(frame)) => frame.handle(),
+            Some(Err(error)) => {
+                return text(format!(
+                    "Could not display image: {error}. Reload to retry."
+                ))
+                .size(13)
+                .into();
+            }
+            None => match fallback {
+                Some(handle) => handle,
+                None => return text("Loading…").size(13).style(theme::muted).into(),
+            },
+        };
         image(handle.clone())
             .width(Fill)
             .height(Fill)

@@ -421,3 +421,76 @@ async fn pdf_link_renders_the_requested_page_and_reloads_after_replacement() {
     let (w, h) = dimensions(&app);
     assert!(w < h);
 }
+
+#[tokio::test(start_paused = true)]
+async fn gif_playback_waits_for_upload_and_frame_delay_and_ignores_stale_frames() {
+    use iced::advanced::image::Renderer as _;
+    use iced_runtime::Action as Runtime;
+    use tokio::time::advance;
+
+    let dir = tempfile::tempdir().unwrap();
+    let still = dir.path().join("notes.txt");
+    let gif = dir.path().join("snapshot");
+    fs::write(&still, "notes").unwrap();
+    fs::write(&gif, include_bytes!("../../fixtures/media.gif")).unwrap();
+
+    let mut app = app();
+    let open = app.open_preview(still.clone(), None, Mode::Rendered);
+    drain(&mut app, open).await;
+    let open = app.open_preview(gif.clone(), None, Mode::Rendered);
+    let mut task = app.update(completion(open).await);
+    let renderer = crate::test_renderer::new(16.);
+    let mut displayed = Vec::new();
+    // Fixture delays are 70 and 230 ms. Withhold the first upload during
+    // replacement, then withhold frame one past its intended display time.
+    for (index, delay) in [(0, 0), (1, 70), (0, 230), (1, 70)] {
+        let mut stream = iced_runtime::task::into_stream(task).unwrap();
+        let Some(Runtime::Image(iced_runtime::image::Action::Allocate(handle, sender))) =
+            stream.next().await
+        else {
+            panic!("expected frame upload");
+        };
+        let wait = Duration::from_millis(delay);
+        if displayed.len() < 2 {
+            advance(wait + Duration::from_millis(229)).await;
+        }
+        if displayed.is_empty() {
+            assert_eq!(current(&app).path, still);
+        } else {
+            assert_eq!(current(&app).path, gif);
+            assert_eq!(
+                current(&app)
+                    .allocation
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .handle()
+                    .id(),
+                *displayed.last().unwrap()
+            );
+        }
+        let uploaded = Instant::now();
+        sender.send(renderer.load_image(&handle)).unwrap();
+        let Some(Runtime::Output(ready)) = stream.next().await else {
+            panic!("expected drawable frame");
+        };
+        if displayed.len() >= 2 {
+            // Tokio's paused clock jumps to the timer (millisecond resolution).
+            // A ready upload must not shorten the encoded delay.
+            assert!(uploaded.elapsed().abs_diff(wait) <= Duration::from_millis(1));
+            assert_eq!(handle.id(), displayed[index]);
+        }
+        if displayed.len() == 3 {
+            let open = app.open_preview(still.clone(), None, Mode::Rendered);
+            drain(&mut app, open).await;
+            dispatch(&mut app, ready).await;
+            assert_eq!(current(&app).path, still);
+            assert!(current(&app).allocation.is_none());
+            break;
+        }
+        task = app.update(ready);
+        displayed.push(handle.id());
+    }
+    assert_ne!(displayed[0], displayed[1]);
+}

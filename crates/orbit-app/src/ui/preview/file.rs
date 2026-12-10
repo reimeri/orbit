@@ -7,7 +7,10 @@ use std::{
     ffi::{OsStr, OsString},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const TEXT_BYTES: usize = 64 * 1024;
@@ -26,6 +29,7 @@ pub enum Content {
         pages: u32,
     },
     Picture(Handle),
+    Animation(Vec<(std::time::Duration, Handle)>),
     Document {
         source: Arc<str>,
         partial: bool,
@@ -100,17 +104,50 @@ pub async fn load(path: PathBuf, name: Option<OsString>) -> Result<File> {
             bytes,
             svg: vector,
         } => {
+            // Aborting a load cannot interrupt spawn_blocking. Let the GIF worker
+            // release its decoder permit between frames when the panel moves on.
+            let guard = CancelDecode::default();
+            let cancel = guard.0.clone();
             decode(move || {
                 let content = if vector {
                     svg_document(reader, bytes)?
                 } else {
-                    Content::Picture(raster_image(&image_bytes(reader, bytes)?, IMAGE_SIDE)?)
+                    raster_preview(&image_bytes(reader, bytes)?, &cancel)?
                 };
                 Ok(File { bytes, content })
             })
             .await
         }
     }
+}
+
+#[derive(Default)]
+struct CancelDecode(Arc<AtomicBool>);
+impl Drop for CancelDecode {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn raster_preview(data: &[u8], cancel: &AtomicBool) -> Result<Content> {
+    if image::guess_format(data).ok() != Some(image::ImageFormat::Gif) {
+        return Ok(Content::Picture(raster_image(data, IMAGE_SIDE)?));
+    }
+    let decoded = media::frames_from_bytes(data, cancel)?;
+    let mut frames = Vec::with_capacity(decoded.len());
+    for frame in decoded {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("Image decoding cancelled");
+        }
+        let pixels = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+            .expect("decoded RGBA frame");
+        frames.push((frame.delay, fitted_handle(pixels.into(), IMAGE_SIDE)));
+    }
+    Ok(if frames.len() == 1 {
+        Content::Picture(frames.pop().unwrap().1)
+    } else {
+        Content::Animation(frames)
+    })
 }
 
 fn raster_signature(data: &[u8]) -> bool {
@@ -179,17 +216,17 @@ pub async fn thumbnail(path: PathBuf) -> Result<Handle> {
 
 fn raster_image(data: &[u8], side: u32) -> Result<Handle> {
     let (image, _) = media::decode_image(data)?;
+    Ok(fitted_handle(image, side))
+}
+
+fn fitted_handle(image: image::DynamicImage, side: u32) -> Handle {
     let image = if image.width().max(image.height()) > side {
         image.thumbnail(side, side)
     } else {
         image
     }
     .into_rgba8();
-    Ok(Handle::from_rgba(
-        image.width(),
-        image.height(),
-        image.into_raw(),
-    ))
+    Handle::from_rgba(image.width(), image.height(), image.into_raw())
 }
 
 /// External editors may save in place. Never hand them an immutable chat snapshot.
