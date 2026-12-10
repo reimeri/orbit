@@ -101,12 +101,132 @@ async fn document_links_load_relative_to_file_and_source_is_read_only() {
     assert!(matches!(app.modal, Some(Modal::Link(_))));
 }
 
+#[tokio::test]
+async fn code_is_selectable_before_colors_and_keeps_selection_across_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("example.rs");
+    let line = "let value = 2;";
+    let wrapped = "comment ".repeat(120);
+    let source = format!(
+        "/*\n{wrapped}\n{}*/\n{line}",
+        format!("{line}\n").repeat(212)
+    );
+    fs::write(&path, &source).unwrap();
+
+    let mut app = app();
+    let anchor = 101;
+    let open = app.open_preview(path, None, Mode::Line(anchor));
+    drain(&mut app, open).await;
+    assert_eq!(current(&app).editor.text(), source);
+    assert_eq!(current(&app).editor.cursor().position.line, anchor - 1);
+    click(
+        &mut app,
+        Action::Editor(text_editor::Action::Select(text_editor::Motion::WordRight)),
+    )
+    .await;
+    let selection = current(&app).editor.cursor();
+    assert!(selection.selection.is_some());
+
+    // Mount a short viewport at the deep anchor. Its first redraw, not the
+    // file-load task or a guessed screenful at line zero, starts coloring.
+    let mut renderer = crate::test_renderer::new(16.);
+    let mut cache = Default::default();
+    let mut redraw = |app: &App| {
+        let mut ui = iced_runtime::UserInterface::build(
+            app.preview_panel(),
+            iced::Size::new(450., 240.),
+            std::mem::take(&mut cache),
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+        ui.update(
+            &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            ))],
+            iced::mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        ui.draw(
+            &mut renderer,
+            &app.theme(),
+            &Default::default(),
+            iced::mouse::Cursor::Unavailable,
+        );
+        cache = ui.into_cache();
+        messages
+    };
+    let spans = |app: &App, row: usize| {
+        current(app).editor.with_editor(|e| {
+            e.buffer().lines[row]
+                .attrs_list()
+                .spans_iter()
+                .map(|(range, _)| range.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let shown = redraw(&app)
+        .into_iter()
+        .find(|msg| matches!(msg, Message::Preview(_, Action::StartHighlight(_))))
+        .unwrap();
+    assert!(spans(&app, anchor - 1).is_empty());
+    let task = app.update(shown);
+    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+    let Some(iced_runtime::Action::Output(first)) = stream.next().await else {
+        panic!("missing visible highlight");
+    };
+    dispatch(&mut app, first).await;
+    redraw(&app);
+    let comment = spans(&app, anchor - 1);
+    assert!(!comment.is_empty());
+    assert!(spans(&app, anchor / 2).is_empty());
+    assert_eq!(current(&app).editor.cursor(), selection);
+
+    // Jump beyond the published prefix before delivering the rest of the colors.
+    let last = source.lines().count() - 1;
+    click(&mut app, Action::Follow(format!("#L{}", last + 1))).await;
+    redraw(&app);
+    assert!(spans(&app, last).is_empty());
+    while let Some(iced_runtime::Action::Output(update)) = stream.next().await {
+        dispatch(&mut app, update).await;
+    }
+    redraw(&app);
+    assert_eq!(spans(&app, last - 2), comment);
+    let code = spans(&app, last);
+    assert!(!code.is_empty() && code != comment);
+
+    // Earlier, previously offscreen rows must get painted when scrolling back.
+    click(&mut app, Action::Follow("#L2".into())).await;
+    redraw(&app);
+    // Wheel down within the wrapped comment. Rows immediately below it
+    // are now on screen, even though its logical index has not changed.
+    let rows = current(&app)
+        .editor
+        .with_editor(|e| e.buffer().lines[1].layout_opt().as_ref().unwrap().len());
+    click(
+        &mut app,
+        Action::Editor(text_editor::Action::Scroll {
+            lines: rows as i32 - 2,
+        }),
+    )
+    .await;
+    redraw(&app);
+    let visible = current(&app).editor.with_editor(|e| {
+        let b = e.buffer();
+        (b.scroll().line, b.layout_runs().last().unwrap().line_i)
+    });
+    assert!(visible.0 == 1 && visible.1 > 2);
+    assert_eq!(spans(&app, visible.1), comment);
+}
+
 #[tokio::test(start_paused = true)]
 async fn newer_preview_wins_and_deleted_file_can_be_reloaded() {
     let dir = tempfile::tempdir().unwrap();
-    let first = dir.path().join("first.txt");
+    let first = dir.path().join("first.rs");
     let next = dir.path().join("second.txt");
-    fs::write(&first, "first").unwrap();
+    let original = "let value = 2;\n".repeat(75);
+    fs::write(&first, &original).unwrap();
     let mut app = app();
     let task = app.open_preview(first.clone(), None, Mode::Rendered);
     drain(&mut app, task).await;
@@ -115,7 +235,14 @@ async fn newer_preview_wins_and_deleted_file_can_be_reloaded() {
     ::image::RgbaImage::from_pixel(2, 1, ::image::Rgba([1, 2, 3, 255]))
         .save(&image)
         .unwrap();
+    let coloring = control(&mut app, Action::StartHighlight(0..1));
+    let mut coloring = iced_runtime::task::into_stream(coloring).unwrap();
+    let Some(iced_runtime::Action::Output(batch)) = coloring.next().await else {
+        panic!("missing visible highlight");
+    };
+    dispatch(&mut app, batch).await;
     let task = app.open_preview(image.clone(), None, Mode::Rendered);
+    assert!(coloring.next().await.is_none());
     assert_eq!(
         copied_text(control(&mut app, Action::CopyPath)).await,
         first.to_str().unwrap()
@@ -123,7 +250,7 @@ async fn newer_preview_wins_and_deleted_file_can_be_reloaded() {
     let decoded = completion(task).await;
     let stale_control = Message::Preview(current(&app).id, Action::Menu);
     let upload = app.update(decoded);
-    assert_eq!(current(&app).editor.text(), "first");
+    assert_eq!(current(&app).editor.text(), original);
     drain(&mut app, upload).await;
     dispatch(&mut app, stale_control).await;
     assert!(app.context_menu.is_none());
@@ -157,13 +284,7 @@ async fn newer_preview_wins_and_deleted_file_can_be_reloaded() {
 async fn extensionless_attachment_uses_its_name_for_static_svg_or_tsv() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot");
-    let load = |name: Option<&str>| {
-        file::load(
-            path.clone(),
-            name.map(OsString::from),
-            iced_highlighter::Theme::InspiredGitHub,
-        )
-    };
+    let load = |name: Option<&str>| file::load(path.clone(), name.map(OsString::from));
     fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="9"><circle cx="4" cy="3" r="2"/></svg>"#).unwrap();
     let svg = load(Some("diagram.SVG")).await.unwrap();
     assert!(matches!(
@@ -175,7 +296,7 @@ async fn extensionless_attachment_uses_its_name_for_static_svg_or_tsv() {
     ));
     fs::write(&path, "<svg>").unwrap();
     assert!(matches!(load(Some("diagram.SVG")).await.unwrap().content,
-        Content::Document {source, view: View::Svg(Err(_)), ..} if source == "<svg>"));
+        Content::Document {source, view: View::Svg(Err(_)), ..} if &*source == "<svg>"));
     fs::write(&path, b"key\tdetail\na\t\"x,y\"\"z\ncontinued\"").unwrap();
     let copy = file::external_copy(&path, "report.tsv".as_ref(), dir.path()).unwrap();
     assert_eq!(fs::read(&copy).unwrap(), fs::read(&path).unwrap());
@@ -202,7 +323,7 @@ async fn extensionless_attachment_uses_its_name_for_static_svg_or_tsv() {
     ));
     fs::write(&path, "P1 fix the preview").unwrap();
     assert!(matches!(load(None).await.unwrap().content,
-        Content::Document { source, view: View::Text(_), .. } if source == "P1 fix the preview"));
+        Content::Document { source, view: View::Text(_), .. } if &*source == "P1 fix the preview"));
 }
 
 #[tokio::test]

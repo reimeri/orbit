@@ -21,6 +21,8 @@ pub enum Action {
     Thumbnail(String, Result<image::Handle, String>),
     Follow(String),
     Editor(text_editor::Action),
+    StartHighlight(std::ops::Range<usize>),
+    Highlighted(usize),
     Page(u32),
     PageRendered(u64, Result<image::Handle, String>),
     CopyPath,
@@ -53,6 +55,7 @@ pub(super) struct Preview {
     loaded: Option<Result<Arc<file::File>, String>>,
     editor: text_editor::Content,
     visible_lines: usize,
+    highlight: Option<highlight::Lines>,
     page_image: Option<Result<image::Handle, String>>,
     page_request: u64,
     allocation: Option<Result<iced_runtime::image::Allocation, String>>,
@@ -90,17 +93,9 @@ impl App {
         let id = self.preview_request;
         let input = path.clone();
         let filename = name.clone();
-        let background = self.preset().theme.palette().background;
-        let theme = if background.relative_contrast(Color::WHITE)
-            > background.relative_contrast(Color::BLACK)
-        {
-            iced_highlighter::Theme::Base16Ocean
-        } else {
-            iced_highlighter::Theme::InspiredGitHub
-        };
         let (task, handle) = Task::perform(
             async move {
-                file::load(input, filename, theme)
+                file::load(input, filename)
                     .await
                     .map(Arc::new)
                     .map_err(|e| format!("{e:#}"))
@@ -122,6 +117,7 @@ impl App {
             loaded: None,
             editor: text_editor::Content::new(),
             visible_lines: 0,
+            highlight: None,
             page_image: None,
             page_request: 0,
             allocation: None,
@@ -135,6 +131,9 @@ impl App {
             && panel.current.loaded.is_some()
         {
             // Leave the displayed widget tree (including scroll and selection) alone.
+            if panel.current.highlight.is_some() {
+                panel.current.task.abort();
+            }
             panel.opening = Some(next);
             self.context_menu = None;
         } else {
@@ -153,6 +152,9 @@ impl App {
             return Task::none();
         }
         let panel = self.preview.as_mut().expect("mounted preview");
+        if matches!(action, Action::StartHighlight(_)) && panel.opening.is_some() {
+            return Task::none();
+        }
         let Some(preview) = panel.request_mut(id) else {
             return Task::none();
         };
@@ -254,6 +256,47 @@ impl App {
                 return self.follow_link(dest);
             }
             Action::Editor(action) if !action.is_edit() => preview.editor.perform(action),
+            Action::StartHighlight(visible) if preview.highlight.is_none() => {
+                if let Some(Ok(file)) = &preview.loaded
+                    && let Content::Document {
+                        source,
+                        view: View::Text(Some(token)),
+                        ..
+                    } = &file.content
+                {
+                    let background = theme::preset(&self.catalog.settings.theme)
+                        .colors
+                        .background;
+                    let theme = if background.relative_contrast(Color::WHITE)
+                        > background.relative_contrast(Color::BLACK)
+                    {
+                        iced_highlighter::Theme::Base16Ocean
+                    } else {
+                        iced_highlighter::Theme::InspiredGitHub
+                    };
+                    let (lines, task) = highlight::Lines::start(
+                        source.clone(),
+                        iced_highlighter::Settings {
+                            token: token.clone(),
+                            theme,
+                        },
+                        visible,
+                    );
+                    let (task, handle) = task
+                        .map(move |n| Message::Preview(id, Action::Highlighted(n)))
+                        .abortable();
+                    preview.highlight = Some(lines);
+                    preview.task = handle.abort_on_drop();
+                    return task;
+                }
+            }
+            Action::Highlighted(ready) => {
+                preview
+                    .highlight
+                    .as_mut()
+                    .expect("active preview highlighter")
+                    .ready = ready;
+            }
             Action::Menu => {
                 self.file_completion.dismiss();
                 self.context_menu = Some(ContextMenu::Preview);
@@ -481,19 +524,33 @@ impl App {
                                 })
                             })
                             .on_action(move |a| msg(Action::Editor(a)));
-                        if let View::Text(Some(lines)) = view {
-                            editor
-                                .highlight_with::<highlight::Prepared>(
-                                    lines.clone(),
-                                    |format, theme| {
-                                        let mut style = *format;
-                                        style.color = style.color.map(|ink| {
-                                            theme::contrasting_ink(ink, theme::colors(theme).panel)
-                                        });
-                                        style
-                                    },
-                                )
-                                .into()
+                        if let View::Text(Some(_)) = view {
+                            let editor = editor.highlight_with::<highlight::Prepared>(
+                                p.highlight.clone(),
+                                |format, theme| {
+                                    let mut style = *format;
+                                    style.color = style.color.map(|ink| {
+                                        theme::contrasting_ink(ink, theme::colors(theme).panel)
+                                    });
+                                    style
+                                },
+                            );
+                            crate::transcript_viewport::observe_layout(
+                                editor.into(),
+                                move |_, _| {
+                                    let visible =
+                                        p.editor.with_editor(|editor| editor.visible_lines());
+                                    if let Some(lines) = &p.highlight {
+                                        lines.show(visible);
+                                        None
+                                    } else {
+                                        panel
+                                            .opening
+                                            .is_none()
+                                            .then(|| msg(Action::StartHighlight(visible)))
+                                    }
+                                },
+                            )
                         } else {
                             editor.into()
                         }

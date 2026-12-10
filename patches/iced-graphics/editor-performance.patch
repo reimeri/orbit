@@ -10,10 +10,17 @@
  version = "2.2"
 --- a/src/text/editor.rs
 +++ b/src/text/editor.rs
-@@ -38,6 +38,25 @@
+@@ -38,6 +38,32 @@
          buffer_from_editor(&self.internal().editor)
      }
  
++    /// Logical lines in the shaped viewport, including partially visible wrapped rows.
++    pub fn visible_lines(&self) -> std::ops::Range<usize> {
++        let buffer = self.buffer();
++        let start = buffer.scroll().line;
++        start..buffer.layout_runs().last().map_or(start, |row| row.line_i + 1)
++    }
++
 +    /// Scroll to a logical line and a fraction of its laid-out height, without
 +    /// moving the caret or shaping intervening offscreen lines.
 +    pub fn scroll_to(&mut self, line: usize, fraction: f32) {
@@ -36,36 +43,35 @@
      /// Creates a [`Weak`] reference to the [`Editor`].
      ///
      /// This is useful to avoid cloning the [`Editor`] when
-@@ -93,11 +112,10 @@
+@@ -93,11 +119,10 @@
              line_height: 1.0,
          });
  
 -        let mut font_system =
 -            text::font_system().write().expect("Write font system");
--
--        buffer.set_text(
--            font_system.raw(),
 +        let font_system =
 +            text::font_system().read().expect("Read font system");
-+
+ 
+-        buffer.set_text(
+-            font_system.raw(),
 +        buffer.set_text_unshaped(
              text,
              &cosmic_text::Attrs::new(),
              cosmic_text::Shaping::Advanced,
-@@ -188,6 +206,12 @@
-                     .collect();
+@@ -189,6 +214,12 @@
  
                  Selection::Range(regions)
-+            }
+             }
 +            // An edit followed by a seek may leave the caret line unshaped.
 +            // Visible lines are laid out by the buffer; don't shape an offscreen
 +            // caret just to draw it. Retain geometry for already cached lines.
 +            _ if buffer.lines[cursor.line].layout_opt().is_none() => {
 +                Selection::Range(Vec::new())
-             }
++            }
              _ => {
                  let line_height = buffer.metrics().line_height;
-@@ -575,38 +599,20 @@
+ 
+@@ -575,40 +606,22 @@
                  internal.topmost_line_changed = Some(0);
              }
  
@@ -98,8 +104,8 @@
 -                log::trace!("Updating `Wrap` strategy of `Editor`...");
 -
                  buffer.set_wrap(font_system.raw(), new_wrap);
--            }
--
+             }
+ 
 -            if new_bounds != internal.bounds {
 -                log::trace!("Updating size of `Editor`...");
 -
@@ -110,6 +116,60 @@
 -                );
 -
 -                internal.bounds = new_bounds;
-             }
- 
+-            }
+-
              if let Some(topmost_line_changed) =
+                 internal.topmost_line_changed.take()
+             {
+@@ -630,35 +643,13 @@
+         highlighter: &mut H,
+         format_highlight: impl Fn(&H::Highlight) -> highlighter::Format<Self::Font>,
+     ) {
+-        let internal = self.internal();
+-        let buffer = buffer_from_editor(&internal.editor);
+-
+-        let scroll = buffer.scroll();
+-        let mut window = (internal.bounds.height / buffer.metrics().line_height)
+-            .ceil() as i32;
+-
+-        let last_visible_line = buffer.lines[scroll.line..]
+-            .iter()
+-            .enumerate()
+-            .find_map(|(i, line)| {
+-                let visible_lines = line
+-                    .layout_opt()
+-                    .as_ref()
+-                    .expect("Line layout should be cached")
+-                    .len() as i32;
+-
+-                if window > visible_lines {
+-                    window -= visible_lines;
+-                    None
+-                } else {
+-                    Some(scroll.line + i)
+-                }
+-            })
+-            .unwrap_or(buffer.lines.len().saturating_sub(1));
+-
+         let current_line = highlighter.current_line();
++        if current_line >= self.buffer().lines.len() {
++            return;
++        }
++        let end = self.visible_lines().end;
+ 
+-        if current_line > last_visible_line {
++        if current_line >= end {
+             return;
+         }
+ 
+@@ -673,9 +664,9 @@
+ 
+         let attributes = text::to_attributes(font);
+ 
+         for line in &mut buffer_mut_from_editor(&mut internal.editor).lines
+-            [current_line..=last_visible_line]
++            [current_line..end]
+         {
+             let mut list = cosmic_text::AttrsList::new(&attributes);
+ 
+             for (range, highlight) in highlighter.highlight_line(line.text()) {

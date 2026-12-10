@@ -27,7 +27,7 @@ pub enum Content {
     },
     Picture(Handle),
     Document {
-        source: String,
+        source: Arc<str>,
         partial: bool,
         view: View,
     },
@@ -35,7 +35,7 @@ pub enum Content {
 }
 #[derive(Debug)]
 pub enum View {
-    Text(Option<super::highlight::Lines>),
+    Text(Option<String>),
     Markdown,
     Table {
         rows: Vec<Vec<String>>,
@@ -55,11 +55,7 @@ enum Prepared {
     },
 }
 
-pub async fn load(
-    path: PathBuf,
-    name: Option<OsString>,
-    theme: iced_highlighter::Theme,
-) -> Result<File> {
+pub async fn load(path: PathBuf, name: Option<OsString>) -> Result<File> {
     let prepared = tokio::task::spawn_blocking(move || {
         let file = orbit_core::open_regular(&path)?;
         let bytes = file.metadata()?.len();
@@ -87,7 +83,7 @@ pub async fn load(
         }
         let mut data = Vec::new();
         reader.take(TEXT_BYTES as u64 + 1).read_to_end(&mut data)?;
-        let content = document(&data, &ext, TEXT_BYTES, theme)?;
+        let content = document(&data, &ext, TEXT_BYTES)?;
         Ok(Prepared::Ready(File { bytes, content }))
     })
     .await??;
@@ -143,7 +139,7 @@ fn svg_document(mut reader: impl Read, bytes: u64) -> Result<Content> {
         })
         .map_err(|e| format!("{e:#}"));
     Ok(Content::Document {
-        source: source.to_owned(),
+        source: source.into(),
         partial: prefix.len() > TEXT_BYTES,
         view: View::Svg(image),
     })
@@ -247,12 +243,7 @@ fn text_sample(data: &[u8], limit: usize) -> Option<&str> {
     (!source.contains('\0')).then_some(source)
 }
 
-fn document(
-    data: &[u8],
-    ext: &str,
-    limit: usize,
-    theme: iced_highlighter::Theme,
-) -> Result<Content> {
+fn document(data: &[u8], ext: &str, limit: usize) -> Result<Content> {
     let Some(source) = text_sample(data, limit) else {
         return Ok(Content::Unsupported);
     };
@@ -291,14 +282,15 @@ fn document(
             }
         }
         _ => View::Text(
-            (!ext.is_empty()
+            (!source.is_empty()
+                && !ext.is_empty()
                 && !matches!(ext, "txt" | "log")
                 && source.lines().all(|l| !l.contains('\r') && l.len() <= 4096))
-            .then(|| super::highlight::prepare(source, ext, theme)),
+            .then(|| ext.to_owned()),
         ),
     };
     Ok(Content::Document {
-        source: source.to_owned(),
+        source: source.into(),
         partial,
         view,
     })
@@ -353,10 +345,9 @@ mod tests {
     use super::*;
     #[test]
     fn text_and_csv_samples_do_not_invent_characters_or_partial_records() {
-        let theme = iced_highlighter::Theme::InspiredGitHub;
-        let sample = document("abcλz".as_bytes(), "txt", 4, theme).unwrap();
+        let sample = document("abcλz".as_bytes(), "txt", 4).unwrap();
         assert!(
-            matches!(sample, Content::Document { source, partial: true, .. } if source == "abc")
+            matches!(sample, Content::Document { source, partial: true, .. } if &*source == "abc")
         );
         let csv = "name,note\na,\"x,y\"\nb,\"unfinished\nmore\"\n";
         let Content::Document {
@@ -365,7 +356,7 @@ mod tests {
                 partial: true,
             },
             ..
-        } = document(csv.as_bytes(), "csv", csv.find("more").unwrap(), theme).unwrap()
+        } = document(csv.as_bytes(), "csv", csv.find("more").unwrap()).unwrap()
         else {
             panic!("expected a sampled table")
         };

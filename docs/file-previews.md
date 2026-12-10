@@ -11,7 +11,8 @@ the filename to copy the path. **↗** opens the file in its default app; **⋯*
 opens **Reload** and the source/preview switch for Markdown, SVG, and tables.
 
 - **Text and code:** scroll, select, and copy UTF-8 source. Recognized code
-  extensions get syntax highlighting.
+  extensions open as plain text first. The visible lines and a small scroll
+  buffer receive color first; the rest of the sample is highlighted in the background.
 - **Markdown:** read the formatted document or choose **⋯ → Show source** to select
   and copy the original text. Links resolve relative to the document. Choose
   **Show image** to expand local images independently and **Hide image** to

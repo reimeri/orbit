@@ -63,6 +63,9 @@ first caused a new editor to shape its entire document with unbounded dimensions
 height without moving the cursor. It is used by Orbit's estimated-height scrollbar;
 ordinary wheel input and keyboard caret reveal still use native editor actions.
 
+The editor reports visible logical lines from the shaped layout runs. Highlight replay
+uses the same range, including rows below a partially scrolled wrapped line.
+
 When checking release benchmarks after a patch change, use the matching targeted
 invalidation, `cargo clean --release -p iced_graphics`, as well as re-entering
 `nix develop`. Debug and release artifacts are separate.
