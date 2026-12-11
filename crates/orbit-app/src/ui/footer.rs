@@ -2,6 +2,9 @@
 use super::*;
 use iced::widget::column;
 
+const ACTIVITY_INSET: f32 = 14.;
+const ACTIVITY_LANE: f32 = ACTIVITY_INSET + usage_panel::WIDTH + 12.;
+
 impl App {
     pub(super) fn sidebar_width(&self) -> f32 {
         self.catalog
@@ -186,44 +189,42 @@ impl App {
             .into()
     }
 
+    fn activity_fits(width: f32) -> bool {
+        width >= 2. * ACTIVITY_INSET + usage_panel::WIDTH + crate::scrollbar::GUTTER
+    }
+
     pub(super) fn new_session(&self) -> Element<'_, Message> {
         if self.account.is_none() {
             return self.welcome_card();
         }
         widget::responsive(|size| {
-            const INSET: f32 = 24.;
-            const GAP: f32 = 12.;
-            const MIN_PICKER: f32 = 240.;
             const MAX_PICKER: f32 = 580.;
-            const RAIL_GAP: f32 = 4.;
-            let activity_lane =
-                DIVIDER_OVERLAP + usage_panel::RAIL_WIDTH + RAIL_GAP + usage_panel::WIDTH + GAP;
-            let wide = self.harness.is_some() && size.width >= MIN_PICKER + 2. * activity_lane;
-            // Reserve the expanded lane in both states so the picker doesn't jump.
-            let margin = if wide { activity_lane } else { INSET };
-            let picker_width = (size.width - 2. * margin).clamp(0., MAX_PICKER);
             let gutter = crate::scrollbar::GUTTER;
-            let mut activity = row![].spacing(RAIL_GAP).align_y(iced::Center);
-            if wide {
-                let collapsed = self.usage_collapsed();
-                activity = activity
-                    .padding(iced::Padding::ZERO.left(DIVIDER_OVERLAP))
-                    .push(usage_panel::toggle(collapsed));
-                if !collapsed {
-                    activity = activity.push(
+            // Keep the picker centered and the same width when Activity opens.
+            let picker_width =
+                (size.width - 2. * ACTIVITY_LANE).clamp(usage_panel::WIDTH, MAX_PICKER);
+            let picker = container(scroll(self.project_picker()).width(picker_width + gutter))
+                .center_y(Fill)
+                .padding([24, 0]);
+            let activity =
+                (Self::activity_fits(size.width) && !self.usage_collapsed()).then(|| {
+                    container(
                         scroll(usage_panel::view(self.usage_summary.as_ref()))
                             .width(usage_panel::WIDTH + gutter),
-                    );
-                }
+                    )
+                    .padding(iced::Padding::new(ACTIVITY_INSET).right(0.))
+                });
+            let left = (size.width - picker_width) / 2.;
+            if left >= ACTIVITY_LANE {
+                row![container(activity).width(left).align_bottom(Fill), picker].into()
+            } else {
+                // In a narrow window, leave both lists independently scrollable.
+                column![
+                    container(picker).center_x(Fill).padding([0, 14]),
+                    activity.map(|panel| panel.max_height(size.height / 2.)),
+                ]
+                .into()
             }
-            row![
-                container(activity).width((size.width - picker_width) / 2.),
-                scroll(self.project_picker()).width(picker_width + gutter)
-            ]
-            .padding([INSET, 0.])
-            .height(Fill)
-            .align_y(iced::Center)
-            .into()
         })
         .into()
     }
@@ -299,27 +300,32 @@ impl App {
     pub(super) fn footer_content(&self, width: f32) -> Element<'_, Message> {
         let colors = &self.preset().colors;
         let Some(session) = self.current() else {
-            return container(
-                row![
-                    text("Orbit")
-                        .size(11)
-                        .style(theme::muted)
-                        .wrapping(text::Wrapping::None),
-                    space().width(Fill),
-                    text(if self.account.is_some() {
-                        "ChatGPT connected"
-                    } else {
-                        "Not signed in"
-                    })
+            let connected = self.account.is_some();
+            let activity = (connected && Self::activity_fits(width))
+                .then(|| usage_panel::toggle(self.usage_collapsed()));
+            let status = if connected {
+                "ChatGPT connected"
+            } else {
+                "Not signed in"
+            };
+            let footer = row![
+                activity,
+                space().width(Fill),
+                text(status)
                     .size(11)
                     .style(theme::muted)
                     .wrapping(text::Wrapping::None),
-                ]
-                .align_y(iced::Center),
-            )
-            .padding([9, 14])
-            .height(36)
-            .into();
+            ]
+            .align_y(iced::Center);
+            return container(footer)
+                .padding(
+                    iced::Padding::ZERO
+                        .left(ACTIVITY_INSET - 8.)
+                        .right(ACTIVITY_INSET)
+                        .bottom(4),
+                )
+                .center_y(FOOTER_HEIGHT)
+                .into();
         };
         let conversation = self.harness.as_ref().and_then(|h| h.get(&session.id));
         let turn_usage = conversation

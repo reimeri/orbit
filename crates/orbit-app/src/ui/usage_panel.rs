@@ -4,26 +4,26 @@ use iced::widget::column;
 use orbit_core::store::activity::{DAYS, Summary};
 
 pub(super) const WIDTH: f32 = 280.;
-pub(super) const RAIL_WIDTH: f32 = 30.;
 
 pub(super) fn toggle(collapsed: bool) -> Element<'static, Message> {
-    let glyphs = column![
-        text(if collapsed { "›" } else { "‹" }).size(18),
-        Icon::Activity.view(18.),
-    ]
-    .align_x(iced::Center)
-    .spacing(4);
-    icon_tip(
-        theme::button(container(glyphs).center_x(RAIL_WIDTH).center_y(80))
-            .padding(0)
-            .style(theme::text_button)
-            .on_press(Message::ToggleUsagePanel),
-        if collapsed {
-            "Expand activity"
-        } else {
-            "Collapse activity"
-        },
+    let chevron = if collapsed {
+        Icon::ChevronUp
+    } else {
+        Icon::ChevronDown
+    };
+    theme::button(
+        row![
+            Icon::Activity.view(14.),
+            text("Activity").size(12),
+            chevron.view(12.)
+        ]
+        .spacing(6)
+        .align_y(iced::Center),
     )
+    .padding([6, 8])
+    .style(theme::text_button)
+    .on_press(Message::ToggleUsagePanel)
+    .into()
 }
 
 impl App {

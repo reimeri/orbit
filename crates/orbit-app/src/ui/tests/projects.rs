@@ -164,10 +164,30 @@ async fn new_session_shows_projects_and_activity_only_while_connected() {
     });
     dispatch(&mut app, Message::UsageSummary(Err(activity.into()))).await;
 
-    let check = |app: &App, projects_visible, activity_visible| {
-        let view = displayed_text(app.new_session(), iced::Size::new(1200., 800.));
-        assert_eq!(view.contains(project), projects_visible);
-        assert_eq!(view.contains(activity), activity_visible);
+    let mut renderer = header_renderer();
+    let mut check = |app: &App, connected, expanded| {
+        for width in [570., 1100.] {
+            let view = displayed_text(app.new_session(), Size::new(width, 520.));
+            assert_eq!(view.contains(project), connected);
+            assert_eq!(view.contains(activity), expanded);
+
+            // The footer toggle must be reachable in both the stacked and side-by-side layouts.
+            let mut ui = iced_runtime::UserInterface::build(
+                app.footer(),
+                Size::new(width, FOOTER_HEIGHT),
+                Default::default(),
+                &mut renderer,
+            );
+            let mut bounds = UiBounds::default();
+            ui.operate(&renderer, &mut bounds);
+            let can_toggle = bounds.labels.iter().any(|(_, label)| {
+                matches!(
+                    click_at(&mut ui, &mut renderer, label.center()).as_slice(),
+                    [Message::ToggleUsagePanel]
+                )
+            });
+            assert_eq!(can_toggle, connected);
+        }
     };
     check(&app, false, false);
     dispatch(&mut app, Message::LoggedIn(Ok("fixture account".into()))).await;
