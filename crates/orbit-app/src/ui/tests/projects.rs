@@ -122,6 +122,62 @@ async fn project_management_persists_names_stash_and_deletes_without_touching_fi
 }
 
 #[tokio::test]
+async fn welcome_sign_in_remains_clickable_with_side_panels_open() {
+    let mut app = app();
+    let mut renderer = header_renderer();
+    for narrow in [false, true] {
+        if narrow {
+            app.window_width = 860.;
+            app.catalog.settings.sidebar_width = 340.;
+            app.catalog.settings.settings_width = 425.;
+            app.right_panel = Some(RightPanel::Settings);
+        }
+        let width = app.center_dimensions().1;
+        let mut ui = iced_runtime::UserInterface::build(
+            app.new_session(),
+            Size::new(width, 540.),
+            Default::default(),
+            &mut renderer,
+        );
+        // Hit-test the centered action without depending on its label or vertical
+        // position. Inspect the event only; don't launch a browser or start OAuth.
+        assert!((0..540).step_by(10).any(|y| {
+            let point = iced::Point::new(width / 2., y as f32);
+            matches!(
+                click_at(&mut ui, &mut renderer, point).as_slice(),
+                [Message::Login]
+            )
+        }));
+    }
+}
+
+#[tokio::test]
+async fn new_session_shows_projects_and_activity_only_while_connected() {
+    let mut app = app();
+    let project = "observatory";
+    let activity = "fixture activity read error";
+    app.catalog.projects.push(Project {
+        path: PathBuf::from(project),
+        display_name: None,
+        favorite: false,
+        stashed: false,
+    });
+    app.catalog.usage_collapsed = false;
+    dispatch(&mut app, Message::UsageSummary(Err(activity.into()))).await;
+
+    let check = |app: &App, visible| {
+        let view = displayed_text(app.new_session(), iced::Size::new(1200., 800.));
+        assert_eq!(view.contains(project), visible);
+        assert_eq!(view.contains(activity), visible);
+    };
+    check(&app, false);
+    dispatch(&mut app, Message::LoggedIn(Ok("fixture account".into()))).await;
+    check(&app, true);
+    dispatch(&mut app, Message::Account(None)).await;
+    check(&app, false);
+}
+
+#[tokio::test]
 async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
     use iced_runtime::{UserInterface, user_interface::Cache};
     let mut app = app();

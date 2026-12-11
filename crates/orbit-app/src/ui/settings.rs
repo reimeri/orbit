@@ -272,6 +272,52 @@ impl App {
         table
     }
 
+    pub(super) fn sign_in_controls(&self, compact: bool) -> Element<'_, Message> {
+        if self.login_cancel.is_none() {
+            let login = self.harness.as_ref().map(|_| Message::Login);
+            let label = "Sign in with ChatGPT";
+            if compact {
+                return super::rail_button(Icon::LogIn.view(18.), label, true, login);
+            }
+            return theme::button(Icon::LogIn.label(label, 14.))
+                .style(theme::primary)
+                .padding([8, 12])
+                .on_press_maybe(login)
+                .into();
+        }
+
+        let copy = self
+            .login_url
+            .as_ref()
+            .map(|url| Message::Copy(url.clone()));
+        let copy_label = "Copy login URL";
+        let cancel_label = "Cancel login";
+        if compact {
+            return column![]
+                .push(copy.map(|m| super::rail_button(Icon::Copy.view(18.), copy_label, false, m)))
+                .push(super::rail_button(
+                    Icon::X.view(18.),
+                    cancel_label,
+                    false,
+                    Message::CancelLogin,
+                ))
+                .spacing(6)
+                .into();
+        }
+        column![
+            text("Finish sign-in in your browser.").size(14),
+            row![]
+                .push(copy.map(|m| theme::action(copy_label).on_press(m)))
+                .push(theme::cancel(cancel_label).on_press(Message::CancelLogin))
+                .spacing(6)
+                .wrap()
+                .align_x(Center)
+        ]
+        .spacing(8)
+        .align_x(Center)
+        .into()
+    }
+
     fn account_settings(&self) -> Column<'_, Message> {
         let subscription: Element<'_, Message> = if let Some(account) = &self.account {
             row![
@@ -291,28 +337,8 @@ impl App {
             .spacing(8)
             .align_y(Center)
             .into()
-        } else if self.login_cancel.is_some() {
-            let copy = self.login_url.as_ref().map(|url| {
-                theme::action("Copy login URL")
-                    .on_press(Message::Copy(url.clone()))
-                    .style(theme::secondary)
-            });
-            column![
-                text("Finish sign-in in your browser.").size(14),
-                row![]
-                    .push(copy)
-                    .push(theme::cancel("Cancel login").on_press(Message::CancelLogin))
-                    .spacing(6)
-                    .wrap()
-            ]
-            .spacing(8)
-            .into()
         } else {
-            theme::button(Icon::LogIn.label("Sign in with ChatGPT", 14.))
-                .style(theme::primary)
-                .padding([8, 12])
-                .on_press_maybe(self.harness.as_ref().map(|_| Message::Login))
-                .into()
+            self.sign_in_controls(false)
         };
         let configured = self.api_key_configured;
         let key = text_input(

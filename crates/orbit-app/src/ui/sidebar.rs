@@ -452,19 +452,6 @@ impl App {
                 .height((self.sidebar_list.total() - self.sidebar_list.prefix(range.end)).max(0.))
                 .into(),
         ));
-        if self.sessions.is_empty() {
-            rows.push((
-                usize::MAX - 2,
-                false,
-                container(
-                    text("Your sessions will appear here.")
-                        .size(13)
-                        .style(theme::muted),
-                )
-                .padding([0., SIDEBAR_CONTENT_PADDING])
-                .into(),
-            ));
-        }
         let rows = crate::keyed_column::animated_column(rows);
         let sessions = scroll(rows)
             .id("sessions")

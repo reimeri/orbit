@@ -153,7 +153,43 @@ impl App {
             .into()
     }
 
+    fn welcome_card(&self) -> Element<'_, Message> {
+        // Fully expanded side panels can leave only enough room for icons.
+        let width = self.center_dimensions().1;
+        if width < 200. {
+            return container(self.sign_in_controls(true)).center(Fill).into();
+        }
+
+        // 128 px rendition of assets/icon/orbit.png for high-DPI displays.
+        static LOGO: std::sync::LazyLock<widget::image::Handle> = std::sync::LazyLock::new(|| {
+            widget::image::Handle::from_bytes(include_bytes!("../icons/orbit.png").as_slice())
+        });
+        let intro = column![
+            widget::image(LOGO.clone()).width(56).height(56),
+            theme::primary_label("Welcome to Orbit").size(24).center(),
+        ]
+        .spacing(16)
+        .align_x(iced::Center);
+        let inset = if width < 320. { 8. } else { 16. };
+        let welcome = container(
+            column![intro, self.sign_in_controls(false)]
+                .spacing(24)
+                .align_x(iced::Center)
+                .width(Fill),
+        )
+        .padding([32., 2. * inset])
+        .max_width(392)
+        .style(card);
+        container(scroll(container(welcome).center_x(Fill)))
+            .padding(iced::Padding::new(inset).left(inset + crate::scrollbar::GUTTER))
+            .center(Fill)
+            .into()
+    }
+
     pub(super) fn new_session(&self) -> Element<'_, Message> {
+        if self.account.is_none() {
+            return self.welcome_card();
+        }
         widget::responsive(|size| {
             const INSET: f32 = 24.;
             const GAP: f32 = 12.;
@@ -244,24 +280,6 @@ impl App {
                 text("Add a local folder to begin. Orbit can read and edit files and run commands in your projects.")
                     .size(13)
                     .style(theme::muted),
-            );
-        }
-        if self.account.is_none() {
-            content = content.push(
-                container(
-                    column![
-                        text("Connect your ChatGPT subscription").size(16),
-                        text("Sign in from Settings. Your login is saved securely in your private orbit configuration directory.")
-                            .size(13)
-                            .style(theme::muted),
-                        theme::button(Icon::Settings.label("Open Settings", 16.))
-                            .on_press(Message::ToggleSettings)
-                            .style(theme::text_button)
-                    ]
-                    .spacing(10),
-                )
-                .padding(18)
-                .style(card),
             );
         }
         content.width(Fill).into()

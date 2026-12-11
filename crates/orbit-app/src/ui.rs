@@ -3572,6 +3572,12 @@ impl App {
                     ),
                     account_limits::poll,
                 ));
+                if self.current().is_none() && !self.catalog.usage_collapsed {
+                    subscriptions.push(Subscription::run_with(
+                        (Updates(harness.clone()), self.focus.clone()),
+                        usage_panel::summaries,
+                    ));
+                }
                 if self.right_panel == Some(RightPanel::Settings)
                     && self.settings_tab == SettingsTab::Account
                 {
@@ -3596,12 +3602,6 @@ impl App {
                 .push(iced::time::every(Duration::from_secs(60)).map(|_| Message::AgeTick));
             subscriptions
                 .push(iced::time::every(Duration::from_secs(3600)).map(|_| Message::PruneActivity));
-            if self.current().is_none() && !self.catalog.usage_collapsed {
-                subscriptions.push(Subscription::run_with(
-                    (Updates(harness.clone()), self.focus.clone()),
-                    usage_panel::summaries,
-                ));
-            }
             // Only the selected turn and mounted Working rows use the activity clock.
             if running
                 || mounted_rows

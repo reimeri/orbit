@@ -6,6 +6,7 @@ use iced_runtime::{UserInterface, user_interface::Cache};
 #[tokio::test]
 async fn outside_mouse_presses_blur_browser_controls() {
     let mut app = app();
+    dispatch(&mut app, Message::Account(Some("fixture account".into()))).await;
     let project = PathBuf::from("/divider-focus");
     app.catalog.projects.push(Project {
         path: project.clone(),
