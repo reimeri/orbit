@@ -30,7 +30,7 @@ pub(super) struct Index {
     descendants: HashMap<String, HashMap<String, usize>>,
 }
 impl Index {
-    pub(super) fn build(sessions: &[SessionSummary]) -> Self {
+    pub(super) fn build(sessions: &[Arc<SessionSummary>]) -> Self {
         let mut index = Self::default();
         let mut members = HashMap::<&str, Vec<usize>>::new();
         for (i, s) in sessions.iter().enumerate() {
@@ -43,6 +43,9 @@ impl Index {
                     .entry(o.entry.clone())
                     .or_default() += 1;
             }
+        }
+        if members.is_empty() {
+            return index;
         }
         for (i, s) in sessions.iter().enumerate() {
             if let Some(family) = members.get_mut(s.id.as_str()) {

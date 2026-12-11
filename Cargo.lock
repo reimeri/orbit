@@ -2938,6 +2938,7 @@ dependencies = [
  "ignore",
  "im",
  "image",
+ "indexmap",
  "memchr",
  "nix 0.30.1",
  "notify",

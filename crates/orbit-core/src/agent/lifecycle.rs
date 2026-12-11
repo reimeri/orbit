@@ -65,12 +65,7 @@ impl Harness {
         let local = (!project_deletion).then(|| self.library.read().expect("library lock"));
         let parents: HashSet<String> = match target {
             Deletion::Session(session) => {
-                if !self
-                    .summaries
-                    .lock()
-                    .expect("summary lock")
-                    .contains_key(session)
-                {
+                if !self.contains_session(session) {
                     bail!("Session not found: {session}");
                 }
                 if self.family_id(session) != session {
@@ -82,7 +77,7 @@ impl Harness {
                 .summaries()
                 .into_iter()
                 .filter(|s| s.child.is_none() && catalog.project_origin(&s.project) == project)
-                .map(|s| s.id)
+                .map(|s| s.id.clone())
                 .collect(),
         };
         let mut ordered_parents: Vec<_> = parents.iter().collect();
@@ -159,7 +154,7 @@ impl Harness {
                 .lock()
                 .expect("conversations lock")
                 .remove(id);
-            self.summaries.lock().expect("summary lock").remove(id);
+            self.summaries.lock().expect("summary lock").swap_remove(id);
         }
         for parent in &parents {
             self.run_index().forget_family(parent);

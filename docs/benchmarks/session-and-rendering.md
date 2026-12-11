@@ -6,6 +6,28 @@ The measurements are historical. The storage example and launch script remain
 available; the old ignored timing tests and their instrumentation have been
 retired. The current regression tests check behavior rather than elapsed time.
 
+## Sidebar updates
+
+A temporary driver compared `a2ab1d0` with the shared-summary and grouped-search
+changes in the pinned **debug** build. Each run used 10,000 synthetic cold
+summaries across 27 projects (one quarter deferred) and one resident session
+in isolated storage. Times are medians of three batch averages.
+
+| UI work | Before | After |
+| --- | ---: | ---: |
+| Catalog refresh with unchanged order | 18.77 ms | 6.63 ms |
+| Moving one session between oldest and newest | 18.88 ms | 9.07 ms |
+| Search update, including clearing the query | 6.62 ms | 2.30 ms |
+
+The cold summaries started in SQLite’s recency order. After initial refresh,
+each batch alternated the resident session’s timestamp between oldest and
+newest for 36 refreshes, then left it unchanged for 35 more. Stop on the
+idle session triggered each catalog revision. Finally, the driver typed
+`refactor` one character at a time and cleared the search, eight times.
+The measurements include state updates and creation of scroll tasks, not
+task execution, rendering, disk loads or frame presentation. They do not
+measure release latency or a library with many simultaneously changing rows.
+
 ## Background-work cleanup
 
 A local release comparison of `80f56f4` (before Phase 1) and `b159767`

@@ -351,7 +351,8 @@ pub(crate) fn is_tool_call(item: &Value) -> bool {
     )
 }
 
-fn validate_output_item(item: &Value) -> Result<()> {
+/// Return the validated call ID for tools, and None for non-executable output.
+fn validate_output_item(item: &Value) -> Result<Option<&str>> {
     item["type"].as_str().context("Output item missing type")?;
     if item["type"] == "message" {
         for part in item["content"]
@@ -373,29 +374,31 @@ fn validate_output_item(item: &Value) -> Result<()> {
         }
     }
     if is_tool_call(item) {
-        for field in [
-            "call_id",
-            "name",
-            if item["type"] == "custom_tool_call" {
-                "input"
-            } else {
-                "arguments"
-            },
-        ] {
-            item[field]
-                .as_str()
-                .with_context(|| format!("Completed tool call missing {field}"))?;
-        }
-        if item["call_id"] == ""
-            || item["name"] == ""
+        let call_id = item["call_id"]
+            .as_str()
+            .context("Completed tool call missing call_id")?;
+        let name = item["name"]
+            .as_str()
+            .context("Completed tool call missing name")?;
+        let input = if item["type"] == "custom_tool_call" {
+            "input"
+        } else {
+            "arguments"
+        };
+        item[input]
+            .as_str()
+            .with_context(|| format!("Completed tool call missing {input}"))?;
+        if call_id.is_empty()
+            || name.is_empty()
             || item
                 .get("status")
                 .is_some_and(|status| status != "completed")
         {
             bail!("Invalid or incomplete tool call; earlier completed calls may have executed");
         }
+        return Ok(Some(call_id));
     }
-    Ok(())
+    Ok(None)
 }
 
 impl ResponseStream<'_> {
@@ -416,22 +419,18 @@ impl ResponseStream<'_> {
         item: Value,
         emit: &(dyn Fn(Delta) + Send + Sync),
     ) -> Result<()> {
-        validate_output_item(&item)?;
-        if is_tool_call(&item)
-            && self
-                .previous_calls
-                .contains(item["call_id"].as_str().expect("validated call"))
-        {
-            bail!("ChatGPT reused a tool call ID from history. The call was not executed again.");
-        }
         if let Some(previous) = self.completed_items.get(&index) {
             if previous != &item {
                 bail!("Provider changed an already completed output item");
             }
             return Ok(());
         }
-        if is_tool_call(&item) {
-            let call_id = item["call_id"].as_str().expect("validated call");
+        if let Some(call_id) = validate_output_item(&item)? {
+            if self.previous_calls.contains(call_id) {
+                bail!(
+                    "ChatGPT reused a tool call ID from history. The call was not executed again."
+                );
+            }
             if !self.completed_call_ids.insert(call_id.to_owned()) {
                 bail!("Provider returned duplicate tool call IDs");
             }
@@ -440,9 +439,48 @@ impl ResponseStream<'_> {
         emit(Delta::OutputItem { index, item });
         Ok(())
     }
+
+    /// The terminal event can supply items whose individual done events never arrived.
+    /// Check the entire batch before releasing any more executable calls.
+    fn reconcile_output(
+        &self,
+        output: &[Value],
+        emit: &(dyn Fn(Delta) + Send + Sync),
+    ) -> Result<()> {
+        for (&index, item) in &self.completed_items {
+            if output.get(index) != Some(item) {
+                bail!(
+                    "Completed response disagrees with an already received output item. Earlier tools may have executed; inspect their results before retrying."
+                );
+            }
+        }
+        let mut pending_ids = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        for (index, item) in output.iter().enumerate() {
+            if self.completed_items.contains_key(&index) {
+                continue;
+            }
+            if let Some(id) = validate_output_item(item)?
+                && (self.previous_calls.contains(id)
+                    || self.completed_call_ids.contains(id)
+                    || !pending_ids.insert(id))
+            {
+                bail!("Provider returned duplicate tool call IDs");
+            }
+            pending.push((index, item));
+        }
+        for (index, item) in pending {
+            emit(Delta::OutputItem {
+                index,
+                item: item.clone(),
+            });
+        }
+        Ok(())
+    }
+
     fn event(
         &mut self,
-        event: Value,
+        mut event: Value,
         emit: &(dyn Fn(Delta) + Send + Sync),
         now: Instant,
     ) -> Result<Option<Response>> {
@@ -471,29 +509,30 @@ impl ResponseStream<'_> {
             "response.output_text.delta"
             | "response.refusal.delta"
             | "response.reasoning_summary_text.delta" => {
-                let id = event["item_id"]
-                    .as_str()
-                    .context("Text delta missing item ID")?;
-                let text = event["delta"].as_str().context("Text delta missing text")?;
+                let Value::String(id) = event["item_id"].take() else {
+                    bail!("Text delta missing item ID");
+                };
+                let Value::String(mut text) = event["delta"].take() else {
+                    bail!("Text delta missing text");
+                };
                 let reasoning = event["type"] == "response.reasoning_summary_text.delta";
-                let mut text = text.to_owned();
                 if reasoning {
                     let index = event["summary_index"]
                         .as_u64()
                         .context("Reasoning summary delta missing summary index")?;
                     // Deltas within a part concatenate verbatim; distinct parts
                     // need the same separator used by completed-text reconciliation.
-                    if let Some(previous) = self.summary_indices.get_mut(id) {
+                    if let Some(previous) = self.summary_indices.get_mut(&id) {
                         if *previous != index {
                             *previous = index;
                             text.insert(0, '\n');
                         }
                     } else {
-                        self.summary_indices.insert(id.into(), index);
+                        self.summary_indices.insert(id.clone(), index);
                     }
                 }
                 emit(Delta::Text {
-                    id: id.into(),
+                    id,
                     text,
                     reasoning,
                 });
@@ -502,52 +541,17 @@ impl ResponseStream<'_> {
                 let index = event["output_index"]
                     .as_u64()
                     .context("Completed output item missing output index")?;
-                self.complete_item(usize::try_from(index)?, event["item"].clone(), emit)?;
+                self.complete_item(usize::try_from(index)?, event["item"].take(), emit)?;
             }
             "response.completed" => {
-                let response = &event["response"];
+                let response = &mut event["response"];
                 if response["status"] != "completed" {
                     bail!("Provider did not complete the response");
                 }
-                let output = response["output"]
-                    .as_array()
-                    .context("Completed response missing output")?
-                    .clone();
-                // Validate the whole reconciliation before releasing any remaining calls.
-                for (&index, item) in &self.completed_items {
-                    if output.get(index) != Some(item) {
-                        bail!(
-                            "Completed response disagrees with an already received output item. Earlier tools may have executed; inspect their results before retrying."
-                        );
-                    }
-                }
-                let mut call_ids = self.completed_call_ids.clone();
-                let mut pending = Vec::new();
-                for (index, item) in output.iter().enumerate() {
-                    if self.completed_items.contains_key(&index) {
-                        continue;
-                    }
-                    validate_output_item(item)?;
-                    if is_tool_call(item) {
-                        let call_id = item["call_id"].as_str().expect("validated call");
-                        if self.previous_calls.contains(call_id)
-                            || !call_ids.insert(call_id.to_owned())
-                        {
-                            bail!("Provider returned duplicate tool call IDs");
-                        }
-                    }
-                    pending.push(index);
-                }
-                // The final response is also authoritative for items not delivered separately.
-                for index in pending {
-                    let item = output[index].clone();
-                    if is_tool_call(&item) {
-                        self.completed_call_ids
-                            .insert(item["call_id"].as_str().expect("validated call").to_owned());
-                    }
-                    self.completed_items.insert(index, item.clone());
-                    emit(Delta::OutputItem { index, item });
-                }
+                let Value::Array(output) = response["output"].take() else {
+                    bail!("Completed response missing output");
+                };
+                self.reconcile_output(&output, emit)?;
                 // Optional diagnostics must never turn a valid completion into a retry.
                 let reasoning_drops = response["input_transformations"]
                     .as_array()
@@ -965,13 +969,31 @@ mod tests {
                 )
                 .is_err()
         );
-        stream
-            .event(
-                json!({"type":"response.completed","response":{"status":"completed","output":[call]}}),
-                &emit,
-                now,
-            )
+        let finish = |output: Value| json!({"type":"response.completed","response":{"status":"completed","output":output}});
+        let mut fallback = call.clone();
+        fallback["id"] = json!("next-item");
+        fallback["call_id"] = json!("next");
+
+        // A disagreement, or a duplicate later in the batch, must not release
+        // even a valid fallback call at an earlier index.
+        stream.previous_calls.insert("historical");
+        let mut reused = fallback.clone();
+        reused["call_id"] = json!("historical");
+        for invalid in [
+            json!([duplicate, fallback]),
+            json!([call, fallback, {"type":"function_call","call_id":"bad","name":"wait"}]),
+            json!([call, fallback, reused]),
+            json!([call, fallback, duplicate]),
+            json!([call, fallback, fallback]),
+        ] {
+            assert!(stream.event(finish(invalid), &emit, now).is_err());
+        }
+        assert_eq!(*events.lock().unwrap(), [(0, call.clone())]);
+        let result = stream
+            .event(finish(json!([call, fallback])), &emit, now)
+            .unwrap()
             .unwrap();
-        assert_eq!(events.lock().unwrap().len(), 1);
+        assert_eq!(result.output, [call.clone(), fallback.clone()]);
+        assert_eq!(*events.lock().unwrap(), [(0, call), (1, fallback)]);
     }
 }

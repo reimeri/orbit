@@ -435,7 +435,9 @@ pub struct Harness {
     web_client: reqwest::Client,
     runtime: Option<tokio::runtime::Runtime>,
     conversations: Mutex<HashMap<String, Arc<Conversation>>>,
-    summaries: Mutex<HashMap<String, SessionSummary>>,
+    // Preserve SQLite's recency order for the UI's adaptive sort. Replacing
+    // resident metadata in place leaves the cold part of the library ordered.
+    summaries: Mutex<indexmap::IndexMap<String, Arc<SessionSummary>>>,
     catalog_revision: AtomicU64,
     // Lock order: library (shared except global barriers), family lifecycle,
     // per-ID hydration, conversation persistence, then the short-lived state lock.
@@ -495,7 +497,12 @@ impl Harness {
             runtime: Some(runtime),
             conversations: Mutex::new(HashMap::new()),
             catalog_revision: AtomicU64::new(0),
-            summaries: Mutex::new(sessions.into_iter().map(|s| (s.id.clone(), s)).collect()),
+            summaries: Mutex::new(
+                sessions
+                    .into_iter()
+                    .map(|s| (s.id.clone(), Arc::new(s)))
+                    .collect(),
+            ),
         }))
     }
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
@@ -749,7 +756,7 @@ impl Harness {
         self.summaries
             .lock()
             .expect("summary lock")
-            .insert(id.clone(), summary);
+            .insert(id.clone(), Arc::new(summary));
         self.conversations
             .lock()
             .expect("conversations lock")
@@ -834,7 +841,16 @@ impl Harness {
     pub fn catalog_revision(&self) -> u64 {
         self.catalog_revision.load(Ordering::Acquire)
     }
-    pub fn summaries(&self) -> Vec<SessionSummary> {
+    pub fn contains_session(&self, id: &str) -> bool {
+        self.summaries
+            .lock()
+            .expect("summary lock")
+            .contains_key(id)
+    }
+
+    /// Cold sessions share immutable metadata with the UI; only resident
+    /// conversations need a fresh snapshot.
+    pub fn summaries(&self) -> Vec<Arc<SessionSummary>> {
         let updates: Vec<_> = self
             .all()
             .into_iter()
@@ -849,7 +865,7 @@ impl Harness {
             // Check under this lock so a refresh collected before deletion cannot
             // reinsert a stale sidebar row after the delete commits.
             if !conversation.deleted.load(Ordering::Acquire) {
-                summaries.insert(summary.id.clone(), summary);
+                summaries.insert(summary.id.clone(), Arc::new(summary));
             }
         }
         summaries.values().cloned().collect()
@@ -906,7 +922,7 @@ impl Harness {
         self.summaries
             .lock()
             .expect("summary lock")
-            .insert(c.id.clone(), SessionSummary::from(&*state));
+            .insert(c.id.clone(), Arc::new(SessionSummary::from(&*state)));
         // Keep runtime IDs, unread results and JS store values, not the full transcript.
         state.points = Default::default();
         state.entries = Default::default();

@@ -51,8 +51,11 @@ limits. Execution limits remain per conversation; no global admission cap was ad
   shared-draft writes; draft edits, recovery and acknowledgements still commit.
   Inactive-session cleanup is queued after the destination is ready, so it
   doesn't hold up display or evict the outgoing session if the switch fails.
-- Startup loads lightweight session summaries, not transcript bodies. Selected
-  and executing conversations load bodies on demand. Idle unselected bodies are
+- Startup loads lightweight session summaries, not transcript bodies. Core
+  indexes them by ID while preserving SQLite’s initial order. Snapshots share
+  immutable summaries for cold sessions. The UI sorts the nearly ordered
+  handles by recency outside the harness lock.
+  Selected and executing conversations load bodies on demand. Idle unselected bodies are
   released; runtime stubs retain unread cell/process results and JS store values
   so changing sessions does not invalidate runtime IDs. Attention status is
   persistent metadata, independent of loaded conversation objects.
@@ -174,6 +177,11 @@ For state file locations, see [Directories & Configuration](../README.md#directo
   prompt out of the initial bottom viewport when more recent replies fill it.
   Measured sidebar heights and the visible anchor follow stable session identity.
   Epoch-qualified measurements reject stale events after a switch/reflow.
+- Sidebar search filters pre-grouped rows. Only a new catalog snapshot or
+  a change to the working-session preference needs to regroup sessions and
+  sort filed rows. Lowercase titles and paths live only for a nonempty query
+  against that snapshot. Unchanged row order reuses the height index.
+  See the [sidebar update comparison](benchmarks/session-and-rendering.md#sidebar-updates).
 - Wide conversations use the spare left margin for a clickable prompt rail. Its
   ordered user-entry index follows the projection's changed tail. A single
   widget draws only the ticks that fit, handles hover and wheel input locally,

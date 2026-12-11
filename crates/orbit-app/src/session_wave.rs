@@ -32,16 +32,6 @@ pub enum Status {
     Idle,
 }
 
-impl Status {
-    pub fn section(self) -> usize {
-        match self {
-            Self::Question | Self::Error => 0,
-            Self::Working => 1,
-            Self::Unchecked | Self::Idle => 2,
-        }
-    }
-}
-
 pub fn wave<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     status: Status,

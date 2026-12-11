@@ -6,8 +6,45 @@ use orbit_core::agent::ConversationStatus;
 
 #[derive(Clone)]
 pub(super) enum SidebarRow {
-    Heading(&'static str, usize),
+    Heading(Section, usize),
     Session(usize, SessionStatus),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Section {
+    Working,
+    Attention,
+    Sessions,
+}
+
+impl Section {
+    pub(super) const ALL: [Self; 3] = [Self::Attention, Self::Working, Self::Sessions];
+
+    fn for_status(status: SessionStatus) -> Self {
+        match status {
+            SessionStatus::Question | SessionStatus::Error => Self::Attention,
+            SessionStatus::Working => Self::Working,
+            SessionStatus::Unchecked | SessionStatus::Idle => Self::Sessions,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Attention => "NEEDS ATTENTION",
+            Self::Working => "WORKING",
+            Self::Sessions => "SESSIONS",
+        }
+    }
+}
+
+/// All indices refer to the current catalog snapshot. Search only filters
+/// these ordered groups, never reclassifies sessions or touches the harness.
+#[derive(Default)]
+pub(super) struct Index {
+    main: [Vec<(usize, SessionStatus)>; 3],
+    collapsed: [Vec<usize>; 3],
+    keys: Vec<usize>,
+    search: Option<Vec<(String, String)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,19 +122,20 @@ impl App {
         0.
     }
 
-    pub(super) fn session_status(&self, s: &SessionSummary) -> SessionStatus {
-        let h = self.harness.as_ref();
-        let c = h.and_then(|h| h.get(&s.id));
+    fn session_status(
+        &self,
+        s: &SessionSummary,
+        resident: Option<&orbit_core::agent::Conversation>,
+    ) -> SessionStatus {
         let children = self.child_statuses.get(&s.id).copied().unwrap_or_default();
         if s.has_async_question {
             SessionStatus::Question
-        } else if c.as_ref().is_some_and(|c| c.is_turn_active()) || children.running > 0 {
+        } else if resident.is_some_and(|c| c.is_turn_active()) || children.running > 0 {
             SessionStatus::Working
         } else if children.needs_attention
             || s.interrupted
             || s.needs_attention
-            || c.as_ref()
-                .is_some_and(|c| c.status() == ConversationStatus::NeedsAttention)
+            || resident.is_some_and(|c| c.status() == ConversationStatus::NeedsAttention)
         {
             SessionStatus::Error
         } else if s.unchecked_completion {
@@ -108,67 +146,108 @@ impl App {
     }
 
     pub(super) fn prepare_sidebar(&mut self) {
-        let needle = self.search.to_lowercase();
-        let mut sections = [vec![], vec![], vec![]];
-        for section in &mut self.collapsed {
-            section.rows.clear();
-        }
-        for (index, s) in self.sessions.iter().enumerate() {
+        let residents: HashMap<_, _> = self
+            .harness
+            .iter()
+            .flat_map(|h| h.all())
+            .map(|c| (c.id.clone(), c))
+            .collect();
+        let mut index = Index::default();
+        // The vectors use catalog positions, but child sessions never own a row.
+        index.keys.resize(self.sessions.len(), 0);
+        for (i, s) in self.sessions.iter().enumerate() {
             if s.child.is_some() {
                 continue;
             }
-            if !needle.is_empty()
-                && !s.title.to_lowercase().contains(&needle)
-                && !s.project.to_string_lossy().to_lowercase().contains(&needle)
-            {
-                continue;
-            }
+            index.keys[i] = match self.sidebar_keys.get(&s.id) {
+                Some(&key) => key,
+                None => {
+                    let key = self.next_sidebar_key;
+                    self.next_sidebar_key += 1;
+                    self.sidebar_keys.insert(s.id.clone(), key);
+                    key
+                }
+            };
             if let Some(filing) = s.filing {
-                self.collapsed[CollapsedSection::from_filing(filing.kind) as usize]
-                    .rows
-                    .push(index);
+                index.collapsed[CollapsedSection::from_filing(filing.kind) as usize].push(i);
                 continue;
             }
-            let status = self.session_status(s);
+            let status = self.session_status(s, residents.get(&s.id).map(Arc::as_ref));
             if status == SessionStatus::Working && self.catalog.settings.hide_working_sessions {
-                self.collapsed[CollapsedSection::Working as usize]
-                    .rows
-                    .push(index);
-                continue;
+                index.collapsed[CollapsedSection::Working as usize].push(i);
+            } else {
+                index.main[Section::for_status(status) as usize].push((i, status));
             }
-            sections[status.section()].push(SidebarRow::Session(index, status));
         }
+        for kind in CollapsedSection::FILED {
+            index.collapsed[kind as usize].sort_unstable_by_key(|&i| {
+                let s = &self.sessions[i];
+                (std::cmp::Reverse(s.filing.expect("filed row").at), &s.id)
+            });
+        }
+        self.sidebar_index = index;
+        self.filter_sidebar();
+    }
+
+    pub(super) fn filter_sidebar(&mut self) {
+        let index = &mut self.sidebar_index;
+        let needle = self.search.to_lowercase();
+        if needle.is_empty() {
+            index.search = None;
+        } else {
+            index.search.get_or_insert_with(|| {
+                self.sessions
+                    .iter()
+                    .map(|s| {
+                        if s.child.is_some() {
+                            return (String::new(), String::new());
+                        }
+                        (
+                            s.title.to_lowercase(),
+                            s.project.to_string_lossy().to_lowercase(),
+                        )
+                    })
+                    .collect()
+            });
+        }
+        let matches = |i: usize| {
+            index.search.as_ref().is_none_or(|search| {
+                let (title, project) = &search[i];
+                title.contains(&needle) || project.contains(&needle)
+            })
+        };
+
         self.sidebar_rows.clear();
-        for (name, section) in ["NEEDS ATTENTION", "WORKING", "SESSIONS"]
-            .into_iter()
-            .zip(sections)
-        {
-            if !section.is_empty() {
+        for kind in Section::ALL {
+            let start = self.sidebar_rows.len();
+            self.sidebar_rows.extend(
+                index.main[kind as usize]
+                    .iter()
+                    .filter(|&&(i, _)| matches(i))
+                    .map(|&(i, status)| SidebarRow::Session(i, status)),
+            );
+            let count = self.sidebar_rows.len() - start;
+            if count > 0 {
                 self.sidebar_rows
-                    .push(SidebarRow::Heading(name, section.len()));
-                self.sidebar_rows.extend(section);
+                    .insert(start, SidebarRow::Heading(kind, count));
             }
         }
         for kind in CollapsedSection::ALL {
             let section = &mut self.collapsed[kind as usize];
-            if kind != CollapsedSection::Working {
-                section.rows.sort_unstable_by_key(|&i| {
-                    let s = &self.sessions[i];
-                    (std::cmp::Reverse(s.filing.expect("filed row").at), &s.id)
-                });
-            }
+            section.rows.clear();
+            section.rows.extend(
+                index.collapsed[kind as usize]
+                    .iter()
+                    .copied()
+                    .filter(|&i| matches(i)),
+            );
             let follow_top = section.list.offset <= 1.;
-            section.list.reset(section.rows.iter().map(|&index| {
-                let key = *self
-                    .sidebar_keys
-                    .entry(self.sessions[index].id.clone())
-                    .or_insert_with(|| {
-                        let key = self.next_sidebar_key;
-                        self.next_sidebar_key += 1;
-                        key
-                    });
-                (key, COLLAPSED_ROW_HEIGHT + COLLAPSED_ROW_GAP)
-            }));
+            section.list.reset(
+                section
+                    .rows
+                    .iter()
+                    .map(|&i| (index.keys[i], COLLAPSED_ROW_HEIGHT + COLLAPSED_ROW_GAP)),
+            );
             if follow_top {
                 section.list.offset = 0.;
             }
@@ -183,29 +262,11 @@ impl App {
             }
         }
         self.sidebar_epoch = self.sidebar_epoch.wrapping_add(1);
-        self.sidebar_list.reset(self.sidebar_rows.iter().map(|row| {
-            match row {
-                SidebarRow::Heading(name, _) => (
-                    match *name {
-                        "WORKING" => 0,
-                        "NEEDS ATTENTION" => 1,
-                        _ => 2,
-                    },
-                    36.,
-                ),
-                SidebarRow::Session(index, _) => (
-                    *self
-                        .sidebar_keys
-                        .entry(self.sessions[*index].id.clone())
-                        .or_insert_with(|| {
-                            let key = self.next_sidebar_key;
-                            self.next_sidebar_key += 1;
-                            key
-                        }),
-                    53.,
-                ),
-            }
-        }));
+        self.sidebar_list
+            .reset(self.sidebar_rows.iter().map(|row| match row {
+                SidebarRow::Heading(kind, _) => (*kind as usize, 36.),
+                SidebarRow::Session(i, _) => (index.keys[*i], 53.),
+            }));
         // Reset normally preserves the visible row, but at the top new rows
         // and sections should remain visible instead of pushing us down.
         if self.sidebar_follow_top {
@@ -316,8 +377,8 @@ impl App {
         )];
         for index in range.clone() {
             let content: Element<'_, Message> = match &self.sidebar_rows[index] {
-                SidebarRow::Heading(title, count) => container(
-                    text(format!("{title}  {count}"))
+                SidebarRow::Heading(kind, count) => container(
+                    text(format!("{}  {count}", kind.label()))
                         .size(10)
                         .style(theme::muted),
                 )

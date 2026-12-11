@@ -178,16 +178,17 @@ async fn sidebar_follows_top_but_preserves_browsing_anchor() {
             unchecked_completion: false,
             filing: None,
         })
+        .map(Arc::new)
         .collect();
     app.prepare_sidebar();
     let (mut cache, widget_y) = sync_scroll(&mut app, Task::none(), Cache::new()).await;
     assert_eq!(widget_y, 0.);
 
     // Inserting an attention section while at the top keeps the top visible.
-    let mut new = app.sessions[0].clone();
+    let mut new = (*app.sessions[0]).clone();
     new.id = "new-session".into();
     new.needs_attention = true;
-    app.sessions.insert(0, new);
+    app.sessions.insert(0, Arc::new(new));
     app.prepare_sidebar();
     let (next, widget_y) = sync_scroll(&mut app, Task::none(), cache).await;
     cache = next;
@@ -206,7 +207,7 @@ async fn sidebar_follows_top_but_preserves_browsing_anchor() {
     cache = next;
 
     let mut moved = app.sessions.pop().unwrap();
-    moved.needs_attention = true;
+    Arc::make_mut(&mut moved).needs_attention = true;
     app.sessions.insert(0, moved);
     app.prepare_sidebar();
     let anchor_index = app
@@ -237,7 +238,7 @@ async fn sidebar_follows_top_but_preserves_browsing_anchor() {
     let _ = app.update(Message::SidebarScroll(app.sidebar_epoch, 0., 300.));
     assert!(app.sidebar_follow_top);
     for session in &mut app.sessions {
-        session.needs_attention = false;
+        Arc::make_mut(session).needs_attention = false;
     }
     app.prepare_sidebar();
     let (_, top_y) = sync_scroll(&mut app, Task::none(), cache).await;
@@ -248,12 +249,15 @@ async fn sidebar_follows_top_but_preserves_browsing_anchor() {
 async fn sidebar_search_focuses_filters_and_clears_on_close() {
     use iced::futures::StreamExt;
     let mut app = app();
-    for (path, title) in [("/alpha", "Zulu notes"), ("/beta", "Control")] {
+    for (path, title, updated) in [("/alpha", "Zulu notes", 20), ("/beta", "Control", 10)] {
         stored_session(&mut app, PathBuf::from(path)).await;
         app.harness
             .as_ref()
             .unwrap()
-            .edit(app.selected.as_ref().unwrap(), |s| s.title = title.into())
+            .edit(app.selected.as_ref().unwrap(), |s| {
+                s.title = title.into();
+                s.updated = updated;
+            })
             .unwrap();
     }
     app.refresh();
@@ -300,15 +304,35 @@ async fn sidebar_search_focuses_filters_and_clears_on_close() {
         messages.into_iter().next().unwrap()
     };
     dispatch(&mut app, input).await;
-    let visible: Vec<_> = app
-        .sidebar_rows
-        .iter()
-        .filter_map(|r| match r {
-            SidebarRow::Session(i, _) => Some(app.sessions[*i].title.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(visible, ["Zulu notes"]);
+    fn visible_titles(app: &App) -> Vec<&str> {
+        app.sidebar_rows
+            .iter()
+            .filter_map(|row| match row {
+                SidebarRow::Session(i, _) => Some(app.sessions[*i].title.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+    assert_eq!(visible_titles(&app), ["Zulu notes"]);
+
+    // A background catalog change can both reorder rows and change membership
+    // while the query is still open. Further typing must use the new titles.
+    let h = app.harness.clone().unwrap();
+    let beta = app.selected.clone().unwrap();
+    h.edit(&beta, |s| s.title = "Zoë".into()).unwrap();
+    dispatch(&mut app, Message::Changed).await;
+    assert_eq!(visible_titles(&app), ["Zulu notes", "Zoë"]);
+    h.edit(&beta, |s| s.updated = 30).unwrap();
+    dispatch(&mut app, Message::Changed).await;
+    assert_eq!(visible_titles(&app), ["Zoë", "Zulu notes"]);
+    dispatch(&mut app, Message::Search("ZOË".into())).await;
+    assert_eq!(visible_titles(&app), ["Zoë"]);
+    h.edit(&beta, |s| s.title = "Control".into()).unwrap();
+    dispatch(&mut app, Message::Changed).await;
+    assert!(visible_titles(&app).is_empty());
+    dispatch(&mut app, Message::Search("z".into())).await;
+    assert_eq!(visible_titles(&app), ["Zulu notes"]);
+
     let epoch = app.sidebar_epoch;
     dispatch(&mut app, Message::SidebarScroll(epoch, 100., 300.)).await;
     assert!(!app.sidebar_follow_top);

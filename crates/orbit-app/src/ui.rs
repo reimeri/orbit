@@ -234,19 +234,10 @@ fn transcript_run_key(entry: &Entry) -> Option<RunKey<'_>> {
     }
 }
 
-/// Parts of the displayed frame supplied by the capture instead of the harness.
-#[cfg(any(test, feature = "staged-capture"))]
-#[derive(Default)]
-struct SmokeFixtures {
-    questionnaire: Option<String>,
-    transcript: bool,
-    sidebar: bool,
-}
-
 pub struct App {
     harness: Option<Arc<Harness>>,
     catalog: Catalog,
-    sessions: Vec<SessionSummary>,
+    sessions: Vec<Arc<SessionSummary>>,
     current_session: Option<Session>,
     current_status: ConversationStatus,
     draft_session: Option<Session>,
@@ -263,6 +254,7 @@ pub struct App {
     details: Disclosures,
     parked_details: HashMap<String, Disclosures>,
     session_list_focus: crate::session_list_focus::SessionListFocus,
+    sidebar_index: sidebar::Index,
     sidebar_rows: Vec<SidebarRow>,
     child_statuses: HashMap<String, ChildStatus>,
     sidebar_list: crate::virtual_list::List,
@@ -370,7 +362,7 @@ pub struct App {
     #[cfg(any(test, feature = "staged-capture"))]
     smoke_stage: usize,
     #[cfg(any(test, feature = "staged-capture"))]
-    smoke_fixtures: SmokeFixtures,
+    staged_questionnaire: Option<String>,
     #[cfg(any(test, feature = "staged-capture"))]
     screenshot_check: Option<crate::screenshot_check::Check>,
     smoke_passed: Arc<AtomicBool>,
@@ -689,6 +681,7 @@ impl App {
             details: Default::default(),
             parked_details: Default::default(),
             session_list_focus: Default::default(),
+            sidebar_index: sidebar::Index::default(),
             sidebar_rows: vec![],
             child_statuses: HashMap::new(),
             sidebar_list: crate::virtual_list::List::default(),
@@ -698,7 +691,7 @@ impl App {
             chat_scroll: None,
             sidebar_epoch: 0,
             sidebar_keys: HashMap::new(),
-            next_sidebar_key: 3,
+            next_sidebar_key: sidebar::Section::ALL.len(),
             io,
             evictions: HashMap::new(),
             catalog_save_after_delete: None,
@@ -793,7 +786,7 @@ impl App {
             #[cfg(any(test, feature = "staged-capture"))]
             smoke_stage: 0,
             #[cfg(any(test, feature = "staged-capture"))]
-            smoke_fixtures: SmokeFixtures::default(),
+            staged_questionnaire: None,
             #[cfg(any(test, feature = "staged-capture"))]
             screenshot_check: None,
             smoke_passed,
@@ -897,7 +890,7 @@ impl App {
         let mut active: Option<String> = {
             #[cfg(any(test, feature = "staged-capture"))]
             {
-                self.smoke_fixtures.questionnaire.clone()
+                self.staged_questionnaire.clone()
             }
             #[cfg(not(any(test, feature = "staged-capture")))]
             {
@@ -959,62 +952,47 @@ impl App {
                 .sync(h, self.focus.get(), self.selected.as_deref());
         }
     }
+    fn refresh_catalog(&mut self, h: &Harness) {
+        let revision = h.catalog_revision();
+        if self.catalog_revision == revision {
+            return;
+        }
+        self.catalog_revision = revision;
+        self.child_statuses = h.child_statuses();
+        self.sessions = h.summaries();
+        // Sort the shared handles outside the harness lock.
+        self.sessions
+            .sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+        if !self.questionnaires.is_empty() {
+            let owners: HashSet<_> = self
+                .sessions
+                .iter()
+                .filter(|s| s.has_async_question)
+                .map(|s| &s.id)
+                .collect();
+            self.questionnaires.retain(|_, draft| {
+                draft
+                    .owner
+                    .as_ref()
+                    .is_none_or(|owner| owners.contains(owner))
+            });
+        }
+        self.forks = forks::Index::build(&self.sessions);
+        self.prepare_sidebar();
+    }
+
     fn refresh(&mut self) -> bool {
         // Harness changes and committed session switches both pass through here.
         self.sync_notifications();
         self.sync_questionnaires();
-        let Some(h) = &self.harness else {
+        let Some(h) = self.harness.clone() else {
             return false;
         };
-        let catalog_revision = h.catalog_revision();
-        if catalog_revision != self.catalog_revision {
-            self.catalog_revision = catalog_revision;
-            self.child_statuses = h.child_statuses();
-            let sidebar_fixture = {
-                #[cfg(any(test, feature = "staged-capture"))]
-                {
-                    self.smoke_fixtures.sidebar
-                }
-                #[cfg(not(any(test, feature = "staged-capture")))]
-                {
-                    false
-                }
-            };
-            if !sidebar_fixture {
-                self.sessions = h.summaries();
-                let owners: HashSet<_> = self
-                    .sessions
-                    .iter()
-                    .filter(|s| s.has_async_question)
-                    .map(|s| &s.id)
-                    .collect();
-                self.questionnaires.retain(|_, draft| {
-                    draft
-                        .owner
-                        .as_ref()
-                        .is_none_or(|owner| owners.contains(owner))
-                });
-                self.sessions
-                    .sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
-                self.forks = forks::Index::build(&self.sessions);
-                self.prepare_sidebar();
-            }
-        }
+        self.refresh_catalog(&h);
         // Keep the outgoing view mounted until Selected commits the destination.
-        let transcript_fixture = {
-            #[cfg(any(test, feature = "staged-capture"))]
-            {
-                self.smoke_fixtures.transcript
-            }
-            #[cfg(not(any(test, feature = "staged-capture")))]
-            {
-                false
-            }
-        };
-        if self.switching_session || transcript_fixture {
+        if self.switching_session {
             return false;
         }
-        let h = self.harness.as_ref().expect("harness");
         let Some(conversation) = self.selected.as_ref().and_then(|id| h.get(id)) else {
             if self.current_session.take().is_some() {
                 self.details = Default::default();
@@ -1884,14 +1862,9 @@ impl App {
                         // Cleanup may wait for other turns. Queue it only once the
                         // destination is ready; failed loads keep the old chat resident.
                         self.release_inactive_sessions();
-                        // Selection hands the view back to the harness, even when no
-                        // catalog revision changed while a fixture owned the sidebar.
                         #[cfg(any(test, feature = "staged-capture"))]
                         {
-                            if self.smoke_fixtures.sidebar {
-                                self.catalog_revision = u64::MAX;
-                            }
-                            self.smoke_fixtures = SmokeFixtures::default();
+                            self.staged_questionnaire = None;
                         }
                         self.view_epoch = self.view_epoch.wrapping_add(1);
                         self.context_menu = None;
@@ -2058,7 +2031,7 @@ impl App {
                     || self
                         .harness
                         .as_ref()
-                        .is_some_and(|h| !h.summaries().iter().any(|s| s.id == id));
+                        .is_some_and(|h| !h.contains_session(&id));
                 if deleted {
                     let selected = self.parent_id() == Some(id.as_str());
                     if selected {
@@ -2256,7 +2229,7 @@ impl App {
                 }
                 self.sidebar_follow_top = true;
                 self.sidebar_list.offset = 0.;
-                self.prepare_sidebar();
+                self.filter_sidebar();
                 return widget::operation::snap_to("sessions", scrollable::RelativeOffset::START);
             }
             Message::Find(action) => return self.find_action(action),
@@ -2300,7 +2273,7 @@ impl App {
                             // A staged panel has no stored request to resolve.
                             #[cfg(any(test, feature = "staged-capture"))]
                             {
-                                self.smoke_fixtures.questionnaire = None;
+                                self.staged_questionnaire = None;
                             }
                             self.sync_questionnaires();
                             return Task::none();

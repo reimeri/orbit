@@ -33,8 +33,7 @@ async fn questionnaires_preserve_session_drafts_queue_and_modal_priority() {
     .unwrap();
     dispatch(&mut app, Message::Changed).await;
     assert_eq!(app.active_questionnaire.as_deref(), Some("first-ask"));
-    let summary = app.sessions.iter().find(|s| s.id == owner).unwrap();
-    assert_eq!(app.session_status(summary), SessionStatus::Question);
+    assert_eq!(sidebar_status(&app, &owner), SessionStatus::Question);
     let q = |id: &str, action| {
         Message::Questionnaire(
             id.into(),

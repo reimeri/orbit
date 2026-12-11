@@ -69,10 +69,11 @@ async fn sidebar_labels_visible_checkouts_even_without_a_selected_session() {
         .worktree_origins
         .insert(linked.clone(), root.into());
     for path in [root, &linked] {
-        app.sessions.push(SessionSummary::from(&Session::new(
-            path.into(),
-            &app.catalog.settings,
-        )));
+        app.sessions
+            .push(Arc::new(SessionSummary::from(&Session::new(
+                path.into(),
+                &app.catalog.settings,
+            ))));
     }
     app.prepare_sidebar();
     let _ = app.update(Message::Event(iced::Event::Window(

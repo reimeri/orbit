@@ -26,6 +26,16 @@ pub(super) fn app() -> App {
     App::new(crate::Launch::Smoke, Arc::new(AtomicBool::new(false))).0
 }
 
+fn sidebar_status(app: &App, id: &str) -> SessionStatus {
+    app.sidebar_rows
+        .iter()
+        .find_map(|row| match row {
+            SidebarRow::Session(i, status) if app.sessions[*i].id == id => Some(*status),
+            _ => None,
+        })
+        .expect("visible sidebar session")
+}
+
 async fn stored_session(app: &mut App, path: PathBuf) {
     let session = Session::new(path, &app.catalog.settings);
     let id = session.id.clone();

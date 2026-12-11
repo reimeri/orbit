@@ -221,7 +221,7 @@ async fn filed_lists_cap_height_scrolls_and_search_reveals_matches_temporarily()
                 kind: FilingKind::Settled,
                 at: now - i as u64 * 86400,
             });
-            SessionSummary::from(&session)
+            Arc::new(SessionSummary::from(&session))
         })
         .collect();
     for i in (0..count / 2).rev() {
@@ -231,7 +231,7 @@ async fn filed_lists_cap_height_scrolls_and_search_reveals_matches_temporarily()
             kind: FilingKind::Deferred,
             at: now - i as u64 * 3600,
         });
-        app.sessions.push(SessionSummary::from(&session));
+        app.sessions.push(Arc::new(SessionSummary::from(&session)));
     }
     app.prepare_sidebar();
     assert_eq!(

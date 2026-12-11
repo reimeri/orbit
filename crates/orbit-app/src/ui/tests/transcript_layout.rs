@@ -570,7 +570,7 @@ async fn popup_transitions_preserve_sidebar_and_chat_scroll() {
             EntryKind::Reply { final_at: None },
             format!("Message {i}: asymmetric café text."),
         ));
-        app.sessions.push(SessionSummary {
+        app.sessions.push(Arc::new(SessionSummary {
             has_async_question: false,
             origin: None,
             child: None,
@@ -582,7 +582,7 @@ async fn popup_transitions_preserve_sidebar_and_chat_scroll() {
             needs_attention: false,
             unchecked_completion: false,
             filing: None,
-        });
+        }));
     }
     app.selected = Some(session.id.clone());
     app.current_session = Some(session);

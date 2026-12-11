@@ -115,7 +115,7 @@ impl App {
                 None,
             ),
         );
-        self.smoke_fixtures.questionnaire = Some(id.clone());
+        self.staged_questionnaire = Some(id.clone());
         self.active_questionnaire = Some(id);
     }
 

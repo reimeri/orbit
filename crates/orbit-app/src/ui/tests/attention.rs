@@ -11,7 +11,7 @@ async fn completion_dot_preserves_background_sessions_and_clears_on_open() {
     h.edit(&parent, |s| s.unchecked_completion = true).unwrap();
     dispatch(&mut app, Message::Changed).await;
     assert_eq!(
-        app.session_status(&app.sessions[0]),
+        sidebar_status(&app, &parent),
         SessionStatus::Unchecked,
         "refresh while unfocused must retain the completion flag"
     );
@@ -44,8 +44,7 @@ async fn completion_dot_preserves_background_sessions_and_clears_on_open() {
         !h.store.load_session(&parent).unwrap().unchecked_completion,
         "opening clears and saves the dot, regardless of keyboard focus"
     );
-    let summary = app.sessions.iter().find(|s| s.id == parent).unwrap();
-    assert_eq!(app.session_status(summary), SessionStatus::Idle);
+    assert_eq!(sidebar_status(&app, &parent), SessionStatus::Idle);
     let restarted = Harness::new(h.store.clone(), h.store.load().unwrap().1).unwrap();
     assert!(
         !restarted
@@ -105,8 +104,7 @@ async fn completion_dot_clears_on_focus_and_when_completing_while_focused() {
             .unwrap()
             .unchecked_completion
     );
-    let summary = app.sessions.iter().find(|s| s.id == selected).unwrap();
-    assert_eq!(app.session_status(summary), SessionStatus::Idle);
+    assert_eq!(sidebar_status(&app, &selected), SessionStatus::Idle);
 
     dispatch(
         &mut app,
@@ -142,7 +140,7 @@ async fn stopped_attention_clears_on_escape_or_revisit_not_on_refresh() {
         }
         assert_eq!(c.status(), ConversationStatus::NeedsAttention);
     };
-    let status = |app: &App| app.session_status(app.sessions.iter().find(|s| s.id == id).unwrap());
+    let status = |app: &App| sidebar_status(app, &id);
     fail().await;
     let notice = h
         .get(&id)

@@ -39,27 +39,42 @@ impl<Id: Copy + Eq + Hash> List<Id> {
         }
     }
 
-    pub fn reset(&mut self, rows: impl IntoIterator<Item = (Id, f32)>) {
-        let anchor_index = self.at(self.offset);
-        let anchor = self
-            .order
-            .get(anchor_index)
-            .map(|&id| (id, self.offset - self.prefix(anchor_index)));
-        let known: HashMap<_, _> = self
-            .order
-            .iter()
-            .copied()
-            .zip(self.heights.iter().copied())
-            .collect();
-        self.order.clear();
-        self.heights.clear();
-        self.positions.clear();
-        for (id, estimate) in rows {
-            self.positions.insert(id, self.order.len());
-            self.order.push(id);
-            self.heights
-                .push(known.get(&id).copied().unwrap_or(estimate));
+    fn anchor(&self) -> Option<(Id, f32)> {
+        let index = self.at(self.offset);
+        self.order
+            .get(index)
+            .map(|&id| (id, self.offset - self.prefix(index)))
+    }
+
+    fn restore_anchor(&mut self, anchor: Option<(Id, f32)>) {
+        if let Some((id, inside)) = anchor
+            && let Some(&index) = self.positions.get(&id)
+        {
+            self.offset = self.prefix(index) + inside;
         }
+        self.offset = self.offset.min((self.total() - self.viewport).max(0.));
+    }
+
+    pub fn reset(&mut self, rows: impl IntoIterator<Item = (Id, f32)>) {
+        let (order, mut heights): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        // Estimates apply only to new rows. With unchanged IDs even the
+        // height tree is still valid; only the viewport may have changed.
+        if order == self.order {
+            self.restore_anchor(None);
+            return;
+        }
+
+        let anchor = self.anchor();
+        for (id, height) in order.iter().zip(&mut heights) {
+            if let Some(&index) = self.positions.get(id) {
+                *height = self.heights[index];
+            }
+        }
+        self.order = order;
+        self.heights = heights;
+        self.positions.clear();
+        self.positions
+            .extend(self.order.iter().enumerate().map(|(i, &id)| (id, i)));
         self.tree = vec![0.; self.order.len() + 1];
         for i in 1..self.tree.len() {
             self.tree[i] += f64::from(self.heights[i - 1]);
@@ -68,19 +83,11 @@ impl<Id: Copy + Eq + Hash> List<Id> {
                 self.tree[parent] += self.tree[i];
             }
         }
-        if let Some((id, inside)) = anchor
-            && let Some(&index) = self.positions.get(&id)
-        {
-            self.offset = self.prefix(index) + inside;
-        }
-        self.offset = self.offset.min((self.total() - self.viewport).max(0.));
+        self.restore_anchor(anchor);
     }
+
     pub fn replace_tail(&mut self, start: usize, rows: impl IntoIterator<Item = (Id, f32)>) {
-        let anchor_index = self.at(self.offset);
-        let anchor = self
-            .order
-            .get(anchor_index)
-            .map(|&id| (id, self.offset - self.prefix(anchor_index)));
+        let anchor = self.anchor();
         let known: HashMap<_, _> = self.order[start..]
             .iter()
             .copied()
@@ -95,13 +102,9 @@ impl<Id: Copy + Eq + Hash> List<Id> {
         for (id, estimate) in rows {
             self.push(id, known.get(&id).copied().unwrap_or(estimate));
         }
-        if let Some((id, inside)) = anchor
-            && let Some(&position) = self.positions.get(&id)
-        {
-            self.offset = self.prefix(position) + inside;
-        }
-        self.offset = self.offset.min((self.total() - self.viewport).max(0.));
+        self.restore_anchor(anchor);
     }
+
     pub fn push(&mut self, id: Id, height: f32) {
         let index = self.order.len();
         let i = index + 1;
@@ -277,6 +280,15 @@ mod tests {
         assert_eq!(list.offset - list.prefix(2), inside);
         assert!(list.visible().contains(&2));
         assert!(list.prefix(list.visible().end) >= list.offset + list.viewport);
+
+        // Refreshing unchanged rows keeps their measurements but must clamp
+        // the scroll position to the new viewport.
+        list.viewport = 2100.;
+        list.reset([(0, 40.), (1, 50.), (2, 60.), (3, 70.), (4, 80.)]);
+        assert_eq!(list.at(990.), 0);
+        assert_eq!(list.at(1010.), 1);
+        assert!((860.0..870.0).contains(&list.offset));
+
         list.reset([]);
         assert_eq!(list.visible(), 0..0);
     }
