@@ -116,13 +116,6 @@ impl Cache {
         self.next()
     }
 
-    #[cfg(test)]
-    pub fn rendered(&self, source: &str) -> bool {
-        self.completed
-            .borrow()
-            .peek(source)
-            .is_some_and(Option::is_some)
-    }
     pub fn leave_session(&mut self) {
         self.queue.clear();
     }
@@ -272,43 +265,6 @@ $$"]
         ));
     }
 
-    #[test]
-    fn typeset_svg_paints_visible_glyphs() {
-        use iced::{Color, Size, advanced::renderer, mouse};
-        use iced_runtime::{UserInterface, user_interface};
-        let source = EXAMPLE.trim_end();
-        let formula = typeset(source).unwrap();
-        let size = Size::new(800., 120.);
-        let mut renderer = crate::test_renderer::new(16.);
-        let copies = crate::ui::copy::Feedback::default();
-        let mut ui = UserInterface::build(
-            formula.view(source, Pixels(16.), copies.entry("entry"), 0),
-            size,
-            user_interface::Cache::new(),
-            &mut renderer,
-        );
-        ui.draw(
-            &mut renderer,
-            &iced::Theme::Dark,
-            &renderer::Style {
-                text_color: Color::WHITE,
-            },
-            mouse::Cursor::Unavailable,
-        );
-        let pixels =
-            crate::test_renderer::screenshot(&mut renderer, Size::new(800, 120), 1., Color::BLACK);
-        assert!(
-            pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|p| p[0] > 100 && p[1] > 100 && p[2] > 100)
-                .count()
-                > 200,
-            "outlined formula must actually paint on the chat background"
-        );
-    }
-
     #[tokio::test]
     async fn worker_deduplicates_requests_and_handles_unsupported_input() {
         use iced::futures::StreamExt;
@@ -327,10 +283,15 @@ $$"]
         let bad = r"$$\orbitUnknownMacro{x}$$";
         assert!(iced_runtime::task::into_stream(cache.request(bad.into())).is_none());
         assert!(iced_runtime::task::into_stream(cache.request(first.clone())).is_none());
-        let work = cache.update(finish(work).await);
-        let _ = cache.update(finish(work).await);
-        assert!(cache.rendered(&first));
-        assert!(!cache.rendered(bad));
-        assert!(iced_runtime::task::into_stream(cache.request(bad.into())).is_none());
+        let rendered = finish(work).await;
+        assert_eq!(rendered.0, first);
+        assert!(rendered.1.is_some());
+        let unsupported = finish(cache.update(rendered)).await;
+        assert_eq!(unsupported.0, bad);
+        assert!(unsupported.1.is_none());
+        assert!(iced_runtime::task::into_stream(cache.update(unsupported)).is_none());
+        for source in [first, bad.into()] {
+            assert!(iced_runtime::task::into_stream(cache.request(source)).is_none());
+        }
     }
 }

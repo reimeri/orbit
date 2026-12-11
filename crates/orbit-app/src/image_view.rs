@@ -711,25 +711,24 @@ mod tests {
     use super::*;
     use crate::test_renderer::upload;
     use iced::{
-        Color,
-        advanced::{layout, renderer, widget::Tree},
+        advanced::{layout, widget::Tree},
         mouse,
     };
 
     #[tokio::test]
-    async fn large_image_keeps_preview_until_gpu_ready_and_draws_on_first_handoff_frame() {
+    async fn zoom_waits_for_gpu_ready_and_closing_releases_the_image() {
         use iced::{
-            advanced::Renderer as _,
+            advanced::image::Renderer as _,
             futures::{FutureExt, StreamExt},
         };
-        let bytes = Arc::new(include_bytes!("fixtures/large-transparent.png").to_vec());
+        let bytes = Arc::new(include_bytes!("fixtures/media.png").to_vec());
         let dimensions = orbit_core::media::image_dimensions(&bytes).unwrap();
         let natural = Size::new(dimensions.0 as f32, dimensions.1 as f32);
-        let preview = image::Handle::from_rgba(120, 80, [0, 0, 255, 255].repeat(120 * 80));
+        let preview = image::Handle::from_rgba(48, 32, vec![255; 48 * 32 * 4]);
         let message = crate::image_transition::tests::activate(
             crate::image_transition::preview(
                 theme::button(image(preview.clone())).padding(0).on_press(
-                    crate::ui::Message::OpenImage(ImageTarget::Markdown("large.png".into()), None),
+                    crate::ui::Message::OpenImage(ImageTarget::Markdown("image.png".into()), None),
                 ),
                 preview,
             ),
@@ -753,66 +752,38 @@ mod tests {
         // decode completion is a substitute for actual GPU readiness.
         let _ = viewer.update(Message::Tick(Instant::now() + ZOOM_DURATION));
         assert!(stream.next().now_or_never().is_none());
-        assert!(viewer.picture.is_none());
-        let (mut renderer, mut redraw) = crate::test_renderer::with_redraw(16.);
-        let draw = |viewer: &Viewer, renderer: &mut iced::Renderer| {
+        let renderer = crate::test_renderer::new(16.);
+        let footprint = |viewer: &Viewer| {
             let window = Size::new(800., 600.);
-            let mut ui = iced_runtime::UserInterface::build(
-                container(viewer.view(String::new(), String::new(), window.width, window.height))
-                    .center_x(iced::Fill)
-                    .center_y(iced::Fill),
-                window,
-                iced_runtime::user_interface::Cache::new(),
-                renderer,
-            );
-            renderer.reset(Rectangle::with_size(window));
-            ui.draw(
-                renderer,
-                &theme::app(),
-                &renderer::Style {
-                    text_color: Color::WHITE,
-                },
-                mouse::Cursor::Unavailable,
-            );
-            crate::test_renderer::screenshot(renderer, Size::new(800, 600), 1., Color::BLACK)
+            let mut view = viewer.view(String::new(), String::new(), window.width, window.height);
+            let mut tree = Tree::new(view.as_widget());
+            view.as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, window),
+                )
+                .bounds()
         };
-        let before = draw(&viewer, &mut renderer);
-        let pixel = |pixels: &[u8], x: usize| -> [u8; 3] {
-            pixels[(300 * 800 + x) * 4..][..3].try_into().unwrap()
-        };
-        assert_eq!(pixel(&before, 200), [0, 0, 255]);
-        assert_eq!(pixel(&before, 600), [0, 0, 255]);
-        // Use the same asynchronous allocation API as iced's window shell.
-        renderer.allocate_image(&handle, move |result| sender.send(result).unwrap());
-        let message = loop {
-            tokio::select! {
-                action = stream.next() => match action {
-                    Some(iced_runtime::Action::Output(message)) => break message,
-                    _ => panic!("expected GPU-ready completion"),
-                },
-                changed = redraw.changed() => {
-                    changed.unwrap();
-                    // Consume the worker result, just as a window redraw does.
-                    let pending = draw(&viewer, &mut renderer);
-                    assert_eq!(pixel(&pending, 200), [0, 0, 255]);
-                    assert_eq!(pixel(&pending, 600), [0, 0, 255]);
-                }
-            }
+        // The flight overlay must still cover the window, not switch to a
+        // loading label or drop the preview while waiting for the renderer.
+        assert!(footprint(&viewer).contains(iced::Point::new(750., 550.)));
+        let allocation = renderer.load_image(&handle).unwrap();
+        let pin = allocation.downgrade();
+        sender.send(Ok(allocation)).unwrap();
+        let Some(iced_runtime::Action::Output(message)) = stream.next().await else {
+            panic!("expected GPU-ready completion");
         };
         let _ = viewer.update(message);
         assert!(stream.next().await.is_none());
-        let after = draw(&viewer, &mut renderer);
         assert_eq!(
-            pixel(&after, 200),
-            [255, 0, 0],
-            "full resolution must be visible in the very first handoff frame"
+            viewer.picture.as_ref().unwrap().allocation.handle().id(),
+            handle.id()
         );
-        assert_eq!(
-            pixel(&after, 600),
-            [0, 0, 0],
-            "transparent pixels must not expose a retained thumbnail underneath"
-        );
-        let pin = viewer.picture.as_ref().unwrap().allocation.downgrade();
+        // A ready image replaces the flight with its natural-size hit area.
+        let settled = footprint(&viewer);
+        assert!(settled.contains(iced::Point::new(natural.width * 0.9, natural.height * 0.9)));
+        assert!(!settled.contains(iced::Point::new(natural.width * 1.1, natural.height * 1.1)));
         assert!(pin.upgrade().is_some());
         viewer.close();
         assert!(

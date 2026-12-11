@@ -133,9 +133,9 @@ finishes session B's action **before** A is released.
 | A's send waiting for its persistence lock | Family/lifecycle lock wait | 2,005 ms | 0.008 ms |
 | A's filing lane waiting, B sends from the UI | Storage queue wait | 2,000 ms | 0.059 ms |
 
-Reproduce with `just test unrelated_send_and_stop -- --nocapture` and
-`just test send_bypasses_another -- --nocapture` in the dev shell with the trace
-enabled. The assertions are about ordering, not a wall-clock performance target.
+For current ordering checks, run `just test send_bypasses_another` and
+`just test stop_bypasses_a_blocked` in the dev shell. These do not reproduce the
+historical timing probes. The assertions are about ordering, not a wall-clock performance target.
 For example, the three UI sends took 2.5–142 ms in total; the slow one spent
 141 ms in SQLite commit and only 0.054 ms waiting in the queue.
 SQLite still admits only one writer. Holding an external writer transaction
@@ -148,7 +148,7 @@ and retry after release committed one.
 
 Run `ORBIT_TRACE_SESSION_SWITCH=1 orbit` from a terminal. Each sidebar switch
 prints elapsed times for the storage queue, outgoing and shared drafts, load,
-completion acknowledgement, model reconciliation, and applying the
+model reconciliation, and applying the
 selection in the UI. It prints no session content. UI update time does not
 include layout, drawing or frame presentation. A long queue wait can be a
 previous storage job rather than a slow destination read. For an example that
@@ -179,8 +179,8 @@ For state file locations, see [Directories & Configuration](../README.md#directo
   widget draws only the ticks that fit, handles hover and wheel input locally,
   and shapes a bounded preview only when its source changes. A narrower pane
   hides the rail without changing the transcript's padding or scroll state.
-  To compare hover and wheel CPU work at 200 and 20,000 entries, run
-  `just test prompt_rail_hover_and_wheel_cost -- --ignored --nocapture`.
+  Run `just test prompt_rail_browses` in the dev shell to check navigation
+  across virtualized history.
 - Markdown is cached only around the viewport; visible streaming Markdown uses
   iced's incremental `Content::push_str`. Collapsed reasoning is not parsed.
   Tool output retains its fixed-row shaping window. Transcript entries and tool
@@ -232,10 +232,8 @@ A jump mounts the target entry and Markdown item directly, then uses shaped glyp
 bounds to reveal the occurrence vertically and, in wide code or tables,
 horizontally. This does not expand activity groups or shape intervening replies.
 
-To measure the search worker, run
-`nix develop --command cargo test --release --locked -p orbit find_20k_entries -- --ignored --nocapture`.
-The fixture contains 20,000 short formatted replies with code. In one local run
-the first query took 51 ms, a different query over the cached text took 6 ms,
+The retired search-worker probe used 20,000 short formatted replies with code.
+In one historical run the first query took 51 ms, a different query over the cached text took 6 ms,
 and updating one reply took 20–26 µs. These are index timings, not end-to-end
 input or frame latency. A single very large, unfinished Markdown block can still
 require reparsing that block when text arrives.
@@ -283,5 +281,7 @@ require reparsing that block when text arrives.
 
 ## Measurements
 
-See [session and rendering benchmarks](benchmarks/session-and-rendering.md) for
-reproduction commands, fixture sizes, before/after results, and measurement limits.
+See the [background-work comparison](benchmarks/session-and-rendering.md#background-work-cleanup)
+for idle CPU, memory, process creation and session switches. The
+[session and rendering report](benchmarks/session-and-rendering.md) distinguishes
+current probes from historical fixtures and records measurement limits.

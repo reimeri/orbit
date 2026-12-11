@@ -2,6 +2,39 @@
 
 For current storage, recovery, and rendering behavior, see the
 [performance guide](../performance.md). Run the commands below from the repository root.
+The measurements are historical. The storage example and launch script remain
+available; the old ignored timing tests and their instrumentation have been
+retired. The current regression tests check behavior rather than elapsed time.
+
+## Background-work cleanup
+
+A local release comparison of `80f56f4` (before Phase 1) and `b159767`
+(after Phase 3). Phase 4 changes tests and docs, not shipped behavior.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Git processes started in 62 idle seconds | 212 | 48 |
+| Orbit CPU, % of one core | 1.34 | 1.31 |
+| Child CPU, % of one core | 0.50 | 0.11 |
+| Orbit PSS at end of interval, MiB | 170.4 | 148.6 |
+| Orbit RSS at end of interval, MiB | 179.8 | 157.9 |
+| Median session switch to UI update, ms | 0.799 | 0.885 |
+
+Temporary drivers in separate source copies ran the real app on private headless
+Weston (1200 × 800, Pixman, Lavapipe) on a Ryzen 7 5800X3D. Each had six
+visible sessions, each in a different clean Git repository with 250 tracked
+files and 120 short Markdown replies. No credentials, model traffic or real
+user state. The driver dispatched a focus event, alternated selection between
+two projects, then left the window idle two seconds before sampling.
+
+Switch times cover dispatch of Select through application of Selected, **not**
+layout or presentation. After two warmups, 12 switches per build took
+0.723–0.978 ms before and 0.812–1.120 ms after. CPU deltas came from Linux
+`/proc/PID/stat` and memory from `smaps_rollup`. Git counts came from a
+separate run tracing successful execs by PID, including resumed syscalls.
+One idle interval per build and metric is not enough to establish small speed
+differences or attribute memory changes to a particular optimization. These
+figures do not cover unfocused windows, active turns or large indexes.
 
 ## Session storage and viewport indexing
 
@@ -111,15 +144,9 @@ simulated offsets, no draw/present, and separately instrumented test builds.
 First-use font initialization also affects expansion; the change does not remove
 that cost. Normal full-output normalization/reflow remains linear in text size.
 
-Deterministic regressions count new paragraphs for forward/reverse tool and chat
-scrolling, changed text, width reflow, measurement epochs and session/entry identity.
-They also check eviction rather than an unbounded offscreen paragraph cache.
-To run the wgpu comparison against iced Rich (including Unicode/bidi,
-fractional scaling and clipping):
-
-```sh
-nix develop --command just test shared_paragraph_matches_rich_text_pixels
-```
+Current tests check which rows are mounted and whether scrolling, editing
+and reflow expose the correct text. Run `nix develop --command just test transcript_layout::`
+or `nix develop --command just test tool_output::tests`.
 
 ## Activity-group label fitting
 
@@ -164,7 +191,7 @@ claims. They exclude draw/present and subsequent row-size/scroll events. The
 snapshot and instrumented harness stayed in private temporary files; no saved
 session was modified or added to the repository. Regression tests use real fonts
 to cover fit boundaries, combining marks, joined emoji, mixed RTL/LTR, retained
-widget caches and the ordinary measurement count; a deterministic width-change
+widget caches and contextual fitting; a deterministic width-change
 fixture exercises the contextual-overflow correction path.
 
 ## Smaller chat overscan
@@ -292,7 +319,7 @@ reuse the activity timer, including during finalization and child work.
 
 ## Large text editor input
 
-See [editor performance](../editor-performance.md) for the opt-in paste/layout/
+See [editor performance](../editor-performance.md) for the historical paste/layout/
 scrollbar benchmark, debug and release baselines, and remaining single-paragraph costs.
 
 ## Transcript selection hit-testing
@@ -307,20 +334,10 @@ Indexes rebuild with paragraph shaping and survive width-only reflow. They add
 O(graphemes + logical lines) memory to mounted paragraphs; construction is linear
 and outside pointer-event handling. Existing renderer newline mapping is unchanged.
 
-### Reproducing the benchmark
+### Historical method
 
-`crates/orbit-app/src/chat_selection_benchmark.rs` is an ignored benchmark using
-the real Markdown viewer, selection root, scrollable and iced UI update path:
-
-```sh
-nix develop --command ./scripts/test-renderer.sh \
-  cargo test --locked --release -p orbit selection_motion_benchmark \
-  -- --ignored --nocapture --test-threads=1
-```
-
-Omit `--release` for the debug comparison. To include a long local assistant
-message, set `ORBIT_SELECTION_BENCH_TEXT=/absolute/path/to/message.md`; its contents
-are never printed. The synthetic cases need no session data. Run benchmarks alone.
+The pointer-motion probe used the real Markdown viewer, selection root,
+scrollable and iced UI update path.
 
 Each case uses a 760x600 viewport and explicit 16px text, alternates the pointer
 left/right, and measures near both the top and bottom. Results are medians of
@@ -372,20 +389,9 @@ The cache lives only as long as the mounted widget: there is no new history-wide
 cache or change to eviction/overscan policy. The Markdown viewer's separate
 copy-reconstruction block strings are still constructed during view building.
 
-### Reproduce
+### Historical method
 
-```sh
-nix develop --command ./scripts/test-renderer.sh \
-  cargo test --locked --release -p orbit selection_scroll_benchmark \
-  -- --ignored --nocapture --test-threads=1
-
-# Existing pointer-selection benchmark, also rerun for this change:
-nix develop --command ./scripts/test-renderer.sh \
-  cargo test --locked --release -p orbit selection_motion_benchmark \
-  -- --ignored --nocapture --test-threads=1
-```
-
-The scrolling benchmark in `chat_selection_benchmark.rs` uses the production
+The scrolling probe used the production
 Markdown viewer, selection root, scroll helper, and viewport observer. It retains
 widget state while rebuilding the view and alternates 120px wheel moves in a
 760x600 viewport with an explicit 16px font. Each fixture reports medians and p95
@@ -432,9 +438,7 @@ block-level virtualization remains separate.
 Regressions exercise retained-widget double/triple clicks after same-length edits,
 Unicode offsets, paragraph-mode changes, and style/width changes. A tool-row check
 changes the unseen source suffix while leaving visible text unchanged, requiring
-the new shared logical-line extent. Construction counters protect reuse without
-wall-clock assertions; existing selection/copy/reflow and virtualization checks
-remain in the suite.
+the new shared logical-line extent.
 
 ## Decoration geometry caching
 
@@ -453,8 +457,8 @@ retention policy was introduced.
 
 ### Measurements
 
-Use the same `selection_scroll_benchmark` command above. It now also asserts no
-geometry queries across unchanged layout/update/draw cycles and reports
+The historical scrolling probe also checked for zero geometry queries
+across unchanged layout/update/draw cycles and reported
 `cold_draw_ms` alongside `cold_layout_ms`. The baseline used the same additional
 cold-draw timer, before the production cache change. This prevents presenting work
 moved into initial layout as though it had disappeared entirely.
@@ -496,13 +500,9 @@ case was 0.0622 to 0.0611 ms/event).
 
 ### Regression coverage
 
-The native iced Rich pixel comparison now retains the selectable widget across
-scrolling, narrowing, text-size/font changes, decoration-only additions/removals,
-text edits, and replacement with undecorated text. It covers backgrounds, borders,
-padding, underlines, strikethrough, Unicode, wrapping, clipping, and fractional
-scale. Test-only query counters require reuse for scroll-only rebuilds and refresh
-for geometry changes, without hard-coded timing thresholds. Existing selection,
-copy, and virtualization tests remain unchanged.
+The original investigation included pixel comparisons and query counters.
+The current `chat_selection::tests` suite checks wrapping and bidirectional
+text bounds, link hits, selection and copy behavior.
 
 ## Single-pass decoration bounds on mount and reflow
 
@@ -514,8 +514,8 @@ skip the pass; unchanged layouts keep the existing cache. The collector matches
 iced Rich's first contiguous glyph group per span, including for bidirectional
 text, and preserves paint order.
 
-The `selection_scroll_benchmark` command above now also narrows the mounted
-760 px viewport to 570 px after the last scroll cycle and times that relayout.
+The scrolling probe also narrowed the mounted 760 px viewport to 570 px
+after the last scroll cycle and timed that relayout.
 Medians of three fresh processes per version in the pinned release environment
 (Ryzen 7 5800X3D); times are CPU layout only, not whole frames:
 
@@ -565,13 +565,9 @@ overhead, not physical disk traffic or file-content bytes alone.
 | 8,193 | 67,322,260 → 213,395 | 86.12 → 22.75 ms |
 
 The remaining content read at 8,193 files is one 8 KiB file per warm poll.
-Git enumeration and per-file metadata checks still run every time. Reproduce
-inside `nix develop`:
-
-```sh
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null XDG_CONFIG_HOME="$(mktemp -d)" \
-  cargo test --locked --release -p orbit untracked_poll_benchmark -- --ignored --nocapture --test-threads=1
-```
+Git enumeration and per-file metadata checks still run every time.
+For current coverage of unchanged files and subsequent edits, run
+`nix develop --command just test unchanged_untracked_files`.
 
 ### Layout within a long Markdown reply
 
@@ -607,11 +603,8 @@ not the baseline for these ratios. Full-document copy still traverses the
 selected content on demand. This top-level window alone did not split a single
 huge paragraph, table, quote, list or code fence. See the fence follow-up below.
 
-Reproduce inside `nix develop`:
-
-```sh
-scripts/test-renderer.sh cargo test --locked --release -p orbit long_reply_layout_benchmark -- --ignored --nocapture --test-threads=1
-```
+For current viewport, selection and scrolling tests, run
+`nix develop --command just test long_reply::`.
 
 ## Selection during image import
 
@@ -633,12 +626,8 @@ Five local release runs on ext4, each in a fresh test process:
 
 Selection finished before the first import in every run. For these historical numbers PSS was sampled from
 `/proc/self/smaps_rollup` roughly every 5 ms; it includes the UI test harness
-and is not an allocation limit. The current probe instead samples at UI events and publication; its reported peak may miss transients between events. This exercises file drops, not a live Wayland
-clipboard. Reproduce inside `nix develop`:
-
-```sh
-scripts/test-renderer.sh cargo test --locked --release -p orbit two_4k_import_probe -- --ignored --nocapture --test-threads=1
-```
+and is not an allocation limit. This exercised file drops, not a live Wayland
+clipboard.
 
 ## Persistence during concurrent tool turns
 
@@ -663,39 +652,20 @@ Each row excludes the first group as warmup. Makespan is the median of three
 groups. The remaining columns are medians of **per-turn sums** (3 single turns
 or 24 concurrent turns); all measured turns made 11 session saves.
 
-The test-only trace times submission to entry of the blocking save worker,
-then separately times acquiring the shared connection, executing the transaction
+The retired trace timed submission to entry of the blocking save worker,
+then separately timed acquiring the shared connection, executing the transaction
 (including serialization), and calling SQLite commit with WAL and
-`synchronous=FULL`. It does not attribute snapshotting, network or other
-scheduling to a DB phase. Commit includes more than a device flush: in a
+`synchronous=FULL`. The current writer uses [different settings](../performance.md#session-storage-and-loading).
+The trace did not attribute snapshotting, network or other scheduling to a DB phase. Commit includes more than a device flush: in a
 **separate** syscall-traced run the median successful `fsync` on
 `sessions.sqlite3-wal` was 1.74 ms on ext4 vs 0.007 ms on tmpfs (413 calls
 per filesystem, including setup and warmup). These syscall timings corroborate
 the storage difference; they are not subtracted from the untraced measurements.
 
-Reproduce inside `nix develop` (check mounts; `/tmp` is not always persistent).
-`SAVE` and `TX` rows report microseconds and are keyed by sample, group size
-and turn; sample 0 is warmup. The trace is drained after the group stopwatch stops.
-
-```sh
-findmnt -T /tmp -o SOURCE,FSTYPE
-findmnt -T /dev/shm -o SOURCE,FSTYPE
-probe() { cargo test --locked --release -p orbit-core --lib local_turn_benchmark -- --ignored --nocapture --test-threads=1; }
-TMPDIR=/tmp probe
-TMPDIR=/dev/shm probe
-# Optional, run separately with strace available; repeat on the other mount.
-log=$(mktemp)
-TMPDIR=/tmp CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="strace -f -T -yy -e trace=fsync,fdatasync -o $log" probe
-```
-
-**Durability check:** `failed_tool_start_commit_rolls_back_without_dispatch`
-uses a deferred foreign-key failure: the raw call commits, the tool-start write
-runs, but COMMIT fails. The previous checkpoint remains readable, the tool's
-side effect never occurs, and retrying the save after clearing the fault
-persists the interrupted outcome. This checks application ordering, not a
-physical power loss. No checkpoint or sync policy changed. If fewer commits
-are investigated, distinguish ordinary saves from acceptance, tool-start and
-result saves before trying to combine any of them.
+The historical trace used sample 0 for warmup and reported save and transaction
+times in microseconds. The current [send trace](../performance.md#diagnosing-a-slow-send)
+can help distinguish queue delays from transaction and commit costs. It is not
+a reproduction of the concurrent-turn benchmark.
 
 ## Cold sidebar switch to a tool-heavy session
 
@@ -746,7 +716,7 @@ unchanged; OS caches were not flushed.
 
 The destination storage load remained about 5 ms. The improvement is in first
 layout, not storage. To exercise the visible-tail case without private data, run
-`just test long_prompt_opens` in the dev shell. It checks which text mounts and
+`just test folded_prompt_expands` in the dev shell. It checks which text mounts and
 then finds and copies offscreen text; it does not assert a machine-specific
 latency.
 
@@ -767,9 +737,5 @@ the same arms took 55.8 and 54.8 ms: both use the same clean path and don't run 
 These medians exclude warmup and alternate arm order. A fresh cache includes
 validation work on a miss; it is not a measurement of the previous release.
 
-Reproduce inside `nix develop` (use a stationary checkout for the Git probe):
-
-```sh
-ORBIT_REPLY_BENCH_FENCE=1 scripts/test-renderer.sh cargo test --locked --release -p orbit long_reply_layout_benchmark -- --ignored --nocapture --test-threads=1
-ORBIT_GIT_BENCH_REPO=/path/to/checkout cargo test --locked --release -p orbit git::tests::tracked_poll_benchmark -- --exact --ignored --nocapture --test-threads=1
-```
+For the corresponding behavior checks, use `just test a_single_fence_windows`
+and `just test tracked_totals_reuse` inside `nix develop`.

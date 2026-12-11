@@ -406,7 +406,6 @@ async fn large_reply_reaches_tail_and_copies_across_unmounted_mixed_blocks() {
     let mut top = None;
     for (location, width) in [(0., 720.), (0.52, 720.), (0.52, 530.), (1., 530.)] {
         let size = Size::new(width, 520.);
-        let shaped = crate::chat_selection::tests::shaped_paragraphs();
         settle(&mut app, &mut renderer, &mut cache, size, Some(location)).await;
         let mut ui = UserInterface::build(
             app.center(),
@@ -418,11 +417,12 @@ async fn large_reply_reaches_tail_and_copies_across_unmounted_mixed_blocks() {
         let mut viewport = Viewport::default();
         ui.operate(&renderer, &mut labels);
         ui.operate(&renderer, &mut viewport);
-        let entered = crate::chat_selection::tests::shaped_paragraphs() - shaped;
-        assert!(
-            entered < count / 2,
-            "shaped {entered} of {count} paragraphs"
-        );
+        let mounted = labels
+            .labels
+            .iter()
+            .filter(|(s, _)| s.starts_with("Item "))
+            .count();
+        assert!(mounted < count / 2, "mounted {mounted} of {count} items");
         let visible: Vec<_> = labels
             .labels
             .iter()

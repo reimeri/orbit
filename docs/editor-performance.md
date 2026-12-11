@@ -1,34 +1,12 @@
 # Large text editor benchmark
 
-This records the original baseline and subsequent editor optimizations. The opt-in
-benchmark lives in `crates/orbit-app/src/growing_editor_benchmark.rs`. It exercises
-the real iced editor and Orbit's scrollbar measurement without the surrounding
-transcript or questionnaire UI. Original results are retained below for comparison.
+These are historical results from the iced editor and Orbit scrollbar
+measurement, without the surrounding transcript or questionnaire. The timing
+harness has been retired. The methods and samples below are retained for
+comparison; they are not current performance guarantees.
 
-## Reproduce
-
-```sh
-# All cases, three samples each, optimized build:
-nix develop --command ./scripts/test-renderer.sh \
-  cargo test --locked --release -p orbit editor_stage_benchmark \
-  -- --ignored --nocapture --test-threads=1
-
-# The smoke test's 700-line answer, unoptimized build:
-nix develop --command env ORBIT_EDITOR_BENCH_CASE=unicode-700 \
-  ORBIT_EDITOR_BENCH_SAMPLES=1 ./scripts/test-renderer.sh \
-  cargo test --locked -p orbit editor_stage_benchmark \
-  -- --ignored --nocapture --test-threads=1
-```
-
-`ORBIT_EDITOR_BENCH_CASE` selects one exact case name; an unknown name is an error.
-`ORBIT_EDITOR_BENCH_SAMPLES` is a positive sample count (default 3). Output includes
-CSV rows with payload bytes, logical lines, edit time, native layout time,
-scrollbar measurement time, and native cached logical-line count. Preserve the
-complete stdout/stderr when redirecting a run. Avoid concurrent builds/benchmarks.
-
-The ignored benchmark is compiled but not executed by ordinary tests. Assertions
-check lossless text after paste and edits, actual overflow, and revealing the
-paste's final cursor; there are no machine-dependent timing assertions.
+For current editor behavior, run `nix develop --command just test growing_editor::`.
+These are correctness tests, not timing probes.
 
 ## Method
 
@@ -40,7 +18,7 @@ paste's final cursor; there are no machine-dependent timing assertions.
 - Explicit fixture: 15 px text, 900 px outer width, 160 px editor height, wrapped
   text, production padding/gutter. Resize uses 420 px width. These are controlled
   fixture settings, not assertions about application defaults or desktop scaling.
-- **Unlaid:** paste before the editor has ever been laid out, as in smoke stage 30.
+- **Unlaid:** paste before the editor has ever been laid out, as in the original smoke fixture.
   **Mounted:** lay out the empty editor before pasting, as with a visible composer.
 - **Edit:** `Content::perform`; payload generation/allocation is excluded.
   **Native:** widget construction, tree diff and native `TextEditor::layout`.

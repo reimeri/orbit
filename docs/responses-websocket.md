@@ -67,15 +67,10 @@ replay sends the updates in their original positions. Compaction carries the
 latest update into the new window. Switching models starts a new baseline so
 model-specific efforts (such as Luna's None) do not leak into the next model.
 
-The opt-in check below sends two tiny synthetic prompts on one real subscription
-WebSocket per catalog model. It uses no project history and does not refresh or
-modify the saved login. Run only with authorization to consume subscription usage:
-
-```sh
-ORBIT_EFFORT_ACCEPTANCE_AUTH="${XDG_CONFIG_HOME:-$HOME/.config}/orbit/auth.json" \
-  nix develop --command cargo test --locked -p orbit-core live_configuration_update -- --ignored --nocapture
-```
+Check effort changes, WebSocket continuation, replay and compaction with
+`nix develop --command cargo test --locked -p orbit-core effort_changes_chain`.
+This uses local fixtures, not a live subscription.
 
 The [reasoning guide](https://developers.openai.com/api/docs/guides/reasoning#change-reasoning-mid-conversation)
 specifies that the response echoes the request-level effort, not the effective
-effort. This check verifies acceptance and continuation, not a speedup.
+effort. The fixture checks the request sequence, not live model acceptance or speed.

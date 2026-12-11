@@ -12,5 +12,5 @@ two snapped edges, not between a snapped end and a fractional start.
 Unsnapped drawing is unchanged.
 
 When updating iced, check whether the upstream shaders still need the patch.
-Run `nix develop --command just test metadata_covers_fractional_edges` to
-compare the image and its hover panel on Vulkan at multiple scales.
+On a Wayland desktop, compare an image and its hover panel at multiple
+fractional scales. Check their shared edges for seams on Vulkan.

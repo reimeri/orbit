@@ -292,20 +292,21 @@ async fn send_bypasses_another_sessions_filing_wait() {
     type_message(&mut app, "Send while the other session drains").await;
     // A controlled wait in the filing lane: exercise the real UI Send and
     // keep the wait open until Send is acknowledged.
+    let (started, blocked) = tokio::sync::oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
-    let filing = app.io.run_in([Lane::Family(other.clone())], move || {
-        let _ = wait.recv();
+    let filing = app.io.run_in([Lane::Family(other)], move || {
+        started.send(()).unwrap();
+        wait.recv().unwrap();
         Message::External(Ok(()))
     });
-    app.io.require_independent_of(&Lane::Family(other.clone()));
+    blocked.await.unwrap();
     send_current(&mut app).await;
-    let independent = release.send(()).is_ok();
-    drain(&mut app, filing).await;
-    assert!(independent, "Send queued behind a wait for {other}");
     assert_eq!(
         app.current().unwrap().entries[0].text,
         "Send while the other session drains"
     );
+    release.send(()).unwrap();
+    drain(&mut app, filing).await;
 }
 
 #[tokio::test]

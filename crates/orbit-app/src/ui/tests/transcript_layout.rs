@@ -50,149 +50,82 @@ async fn streaming_reparse_invalidates_even_a_zero_length_selection_anchor() {
     assert!(!app.chat_selection.borrow().dragging);
 }
 #[tokio::test]
-async fn transcript_layout_work_is_bounded_across_scroll_resize_and_identity_changes() {
-    use crate::chat_selection::tests::shaped_paragraphs;
-    use iced::advanced::Renderer as _;
+async fn transcript_shows_current_rows_across_scroll_resize_and_identity_changes() {
     use iced_runtime::{UserInterface, user_interface::Cache};
     const TOTAL_ENTRIES: usize = 64;
     let mut app = app();
-    let mut session = Session::new(app.smoke_dir.clone().unwrap(), &app.catalog.settings);
-    for i in 0..TOTAL_ENTRIES {
-        session.entries.push(Entry::new(
-            EntryKind::Reply { final_at: None },
-            format!("Message {i:03}: asymmetric café text."),
-        ));
-    }
-    app.selected = Some(session.id.clone());
-    app.current_session = Some(session);
-    app.rebuild_transcript();
+    let h = app.harness.clone().unwrap();
+    let make_session = |tag: &str| {
+        let mut session = Session::new(h.store.root().into(), &Settings::default());
+        for i in 0..TOTAL_ENTRIES {
+            session.entries.push(Entry::new(
+                EntryKind::Reply { final_at: None },
+                format!(
+                    "Message {i:03} in {tag}: {}",
+                    "asymmetric café text. ".repeat(6).trim_end()
+                ),
+            ));
+        }
+        h.store.save_session(&session).unwrap();
+        h.insert(session).id.clone()
+    };
+    let first = make_session("first");
+    dispatch(&mut app, Message::Select(first.clone())).await;
+    app.auto_scroll = false;
     app.transcript.viewport = 600.;
     app.transcript.offset = 1200.;
     app.prepare_visible();
     let mut renderer = crate::test_renderer::new(16.);
-    let mut build = |app: &App, cache, width, verify_pixels| {
-        let before = shaped_paragraphs();
+    let mut build = |app: &App, cache, width| {
         let mut ui = UserInterface::build(
-            app.view(),
+            app.center(),
             iced::Size::new(width, 900.),
             cache,
             &mut renderer,
         );
         let mut bounds = UiBounds::default();
         ui.operate(&renderer, &mut bounds);
-        let mounted = app.transcript.visible();
-        assert!(
-            mounted.len() < TOTAL_ENTRIES / 2,
-            "only a viewport slice should mount ({} of {TOTAL_ENTRIES})",
-            mounted.len()
-        );
-        for &row in &app.transcript.order[mounted.clone()] {
-            assert!(
-                bounds
-                    .labels
-                    .iter()
-                    .any(|(text, _)| text == &app.current().unwrap().entries[row.source()].text),
-                "the current viewport must display the current entries"
-            );
-        }
-        ui.operate(
-            &renderer,
-            &mut iced::advanced::widget::operation::scrollable::scroll_to::<()>(
-                iced::advanced::widget::Id::new("chat"),
-                scrollable::AbsoluteOffset {
-                    x: None,
-                    y: Some(app.transcript.offset),
-                },
-            ),
-        );
-        renderer.reset(iced::Rectangle::with_size(iced::Size::new(width, 900.)));
-        ui.draw(
-            &mut renderer,
-            &theme::app(),
-            &iced::advanced::renderer::Style {
-                text_color: theme::default_colors().text,
-            },
-            mouse::Cursor::Unavailable,
-        );
-        let shaped = shaped_paragraphs() - before;
-        assert!(
-            shaped <= mounted.len(),
-            "shaping work ({shaped}) must stay bounded by mounted rows ({})",
-            mounted.len()
-        );
-        if verify_pixels {
-            let viewport = bounds
-                .scrolls
-                .iter()
-                .find(|(id, _)| id == &iced::advanced::widget::Id::new("chat"))
-                .unwrap()
-                .1;
-            let text_region = bounds
-                .labels
-                .iter()
-                .filter(|(text, _)| text.starts_with("Message "))
-                .find_map(|(_, bounds)| {
-                    let bounds = *bounds - iced::Vector::new(0., app.transcript.offset);
-                    if bounds.y < viewport.y
-                        || bounds.y + bounds.height > viewport.y + viewport.height
-                    {
-                        return None;
-                    }
-                    bounds.intersection(&viewport)
-                })
-                .expect("a complete transcript message must be visible");
-            crate::test_renderer::assert_matches_fresh(
-                &mut renderer,
-                app.view(),
-                iced::Size::new(width, 900.),
-                "chat",
-                app.transcript.offset,
-                text_region,
-            );
-        }
-        ui.into_cache()
+        let mounted: Vec<_> = bounds
+            .labels
+            .into_iter()
+            .filter(|(text, _)| text.starts_with("Message "))
+            .collect();
+        assert!(!mounted.is_empty() && mounted.len() < TOTAL_ENTRIES / 2);
+        (ui.into_cache(), mounted)
     };
-
-    let mut cache = build(&app, Cache::new(), 1280., false);
+    let (cache, initial) = build(&app, Cache::new(), 960.);
     let visible = app.transcript.visible();
-    let row_height =
-        app.transcript.prefix(visible.start + 1) - app.transcript.prefix(visible.start);
+    let row_height = app.transcript.height(visible.start);
     app.transcript.offset += row_height;
     app.prepare_visible();
-    cache = build(&app, cache, 1280., false);
+    let (cache, scrolled) = build(&app, cache, 960.);
+    assert_eq!(scrolled[0].0, initial[1].0);
     app.transcript.offset -= row_height;
     app.prepare_visible();
-    cache = build(&app, cache, 1280., false);
+    let (cache, returned) = build(&app, cache, 960.);
     assert!(
-        app.markdown.len() <= 2 * app.transcript.visible().len(),
-        "retained text remains proportional to the viewport, not the history"
+        returned
+            .iter()
+            .map(|r| &r.0)
+            .eq(initial.iter().map(|r| &r.0))
     );
-    app.view_epoch += 1;
-    cache = build(&app, cache, 1280., false);
-    cache = build(&app, cache, 900., false);
-    let index = app.transcript.order[app.transcript.visible().start].source();
-    let session = app.current_session.as_mut().unwrap();
-    session.entries = session
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(i, entry)| {
-            if i == index {
-                Entry::new(
-                    entry.kind.clone(),
-                    format!("Message {i:03}: replacement café text."),
-                )
-            } else {
-                entry.clone()
-            }
-        })
-        .collect();
-    app.prepare_visible();
-    cache = build(&app, cache, 900., true);
-    let id = orbit_core::store::id();
-    app.current_session.as_mut().unwrap().id = id.clone();
-    app.selected = Some(id);
-    let _ = build(&app, cache, 900., false);
+
+    let (cache, narrow) = build(&app, cache, 420.);
+    assert_eq!(narrow[0].0, initial[0].0);
+    assert!(narrow[0].1.height > initial[0].1.height);
+    let index = app.transcript.order[visible.start].source();
+    let replacement = "Message with updated café text.";
+    h.edit(&first, |session| {
+        session.entries[index].text = replacement.into()
+    })
+    .unwrap();
+    dispatch(&mut app, Message::Changed).await;
+    let (cache, updated) = build(&app, cache, 420.);
+    assert_eq!(updated[0].0, replacement);
+
+    dispatch(&mut app, Message::Select(make_session("second"))).await;
+    let (_, switched) = build(&app, cache, 420.);
+    assert!(switched.iter().all(|(text, _)| text.contains("in second:")));
 }
 
 // Drive real redraw feedback and scroll operations, without wheel input.

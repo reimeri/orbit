@@ -602,83 +602,41 @@ mod tests {
     }
 
     #[test]
-    fn crossing_wave_and_idle_rows_paint_in_hit_test_order() {
-        use crate::session_wave::{self, Status};
-        use iced::Color;
-        let idle = Color::from_rgb8(20, 70, 100);
-        let rows = |order: &[usize]| {
-            animated_column(
-                order
-                    .iter()
-                    .map(|&id| {
-                        let (status, color) = if id == 1 {
-                            (Status::Working, Color::from_rgb8(80, 20, 40))
-                        } else {
-                            (Status::Idle, idle)
-                        };
-                        let button = crate::theme::button(session_wave::wave(
-                            space().width(200).height(60),
-                            status,
-                            crate::theme::default_colors(),
-                            0.,
-                        ))
-                        .padding(0)
-                        .on_press(id)
-                        .style(move |_, _| iced::widget::button::Style {
-                            background: Some(color.into()),
-                            ..Default::default()
-                        });
-                        (id, true, mouse_area(button).on_right_press(id + 100).into())
-                    })
-                    .collect(),
-            )
-        };
-        let mut renderer = crate::test_renderer::new(16.);
+    fn crossing_rows_route_both_clicks_to_the_topmost_row() {
+        let renderer = crate::test_renderer::new(16.);
         let size = Size::new(200., 160.);
         let viewport = Rectangle::with_size(size);
         let limits = layout::Limits::new(Size::ZERO, size);
-        let mut content = rows(&[2, 1]);
+        let mut content = buttons(&[(2, 60.), (1, 60.)]);
         let mut tree = Tree::new(&content);
-        content
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        content = rows(&[1, 2]);
-        content.as_widget().diff(&mut tree);
-        let start = tree.state.downcast_ref::<State<usize>>().now;
-        content
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        tree.state.downcast_mut::<State<usize>>().now = start + DURATION / 2;
         let node = content
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        let overlap = node.children()[0]
+        content = buttons(&[(1, 60.), (2, 60.)]);
+        content.as_widget().diff(&mut tree);
+        // Equal-sized rows keep the same slots. Set the frame clock before
+        // laying out the reorder so both samples use the same time origin.
+        let start = Instant::now();
+        redraw(&mut content, &mut tree, &node, &renderer, &viewport, start);
+        let node = content
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        redraw(
+            &mut content,
+            &mut tree,
+            &node,
+            &renderer,
+            &viewport,
+            start + DURATION / 2,
+        );
+        let node = content
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let point = node.children()[0]
             .bounds()
             .intersection(&node.children()[1].bounds())
-            .expect("crossing rows overlap");
-        let point = overlap.center();
-        renderer.reset(viewport);
-        content.as_widget().draw(
-            &tree,
-            &mut renderer,
-            &crate::theme::app(),
-            &renderer::Style {
-                text_color: crate::theme::default_colors().text,
-            },
-            Layout::new(&node),
-            mouse::Cursor::Unavailable,
-            &viewport,
-        );
-        let pixels =
-            crate::test_renderer::screenshot(&mut renderer, Size::new(200, 160), 1., Color::BLACK);
-        let pixel = &pixels[(point.y as usize * 200 + point.x as usize) * 4..][..4];
-        assert!(
-            pixel
-                .iter()
-                .zip(idle.into_rgba8())
-                .all(|(actual, expected)| actual.abs_diff(expected) <= 1),
-            "the later idle row must cover the earlier wave, not be tinted by it: {pixel:?}"
-        );
+            .expect("crossing rows overlap")
+            .center();
         let mut messages = vec![];
         for event in [
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),

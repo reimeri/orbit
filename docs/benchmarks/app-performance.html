@@ -65,7 +65,7 @@
 <p class="note">Median of three per case; bytes use decimal kB. A fresh document, warm font/device, 900 px width. Does not include spellcheck, autosave, drawing or presentation.</p></figure>
 <p>At the tail of the repeated paragraph, the first typed character cost 22.96 ms, versus 0.03 ms on a new line after the many-line paste. Jumping to the beginning and inserting in the distinct-word fixture took 77.56 ms. In its median paste sample, native layout took 81.91 ms and the edit 0.17 ms; scrollbar measurement rounded to 0.000 ms. Moving undo bookkeeping off-thread is not the first fix.</p>
 <p>A separate 957-sample cycle profile restricted to the distinct-word editor case put 9.52% in bidi property lookup, 8.92% in font fallback iteration and 8.86% in a <code>ShapeLine::layout_to_buffer</code> closure. This covers both mounted and unlaid cases and all edit phases, not just paste. Optimize paragraph-scale bidi/shaping/placement while preserving combining marks, directionality, selection offsets and undo; do not insert artificial newlines into the saved text.</p>
-<p class="sources">Inspect: <a href="../../crates/orbit-app/src/ui.rs"><code>App::refresh / prepare_visible</code></a> · <a href="../../crates/orbit-app/src/virtual_list.rs"><code>Fenwick viewport index</code></a> · <a href="../../crates/orbit-app/src/chat_selection_benchmark.rs"><code>selection probe and separate index control</code></a> · <a href="../../crates/orbit-app/src/growing_editor_benchmark.rs"><code>editor stage probe</code></a></p>
+<p class="sources">Inspect: <a href="../../crates/orbit-app/src/ui.rs"><code>App::refresh / prepare_visible</code></a> · <a href="../../crates/orbit-app/src/virtual_list.rs"><code>Fenwick viewport index</code></a> · <a href="session-and-rendering.md#transcript-selection-hit-testing">selection measurements</a> · <a href="../editor-performance.md">editor measurements</a></p>
 </section>
 <section id="git"><div class="eyebrow">FIELD NOTES &nbsp;/&nbsp; 04</div><h2>An unchanged workspace can stay busy</h2>
 <h3>Git status: one extra file defeats the warm cache</h3>
@@ -169,8 +169,8 @@
 <p>Local audit of <code>98131077b6b2be4d058c4ece1bdc08111b3dd316</code> plus benchmark-only instrumentation. AMD Ryzen 7 5800X3D, 8 cores / 16 threads, performance governor, ~31 GiB RAM, Linux 7.3.5. Rust 1.99.1, Cargo 1.99.0, pinned Nix shell, normal release profile and mold configuration. Persistent temporary files: ext4 on a Crucial MX500 SATA SSD; RAM comparison: Linux tmpfs. Builds, provider service time and fixture generation are excluded unless explicitly named. This was a shared desktop, not an isolated lab core; timing precision is not a confidence interval.</p>
 <p><b>Graphics:</b> RX 7900 GRE + RADV (Mesa 26.3.1) on private headless Weston GL with a private Mesa cache; Lavapipe/llvmpipe on Weston Pixman with shader caching disabled by the test harness. Window launch uses 1,200 × 800 logical pixels, native Wayland, fresh app processes, rotating order, one warmup round excluded. The hardware probe starts a fresh compositor outside each timed region; the software probe reuses one. A first GL attempt lost the compositor on its second client and was discarded; the rerun isolates compositor lifetimes. Compare saved-state deltas <em>within</em> each stack, not the two stacks as a GPU speedup. Trace polling is ~1 ms. Kernel page caches are not reset; no selected-project Git work is included.</p>
 <p><b>Sampling:</b> Linux perf user-mode cycle sampling; flat self percentages are sampled CPU work, not fractions of elapsed time. Profiles and strace were separate from the uninstrumented timing runs. Optimized monomorphizations can share symbols. Short-path and stage bench timings use their own warmups/aggregation as labeled; first mounts and deep-path runs are single observations. A release build initially picked up stale patched iced artifacts; only affected release dependencies were rebuilt in the pinned shell. No figures use the old binary.</p>
-<p><b>Validation:</b> the probes check published results (Git line totals, received chained tool output, restored final answer, buffer commits). <code>just verify</code> passed: format, Clippy, workspace tests, QuickJS Valgrind checks and a private Wayland smoke sequence. The opt-in release probes and desktop smoke were run separately. The benchmark tests have no machine-specific timing assertions.</p>
-<h3>Reproduce from the repository root</h3>
+<p><b>Validation:</b> the probes check published results (Git line totals, received chained tool output, restored final answer, buffer commits). <code>just verify</code> passed: format, Clippy, workspace tests, QuickJS Valgrind checks and a private Wayland smoke sequence. The opt-in release probes and desktop smoke were run separately. The ignored timing tests have since been removed. The original measurements and raw samples below are historical.</p>
+<h3>Available probes (from the repository root)</h3>
 <pre><code>nix develop
 cargo build --locked --release -p orbit -p orbit-core --bins --examples
 # Set TMPDIR to a directory on a persistent volume; verify it differs from tmpfs.
@@ -183,26 +183,9 @@ python3 docs/benchmarks/app-performance/launch.py --hardware-icd /run/opengl-dri
 
 for i in 1 2 3 4 5 6; do target/release/examples/performance; done
 TMPDIR=/dev/shm target/release/examples/performance
-target/release/examples/runtime_performance
-cargo test --locked --release -p orbit-core --lib local_turn_benchmark -- --ignored --nocapture --test-threads=1
-TMPDIR=/dev/shm cargo test --locked --release -p orbit-core --lib local_turn_benchmark -- --ignored --nocapture --test-threads=1
-# Ignore machine-specific global excludes and commit signing for this fixture.
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null XDG_CONFIG_HOME=&quot;$(mktemp -d)&quot; cargo test --locked --release -p orbit untracked_poll_benchmark -- --ignored --nocapture --test-threads=1
-
-for name in selection_scroll_benchmark selection_motion_benchmark editor_stage_benchmark; do
-  ORBIT_EDITOR_BENCH_HISTORY=1 scripts/test-renderer.sh cargo test --locked --release -p orbit &quot;$name&quot; -- --ignored --nocapture --test-threads=1
-done
-for name in benchmark workspace_benchmark deep_paths_benchmark; do
-  cargo test --locked --release -p orbit-core --lib &quot;file_index::tests::$name&quot; -- --exact --ignored --nocapture --test-threads=1
-done</code></pre>
-<p>Use a private writable temporary directory for raw output (e.g. <code>mktemp -d /tmp/orbit-audit-XXXXXXXX</code>); do not point the launch probe at real Orbit state. For the hardware form use the ICD of an installed hardware driver. For CPU profiling, use the actual executable printed by Cargo’s <code>--no-run</code>, not a wildcard matching older test artifacts. With <code>perf</code> and <code>strace</code> available:</p>
-<pre><code>D=$(mktemp -d /tmp/orbit-profile-XXXXXXXX)
-# Set APP_TEST and CORE_TEST to the exact Executable paths printed by:
-# cargo test --locked --release -p orbit --no-run
-# cargo test --locked --release -p orbit-core --lib --no-run
-perf record -e cycles:u -F 199 -o &quot;$D/index.perf&quot; -- &quot;$CORE_TEST&quot; file_index::tests::deep_paths_benchmark --exact --ignored --test-threads=1
-ORBIT_EDITOR_BENCH_HISTORY=1 ORBIT_EDITOR_BENCH_CASE=paragraph-distinct-7000 perf record -e cycles:u -F 499 -o &quot;$D/editor.perf&quot; -- scripts/test-renderer.sh &quot;$APP_TEST&quot; editor_stage_benchmark --ignored --test-threads=1
-perf report -i &quot;$D/editor.perf&quot; --stdio --no-children
+target/release/examples/runtime_performance</code></pre>
+<p>The launch probe uses a private temporary directory, not real Orbit state. For the hardware form, substitute the ICD of an installed GPU. Optional tracing and smoke checks:</p>
+<pre><code># With strace available:
 strace -f -w -c -e fsync,fdatasync,pread64,pwrite64 target/release/examples/performance
 # Desktop only; uses isolated capture state, never logs in:
 env -u DISPLAY ICED_BACKEND=wgpu timeout 90s target/release/orbit --smoke-test</code></pre>

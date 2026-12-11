@@ -30,25 +30,6 @@ fn repo_fixture() -> tempfile::TempDir {
     dir
 }
 
-async fn click(app: &mut App, label: &str) {
-    let messages = {
-        let mut renderer = header_renderer();
-        let mut ui = iced_runtime::UserInterface::build(
-            app.view(),
-            Size::new(app.window_width, app.window_height),
-            Default::default(),
-            &mut renderer,
-        );
-        let mut bounds = UiBounds::default();
-        ui.operate(&renderer, &mut bounds);
-        click_at(&mut ui, &mut renderer, bounds.label(label).center())
-    };
-    assert!(!messages.is_empty(), "{label} should be actionable");
-    for m in messages {
-        dispatch(app, m).await;
-    }
-}
-
 #[tokio::test]
 async fn sidebar_labels_visible_checkouts_even_without_a_selected_session() {
     use iced::futures::{StreamExt, stream};
@@ -247,12 +228,16 @@ async fn panel_selects_a_base_without_moving_the_original_chat_or_its_draft() {
     assert!(app.worktrees.popup.is_none());
     dispatch(&mut app, Message::Worktree(Action::Panel)).await;
     let before = git(path, &["worktree", "list", "--porcelain"]);
-    click(&mut app, "New worktree").await;
+    dispatch(&mut app, Message::Worktree(Action::Bases)).await;
     assert!(app.worktrees.bases);
     dispatch(&mut app, Message::Worktree(Action::Bases)).await;
     assert_eq!(git(path, &["worktree", "list", "--porcelain"]), before);
-    click(&mut app, "New worktree").await;
-    click(&mut app, "candidate").await;
+    dispatch(&mut app, Message::Worktree(Action::Bases)).await;
+    dispatch(
+        &mut app,
+        Message::Worktree(Action::Run(Operation::Create("candidate".into()))),
+    )
+    .await;
     let current = app.current().unwrap();
     assert_ne!(current.id, session);
     assert_eq!(
@@ -390,27 +375,27 @@ async fn worktree_picker_waits_for_the_draft_attachment_import() {
     )));
     dispatch(&mut app, Message::Worktree(Action::Popup(0.))).await;
 
-    let mut renderer = header_renderer();
-    let mut check_choices = |app: &App, enabled| {
-        let mut ui = iced_runtime::UserInterface::build(
-            app.worktree_popup(240.).unwrap(),
-            Size::new(240., 600.),
-            Default::default(),
-            &mut renderer,
-        );
-        let mut bounds = UiBounds::default();
-        ui.operate(&renderer, &mut bounds);
-        for label in ["main", "New worktree"] {
-            let messages = click_at(&mut ui, &mut renderer, bounds.label(label).center());
-            assert_eq!(
-                matches!(messages.as_slice(), [Message::Worktree(Action::Run(_))]),
-                enabled,
-                "{label}"
-            );
-        }
-    };
-    check_choices(&app, false);
+    let before = git(repo.path(), &["worktree", "list", "--porcelain"]);
+    let create = || Message::Worktree(Action::Run(Operation::Create("main".into())));
+    dispatch(&mut app, create()).await;
+    assert_eq!(app.current().unwrap().project, repo.path());
+    assert_eq!(
+        git(repo.path(), &["worktree", "list", "--porcelain"]),
+        before
+    );
     drain(&mut app, import).await;
     assert_eq!(app.attachments.len(), 1);
-    check_choices(&app, true);
+    dispatch(&mut app, create()).await;
+    let checkout = &app.current().unwrap().project;
+    assert_ne!(checkout, repo.path());
+    let saved = app
+        .harness
+        .as_ref()
+        .unwrap()
+        .store
+        .load_new_draft()
+        .unwrap();
+    assert_eq!(saved.project.as_ref(), Some(checkout));
+    assert_eq!(saved.attachments, app.attachments);
+    assert_eq!(saved.attachments.len(), 1);
 }

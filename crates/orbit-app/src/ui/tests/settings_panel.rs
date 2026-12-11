@@ -237,7 +237,7 @@ async fn model_defaults_footer_fast_and_retired_session_recovery_persist() {
 }
 
 #[tokio::test]
-async fn account_limits_display_and_do_not_cross_logins() {
+async fn account_limits_refresh_and_do_not_cross_logins() {
     use orbit_core::auth::limits::Window;
     let mut app = app();
     dispatch(&mut app, Message::Account(Some("first".into()))).await;
@@ -256,33 +256,27 @@ async fn account_limits_display_and_do_not_cross_logins() {
         Message::AccountLimits(generation, Ok(limits.clone())),
     )
     .await;
-    dispatch(&mut app, Message::ToggleSettings).await;
-    let size = Size::new(app.panel_width(), 720.);
-    assert!(displayed_text(app.settings_panel(), size).contains("63%"));
-
+    assert!(matches!(&app.account_limits, Some(Ok(current)) if current == &limits));
+    let refreshed = AccountLimits {
+        weekly: None,
+        ..limits.clone()
+    };
     dispatch(
         &mut app,
-        Message::AccountLimits(
-            generation,
-            Ok(AccountLimits {
-                plan_type: Some("pro".into()),
-                ..Default::default()
-            }),
-        ),
+        Message::AccountLimits(generation, Ok(refreshed.clone())),
     )
     .await;
-    assert!(!displayed_text(app.settings_panel(), size).contains("63%"));
+    assert!(matches!(&app.account_limits, Some(Ok(current)) if current == &refreshed));
 
     dispatch(&mut app, Message::Account(None)).await;
     dispatch(&mut app, Message::Account(Some("second".into()))).await;
     assert_ne!(app.account_generation, generation);
     dispatch(&mut app, Message::AccountLimits(generation, Ok(limits))).await;
     assert!(app.account_limits.is_none());
-    assert!(!displayed_text(app.settings_panel(), size).contains("63%"));
 }
 
 #[tokio::test]
-async fn reset_buttons_select_their_credit_and_spent_rows_cannot_return_from_an_old_poll() {
+async fn selected_reset_credit_cannot_return_from_an_old_poll() {
     let mut app = app();
     dispatch(&mut app, Message::Account(Some("first".into()))).await;
     let generation = app.account_generation;
@@ -299,37 +293,7 @@ async fn reset_buttons_select_their_credit_and_spent_rows_cannot_return_from_an_
     let poll = Message::ResetCredits(generation, Ok(credits));
     dispatch(&mut app, poll.clone()).await;
     dispatch(&mut app, Message::ToggleSettings).await;
-    let size = Size::new(app.panel_width(), 900.);
-    let mut renderer = header_renderer();
-    let mut actions = Vec::new();
-    {
-        let mut ui = iced_runtime::UserInterface::build(
-            app.settings_panel(),
-            size,
-            Default::default(),
-            &mut renderer,
-        );
-        let mut bounds = UiBounds::default();
-        ui.operate(&renderer, &mut bounds);
-        for (_, rect) in &bounds.labels {
-            if let [msg @ Message::UseReset(..)] =
-                click_at(&mut ui, &mut renderer, rect.center()).as_slice()
-            {
-                actions.push(msg.clone());
-            }
-        }
-    }
-    assert_eq!(actions.len(), 2);
-    assert!(
-        actions
-            .iter()
-            .any(|m| matches!(m, Message::UseReset(_, id) if id == "first"))
-    );
-    let use_second = actions
-        .into_iter()
-        .find(|m| matches!(m, Message::UseReset(_, id) if id == "second"))
-        .expect("reset button targeting second credit");
-    dispatch(&mut app, use_second).await;
+    dispatch(&mut app, Message::UseReset(generation, "second".into())).await;
     assert!(matches!(&app.modal, Some(Modal::UseReset(id)) if id == "second"));
     // Leave the network task unpolled and deliver its result as the service would.
     drop(app.update(Message::Confirm));

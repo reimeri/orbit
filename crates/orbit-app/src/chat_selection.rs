@@ -1029,8 +1029,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
             {
                 state.paragraph = Paragraph::with_spans(text);
                 state.index = TextIndex::new(&state.content, state.paragraph.buffer());
-                #[cfg(test)]
-                tests::SHAPED.with(|count| count.set(count.get() + 1));
                 true
             } else if state.paragraph.bounds() != text.bounds {
                 state.paragraph.resize(text.bounds);
@@ -1427,15 +1425,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    thread_local! {
-        pub(super) static SHAPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    pub(crate) fn shaped_paragraphs() -> usize {
-        SHAPED.with(std::cell::Cell::get)
-    }
-
+mod tests {
     use super::*;
     use crate::pointer_input::pointer_input;
     use iced::{

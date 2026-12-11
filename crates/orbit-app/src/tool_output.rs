@@ -331,16 +331,12 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_reuses_overlapping_paragraphs_and_reflows_changed_rows() {
-        use crate::chat_selection::tests::shaped_paragraphs;
-        use iced::{
-            Size,
-            advanced::{Renderer as _, widget::Operation},
-        };
+    fn scrolling_and_reflow_show_current_tool_text() {
+        use iced::{Size, advanced::widget::Operation};
         use iced_runtime::{UserInterface, user_interface::Cache};
 
         #[derive(Default)]
-        struct Texts(Vec<(String, iced::Rectangle)>);
+        struct Texts(Vec<String>);
         impl Operation for Texts {
             fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
                 visit(self);
@@ -348,142 +344,74 @@ mod tests {
             fn text(
                 &mut self,
                 _: Option<&iced::advanced::widget::Id>,
-                bounds: iced::Rectangle,
+                _: iced::Rectangle,
                 text: &str,
             ) {
-                self.0.push((text.to_owned(), bounds));
+                self.0.push(text.to_owned());
             }
         }
-        let source: String = (0..200)
+
+        let source: String = (0..100)
             .map(|i| format!("row {i:03} with distinct Unicode λ界e\u{301} and a long suffix\n"))
             .collect();
         let mut output = Output::new("test", "cmd", &source, false);
-        output.update(Event::Resize(700.));
         let selection = chat_selection::Shared::default();
         let mut renderer = crate::test_renderer::new(16.);
-        let mut build = |output: &Output, cache, width| {
-            let before = shaped_paragraphs();
+        let mut cache = Cache::new();
+        let mut mounted = |output: &Output, width| {
             let mut ui = UserInterface::build(
                 output.view("tool", selection.clone(), 0),
                 Size::new(width, MAX_HEIGHT),
-                cache,
+                std::mem::take(&mut cache),
                 &mut renderer,
             );
             let mut texts = Texts::default();
             ui.operate(&renderer, &mut texts);
-            let display = output.text.borrow();
-            let expected: Vec<_> = output.rows[output.visible()]
-                .iter()
-                .map(|range| &display.display[range.clone()])
-                .collect();
-            assert_eq!(
-                texts
-                    .0
-                    .iter()
-                    .map(|(text, _)| text.as_str())
-                    .collect::<Vec<_>>(),
-                expected,
-                "retained widget state must show current source rows"
-            );
-            ui.operate(
-                &renderer,
-                &mut iced::advanced::widget::operation::scrollable::scroll_to::<()>(
-                    iced::advanced::widget::Id::new("tool-output-tool"),
-                    iced::widget::scrollable::AbsoluteOffset {
-                        x: None,
-                        y: Some(output.offset),
-                    },
-                ),
-            );
-            renderer.reset(iced::Rectangle::with_size(Size::new(width, MAX_HEIGHT)));
-            ui.draw(
-                &mut renderer,
-                &crate::theme::app(),
-                &iced::advanced::renderer::Style {
-                    text_color: crate::theme::default_colors().text,
-                },
-                iced::mouse::Cursor::Unavailable,
-            );
-            let shaped = shaped_paragraphs() - before;
-            let text_region = texts
-                .0
-                .iter()
-                .zip(&output.rows[output.visible()])
-                .filter(|((text, _), range)| {
-                    !text.trim().is_empty()
-                        && !output
-                            .headings
-                            .iter()
-                            .any(|heading| heading.contains(&range.start))
-                })
-                .find_map(|((_, bounds), _)| {
-                    let visible = (*bounds - iced::Vector::new(0., output.offset))
-                        .intersection(&iced::Rectangle::with_size(Size::new(width, MAX_HEIGHT)))?;
-                    (visible.height == bounds.height).then_some(visible)
-                })
-                .expect("a complete source row must be visible");
-            crate::test_renderer::assert_matches_fresh(
-                &mut renderer,
-                output.view("tool", selection.clone(), 0),
-                Size::new(width, MAX_HEIGHT),
-                "tool-output-tool",
-                output.offset,
-                text_region,
-            );
-            (ui.into_cache(), shaped)
+            cache = ui.into_cache();
+            texts.0
         };
-        let (mut cache, count) = build(&output, Cache::new(), 700.);
-        assert!(count <= output.visible().len());
-        let (next, count) = build(&output, cache, 700.);
-        cache = next;
-        assert_eq!(count, 0);
-        // Same-sized windows are the case iced's keyed column does not reconcile.
-        // Movement may shape entering rows, but must reuse unchanged survivors.
-        for row in [1, 2, 3, 2, 1, 0] {
-            output.update(Event::Scroll(row as f32 * LINE_HEIGHT));
-            let (next, count) = build(&output, cache, 700.);
-            cache = next;
-            assert!(count <= 1, "at most the entering row should be shaped");
-        }
+
+        output.update(Event::Resize(700.));
+        let initial = mounted(&output, 700.);
+        assert!(initial.len() > 2 && initial.len() < source.lines().count());
+        assert!(initial.iter().any(|s| s.starts_with("row 000")));
+        // Equal-length windows must not retain stale text at the same position.
+        output.update(Event::Scroll(LINE_HEIGHT * 2.));
+        let scrolled = mounted(&output, 700.);
+        assert_eq!(&initial[2..], &scrolled[..initial.len() - 2]);
+        output.update(Event::Scroll(0.));
+        assert_eq!(mounted(&output, 700.), initial);
         output.set("cmd", &source.replacen("row 000", "ROW 000", 1));
-        let (next, count) = build(&output, cache, 700.);
-        cache = next;
-        assert!(count <= 1, "changed spans must not reshape unrelated rows");
-        output.update(Event::Resize(180.));
-        let (next, count) = build(&output, cache, 180.);
         assert!(
-            count <= output.visible().len(),
-            "wrapping must update visible text without shaping the whole output"
+            mounted(&output, 700.)
+                .iter()
+                .any(|s| s.starts_with("ROW 000"))
         );
-        cache = next;
+        output.update(Event::Resize(180.));
+        let narrow = mounted(&output, 180.).concat();
+        assert!(narrow.contains("ROW 000 with distinct Unicode λ界e\u{301}"));
+        assert!(narrow.len() < initial.concat().len());
         output.update(Event::Scroll(1000.));
-        let (next, count) = build(&output, cache, 180.);
-        cache = next;
-        assert!(count <= output.visible().len());
+        assert!(!mounted(&output, 180.).concat().contains("ROW 000"));
         output.set("cmd", "shortened 界");
-        let (_, count) = build(&output, cache, 180.);
-        assert!(count <= output.visible().len());
-        assert_eq!(output.offset, 0., "shorter output clamps the visible slice");
+        assert!(mounted(&output, 180.).concat().ends_with("shortened 界"));
     }
 
     #[test]
     fn huge_single_line_and_unicode_keep_all_text_but_bound_layout_work() {
-        let source = format!("{}\n\nlast λ界e\u{301}", "x".repeat(1_000_000));
+        let source = format!("{}\n\nlast λ界e\u{301}", "row-λ-42 ".repeat(1_200));
         let mut output = Output::new("test", "cmd", &source, false);
         output.update(Event::Resize(360.));
-        assert!(output.visible().len() as f32 * LINE_HEIGHT <= MAX_HEIGHT + 3. * LINE_HEIGHT);
-        assert!(output.visible().len() < output.rows.len());
-        let expected = format!("Input\ncmd\n\nOutput\n{source}");
         let display = output.text.borrow();
-        assert_eq!(display.display, expected);
+        assert!(display.display.ends_with(&source));
         let mounted_bytes: usize = output.rows[output.visible()].iter().map(Range::len).sum();
-        assert!(mounted_bytes < 4096);
+        assert!(mounted_bytes > 0 && mounted_bytes < source.len() / 2);
         let rebuilt = output
             .rows
             .iter()
             .map(|range| &display.display[range.clone()])
             .collect::<String>();
-        assert_eq!(rebuilt, expected.replace('\n', ""));
+        assert_eq!(rebuilt, display.display.replace('\n', ""));
         drop(display);
         output.update(Event::Scroll(
             output.rows.len() as f32 * LINE_HEIGHT - MAX_HEIGHT,

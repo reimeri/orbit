@@ -134,19 +134,15 @@ while the previous workers finish cancelling. Peak RSS needs workload-specific m
 
 ## Verification and benchmarks
 
-Run all tools through `nix develop`. Performance checks are opt-in, not
-machine-dependent CI timing assertions:
+Run the current discovery and completion tests from the repository root:
 
 ```sh
-# Path-only build/search comparison: 10k, 100k and 1M filenames; three samples.
-nix develop --command cargo test --locked --release -p orbit-core \
-  file_index::tests::benchmark -- --ignored --nocapture --test-threads=1
-
-# End-to-end worker/cache startup on a generated 10k-file workspace.
-nix develop --command cargo test --locked --release -p orbit-core \
-  file_index::tests::workspace_benchmark -- --ignored --nocapture --test-threads=1
-# Or set ORBIT_FILE_BENCH_WORKSPACE to an existing project (read-only discovery).
+nix develop --command cargo test --locked -p orbit-core file_index::tests
+nix develop --command just test file_completion::tests
 ```
+
+The timing probes have been retired. The measurements and linked raw logs
+below describe their original fixtures, not a way to time the current build.
 
 ### Local measurements — 2026-11-17
 
@@ -182,7 +178,7 @@ The measurements establish comparable construction/search costs and useful warm
 startup, not universal latency or memory guarantees. Filesystem discovery over a
 million actual files, peak RSS under simultaneous rebuilds, network filesystems,
 all Unicode distributions, and end-to-end frame latency remain separate profiling
-workloads. A separate opt-in `deep_paths_benchmark` exercises a million substantially longer
+workloads. A separate historical probe exercised a million substantially longer
 paths, including Unicode and deep directories, so the capacity check is not limited
 to the short-name comparison corpus. Long paths, ignored trees, generations,
 cancellation, and editor behavior

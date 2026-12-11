@@ -160,20 +160,7 @@ Codex's `standalone_web_search` feature was under development and defaulted off
 at this revision, with a separate Responses Lite eligibility path. Source presence
 alone does not establish subscription entitlement.
 
-## Verification and live acceptance
+## Verification
 
-Run `cargo test --locked -p orbit-core web` for credential-free fixture tests.
-
-**Live checks consume ChatGPT subscription usage and require explicit authorization.**
-The ignored end-to-end check uses the actual Harness, QuickJS and Rust transport in
-an isolated private store, copying only a valid short-lived access token from the
-explicitly supplied Orbit auth file. It never rotates the original credentials.
-It leaves its full transcript/output artifacts under `/tmp` and prints their location:
-
-```sh
-ORBIT_WEB_ACCEPTANCE_AUTH="$HOME/.config/orbit/auth.json" \
-  nix develop --command cargo test --locked -p orbit-core \
-  agent::web_acceptance::live_web_code_mode -- --ignored --nocapture
-```
-
-Refresh the Orbit login first if less than ten minutes of token validity remain.
+Run `nix develop --command cargo test --locked -p orbit-core web` for
+credential-free fixture tests. These do not verify live subscription entitlement.
