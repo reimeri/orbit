@@ -1,6 +1,5 @@
 //! Response activity on the project picker. Never query storage from layout or hover.
 use super::*;
-use crate::rotated_label::rotated_label;
 use iced::widget::column;
 use orbit_core::store::activity::{DAYS, Summary};
 
@@ -10,7 +9,7 @@ pub(super) const RAIL_WIDTH: f32 = 30.;
 pub(super) fn toggle(collapsed: bool) -> Element<'static, Message> {
     let glyphs = column![
         text(if collapsed { "›" } else { "‹" }).size(18),
-        rotated_label("Activity", 12., iced::Degrees(-90.)),
+        Icon::Activity.view(18.),
     ]
     .align_x(iced::Center)
     .spacing(4);

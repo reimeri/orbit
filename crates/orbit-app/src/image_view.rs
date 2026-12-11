@@ -1,5 +1,6 @@
 //! Images decode off the UI thread. Chat uses static thumbnails; only the modal animates.
 use crate::icons::{Icon, tip as icon_tip};
+use crate::ui::ImageTarget;
 use crate::{recent_previews::RecentPreviews, theme};
 use iced::{
     Element, Rectangle, Size, Subscription, Task,
@@ -83,6 +84,12 @@ struct Transition {
     motion: Option<Motion>,
     closing: bool,
 }
+impl Drop for Transition {
+    fn drop(&mut self) {
+        self.source.hide(false);
+    }
+}
+
 impl Transition {
     fn advance(&mut self, now: Instant) {
         for (value, motion) in [
@@ -291,7 +298,10 @@ impl Viewer {
                         .max_width(THUMBNAIL_MAX_WIDTH)
                         .max_height(THUMBNAIL_MAX_HEIGHT),
                 )
-                .on_press(crate::ui::Message::OpenImage(media.clone()))
+                .on_press(crate::ui::Message::OpenImage(
+                    ImageTarget::Saved(media.clone()),
+                    None,
+                ))
                 .style(theme::text_button),
                 handle.clone(),
             ),
@@ -361,11 +371,11 @@ impl Viewer {
                 .into()
             }
             ChatAttachment::Image(media) => {
-                let preview: Element<'_, crate::ui::Message> = match media
+                let thumbnail = media
                     .thumbnail
                     .as_ref()
-                    .and_then(|p| self.thumbnails.get(p))
-                {
+                    .and_then(|p| self.thumbnails.get(p));
+                let preview: Element<'_, crate::ui::Message> = match thumbnail {
                     Some(Ok(handle)) => image(handle.clone())
                         .width(56)
                         .height(56)
@@ -379,12 +389,11 @@ impl Viewer {
                     .width(ATTACHMENT_SIDE)
                     .height(ATTACHMENT_SIDE)
                     .style(theme::attachment_button)
-                    .on_press(crate::ui::Message::OpenImage(media.clone()));
-                match media
-                    .thumbnail
-                    .as_ref()
-                    .and_then(|p| self.thumbnails.get(p))
-                {
+                    .on_press(crate::ui::Message::OpenImage(
+                        ImageTarget::Saved(media.clone()),
+                        None,
+                    ));
+                match thumbnail {
                     Some(Ok(handle)) => crate::image_transition::preview(base, handle.clone()),
                     _ => base.into(),
                 }
@@ -526,9 +535,7 @@ impl Viewer {
         self.transition.as_ref().map_or(1., |t| t.amount)
     }
     pub fn close(&mut self) {
-        if let Some(transition) = self.transition.take() {
-            transition.source.hide(false);
-        }
+        self.transition = None;
         self.cancel.store(true, Ordering::Relaxed);
         self.current = None;
         self.frames = None;
@@ -570,10 +577,8 @@ impl Viewer {
                     }
                 }
                 self.deadline = result.as_ref().ok().map(|f| Instant::now() + f[0].delay);
-                if result.is_err()
-                    && let Some(transition) = self.transition.take()
-                {
-                    transition.source.hide(false);
+                if result.is_err() {
+                    self.transition = None;
                 }
                 self.frames = Some(result);
             }
@@ -756,14 +761,14 @@ mod tests {
         let preview = image::Handle::from_rgba(120, 80, [0, 0, 255, 255].repeat(120 * 80));
         let message = crate::image_transition::tests::activate(
             crate::image_transition::preview(
-                theme::button(image(preview.clone()))
-                    .padding(0)
-                    .on_press(crate::ui::Message::OpenMarkdownImage("large.png".into())),
+                theme::button(image(preview.clone())).padding(0).on_press(
+                    crate::ui::Message::OpenImage(ImageTarget::Markdown("large.png".into()), None),
+                ),
                 preview,
             ),
             iced::Point::new(30., 20.),
         );
-        let crate::ui::Message::OpenImageFrom(_, source) = message else {
+        let crate::ui::Message::OpenImage(_, Some(source)) = message else {
             panic!("image activation")
         };
         let mut viewer = Viewer::default();
@@ -955,13 +960,12 @@ mod tests {
                     [crate::ui::Message::RemoveAttachment(3, 17)]
                 ));
             } else {
-                let [crate::ui::Message::OpenImageFrom(message, source)] = messages.as_slice()
+                let [crate::ui::Message::OpenImage(ImageTarget::Saved(opened), Some(source))] =
+                    messages.as_slice()
                 else {
                     panic!("{messages:?}")
                 };
-                assert!(
-                    matches!(message.as_ref(), crate::ui::Message::OpenImage(m) if Some(m) == media.image())
-                );
+                assert_eq!(Some(opened), media.image());
                 assert!((source.bounds.width / source.bounds.height - 3.).abs() < 0.001);
                 assert_eq!(
                     source.bounds.center(),

@@ -427,6 +427,12 @@ pub enum Selection {
     Draft(PathBuf),
 }
 #[derive(Clone, Debug)]
+pub enum ImageTarget {
+    Saved(orbit_core::media::Media),
+    Markdown(String),
+}
+
+#[derive(Clone, Debug)]
 pub enum Message {
     Preview(u64, preview::Action),
     PreviewAttachment(PathBuf, OsString),
@@ -436,8 +442,7 @@ pub enum Message {
     FileCompletion(crate::file_completion::Message),
     Notification(crate::notifications::Message),
     Image(crate::image_view::Message),
-    OpenImage(orbit_core::media::Media),
-    OpenImageFrom(Box<Message>, crate::image_transition::Source),
+    OpenImage(ImageTarget, Option<crate::image_transition::Source>),
     MarkdownImage(crate::markdown_images::Message),
     RequestEquation(String),
     CodeHighlight(crate::code_highlight::Event),
@@ -448,7 +453,6 @@ pub enum Message {
     },
     ClearCopyFeedback(std::time::Instant),
     EquationRendered(crate::equations::Rendered),
-    OpenMarkdownImage(String),
     RetryMarkdownImage(String),
     ImageBackend(orbit_core::image_tools::Backend),
     Spellcheck(spellcheck::Message),
@@ -1423,6 +1427,14 @@ impl App {
             self.advance_panel(now);
             return Task::none();
         }
+        if let Message::Image(tick @ crate::image_view::Message::Tick(_)) = message {
+            self.image_view.update(tick);
+            if self.image_view.finished_closing() {
+                self.modal = None;
+                self.image_view.close();
+            }
+            return Task::none();
+        }
         if matches!(message, Message::Tick) {
             self.tick = self.tick.wrapping_add(1);
             return Task::none();
@@ -1708,9 +1720,6 @@ impl App {
             Message::Image(message) => {
                 let skipped = matches!(message, crate::image_view::Message::Thumbnail(_, None));
                 self.image_view.update(message);
-                if self.image_view.finished_closing() {
-                    self.modal = None;
-                }
                 if skipped {
                     self.prepare_visible();
                 }
@@ -1733,36 +1742,29 @@ impl App {
                 self.markdown_images.retry(&url);
                 self.prepare_visible();
             }
-            Message::OpenMarkdownImage(url) => {
-                if let Some(image) = self.markdown_images.loaded(&url) {
-                    let task = self
-                        .image_view
-                        .open_bytes(&image.url, image.bytes.clone())
-                        .map(Message::Image);
-                    self.modal = Some(Modal::MarkdownImage(image));
-                    return task;
-                }
-            }
-            Message::OpenImageFrom(message, source) => {
-                let task = self.update_inner(*message);
-                let (natural, gif) = match &self.modal {
-                    Some(Modal::Image(media)) => (
-                        Size::new(media.width as f32, media.height as f32),
-                        media.mime == "image/gif",
-                    ),
-                    Some(Modal::MarkdownImage(image)) => (
-                        Size::new(image.width as f32, image.height as f32),
-                        image.bytes.starts_with(b"GIF8"),
-                    ),
-                    _ => return task,
+            Message::OpenImage(target, source) => {
+                let (task, modal, size, gif) = match target {
+                    ImageTarget::Saved(media) => {
+                        let size = Size::new(media.width as f32, media.height as f32);
+                        let gif = media.mime == "image/gif";
+                        let task = self.image_view.open(media.path.clone());
+                        (task, Modal::Image(media), size, gif)
+                    }
+                    ImageTarget::Markdown(url) => {
+                        let Some(image) = self.markdown_images.loaded(&url) else {
+                            return Task::none();
+                        };
+                        let size = Size::new(image.width as f32, image.height as f32);
+                        let gif = image.bytes.starts_with(b"GIF8");
+                        let task = self.image_view.open_bytes(&image.url, image.bytes.clone());
+                        (task, Modal::MarkdownImage(image), size, gif)
+                    }
                 };
-                self.image_view.animate_from(source, natural, gif);
-                return task;
-            }
-            Message::OpenImage(media) => {
-                let task = self.image_view.open(media.path.clone()).map(Message::Image);
-                self.modal = Some(Modal::Image(media));
-                return task;
+                if let Some(source) = source {
+                    self.image_view.animate_from(source, size, gif);
+                }
+                self.modal = Some(modal);
+                return task.map(Message::Image);
             }
             Message::SpellingMenu(target, position) => {
                 if self.composer_available()

@@ -253,7 +253,10 @@ impl Cache {
                             .content_fit(iced::ContentFit::Contain),
                     )
                     .padding(0)
-                    .on_press(crate::ui::Message::OpenMarkdownImage(url.clone()))
+                    .on_press(crate::ui::Message::OpenImage(
+                        crate::ui::ImageTarget::Markdown(url.clone()),
+                        None,
+                    ))
                     .style(theme::text_button),
                     loaded.preview.clone(),
                 ),

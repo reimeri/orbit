@@ -377,6 +377,7 @@ impl App {
                             .padding([crate::session_action::PADDING, SIDEBAR_CONTENT_PADDING])
                             .width(Fill),
                             status,
+                            colors,
                             self.wave_offset(status),
                         ))
                         .padding(0)
@@ -582,6 +583,7 @@ impl App {
                             .width(Fill)
                             .height(COLLAPSED_ROW_HEIGHT),
                             SessionStatus::Working,
+                            &self.preset().colors,
                             self.wave_offset(SessionStatus::Working),
                         ))
                         .padding(0)

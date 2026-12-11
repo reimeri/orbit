@@ -230,14 +230,8 @@ impl App {
         }
         if self.right_panel.is_some() {
             let moving = previous.is_none() || self.panel_motion.is_some();
-            self.finish_panel_motion();
+            self.finish_panel_motion(previous);
             self.panel_mount = self.panel_mount.wrapping_add(1);
-            if previous == Some(RightPanel::Preview) {
-                self.preview = None;
-            }
-            if previous == Some(RightPanel::Changes) {
-                self.changes.clear();
-            }
             // If the outgoing strip already covers the new panel (e.g. an
             // expanded browser), it is fully revealed. Don't carry an exit
             // velocity past that endpoint and briefly pull it closed again.
@@ -288,17 +282,22 @@ impl App {
         )
     }
 
-    fn finish_panel_motion(&mut self) {
-        if let Some(closing) = self.panel_motion.take().and_then(|motion| motion.closing) {
-            if closing.panel == RightPanel::Preview {
-                self.preview = None;
-            }
-            if closing.panel == RightPanel::Changes {
-                self.changes.clear();
-            }
-            if let Some(path) = closing.note {
-                self.release_closed_note(&path);
-            }
+    // A direct switch releases the old panel immediately. An animated exit
+    // releases the same resources on its last frame or when interrupted.
+    fn finish_panel_motion(&mut self, replaced: Option<RightPanel>) {
+        let outgoing =
+            if let Some(closing) = self.panel_motion.take().and_then(|motion| motion.closing) {
+                if let Some(path) = closing.note {
+                    self.release_closed_note(&path);
+                }
+                Some(closing.panel)
+            } else {
+                replaced
+            };
+        match outgoing {
+            Some(RightPanel::Preview) => self.preview = None,
+            Some(RightPanel::Changes) => self.changes.clear(),
+            _ => {}
         }
     }
 
@@ -311,7 +310,7 @@ impl App {
         if let Some(motion) = &mut self.panel_motion
             && motion.advance(now, target)
         {
-            self.finish_panel_motion();
+            self.finish_panel_motion(None);
         }
     }
 }

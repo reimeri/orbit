@@ -619,6 +619,7 @@ mod tests {
                         let button = crate::theme::button(session_wave::wave(
                             space().width(200).height(60),
                             status,
+                            crate::theme::default_colors(),
                             0.,
                         ))
                         .padding(0)

@@ -20,6 +20,7 @@ use iced::{
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Activity,
     File,
     FileText,
     Clapperboard,
@@ -91,6 +92,7 @@ impl Icon {
             }};
         }
         Glyph::Svg(match self {
+            Self::Activity => asset!("icons/activity.svg"),
             Self::File => asset!("icons/file.svg"),
             Self::FileText => asset!("icons/file-text.svg"),
             Self::Clapperboard => asset!("icons/clapperboard.svg"),

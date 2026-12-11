@@ -101,20 +101,16 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Preview<'_> {
             &mut local,
             viewport,
         );
-        shell.merge(local, |message| {
-            if matches!(
-                message,
-                Message::OpenImage(_) | Message::OpenMarkdownImage(_)
-            ) && let Some(position) = cursor.position()
+        shell.merge(local, |mut message| {
+            if let Message::OpenImage(_, source) = &mut message
+                && let Some(position) = cursor.position()
+                && let Some(natural) = renderer.measure_image(&self.handle)
             {
                 let mut picture = layout;
                 while let Some(child) = picture.children().next() {
                     picture = child;
                 }
                 let bounds = picture.bounds();
-                let Some(natural) = renderer.measure_image(&self.handle) else {
-                    return message;
-                };
                 let fitted = iced::ContentFit::Contain.fit(
                     Size::new(natural.width as f32, natural.height as f32),
                     bounds.size(),
@@ -128,17 +124,16 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Preview<'_> {
                 );
                 // Scrollable translates both the cursor and viewport. Store relative
                 // geometry; PointerInput restores window coordinates at the root.
-                let mut source = Source {
+                let mut origin = Source {
                     bounds,
                     clip: *viewport,
                     handle: self.handle.clone(),
                     hidden: tree.state.downcast_ref::<Arc<AtomicBool>>().clone(),
                 };
-                source.translate(Vector::new(-position.x, -position.y));
-                Message::OpenImageFrom(Box::new(message), source)
-            } else {
-                message
+                origin.translate(Vector::new(-position.x, -position.y));
+                *source = Some(origin);
             }
+            message
         });
     }
     fn mouse_interaction(
@@ -242,6 +237,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Flight {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ui::ImageTarget;
     use iced::{
         Event,
         advanced::{clipboard, widget::operation},
@@ -277,7 +273,10 @@ pub(crate) mod tests {
         let content = preview(
             crate::theme::button(image(handle.clone()).width(100).height(100))
                 .padding(0)
-                .on_press(Message::OpenMarkdownImage("fixture.png".into())),
+                .on_press(Message::OpenImage(
+                    ImageTarget::Markdown("fixture.png".into()),
+                    None,
+                )),
             handle,
         );
         let mut renderer = crate::test_renderer::new(16.);
@@ -319,12 +318,11 @@ pub(crate) mod tests {
             &mut clipboard::Null,
             &mut messages,
         );
-        let [Message::OpenImageFrom(message, source)] = messages.as_slice() else {
+        let [Message::OpenImage(ImageTarget::Markdown(url), Some(source))] = messages.as_slice()
+        else {
             panic!("{messages:?}")
         };
-        assert!(
-            matches!(message.as_ref(), Message::OpenMarkdownImage(url) if url == "fixture.png")
-        );
+        assert_eq!(url, "fixture.png");
         assert_eq!(source.bounds.x, 17.);
         assert!((source.bounds.y - (17. + 50. + 100. / 3.)).abs() < 0.001);
         assert!((source.bounds.width - 100.).abs() < 0.001);

@@ -84,9 +84,21 @@ async fn image_settings_credentials_and_modal_survive_real_ui_updates() {
     .unwrap();
     dispatch(&mut app, Message::Changed).await;
     dispatch(&mut app, Message::ToggleEntry(entry_id)).await;
-    dispatch(&mut app, Message::OpenImage(media.clone())).await;
+    let open = crate::image_transition::tests::activate(
+        app.image_view.thumbnail(&media),
+        iced::Point::new(media.width as f32 / 2., media.height as f32 / 2.),
+    );
+    dispatch(&mut app, open).await;
     assert!(matches!(&app.modal,Some(Modal::Image(m)) if m==&media));
+    let settle = || {
+        Message::Image(crate::image_view::Message::Tick(
+            std::time::Instant::now() + Duration::from_secs(2),
+        ))
+    };
+    dispatch(&mut app, settle()).await;
     dispatch(&mut app, Message::Dismiss).await;
+    assert!(matches!(app.modal, Some(Modal::Image(_))));
+    dispatch(&mut app, settle()).await;
     assert!(app.modal.is_none());
     let reloaded = h.store.load_session(&id).unwrap();
     assert!(matches!(&reloaded.entries[0].kind,EntryKind::Tool {media:m,..} if m==&vec![media]));
@@ -117,7 +129,11 @@ async fn markdown_images_load_in_chat_open_modal_and_retry_after_source_disappea
         .loaded("chat.gif")
         .expect("visible image decoded");
     assert_eq!((loaded.width, loaded.height), (96, 64));
-    dispatch(&mut app, Message::OpenMarkdownImage("chat.gif".into())).await;
+    dispatch(
+        &mut app,
+        Message::OpenImage(ImageTarget::Markdown("chat.gif".into()), None),
+    )
+    .await;
     let Some(Modal::MarkdownImage(image)) = &app.modal else {
         panic!("image modal must open")
     };
@@ -176,7 +192,11 @@ async fn relinking_a_replaced_image_refreshes_the_shared_chat_preview() {
         let preview = app.markdown_images.loaded("plot.png").unwrap();
         assert_eq!(preview.bytes.as_slice(), bytes);
     }
-    dispatch(&mut app, Message::OpenMarkdownImage("plot.png".into())).await;
+    dispatch(
+        &mut app,
+        Message::OpenImage(ImageTarget::Markdown("plot.png".into()), None),
+    )
+    .await;
     let Some(Modal::MarkdownImage(image)) = &app.modal else {
         panic!("the shared preview must open")
     };

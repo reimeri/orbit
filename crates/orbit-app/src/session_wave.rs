@@ -1,19 +1,23 @@
 //! A low-contrast row background. Widget-local motion advances on existing app redraws.
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    time::Duration,
+};
 
 use iced::{
-    Color, Element, Event, Length, Rectangle, Size, Vector,
+    Color, Element, Event, Length, Rectangle, Size,
     advanced::{
         Clipboard, Layout, Renderer as _, Shell, Widget,
         graphics::{
             color,
             mesh::{self, Renderer as _},
         },
-        layout, overlay, renderer,
-        widget::{Operation, Tree, tree},
+        layout, renderer,
+        widget::{Tree, tree},
     },
     mouse,
     time::Instant,
+    widget::Stack,
     window,
 };
 
@@ -36,33 +40,35 @@ impl Status {
             Self::Unchecked | Self::Idle => 2,
         }
     }
-
-    fn color(self, theme: &iced::Theme) -> Option<Color> {
-        match self {
-            Self::Working => Some(crate::theme::colors(theme).accent),
-            Self::Question => Some(crate::theme::colors(theme).warning),
-            Self::Error => Some(crate::theme::colors(theme).danger),
-            Self::Unchecked | Self::Idle => None,
-        }
-    }
 }
 
 pub fn wave<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     status: Status,
+    colors: &crate::theme::Colors,
     phase_offset: f32,
 ) -> Element<'a, Message> {
-    Element::new(Wave {
-        content: content.into(),
-        status,
-        phase_offset,
-    })
+    let color = match status {
+        Status::Working => colors.accent,
+        Status::Question => colors.warning,
+        Status::Error => colors.danger,
+        Status::Unchecked | Status::Idle => return content.into(),
+    };
+    // Only the foreground determines the row size and handles input.
+    Stack::with_capacity(2)
+        .push(content)
+        .push_under(Element::new(Wave {
+            color,
+            working: status == Status::Working,
+            phase_offset,
+        }))
+        .clip(true)
+        .into()
 }
 
-struct Wave<'a, Message> {
-    content: Element<'a, Message>,
-    status: Status,
-    /// Visual offset in cycles, independent of the animation clock.
+struct Wave {
+    color: Color,
+    working: bool,
     phase_offset: f32,
 }
 
@@ -73,29 +79,23 @@ struct Frozen {
     mesh: mesh::Cache,
 }
 
+#[derive(Default)]
 struct Motion {
     frozen: RefCell<Option<Frozen>>,
     working: bool,
     last_frame: Option<Instant>,
-    elapsed: f32,
-    displayed: Cell<f32>,
+    elapsed: Duration,
+    displayed: Cell<Duration>,
 }
 
 impl Motion {
-    fn transition(&mut self, status: Status) {
-        let working = status == Status::Working;
-        if working != self.working {
+    fn set_working(&mut self, working: bool) {
+        if self.working != working {
+            self.working = working;
             self.elapsed = self.displayed.get();
             self.last_frame = None;
-        }
-        if matches!(status, Status::Unchecked | Status::Idle) {
-            self.elapsed = 0.;
-            self.displayed.set(0.);
-        }
-        if !matches!(status, Status::Question | Status::Error) {
             self.frozen.get_mut().take();
         }
-        self.working = working;
     }
 
     fn frame(&mut self, now: Instant, visible: bool) {
@@ -104,169 +104,95 @@ impl Motion {
             return;
         }
         if let Some(last) = self.last_frame.replace(now) {
-            self.elapsed = (self.elapsed + (now - last).as_secs_f32()) % PERIOD;
+            self.elapsed += now - last;
         }
+    }
+
+    // Only painted time counts when the row freezes or resumes.
+    fn present(&self) -> Duration {
+        self.displayed.set(self.elapsed);
+        self.elapsed
     }
 }
 
-impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Wave<'_, Message> {
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Wave {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<Motion>()
     }
     fn state(&self) -> tree::State {
         tree::State::new(Motion {
-            frozen: RefCell::default(),
-            working: self.status == Status::Working,
-            last_frame: None,
-            elapsed: 0.,
-            displayed: Cell::new(0.),
+            working: self.working,
+            ..Motion::default()
         })
     }
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.content)]
-    }
     fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_ref(&self.content));
-        tree.state.downcast_mut::<Motion>().transition(self.status);
+        tree.state
+            .downcast_mut::<Motion>()
+            .set_working(self.working);
     }
     fn size(&self) -> Size<Length> {
-        self.content.as_widget().size()
+        Size::new(Length::Fill, Length::Fill)
     }
     fn layout(
         &mut self,
-        tree: &mut Tree,
-        renderer: &iced::Renderer,
+        _tree: &mut Tree,
+        _renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
-    }
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &iced::Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
+        layout::Node::new(limits.max())
     }
     fn update(
         &mut self,
         tree: &mut Tree,
         event: &Event,
         layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &iced::Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
+        _cursor: mouse::Cursor,
+        _renderer: &iced::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        _shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        // Reuse existing activity redraws, never drive the window at display rate.
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
-            // The existing activity Tick already redraws working sessions. Do not
-            // turn this subtle background into a display-rate redraw loop.
             tree.state
                 .downcast_mut::<Motion>()
                 .frame(*now, layout.bounds().intersects(viewport));
         }
-        self.content.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
-    }
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &iced::Renderer,
-    ) -> mouse::Interaction {
-        self.content.as_widget().mouse_interaction(
-            &tree.children[0],
-            layout,
-            cursor,
-            viewport,
-            renderer,
-        )
     }
     fn draw(
         &self,
         tree: &Tree,
         renderer: &mut iced::Renderer,
-        theme: &iced::Theme,
-        style: &renderer::Style,
+        _theme: &iced::Theme,
+        _style: &renderer::Style,
         layout: Layout<'_>,
-        cursor: mouse::Cursor,
+        _cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let draw_content = |renderer: &mut iced::Renderer| {
-            self.content.as_widget().draw(
-                &tree.children[0],
-                renderer,
-                theme,
-                style,
-                layout,
-                cursor,
-                viewport,
-            );
-        };
-        if let Some(color) = self.status.color(theme)
-            && let Some(clip) = bounds.intersection(viewport)
-        {
-            let motion = tree.state.downcast_ref::<Motion>();
-            renderer.with_layer(clip, |renderer| {
-                let phase = motion.elapsed + self.phase_offset * PERIOD;
-                if motion.working {
-                    renderer.draw_mesh(wave_mesh(bounds, color, phase));
-                } else {
-                    let mut frozen = motion.frozen.borrow_mut();
-                    if frozen
-                        .as_ref()
-                        .is_none_or(|f| (f.bounds, f.color, f.phase) != (bounds, color, phase))
-                    {
-                        *frozen = Some(Frozen {
-                            bounds,
-                            color,
-                            phase,
-                            mesh: mesh::Cache::new([wave_mesh(bounds, color, phase)].into()),
-                        });
-                    }
-                    renderer.draw_mesh_cache(frozen.as_ref().unwrap().mesh.clone());
+        let motion = tree.state.downcast_ref::<Motion>();
+        let elapsed = motion.present().as_secs_f64() % f64::from(PERIOD);
+        let phase = elapsed as f32 + self.phase_offset * PERIOD;
+        let color = self.color;
+        renderer.with_layer(*viewport, |renderer| {
+            if self.working {
+                renderer.draw_mesh(wave_mesh(bounds, color, phase));
+            } else {
+                let mut frozen = motion.frozen.borrow_mut();
+                if frozen
+                    .as_ref()
+                    .is_none_or(|f| (f.bounds, f.color, f.phase) != (bounds, color, phase))
+                {
+                    *frozen = Some(Frozen {
+                        bounds,
+                        color,
+                        phase,
+                        mesh: mesh::Cache::new([wave_mesh(bounds, color, phase)].into()),
+                    });
                 }
-                // Keep all foreground primitives above the mesh, including badges.
-                renderer.with_layer(clip, draw_content);
-            });
-            motion.displayed.set(motion.elapsed);
-        } else {
-            draw_content(renderer);
-        }
-    }
-
-    fn overlay<'a>(
-        &'a mut self,
-        tree: &'a mut Tree,
-        layout: Layout<'a>,
-        renderer: &iced::Renderer,
-        viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<overlay::Element<'a, Message, iced::Theme, iced::Renderer>> {
-        self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
+                renderer.draw_mesh_cache(frozen.as_ref().unwrap().mesh.clone());
+            }
+        });
     }
 }
 
@@ -294,32 +220,26 @@ fn wave_mesh(bounds: Rectangle, color: Color, elapsed: f32) -> mesh::Mesh {
     let slow = elapsed * std::f32::consts::TAU / PERIOD;
     // Interior rows share the same horizontal coordinates, so precompute their
     // column waves once instead of repeating trig for every row.
-    let mut interior = [(0.0f32, 0.0f32, 0.0f32); COLUMNS + 1];
-    for (col, slot) in interior.iter_mut().enumerate() {
-        let u = col as f32 / COLUMNS as f32;
-        *slot = (
+    let crests = |u: f32| {
+        (
             0.45 + 0.38 * (u * 5.2 - slow).sin(),
             0.55 + 0.42 * (u * 4.0 + slow * 2.).sin(),
             0.65 + 0.35 * (u * 4.5 - slow * 2.).sin(),
-        );
-    }
+        )
+    };
+    let interior: [_; COLUMNS + 1] = std::array::from_fn(|col| crests(col as f32 / COLUMNS as f32));
     let mut vertices = Vec::with_capacity((ROWS + 1) * (COLUMNS + 1));
     for row in 0..=ROWS {
         let y = bounds.height * row as f32 / ROWS as f32;
         let v = y / bounds.height;
         let corner_y = ((y - bounds.height / 2.).abs() - (bounds.height / 2. - radius)).max(0.);
         let inset = radius - (radius * radius - corner_y * corner_y).max(0.).sqrt();
-        for (col, &(int_a, int_b, int_env)) in interior.iter().enumerate() {
+        for (col, &centers) in interior.iter().enumerate() {
             let x = inset + (bounds.width - 2. * inset) * col as f32 / COLUMNS as f32;
             let (crest_a, crest_b, envelope) = if inset == 0. {
-                (int_a, int_b, int_env)
+                centers
             } else {
-                let u = x / bounds.width;
-                (
-                    0.45 + 0.38 * (u * 5.2 - slow).sin(),
-                    0.55 + 0.42 * (u * 4.0 + slow * 2.).sin(),
-                    0.65 + 0.35 * (u * 4.5 - slow * 2.).sin(),
-                )
+                crests(x / bounds.width)
             };
             let a = (v - crest_a) / 0.38;
             let b = (v - crest_b) / 0.45;
@@ -344,112 +264,73 @@ fn wave_mesh(bounds: Rectangle, color: Color, elapsed: f32) -> mesh::Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iced::{Point, advanced::clipboard, widget::space};
-    use std::time::Duration;
+    use iced::{advanced::clipboard, widget::space};
 
     #[test]
-    fn rendered_wave_moves_freezes_and_resumes_without_requesting_frames() {
-        let mut renderer = crate::test_renderer::new(16.);
-        let size = Size::new(320., 80.);
-        let viewport = Rectangle::with_size(size);
+    fn wave_clock_excludes_unpainted_paused_and_offscreen_time() {
         let start = Instant::now();
-        let make = |status| wave::<()>(space().width(270).height(48), status, 0.);
-        let mut content = make(Status::Working);
-        let mut tree = Tree::new(&content);
+        let at = |step| start + Duration::from_secs(step);
+        let mut motion = Motion::default();
+        motion.set_working(true);
+        motion.frame(at(0), true);
+        let first = motion.present();
+        motion.frame(at(1), true);
+        let moving = motion.present();
+        assert!(moving > first);
 
-        let mut step = |status: Status, seconds: u64, visible: bool| {
-            content = make(status);
-            content.as_widget().diff(&mut tree);
-            let node = content
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size))
-                .move_to(Point::new(12., 8.));
-            let clip = if visible {
-                viewport
-            } else {
-                Rectangle::new(Point::new(400., 0.), size)
-            };
+        motion.frame(at(2), true); // Superseded before draw.
+        motion.set_working(false);
+        motion.frame(at(4), true);
+        assert_eq!(motion.present(), moving);
+        motion.set_working(true);
+        motion.frame(at(5), true);
+        assert_eq!(motion.present(), moving);
+        motion.frame(at(6), true);
+        let resumed = motion.present();
+        assert!(resumed > moving);
+        motion.frame(at(7), false);
+        motion.frame(at(9), true);
+        assert_eq!(motion.present(), resumed);
+    }
+
+    #[test]
+    fn wave_status_changes_do_not_request_frames_or_relayout() {
+        let renderer = crate::test_renderer::new(16.);
+        let viewport = Rectangle::with_size(Size::new(320., 80.));
+        let mut tree = Tree::empty();
+        for status in [
+            Status::Working,
+            Status::Question,
+            Status::Error,
+            Status::Working,
+        ] {
+            let mut row = wave::<()>(
+                space().width(270).height(48),
+                status,
+                crate::theme::default_colors(),
+                0.,
+            );
+            tree.diff(&row);
+            let node = row.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
             let mut messages = Vec::new();
             let mut shell = Shell::new(&mut messages);
-            content.as_widget_mut().update(
+            row.as_widget_mut().update(
                 &mut tree,
-                &Event::Window(window::Event::RedrawRequested(
-                    start + Duration::from_secs(seconds),
-                )),
+                &Event::Window(window::Event::RedrawRequested(Instant::now())),
                 Layout::new(&node),
                 mouse::Cursor::Unavailable,
                 &renderer,
                 &mut clipboard::Null,
                 &mut shell,
-                &clip,
+                &viewport,
             );
-            assert_eq!(
-                shell.redraw_request(),
-                window::RedrawRequest::Wait,
-                "the wave must reuse existing redraws, never schedule its own"
-            );
-            assert!(
-                !shell.is_layout_invalid(),
-                "animation must not re-layout text"
-            );
-            assert!(messages.is_empty(), "animation stays widget-local");
-            renderer.reset(viewport);
-            content.as_widget().draw(
-                &tree,
-                &mut renderer,
-                &crate::theme::app(),
-                &renderer::Style {
-                    text_color: crate::theme::default_colors().text,
-                },
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &clip,
-            );
-            let motion = tree.state.downcast_ref::<Motion>();
-            let frozen_color = motion.frozen.borrow().as_ref().map(|frozen| frozen.color);
-            (motion.elapsed, frozen_color)
-        };
-
-        let (work_start, frozen) = step(Status::Working, 0, true);
-        assert!(frozen.is_none());
-        let (work_moved, frozen) = step(Status::Working, 2, true);
-        assert!(frozen.is_none());
-        assert!(work_moved > work_start, "working wave advances");
-
-        let (q_start, q_color) = step(Status::Question, 2, true);
-        let (q_later, q_color_later) = step(Status::Question, 9, true);
-        assert!(q_color.is_some(), "question status caches a frozen wave");
-        assert_eq!(q_color, q_color_later);
-        assert_eq!(q_start, q_later, "question wave stays frozen");
-
-        let (err_start, err_color) = step(Status::Error, 9, true);
-        let (err_later, err_color_later) = step(Status::Error, 15, true);
-        assert!(err_color.is_some(), "error status caches a frozen wave");
-        assert_eq!(err_color, err_color_later);
-        assert_ne!(q_color, err_color, "question and error colors differ");
-        assert_eq!(err_start, err_later, "error wave stays frozen");
-
-        let (resumed_start, frozen) = step(Status::Working, 15, true);
-        assert!(frozen.is_none(), "resuming drops the frozen cache");
-        assert!(
-            resumed_start > 0.,
-            "resuming continues from the frozen phase instead of resetting"
-        );
-        let (resumed_moved, _) = step(Status::Working, 17, true);
-        assert_ne!(resumed_moved, resumed_start, "resumed work moves again");
-
-        let (_, _) = step(Status::Working, 20, false);
-        let (after_offscreen, _) = step(Status::Working, 40, true);
-        assert_eq!(
-            after_offscreen, resumed_moved,
-            "offscreen time does not advance the wave"
-        );
-
-        let (unchecked_phase, unchecked_frozen) = step(Status::Unchecked, 40, true);
-        assert_eq!(unchecked_phase, 0.);
-        assert!(unchecked_frozen.is_none());
-        let (idle_phase, idle_frozen) = step(Status::Idle, 50, true);
-        assert_eq!(idle_phase, 0.);
-        assert!(idle_frozen.is_none());
+            assert_eq!(shell.redraw_request(), window::RedrawRequest::Wait);
+            assert!(!shell.is_layout_invalid());
+            assert!(messages.is_empty());
+        }
     }
 }
