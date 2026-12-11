@@ -24,7 +24,9 @@ Design recovery and validation proportionally to that environment:
 
 ## Compatibility
 
-Do not maintain backward compatibility.
+The only part of the codebase that should have backwards compatability is session loading. Old user sessions should generally be loadable with newer versions of orbit.
+
+Otherwise do not maintain backward compatibility.
 
 ## Rust development workflow
 
