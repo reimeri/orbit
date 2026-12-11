@@ -1269,7 +1269,10 @@ impl App {
                 Message::Selected(
                     (|| {
                         if let Some((old, draft)) = draft {
-                            h.edit(&old, |s| { s.draft = draft.text; s.draft_attachments = draft.attachments; })?;
+                            h.edit(&old, |s| {
+                                s.draft = draft.text;
+                                s.draft_attachments = draft.attachments;
+                            })?;
                         }
                         mark("outgoing draft");
                         let id = if let Selection::Session(id) = &selection {
@@ -1293,10 +1296,15 @@ impl App {
                         // Reconcile last so a later selection error cannot suppress the notice after recovery.
                         let replaced = match id {
                             Some(id) => h.reconcile_model(id, &settings)?,
-                            None => false,
+                            None => None,
                         };
                         mark("model reconciliation");
-                        let notice = replaced.then(|| format!("The previous model is no longer available. This session now uses {} with its default effort and Fast setting.", model(&settings.model).expect("catalog model")));
+                        let notice = replaced.map(|m| {
+                            format!(
+                                "This session’s model settings were updated for {} ({}).",
+                                m.name, m.id
+                            )
+                        });
                         Ok::<_, orbit_core::Error>((selection, notice))
                     })()
                     .map_err(|e| {
@@ -2614,9 +2622,11 @@ impl App {
                     .get_mut(&profile)
                     .expect("built-in profile");
                 config.model = model.id.into();
-                if !model.efforts.contains(&config.effort.as_str()) {
-                    config.effort = profile.defaults().effort;
-                }
+                model.reconcile_options(
+                    &mut config.effort,
+                    &mut config.fast,
+                    &self.settings.models[model.family].effort,
+                );
             }
             Message::SubagentEffort(profile, effort) => {
                 self.settings

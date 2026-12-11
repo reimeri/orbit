@@ -243,7 +243,7 @@ impl App {
             }
             self.tasks
                 .push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
-                    let result = h.compact(&id).map_err(|e| format!("{e:#}"));
+                    let result = h.compact(&id, &settings).map_err(|e| format!("{e:#}"));
                     Message::Sent(id, message, result)
                 }));
             return;

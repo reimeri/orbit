@@ -25,31 +25,43 @@ description: Check official OpenAI documentation for newer Astra, Sol, Terra, Lu
    information is unavailable or conflicting, ask the user rather than guessing
    or changing a known-working catalog. No live API calls without authorization.
 
-Current capability reference links (refreshed 2026-11-17):
+Current capability reference links (refreshed 2026-12-11):
 
-- https://developers.openai.com/api/docs/models/gpt-6.2-astra
+- https://developers.openai.com/api/docs/models/gpt-6.3-astra
 - https://developers.openai.com/api/docs/models/gpt-6.2-sol
+- https://developers.openai.com/api/docs/models/gpt-6.1-terra
 - https://developers.openai.com/api/docs/models/gpt-6-luna
+- https://developers.openai.com/codex/models
+- https://developers.openai.com/api/docs/guides/fast-mode
 
 ## Update the app
 
 - `crates/orbit-core/src/models.rs` is the single fixed catalog. Keep **one current
   entry per family**; replace older family versions rather than accumulating
   old versions or compatibility aliases. Update the family constant’s provider
-  ID, not its UI name. Keep Sol as the default.
+  ID, not its stable family key or UI name. Keep Sol as the fresh-install default.
+  Verify both the fixed effort list and `supports_fast` for the subscription model;
+  standard speed is always available. Do not equate Fast with Ultrafast.
 - Keep effort lists model-specific. The current catalog has low, medium, high,
-  xhigh, max for Astra/Sol/Terra; Luna additionally has none. Do not carry these lists
+  xhigh, max for Astra/Sol; Terra and Luna additionally have none. Do not carry these lists
   forward without checking the replacement models' documentation.
-- `crates/orbit-core/src/store.rs` owns per-model preferences (Medium, Fast off
-  initially). Preferences for unchanged IDs must survive catalog refresh.
-  Newly introduced IDs receive defaults; retired preferences are removed. A
-  retired app default resolves to `DEFAULT_MODEL`. Validate changed capabilities
-  and decide explicitly how affected saved preferences should be corrected.
-- `crates/orbit-app/src/ui.rs` uses the same catalog for Models settings, the
-  default-model dropdown, and footer choices. Do not add another hard-coded
-  model list. Removed session models must be replaced by the configured app
-  default, with that model's effort/Fast defaults, persisted, and accompanied by
-  an informational toast. Existing valid session selections stay unchanged.
+- Preferences belong to **families**, not provider versions. Never discard an
+  existing family's saved effort or Fast choice on an upgrade. Only a genuinely
+  new family starts at Medium (or a supported effort) with Fast off.
+- A saved app default, subagent profile, or session on an older family member
+  must resolve to that family's current ID, not to Sol or the app default.
+  Sessions keep their own overrides; a manual switch to a different family
+  still uses its configured defaults. Keep supported settings independently:
+  for unsupported effort use the family default (Medium or the first supported
+  effort when repairing the default itself); for unsupported Fast use Standard.
+  Fall back to the configured app default only for an unrecognized session family.
+- Keep provider requests restricted to current IDs. Check that `saved_model`
+  resolves the outgoing provider ID on read, including skipped releases. If
+  a provider naming scheme changes, retain the ability to identify its family
+  from stored selections without offering retired IDs in the catalog.
+- Settings, the default-model dropdown and footer all use the shared catalog.
+  Persist reconciled sessions and show the actual destination in the selection
+  notice. Never rewrite historical model attribution in usage or completed runs.
 - Chat models remain a fixed catalog. Image models have a custom editable ID:
   never replace saved image IDs (including an ID equal to an earlier default).
   Do not read/modify user configuration or credentials during this workflow.
@@ -66,7 +78,7 @@ Current capability reference links (refreshed 2026-11-17):
   Codex sources and subscription availability before changing them. API model
   availability alone is not evidence of subscription access.
 - Update model `audio_input` capability flags only from verified documentation.
-  All current chat catalog models accept images and reject native audio; Codex
+  All current chat catalog models accept images; only GPT-6.3 Astra accepts native audio. Codex
   voice UI availability is not evidence of direct model audio support.
 - `crates/orbit-core/src/provider.rs` uses ChatGPT/Codex Responses. Fast currently
   sends `service_tier: "priority"` and
@@ -78,6 +90,7 @@ Current capability reference links (refreshed 2026-11-17):
 - Update this skill's reference links, README, and affected tests.
 
 Image references:
+- https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst
 - https://developers.openai.com/api/reference/resources/images/methods/generate
 - https://developers.openai.com/api/reference/resources/images/methods/edit
 - https://developers.openai.com/api/docs/guides/image-generation
@@ -89,7 +102,8 @@ Image references:
 Use `nix develop --command ...` for tooling. Keep `target/` and existing build
 flags. Run focused core/UI tests and `just verify`; run `just smoke-gpu` for UI
 changes when a Wayland desktop is available. Cover any changed effort boundary,
-preserved model preferences, retired-session recovery and notices, request
+preserved family defaults and session overrides across upgrades, unsupported
+Fast/effort repair, unknown-family recovery and notices, request
 body/header consistency, and preserved custom/saved image IDs versus fresh/reset
 image defaults. Update `docs/images.md` and its live acceptance checklist. Avoid redundant catalog snapshot tests.
 

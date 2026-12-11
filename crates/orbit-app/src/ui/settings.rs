@@ -173,7 +173,7 @@ impl App {
             heading("FAST"),
         )];
         for model in MODELS {
-            let defaults = &self.settings.models[model.id];
+            let defaults = &self.settings.models[model.family];
             let (mark, color) = match *model {
                 orbit_core::models::ASTRA => ("✦", colors.accent),
                 orbit_core::models::SOL => ("☼", colors.warning),
@@ -192,11 +192,15 @@ impl App {
                     theme::dropdown(
                         model.efforts,
                         Some(defaults.effort.as_str()),
-                        move |effort| Message::ModelEffort(model.id.into(), effort.into()),
+                        move |effort| Message::ModelEffort(model.family.into(), effort.into()),
                     )
                     .into(),
                     theme::switch(defaults.fast)
-                        .on_toggle(move |on| Message::ModelFast(model.id.into(), on))
+                        .on_toggle_maybe(
+                            model
+                                .supports_fast
+                                .then_some(move |on| Message::ModelFast(model.family.into(), on)),
+                        )
                         .into(),
                 ))
                 .push(rule::horizontal(1));
@@ -235,8 +239,11 @@ impl App {
                 theme::dropdown(selected.efforts, Some(config.effort.as_str()), move |e| {
                     Message::SubagentEffort(profile, e.into())
                 });
-            let fast =
-                theme::switch(config.fast).on_toggle(move |on| Message::SubagentFast(profile, on));
+            let fast = theme::switch(config.fast).on_toggle_maybe(
+                selected
+                    .supports_fast
+                    .then_some(move |on| Message::SubagentFast(profile, on)),
+            );
             table = if compact {
                 table.push(
                     column![

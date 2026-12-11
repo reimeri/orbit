@@ -72,6 +72,7 @@ impl Harness {
             // cancel() takes the same state lock: it cannot cancel an obsolete
             // token between publishing a running turn and installing its token.
             let generation = conversation.turn_generation.fetch_add(1, Ordering::AcqRel) + 1;
+            state.reconcile_model(&settings);
             state.unchecked_completion = false;
             // All starts, including automatic child-completion wakeups, return
             // the conversation to the main list before publishing active work.
@@ -189,7 +190,7 @@ impl Harness {
     }
 
     /// Compact the current context without accepting a submission or starting an agent turn.
-    pub fn compact(self: &Arc<Self>, id: &str) -> Result<()> {
+    pub fn compact(self: &Arc<Self>, id: &str, settings: &Settings) -> Result<()> {
         let (_library, family) = self.admit(id);
         let _coordinator = family.lock().expect("family lifecycle");
         let conversation = self.load(id)?;
@@ -199,7 +200,7 @@ impl Harness {
         );
         let cancel = CancellationToken::new();
         let generation = {
-            let state = conversation.state.lock().expect("session lock");
+            let mut state = conversation.state.lock().expect("session lock");
             anyhow::ensure!(state.child.is_none(), "Child sessions are read-only");
             anyhow::ensure!(
                 !state.input.is_empty(),
@@ -209,6 +210,7 @@ impl Harness {
                 state.pending_submissions.is_empty() && state.subagent_notices.is_empty(),
                 "Resume the pending work before compacting"
             );
+            state.reconcile_model(settings);
             *conversation.cancel.lock().expect("cancel lock") = cancel.clone();
             let generation = conversation.turn_generation.fetch_add(1, Ordering::AcqRel) + 1;
             conversation

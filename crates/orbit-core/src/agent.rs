@@ -960,34 +960,41 @@ impl Harness {
             .cloned()
             .collect()
     }
-    pub fn reconcile_model(&self, id: &str, settings: &Settings) -> Result<bool> {
+    pub fn reconcile_model(
+        &self,
+        id: &str,
+        settings: &Settings,
+    ) -> Result<Option<&'static crate::models::Model>> {
         let (_library, family) = self.admit(id);
         let _coordinator = family.lock().expect("family lifecycle");
         let body = self.load_gate(id);
         let loading = body.lock().expect("loading lock");
         let conversation = self.load_locked(id)?;
         if conversation.is_running()
-            || crate::models::model(&conversation.state.lock().expect("session lock").model)
-                .is_some()
+            || conversation
+                .state
+                .lock()
+                .expect("session lock")
+                .has_current_model()
         {
-            return Ok(false);
+            return Ok(None);
         }
         let mut saved = conversation.persisted.foreground();
         drop(loading);
         let mut session = conversation.snapshot();
-        if !session.reconcile_model(settings) {
-            return Ok(false);
-        }
+        let Some(model) = session.reconcile_model(settings) else {
+            return Ok(None);
+        };
         self.store.save_changes(saved.as_ref(), &session)?;
         conversation
             .state
             .lock()
             .expect("session lock")
-            .select_model(&session.model, settings);
+            .reconcile_model(settings);
         *saved = Some(session);
         self.catalog_revision.fetch_add(1, Ordering::Release);
         conversation.changed();
-        Ok(true)
+        Ok(Some(model))
     }
     pub fn edit(&self, id: &str, edit: impl FnOnce(&mut Session)) -> Result<()> {
         self.edit_with_priority(id, Priority::Foreground, edit)

@@ -187,10 +187,22 @@ impl MediaStore {
     pub fn from_url(&self, url: &str, audio: bool) -> Result<Media> {
         let (mime, bytes) = parse_data_url(url)?;
         if audio {
-            if !mime.starts_with("audio/") && mime != "application/octet-stream" {
-                bail!("audio() requires an audio/* base64 data URL");
-            }
             let path = self.save(&bytes, "audio")?;
+            if !matches!(
+                mime.as_str(),
+                "audio/wav" | "audio/mpeg" | "audio/mp4" | "audio/webm" | "audio/ogg"
+            ) {
+                bail!(
+                    "Unsupported inline audio type {mime}. Convert the recording to WAV and emit it as audio/wav. Original saved at {}",
+                    path.display()
+                );
+            }
+            if url.len() > 50 * 1024 * 1024 {
+                bail!(
+                    "Inline audio exceeds the 50 MiB encoded limit. Emit a shorter clip. Original saved at {}",
+                    path.display()
+                );
+            }
             Ok(Media {
                 path,
                 mime,
@@ -366,14 +378,11 @@ pub fn project(value: &mut Value, audio_supported: bool) -> Result<()> {
             let media: Media = serde_json::from_value(map["media"].clone())?;
             *value = if let Some(prepared) = &media.prepared {
                 json!({"type":"input_image", "image_url":data_url(prepared, "image/png")?, "detail":"original"})
-            } else {
-                if !audio_supported {
-                    bail!(
-                        "This chat model does not support audio input. Choose an audio-capable model; the audio artifact remains saved at {}",
-                        media.path.display()
-                    );
-                }
+            } else if audio_supported {
                 json!({"type":"input_audio", "audio_url":media.data_url()?})
+            } else {
+                // A later turn may replay a capable model's tool output on a text/image model.
+                json!({"type":"input_text", "text":format!("Earlier audio ({}); not sent to this model: {}", media.mime, media.description())})
             };
         }
         Value::Object(map) => {
@@ -579,6 +588,13 @@ pub(crate) fn short_wav(path: &Path) -> Result<bool> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    pub(crate) fn wav_url() -> String {
+        format!(
+            "data:audio/wav;base64,{}",
+            STANDARD.encode(include_bytes!("../tests/fixtures/tone.wav"))
+        )
+    }
+
     pub(crate) fn png() -> Vec<u8> {
         let image = image::RgbaImage::from_fn(7, 3, |x, y| {
             image::Rgba([
@@ -716,14 +732,26 @@ pub(crate) mod tests {
         assert!(!wire.to_string().contains("orbit_media"));
     }
     #[test]
-    fn audio_projection_capability_and_recent_images_are_separate_from_previews() {
+    fn raw_pcm_is_preserved_instead_of_emitted_without_a_sample_rate() {
         let dir = tempfile::tempdir().unwrap();
         let store = MediaStore::new(dir.path().into());
-        let audio = store.from_url("data:audio/wav;base64,AQID", true).unwrap();
-        let mut wire = json!({"type":"orbit_media","media":audio});
-        assert!(project(&mut wire, false).is_err());
-        project(&mut wire, true).unwrap();
-        assert_eq!(wire["audio_url"], "data:audio/wav;base64,AQID");
+        let err = store
+            .from_url("data:audio/pcm;base64,AQIDBA==", true)
+            .unwrap_err();
+        let original = fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(&original).unwrap(), [1, 2, 3, 4]);
+        assert!(err.to_string().contains(original.to_str().unwrap()));
+    }
+    #[test]
+    fn recent_images_are_separate_from_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MediaStore::new(dir.path().into());
+        let audio = store.from_url(&wav_url(), true).unwrap();
         let first = store.image(&png()).unwrap();
         let last = store.image(&gif()).unwrap();
         let history = vec![

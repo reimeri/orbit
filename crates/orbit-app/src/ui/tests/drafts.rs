@@ -223,7 +223,7 @@ Then implement the fix.";
     assert_eq!(app.current().unwrap().model, app.catalog.settings.model);
     assert_eq!(
         app.current().unwrap().effort,
-        app.catalog.settings.models[&app.catalog.settings.model].effort
+        app.catalog.settings.models[model(&app.catalog.settings.model).unwrap().family].effort
     );
     assert!(h.summaries().is_empty());
     assert!(h.store.load().unwrap().1.is_empty());

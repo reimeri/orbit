@@ -186,6 +186,7 @@ impl Session {
             .range(..index)
             .map(|(i, p)| (*i, p.clone()))
             .collect();
+        fork.reconcile_model(settings);
         fork.draft.clone_from(&selected.text);
         fork.draft_attachments.clone_from(attachments);
         fork.draft_tagged_files.clone_from(tagged_files);

@@ -224,7 +224,7 @@ async fn anonymous_reasoning_drops_only_reset_when_context_is_replaced() -> Resu
         if boundary == "account change" {
             f.h.edit(&id, |s| s.context_account = Some("previous account".into()))?;
         } else {
-            f.h.compact(&id)?;
+            f.h.compact(&id, &Settings::default())?;
             let req = f.request().await;
             req.reply.send(if boundary == "failed compaction" {
                 json!({"type":"response.failed","response":{"error":{"message":"fixture failure"}}})
@@ -353,6 +353,65 @@ async fn context_limit_recovery_keeps_the_request_and_later_steering_in_order() 
 }
 
 #[tokio::test]
+async fn emitted_audio_survives_switching_to_a_text_model_and_back() -> Result<()> {
+    use crate::models::{ASTRA, SOL};
+    let mut f = Fixture::new().await;
+    f.finish().await;
+    let settings = Settings::default();
+    let id = f.c.id.clone();
+    let clip = crate::media::tests::wav_url();
+    let send = |f: &Fixture, model, turn| -> Result<()> {
+        f.h.edit(&id, |s| s.select_model(model, &settings))?;
+        f.h.send(&id, turn, "Check the clip.".into(), settings.clone())?;
+        Ok(())
+    };
+    send(&f, ASTRA.id, "listen")?;
+    let js = format!("audio('{clip}');");
+    f.request()
+        .await
+        .reply
+        .send(completed(json!([call("clip", &js)])))?;
+    fn clip_output(body: &Value) -> &[Value] {
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["type"] == "custom_tool_call_output" && v["call_id"] == "clip")
+            .unwrap()["output"]
+            .as_array()
+            .unwrap()
+    }
+    let next = f.request().await;
+    let native = json!({"type":"input_audio","audio_url":clip});
+    assert!(clip_output(&next.body).contains(&native));
+    next.reply.send(completed(json!([])))?;
+    f.settled().await;
+    send(&f, SOL.id, "switch")?;
+    let next = f.request().await;
+    let parts = clip_output(&next.body);
+    assert!(!parts.iter().any(|p| p["type"] == "input_audio"));
+    let saved = f.saved();
+    let EntryKind::Tool { media, .. } = &saved.entries.by_id("clip").unwrap().kind else {
+        panic!("expected tool output")
+    };
+    assert!(parts.iter().any(|p| {
+        p["type"] == "input_text"
+            && p["text"]
+                .as_str()
+                .unwrap()
+                .contains(media[0].path.to_str().unwrap())
+    }));
+    next.reply.send(completed(json!([])))?;
+    f.settled().await;
+    send(&f, ASTRA.id, "return")?;
+    let next = f.request().await;
+    assert!(clip_output(&next.body).contains(&native));
+    next.reply.send(completed(json!([])))?;
+    f.settled().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn next_turn_leaves_yielded_nested_tool_live_until_it_finishes() {
     let mut f = Fixture::new().await;
     crate::test_support::fifo(&f.dir.path().join("release"));
@@ -398,19 +457,42 @@ text(await tools.exec_command({cmd:"cat release >/dev/null; printf done",login:f
 async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
     let mut f = Fixture::new().await;
     let id = f.c.id.clone();
-    let settings = Settings::default();
-    assert!(f.h.compact(&id).is_err(), "a turn is active");
+    use crate::models::ASTRA;
+    let mut settings = Settings::default();
+    settings.models.get_mut(ASTRA.family).unwrap().effort = "high".into();
+    assert!(f.h.compact(&id, &settings).is_err(), "a turn is active");
     f.finish().await;
+    // Load a session from before its family upgrade, including a historical
+    // effort update that must not reach the new provider.
+    f.h.edit(&id, |s| {
+        s.model = "gpt-6.2-astra".into();
+        s.effort = "low".into();
+        s.prepare_effort();
+        s.effort = "retired-effort".into();
+        s.prepare_effort();
+        s.fast = true;
+    })
+    .unwrap();
     let before = f.saved();
     let turn_output = f.c.turn_usage.lock().unwrap().output;
 
-    f.h.compact(&id).unwrap();
+    f.h.compact(&id, &settings).unwrap();
     let request = f.request().await;
     assert_eq!(
         request.body["input"].as_array().unwrap().last().unwrap()["type"],
         "compaction_trigger"
     );
     assert!(!request.body.to_string().contains("/compact"));
+    assert_eq!(request.body["model"], ASTRA.id);
+    assert_eq!(request.body["reasoning"]["effort"], "high");
+    assert_eq!(request.body["service_tier"], "priority");
+    assert!(
+        !request.body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["type"] == "configuration_update")
+    );
     assert!(
         f.h.send(&id, "too-early", "Next task".into(), settings.clone())
             .is_err()
@@ -456,7 +538,7 @@ async fn failed_manual_compaction_is_not_hidden_by_an_earlier_acknowledgement() 
     f.h.edit(&f.c.id, |s| s.needs_attention = true).unwrap();
     let acknowledgement = f.h.attention(&f.c.id).unwrap();
     f.h.auth.logout().await.unwrap();
-    f.h.compact(&f.c.id).unwrap();
+    f.h.compact(&f.c.id, &Settings::default()).unwrap();
     until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     f.h.acknowledge_attention(acknowledgement).unwrap();
 
@@ -471,7 +553,7 @@ async fn stopping_manual_compaction_preserves_context_for_the_next_turn() {
     let mut f = Fixture::new().await;
     f.finish().await;
     let before = f.saved();
-    f.h.compact(&f.c.id).unwrap();
+    f.h.compact(&f.c.id, &Settings::default()).unwrap();
     f.request()
         .await
         .reply

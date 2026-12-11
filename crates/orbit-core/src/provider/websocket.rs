@@ -462,6 +462,9 @@ mod tests {
             .image(&crate::media::tests::png())
             .unwrap();
         let mut session = Session::new(dir.path().into(), &crate::store::Settings::default());
+        let model = crate::models::ASTRA.id;
+        session.select_model(model, &crate::store::Settings::default());
+        session.fast = false;
         session
             .input
             .push(json!({"role":"user", "content":[{"type":"orbit_media", "media":media}]}));
@@ -484,7 +487,15 @@ mod tests {
             };
             let (first, reply) = requests.recv().await.unwrap();
             let body = |r: &str| {
-                serde_json::from_str::<Value>(r.split_once("\r\n\r\n").unwrap().1).unwrap()
+                let body =
+                    serde_json::from_str::<Value>(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["model"], model);
+                assert!(body.get("service_tier").is_none());
+                assert_eq!(
+                    header(r, "x-codex-routing-hint").unwrap(),
+                    format!("model={model}")
+                );
+                body
             };
             let full = body(&first);
             assert!(full.get("previous_response_id").is_none());

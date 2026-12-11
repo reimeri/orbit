@@ -326,7 +326,7 @@ async fn footer_selector_persists_changes_and_refreshes_model_defaults() {
     let mut app = app();
     let mut models = orbit_core::models::MODELS
         .iter()
-        .filter(|m| app.catalog.settings.models.contains_key(m.id) && m.efforts.len() >= 2);
+        .filter(|m| app.catalog.settings.models.contains_key(m.family) && m.efforts.len() >= 2);
     let first = *models.next().expect("first configured model");
     let second = *models.next().expect("second configured model");
     let first_default_effort = first.efforts[0];
@@ -337,17 +337,27 @@ async fn footer_selector_persists_changes_and_refreshes_model_defaults() {
     app.catalog
         .settings
         .models
-        .get_mut(first.id)
+        .get_mut(first.family)
         .unwrap()
         .effort = first_default_effort.into();
-    app.catalog.settings.models.get_mut(first.id).unwrap().fast = false;
     app.catalog
         .settings
         .models
-        .get_mut(second.id)
+        .get_mut(first.family)
+        .unwrap()
+        .fast = false;
+    app.catalog
+        .settings
+        .models
+        .get_mut(second.family)
         .unwrap()
         .effort = second_default_effort.into();
-    app.catalog.settings.models.get_mut(second.id).unwrap().fast = true;
+    app.catalog
+        .settings
+        .models
+        .get_mut(second.family)
+        .unwrap()
+        .fast = true;
 
     stored_session(&mut app, PathBuf::from("/footer-persist")).await;
     dispatch(&mut app, Message::ToggleFooterMenu).await;
@@ -368,7 +378,7 @@ async fn footer_selector_persists_changes_and_refreshes_model_defaults() {
     )
     .await;
     dispatch(&mut app, Message::SessionFast(false)).await;
-    dispatch(&mut app, Message::SessionFast(false)).await;
+    dispatch(&mut app, Message::SessionModel(second.id.into())).await;
     assert!(app.footer_menu_open);
     let saved = app
         .harness
@@ -381,10 +391,10 @@ async fn footer_selector_persists_changes_and_refreshes_model_defaults() {
     assert_eq!(saved.effort, second_override_effort);
     assert!(!saved.fast);
     assert_eq!(
-        app.catalog.settings.models[second.id].effort,
+        app.catalog.settings.models[second.family].effort,
         second_default_effort
     );
-    assert!(app.catalog.settings.models[second.id].fast);
+    assert!(app.catalog.settings.models[second.family].fast);
 }
 
 #[tokio::test]

@@ -25,6 +25,17 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
 - Skill support
 - Durable sessions which allow resuming even after a crash
 
+## Models
+
+Orbit uses [ChatGPT/Codex subscription models](https://developers.openai.com/codex/models):
+GPT-6.3 Astra, GPT-6.2 Sol (default), GPT-6.1 Terra, and GPT-6 Luna. All four
+accept images; Astra also accepts audio from the code-mode `audio()` helper.
+Model availability depends on your plan and rollout. Set your preferred reasoning
+effort and Fast mode per family in Settings → Models. When a family gets a
+new model, existing sessions follow it and keep their own reasoning and speed
+settings where supported. The [image generation
+backend](docs/images.md#settings-and-credentials) is a separate choice.
+
 ## Install
 
 Orbit requires x86_64 Linux, and only supports Wayland desktop.

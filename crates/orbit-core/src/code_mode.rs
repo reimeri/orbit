@@ -1225,7 +1225,11 @@ mod tests {
             .unwrap();
         assert!(out.failed);
         let out = mode
-            .exec_output("audio('data:audio/wav;base64,AQID');", "audio", &cancel)
+            .exec_output(
+                &format!("audio('{}');", crate::media::tests::wav_url()),
+                "audio",
+                &cancel,
+            )
             .unwrap();
         assert!(out.failed);
         assert!(out.media().is_empty());

@@ -6,7 +6,7 @@ mod reasoning_drops;
 use crate::{
     agent::subagents::Profile,
     history::{History, Record},
-    models::{DEFAULT_MODEL, MODELS, model},
+    models::{DEFAULT_MODEL, MODELS, model, saved_model},
     priority_mutex::{Priority, PriorityGuard, PriorityMutex},
 };
 use anyhow::{Context, Result, bail};
@@ -82,7 +82,7 @@ impl ModelDefaults {
 fn model_defaults() -> BTreeMap<String, ModelDefaults> {
     MODELS
         .iter()
-        .map(|m| (m.id.into(), ModelDefaults::for_model(m)))
+        .map(|m| (m.family.into(), ModelDefaults::for_model(m)))
         .collect()
 }
 
@@ -123,6 +123,7 @@ pub struct Settings {
     pub images: crate::image_tools::Settings,
     pub spellcheck: SpellcheckSettings,
     pub model: String,
+    /// Preferences keyed by stable catalog family, not a versioned provider ID.
     pub models: BTreeMap<String, ModelDefaults>,
     pub subagents: BTreeMap<Profile, SubagentSettings>,
     pub context_limit: u64,
@@ -155,34 +156,43 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    /// Catalog updates retire old IDs without retaining compatibility aliases.
     fn refresh_models(&mut self) {
-        self.models.retain(|id, _| model(id).is_some());
+        // Family keys are stable. Import version-keyed preferences from existing
+        // installations before filling defaults. An explicit family entry wins.
+        let mut stored = std::mem::take(&mut self.models);
         for m in MODELS {
-            let defaults = self
-                .models
-                .entry(m.id.into())
-                .or_insert_with(|| ModelDefaults::for_model(m));
-            if !m.efforts.contains(&defaults.effort.as_str()) {
-                defaults.effort = ModelDefaults::for_model(m).effort;
-            }
+            let mut defaults = stored
+                .remove(m.family)
+                .or_else(|| stored.remove(m.id))
+                .or_else(|| {
+                    stored
+                        .iter()
+                        .find(|(id, _)| saved_model(id) == Some(m))
+                        .map(|(_, d)| d.clone())
+                })
+                .unwrap_or_else(|| ModelDefaults::for_model(m));
+            m.reconcile_options(&mut defaults.effort, &mut defaults.fast, "medium");
+            self.models.insert(m.family.into(), defaults);
         }
         for profile in Profile::ALL {
             let config = self
                 .subagents
                 .entry(profile)
                 .or_insert_with(|| profile.defaults());
-            if let Some(m) = model(&config.model) {
-                if !m.efforts.contains(&config.effort.as_str()) {
-                    config.effort = self.models[m.id].effort.clone();
-                }
+            if let Some(m) = saved_model(&config.model) {
+                config.model = m.id.into();
+                m.reconcile_options(
+                    &mut config.effort,
+                    &mut config.fast,
+                    &self.models[m.family].effort,
+                );
             } else {
                 *config = profile.defaults();
             }
         }
-        if model(&self.model).is_none() {
-            self.model = DEFAULT_MODEL.into();
-        }
+        self.model = saved_model(&self.model)
+            .map_or(DEFAULT_MODEL, |m| m.id)
+            .into();
     }
     pub fn validate(&self) -> Result<()> {
         self.images.validate()?;
@@ -195,8 +205,11 @@ impl Settings {
         for m in MODELS {
             let defaults = self
                 .models
-                .get(m.id)
+                .get(m.family)
                 .with_context(|| format!("Missing defaults for {}", m.name))?;
+            if defaults.fast && !m.supports_fast {
+                bail!("Fast mode is unavailable for {}.", m.name);
+            }
             if !m.efforts.contains(&defaults.effort.as_str()) {
                 bail!("Choose a supported reasoning effort for {}.", m.name);
             }
@@ -208,6 +221,9 @@ impl Settings {
                 .with_context(|| format!("Missing configuration for {}.", profile.label()))?;
             let selected = model(&config.model)
                 .with_context(|| format!("Choose a supported model for {}.", profile.label()))?;
+            if config.fast && !selected.supports_fast {
+                bail!("Fast mode is unavailable for {}.", selected.name);
+            }
             if !selected.efforts.contains(&config.effort.as_str()) {
                 bail!(
                     "Choose a supported reasoning effort for {}.",
@@ -544,15 +560,7 @@ pub(crate) fn title_excerpt(text: &str, limit: usize) -> Option<String> {
 }
 
 fn model_defaults_for(settings: &Settings, id: &str) -> ModelDefaults {
-    settings.models.get(id).cloned().unwrap_or_else(|| {
-        model(id)
-            .or_else(|| model(DEFAULT_MODEL))
-            .map(ModelDefaults::for_model)
-            .unwrap_or_else(|| ModelDefaults {
-                effort: "medium".into(),
-                fast: false,
-            })
-    })
+    settings.models[model(id).expect("current catalog model").family].clone()
 }
 
 impl Session {
@@ -637,18 +645,44 @@ impl Session {
     }
 
     pub fn select_model(&mut self, id: &str, settings: &Settings) {
+        if self.model == id {
+            return;
+        }
         let defaults = model_defaults_for(settings, id);
         self.model = id.into();
         self.effort = defaults.effort;
         self.fast = defaults.fast;
     }
-    /// Returns whether the session was switched to the configured default.
-    pub fn reconcile_model(&mut self, settings: &Settings) -> bool {
-        if model(&self.model).is_some() {
-            return false;
+    pub(crate) fn has_current_model(&self) -> bool {
+        model(&self.model).is_some_and(|m| {
+            m.efforts.contains(&self.effort.as_str()) && (!self.fast || m.supports_fast)
+        })
+    }
+
+    /// Reconcile a saved selection without treating a family upgrade as a user
+    /// switching models. Session overrides are independent of family defaults.
+    pub(crate) fn reconcile_model(
+        &mut self,
+        settings: &Settings,
+    ) -> Option<&'static crate::models::Model> {
+        if self.has_current_model() {
+            return None;
         }
-        self.select_model(&settings.model, settings);
-        true
+        let Some(m) = saved_model(&self.model) else {
+            self.effort_baseline = None;
+            self.select_model(&settings.model, settings);
+            return model(&settings.model);
+        };
+        // Old configuration_update items may reference efforts no longer supported.
+        // prepare_effort drops them when the baseline doesn't match.
+        self.effort_baseline = None;
+        self.model = m.id.into();
+        m.reconcile_options(
+            &mut self.effort,
+            &mut self.fast,
+            &settings.models[m.family].effort,
+        );
+        Some(m)
     }
     pub fn rename(&mut self, title: String) {
         self.title = title;
@@ -1650,10 +1684,17 @@ mod tests {
         let store = Store::open(dir.path().into()).unwrap();
         let mut catalog = Catalog::default();
         for (index, model) in MODELS.iter().enumerate() {
-            let preferences = catalog.settings.models.get_mut(model.id).unwrap();
+            let preferences = catalog.settings.models.get_mut(model.family).unwrap();
             preferences.effort = model.efforts.last().unwrap().to_string();
             preferences.fast = index % 2 == 0;
         }
+        // Terra can turn reasoning off without losing that choice on the next launch.
+        catalog
+            .settings
+            .models
+            .get_mut(crate::models::TERRA.family)
+            .unwrap()
+            .effort = "none".into();
         catalog.settings.validate().unwrap();
         let mut expected = catalog.settings.models.clone();
         for model in MODELS {
@@ -1663,20 +1704,35 @@ mod tests {
                 .filter(|effort| !model.efforts.contains(effort))
                 .chain(std::iter::once("unsupported-fixture-effort"));
             for effort in unsupported {
-                catalog.settings.models.get_mut(model.id).unwrap().effort = effort.into();
+                catalog
+                    .settings
+                    .models
+                    .get_mut(model.family)
+                    .unwrap()
+                    .effort = effort.into();
                 assert!(
                     catalog.settings.validate().is_err(),
                     "{} accepted {effort}",
                     model.id
                 );
             }
-            catalog.settings.models.get_mut(model.id).unwrap().effort =
-                expected[model.id].effort.clone();
+            catalog
+                .settings
+                .models
+                .get_mut(model.family)
+                .unwrap()
+                .effort = expected[model.family].effort.clone();
         }
-        // Retired catalog IDs and efforts fall back while current model preferences survive.
-        let replacement = &MODELS[0];
-        catalog.settings.models.remove(replacement.id);
-        expected.insert(replacement.id.into(), ModelDefaults::for_model(replacement));
+        // Import on-disk version keys; retain supported choices and repair invalid efforts.
+        use crate::models::{ASTRA, SOL};
+        let previous_astra = "gpt-6.2-astra";
+        let prefs = ModelDefaults {
+            effort: "high".into(),
+            fast: true,
+        };
+        expected.insert(ASTRA.family.into(), prefs.clone());
+        catalog.settings.models.remove(ASTRA.family);
+        catalog.settings.models.insert(previous_astra.into(), prefs);
         catalog.settings.models.insert(
             "retired-fixture-model".into(),
             ModelDefaults {
@@ -1684,29 +1740,45 @@ mod tests {
                 fast: true,
             },
         );
-        let invalid_effort_model = &MODELS[1];
+        let invalid_effort_model = &SOL;
         catalog
             .settings
             .models
-            .get_mut(invalid_effort_model.id)
+            .get_mut(invalid_effort_model.family)
             .unwrap()
             .effort = "retired-effort".into();
-        expected.get_mut(invalid_effort_model.id).unwrap().effort =
-            ModelDefaults::for_model(invalid_effort_model).effort;
+        expected
+            .get_mut(invalid_effort_model.family)
+            .unwrap()
+            .effort = ModelDefaults::for_model(invalid_effort_model).effort;
         let subagent = catalog
             .settings
             .subagents
             .get_mut(&Profile::ALL[0])
             .unwrap();
-        subagent.effort = "retired-effort".into();
-        catalog.settings.model = "retired-fixture-model".into();
+        subagent.model = previous_astra.into();
+        subagent.effort = "low".into();
+        subagent.fast = true;
+        catalog.settings.model = previous_astra.into();
         catalog.settings.context_limit = 128_000;
         store.write("settings.json", &catalog).unwrap();
         let (loaded, _, _) = store.load().unwrap();
-        assert_eq!(loaded.settings.model, DEFAULT_MODEL);
+        assert_eq!(loaded.settings.model, ASTRA.id);
+        let role = &loaded.settings.subagents[&Profile::ALL[0]];
+        assert_eq!(
+            (role.model.as_str(), role.effort.as_str(), role.fast),
+            (ASTRA.id, "low", true)
+        );
         assert_eq!(loaded.settings.models, expected);
         assert_eq!(loaded.settings.context_limit, 128_000);
         loaded.settings.validate().unwrap();
+        store.save_catalog(&loaded).unwrap();
+        drop(store);
+        let reopened = Store::open(dir.path().into())
+            .unwrap()
+            .load_catalog()
+            .unwrap();
+        assert_eq!(reopened.settings.models, expected);
     }
 
     #[test]

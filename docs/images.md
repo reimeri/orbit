@@ -187,7 +187,14 @@ Restart marks unfinished calls interrupted; it never replays a generation reques
 - API model ID: one editable ID for generation and editing, initially
   `gpt-image-2.6-sunburst`. Reset explicitly adopts the current built-in default.
 - Shared quality: `auto` (default), `low`, `medium`, `high`, `xhigh`, `max`.
-  Values are sent unchanged. Backend/account/model support is not assumed.
+  Orbit sends the selected quality unchanged. The [API image generation
+  guide](https://developers.openai.com/api/docs/guides/image-generation) lists
+  all six for GPT-Image-2.6 Sunburst, but only up to `high` for `gpt-image-2`.
+  Sunburst can generate a GIF from text or use still images as edit references;
+  frame dimensions and count must fit its pixel budget.
+  API GIF output requires access to the model’s GIF preview and does not
+  support streaming, partial images, masks, or custom compression. API support
+  does not establish Codex subscription access.
 - Size is automatic. Save applies settings; Cancel discards staged image changes.
   Each image call snapshots the saved settings; changing settings does not mutate
   a request already underway.
@@ -215,9 +222,19 @@ Codex separately, not inferred from public API availability.
 - `generatedImage({image_url, output_hint?})` emits image then optional hint.
 
 Only inline base64 data URLs are accepted, not HTTP(S) URLs or filesystem paths.
-`text`, `notify`, and existing text tools keep their text contracts. Current chat models accept images but **not native audio**:
-`audio` preserves the artifact and reports a capability error instead of adding
-unsupported content to model history.
+`text`, `notify`, and existing text tools keep their text contracts.
+
+All four chat models accept images. With **GPT-6.3 Astra**, `audio()` sends a
+recording as native audio. Use WAV, MP3, M4A, WebM, or Ogg with its matching
+MIME type; wrap raw PCM in WAV so the sample rate travels with the recording.
+The [inline audio limit](https://developers.openai.com/api/docs/guides/audio-understanding#formats-and-limits)
+is 50 MiB including the data URL prefix and base64 encoding.
+With Sol, Terra, or Luna the helper preserves the artifact and reports a
+capability error rather than emitting unsupported audio.
+If you switch away from Astra after emitting a clip, subsequent requests carry
+the saved path instead of audio. The original remains available if you switch back.
+Dropping an audio file in the composer still attaches a local snapshot path;
+it does not automatically upload the recording.
 
 JavaScript sees Codex-shaped result objects. Rust, SQLite and UI snapshots use
 ordered typed text/media parts and private file references, not repeated base64
@@ -330,7 +347,11 @@ acceptance checks consume account usage and must be authorized separately:
    actionable errors and no remote request.
 5. Restart; move/delete the caller image. Open the saved tool thumbnail/modal.
 6. Switch sessions and inspect a child image. Confirm children cannot call imagegen.
-7. Cancel a slow generation: confirm the uncertainty/recovery message; inspect the
+7. In an Astra session, emit a known WAV clip longer than 25 ms with `audio()`
+   and ask about its contents. Switch to Sol and continue with a text prompt;
+   the earlier clip should be a path reference. Emit the clip again on Sol and
+   verify the capability error identifies the saved artifact.
+8. Cancel a slow generation: confirm the uncertainty/recovery message; inspect the
    destination and recovery artifacts before choosing whether to repeat anything.
 
 Public Codex source and HTTP fixtures do not establish live subscription model

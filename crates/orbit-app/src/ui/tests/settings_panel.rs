@@ -10,7 +10,7 @@ async fn dismissing_settings_discards_drafts_but_keeps_saved_values() {
         footer_key(keyboard::key::Named::Escape),
     ] {
         let mut app = app();
-        let model = ASTRA.id;
+        let model = ASTRA.family;
         for saved_fast in [false, true] {
             dispatch(&mut app, Message::ToggleSettings).await;
             dispatch(&mut app, Message::ModelFast(model.into(), saved_fast)).await;
@@ -159,21 +159,21 @@ async fn model_defaults_footer_fast_and_retired_session_recovery_persist() {
         .unwrap();
     dispatch(
         &mut app,
-        Message::ModelEffort(LUNA.id.into(), luna_effort.into()),
+        Message::ModelEffort(LUNA.family.into(), luna_effort.into()),
     )
     .await;
-    dispatch(&mut app, Message::ModelFast(LUNA.id.into(), false)).await;
+    dispatch(&mut app, Message::ModelFast(LUNA.family.into(), false)).await;
     dispatch(
         &mut app,
-        Message::ModelEffort(ASTRA.id.into(), astra_effort.into()),
+        Message::ModelEffort(ASTRA.family.into(), astra_effort.into()),
     )
     .await;
-    dispatch(&mut app, Message::ModelFast(ASTRA.id.into(), true)).await;
+    dispatch(&mut app, Message::ModelFast(ASTRA.family.into(), true)).await;
     dispatch(&mut app, Message::Model(ASTRA.id.into())).await;
     dispatch(&mut app, Message::ApplySettings).await;
     let (catalog, _, _) = h.store.load().unwrap();
     assert_eq!(catalog.settings.model, ASTRA.id);
-    assert!(catalog.settings.models[ASTRA.id].fast);
+    assert!(catalog.settings.models[ASTRA.family].fast);
 
     dispatch(&mut app, Message::Create(PathBuf::from("/models"))).await;
     assert_eq!(app.current().unwrap().effort, astra_effort);
@@ -192,10 +192,48 @@ async fn model_defaults_footer_fast_and_retired_session_recovery_persist() {
     dispatch(&mut app, Message::SessionFast(false)).await;
     assert!(!h.store.load_session(&id).unwrap().fast);
     dispatch(&mut app, Message::New).await;
-    dispatch(&mut app, Message::Select(id)).await;
+    dispatch(&mut app, Message::Select(id.clone())).await;
     assert_eq!(app.current().unwrap().model, LUNA.id);
     assert_eq!(app.current().unwrap().effort, next_effort);
     assert!(!app.current().unwrap().fast);
+
+    // A previous Terra stays Terra, not the configured Astra default. Its
+    // session overrides are independent of both families' preferences.
+    h.edit(&id, |s| {
+        s.model = "gpt-5.6-terra".into();
+        s.effort = "low".into();
+        s.fast = true;
+    })
+    .unwrap();
+    dispatch(&mut app, Message::New).await;
+    dispatch(&mut app, Message::NoticeDismiss).await;
+    dispatch(&mut app, Message::Select(id.clone())).await;
+    assert!(app.notice.is_some());
+    let saved = h.store.load_session(&id).unwrap();
+    assert_eq!(
+        (saved.model.as_str(), saved.effort.as_str(), saved.fast),
+        (orbit_core::models::TERRA.id, "low", true)
+    );
+    let live = app.current().unwrap();
+    assert_eq!(
+        (live.model.as_str(), live.effort.as_str(), live.fast),
+        (saved.model.as_str(), saved.effort.as_str(), saved.fast)
+    );
+
+    h.edit(&id, |s| s.model = "retired-fixture-model".into())
+        .unwrap();
+    dispatch(&mut app, Message::New).await;
+    dispatch(&mut app, Message::NoticeDismiss).await;
+    dispatch(&mut app, Message::Select(id.clone())).await;
+    assert!(app.notice.is_some());
+    let saved = h.store.load_session(&id).unwrap();
+    assert_eq!(saved.model, ASTRA.id);
+    assert_eq!(saved.effort, astra_effort);
+    assert!(saved.fast);
+    dispatch(&mut app, Message::New).await;
+    dispatch(&mut app, Message::NoticeDismiss).await;
+    dispatch(&mut app, Message::Select(id)).await;
+    assert!(app.notice.is_none());
 }
 
 #[tokio::test]

@@ -753,6 +753,8 @@ mod tests {
         ])
         .await;
         let mut session = Session::new(dir.path().into(), &crate::store::Settings::default());
+        session.select_model(crate::models::ASTRA.id, &crate::store::Settings::default());
+        session.fast = true;
         let mut history: Vec<Value> = (0..20)
             .map(|n| json!({"role":"user","content":format!("message {n}")}))
             .collect();
@@ -776,6 +778,12 @@ mod tests {
             let request = requests.recv().await.unwrap();
             let body: Value =
                 serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["model"], session.model);
+            assert_eq!(body["service_tier"], "priority");
+            assert_eq!(
+                crate::test_support::header(&request, "x-codex-routing-hint").unwrap(),
+                format!("model={};tier=priority", session.model)
+            );
             let input = body["input"].as_array().unwrap();
             assert_eq!(input[0]["role"], "developer");
             assert_eq!(&input[1..input.len() - 1], &history[start..]);

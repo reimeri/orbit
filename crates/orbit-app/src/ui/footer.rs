@@ -582,7 +582,12 @@ impl App {
             speed = speed.push(
                 theme::button(label)
                     .padding([5, 8])
-                    .on_press_maybe(enabled.then_some(Message::SessionFast(fast)))
+                    .on_press_maybe(
+                        (enabled
+                            && (!fast
+                                || model(&session.model).expect("catalog model").supports_fast))
+                            .then_some(Message::SessionFast(fast)),
+                    )
                     .style(move |theme, status| theme::menu_button(theme, status, chosen)),
             );
         }
