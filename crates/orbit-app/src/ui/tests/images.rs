@@ -1,5 +1,12 @@
 use super::*;
 
+// GIF playback schedules another frame indefinitely, so drive only the first upload.
+async fn open_gif(app: &mut App, open: Message) {
+    let ready =
+        crate::test_renderer::upload(&crate::test_renderer::new(16.), app.update(open)).await;
+    let _next = app.update(ready);
+}
+
 #[tokio::test]
 async fn image_settings_credentials_and_modal_survive_real_ui_updates() {
     let mut app = app();
@@ -88,7 +95,7 @@ async fn image_settings_credentials_and_modal_survive_real_ui_updates() {
         app.image_view.thumbnail(&media),
         iced::Point::new(media.width as f32 / 2., media.height as f32 / 2.),
     );
-    dispatch(&mut app, open).await;
+    open_gif(&mut app, open).await;
     assert!(matches!(&app.modal,Some(Modal::Image(m)) if m==&media));
     let settle = || {
         Message::Image(crate::image_view::Message::Tick(
@@ -129,7 +136,7 @@ async fn markdown_images_load_in_chat_open_modal_and_retry_after_source_disappea
         .loaded("chat.gif")
         .expect("visible image decoded");
     assert_eq!((loaded.width, loaded.height), (96, 64));
-    dispatch(
+    open_gif(
         &mut app,
         Message::OpenImage(ImageTarget::Markdown("chat.gif".into()), None),
     )

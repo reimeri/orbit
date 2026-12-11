@@ -426,7 +426,7 @@ async fn pdf_link_renders_the_requested_page_and_reloads_after_replacement() {
 async fn gif_playback_waits_for_upload_and_frame_delay_and_ignores_stale_frames() {
     use iced::advanced::image::Renderer as _;
     use iced_runtime::Action as Runtime;
-    use tokio::time::advance;
+    use tokio::time::{Instant, advance};
 
     let dir = tempfile::tempdir().unwrap();
     let still = dir.path().join("notes.txt");

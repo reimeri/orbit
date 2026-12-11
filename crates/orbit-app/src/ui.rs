@@ -1423,24 +1423,18 @@ impl App {
         }
     }
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        if let Message::PanelFrame(now) = message {
-            self.advance_panel(now);
-            return Task::none();
-        }
-        if let Message::Image(tick @ crate::image_view::Message::Tick(_)) = message {
-            self.image_view.update(tick);
-            if self.image_view.finished_closing() {
-                self.modal = None;
-                self.image_view.close();
-            }
-            return Task::none();
-        }
-        if matches!(message, Message::Tick) {
-            self.tick = self.tick.wrapping_add(1);
-            return Task::none();
-        }
-        if let Message::Browser(action @ browser::Action::Data(..)) = message {
-            return self.browser_action(action);
+        // Frame delivery does not change session, panel or import ownership.
+        if matches!(
+            message,
+            Message::Tick
+                | Message::PanelFrame(_)
+                | Message::Image(
+                    crate::image_view::Message::Tick(_) | crate::image_view::Message::Frame(..)
+                )
+                | Message::Preview(_, preview::Action::GifFrame(_))
+                | Message::Browser(browser::Action::Data(..))
+        ) {
+            return self.update_inner(message);
         }
         let apply_timer = (matches!(message, Message::Selected(_))
             && std::env::var_os("ORBIT_TRACE_SESSION_SWITCH").is_some())
@@ -1549,29 +1543,7 @@ impl App {
         Task::batch([task, close].into_iter().chain(self.tasks.drain(..)))
     }
     fn update_inner(&mut self, message: Message) -> Task<Message> {
-        if self.closing
-            && matches!(
-                message,
-                Message::Event(_)
-                    | Message::SaveApiKey
-                    | Message::RemoveApiKey
-                    | Message::StopAgent(_)
-                    | Message::StopTool { .. }
-                    | Message::FileSession(..)
-                    | Message::Worktree(
-                        worktrees::Action::Panel
-                            | worktrees::Action::Popup(_)
-                            | worktrees::Action::ClosePopup
-                            | worktrees::Action::RetryLoad
-                            | worktrees::Action::Bases
-                            | worktrees::Action::Row(_)
-                            | worktrees::Action::Copy(_)
-                            | worktrees::Action::AskRemove(_)
-                            | worktrees::Action::CancelRemove
-                            | worktrees::Action::Run(_)
-                    )
-            )
-        {
+        if self.closing && matches!(message, Message::Event(_)) {
             return Task::none();
         }
         if self.io_busy && matches!(message, Message::Favorite(_) | Message::StashProject(_)) {
@@ -1719,10 +1691,15 @@ impl App {
             }
             Message::Image(message) => {
                 let skipped = matches!(message, crate::image_view::Message::Thumbnail(_, None));
-                self.image_view.update(message);
+                let task = self.image_view.update(message);
+                if self.image_view.finished_closing() {
+                    self.modal = None;
+                    self.image_view.close();
+                }
                 if skipped {
                     self.prepare_visible();
                 }
+                return task.map(Message::Image);
             }
             Message::CodeHighlight(event) => {
                 self.code_highlights.update(event);
@@ -1756,7 +1733,7 @@ impl App {
                         };
                         let size = Size::new(image.width as f32, image.height as f32);
                         let gif = image.bytes.starts_with(b"GIF8");
-                        let task = self.image_view.open_bytes(&image.url, image.bytes.clone());
+                        let task = self.image_view.open_bytes(image.bytes.clone());
                         (task, Modal::MarkdownImage(image), size, gif)
                     }
                 };
@@ -2111,7 +2088,6 @@ impl App {
                     self.error = Some(error);
                 }
             },
-            Message::Tick => self.tick += 1,
             Message::ToggleUsagePanel => {
                 self.catalog.usage_collapsed = !self.catalog.usage_collapsed;
                 self.save_catalog();
@@ -2520,7 +2496,8 @@ impl App {
                 }
                 self.save_catalog();
             }
-            Message::PanelFrame(_) => unreachable!("handled before app synchronization"),
+            Message::Tick => self.tick = self.tick.wrapping_add(1),
+            Message::PanelFrame(now) => self.advance_panel(now),
             Message::CloseRightPanel => self.set_right_panel(None),
             Message::Notes(action) => return self.note_action(action),
             Message::ToggleAgents => self.toggle_right_panel(RightPanel::Agents),

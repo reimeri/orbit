@@ -1,4 +1,5 @@
 //! Prepare a bounded display sample on a worker; never modify the original.
+use crate::gif;
 use anyhow::{Context, Result, bail};
 use iced::{Size, widget::image::Handle};
 use orbit_core::media;
@@ -29,7 +30,7 @@ pub enum Content {
         pages: u32,
     },
     Picture(Handle),
-    Animation(Vec<(std::time::Duration, Handle)>),
+    Animation(Arc<[gif::Frame]>),
     Document {
         source: Arc<str>,
         partial: bool,
@@ -141,12 +142,15 @@ fn raster_preview(data: &[u8], cancel: &AtomicBool) -> Result<Content> {
         }
         let pixels = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
             .expect("decoded RGBA frame");
-        frames.push((frame.delay, fitted_handle(pixels.into(), IMAGE_SIDE)));
+        frames.push(gif::Frame {
+            delay: frame.delay,
+            handle: fitted_handle(pixels.into(), IMAGE_SIDE),
+        });
     }
     Ok(if frames.len() == 1 {
-        Content::Picture(frames.pop().unwrap().1)
+        Content::Picture(frames.pop().unwrap().handle)
     } else {
-        Content::Animation(frames)
+        Content::Animation(frames.into())
     })
 }
 

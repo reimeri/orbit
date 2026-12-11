@@ -1,10 +1,10 @@
 //! Images decode off the UI thread. Chat uses static thumbnails; only the modal animates.
+use crate::gif;
 use crate::icons::{Icon, tip as icon_tip};
 use crate::ui::ImageTarget;
 use crate::{recent_previews::RecentPreviews, theme};
 use iced::{
     Element, Rectangle, Size, Subscription, Task,
-    advanced::image as image_primitive,
     widget::{column, container, hover, image, mouse_area, row, text},
 };
 use orbit_core::{
@@ -25,27 +25,17 @@ use std::{
 #[derive(Clone, Debug)]
 pub enum Message {
     Thumbnail(PathBuf, Option<Result<image::Handle, String>>),
-    Loaded(u64, PathBuf, Result<Arc<Vec<DisplayFrame>>, String>),
+    Frame(u64, Result<gif::Ready, String>),
     Toggle,
     Tick(Instant),
-}
-#[derive(Clone, Debug)]
-pub struct DisplayFrame {
-    handle: image::Handle,
-    delay: Duration,
-    // Pin the first frame while the viewer owns it: CPU decode alone does not
-    // guarantee a large image can be drawn by WGPU in the next frame.
-    allocation: Option<image_primitive::Allocation>,
 }
 #[derive(Default)]
 pub struct Viewer {
     thumbnails: HashMap<PathBuf, Result<image::Handle, String>>,
     pending: HashSet<PathBuf>,
-    current: Option<PathBuf>,
-    frames: Option<Result<Arc<Vec<DisplayFrame>>, String>>,
-    index: usize,
-    playing: bool,
-    deadline: Option<Instant>,
+    picture: Option<gif::Ready>,
+    playback: Option<iced::task::Handle>,
+    error: Option<String>,
     wanted: Arc<Mutex<HashSet<PathBuf>>>,
     generation: u64,
     cancel: Arc<AtomicBool>,
@@ -53,17 +43,14 @@ pub struct Viewer {
 }
 pub(crate) static DECODERS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
-fn handles(frames: Vec<Frame>) -> Arc<Vec<DisplayFrame>> {
-    Arc::new(
-        frames
-            .into_iter()
-            .map(|f| DisplayFrame {
-                handle: image::Handle::from_rgba(f.width, f.height, f.rgba),
-                delay: f.delay,
-                allocation: None,
-            })
-            .collect(),
-    )
+fn handles(frames: Vec<Frame>) -> Arc<[gif::Frame]> {
+    frames
+        .into_iter()
+        .map(|f| gif::Frame {
+            handle: image::Handle::from_rgba(f.width, f.height, f.rgba),
+            delay: f.delay,
+        })
+        .collect()
 }
 const ZOOM_DURATION: Duration = Duration::from_millis(250);
 const GIF_CONTROLS_HEIGHT: f32 = 40.;
@@ -413,64 +400,51 @@ impl Viewer {
         hover(base, remove)
     }
     pub fn open(&mut self, path: PathBuf) -> Task<Message> {
-        self.open_source(path, None)
+        self.open_source(move |cancel| orbit_core::media::frames_cancellable(&path, cancel))
     }
-    pub fn open_bytes(&mut self, title: &str, bytes: Arc<Vec<u8>>) -> Task<Message> {
-        self.open_source(PathBuf::from(title), Some(bytes))
+    pub fn open_bytes(&mut self, bytes: Arc<Vec<u8>>) -> Task<Message> {
+        self.open_source(move |cancel| orbit_core::media::frames_from_bytes(&bytes, cancel))
     }
-    fn open_source(&mut self, path: PathBuf, bytes: Option<Arc<Vec<u8>>>) -> Task<Message> {
+    fn open_source(
+        &mut self,
+        decode: impl FnOnce(&AtomicBool) -> anyhow::Result<Vec<Frame>> + Send + 'static,
+    ) -> Task<Message> {
         self.close();
-        self.current = Some(path.clone());
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         let upload_cancel = cancel.clone();
-        Task::perform(
-            async move {
-                let input = path.clone();
-                let permit = DECODERS
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("decoder semaphore");
-                let result = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    match bytes {
-                        Some(bytes) => orbit_core::media::frames_from_bytes(&bytes, &cancel),
-                        None => orbit_core::media::frames_cancellable(&input, &cancel),
-                    }
-                    .map(handles)
-                    .map_err(|e| format!("{e:#}"))
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
-                (path, result)
-            },
-            |decoded| decoded,
-        )
-        .then(move |(path, result)| {
+        Task::future(async move {
+            let permit = DECODERS.clone().acquire_owned().await.expect("decoder semaphore");
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                decode(&cancel).map(handles).map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+        .then(move |result| {
             if upload_cancel.load(Ordering::Relaxed) {
                 return Task::none();
             }
             match result {
-                Ok(mut frames) => {
-                    iced_runtime::image::allocate(frames[0].handle.clone()).map(move |result| {
-                        let ready = result
-                            .map(|allocation| {
-                                Arc::make_mut(&mut frames)[0].allocation = Some(allocation);
-                                frames.clone()
-                            })
-                            .map_err(|error| {
-                                format!("Could not prepare image for display: {error}. Close and reopen the image to retry.")
-                            });
-                        Message::Loaded(generation, path.clone(), ready)
-                    })
-                }
-                Err(error) => Task::done(Message::Loaded(generation, path, Err(error))),
+                Ok(frames) => gif::Ready::first(frames).map(move |result| {
+                    Message::Frame(generation, result.map_err(|error| {
+                        format!("Could not prepare image for display: {error}. Close and reopen the image to retry.")
+                    }))
+                }),
+                Err(error) => Task::done(Message::Frame(generation, Err(error))),
             }
         })
+    }
+
+    fn play(&mut self, frame: Task<Result<gif::Ready, String>>) -> Task<Message> {
+        let (task, abort) = frame.abortable();
+        self.playback = Some(abort.abort_on_drop());
+        self.error = None;
+        let generation = self.generation;
+        task.map(move |result| Message::Frame(generation, result))
     }
     pub fn animate_from(
         &mut self,
@@ -508,7 +482,7 @@ impl Viewer {
                 from: transition.amount,
                 to: 0.,
             });
-            self.playing = false;
+            self.playback = None;
             self.cancel.store(true, Ordering::Relaxed);
         }
         // An immediate dismissal before the first animation frame needs no timer.
@@ -537,19 +511,17 @@ impl Viewer {
     pub fn close(&mut self) {
         self.transition = None;
         self.cancel.store(true, Ordering::Relaxed);
-        self.current = None;
-        self.frames = None;
-        self.playing = false;
-        self.deadline = None;
-        self.index = 0;
+        self.picture = None;
+        self.playback = None;
+        self.error = None;
     }
-    pub fn update(&mut self, message: Message) {
-        if let Message::Tick(now) = message
-            && let Some(transition) = &mut self.transition
-        {
-            transition.advance(now);
-        }
+    pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Tick(now) => {
+                if let Some(transition) = &mut self.transition {
+                    transition.advance(now);
+                }
+            }
             Message::Thumbnail(path, result) => {
                 self.pending.remove(&path);
                 if let Some(result) = result
@@ -558,16 +530,27 @@ impl Viewer {
                     self.thumbnails.insert(path, result);
                 }
             }
-            Message::Loaded(generation, path, result)
-                if self.generation == generation
-                    && self.current.as_ref() == Some(&path)
-                    && !self.transition.as_ref().is_some_and(|t| t.closing) =>
+            Message::Frame(generation, result)
+                if self.generation == generation && !self.cancel.load(Ordering::Relaxed) =>
             {
-                self.playing = result.as_ref().is_ok_and(|f| f.len() > 1);
-                if let Some(transition) = &mut self.transition {
-                    let controls = if self.playing { 1. } else { 0. };
-                    // GIF headers do not say whether there are multiple frames.
-                    // Retarget continuously if decoding changes the control space.
+                let frame = match result {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        self.playback = None;
+                        self.error = Some(if self.picture.is_some() {
+                            format!("GIF playback stopped: {error}. Press Play to retry.")
+                        } else {
+                            self.transition = None;
+                            format!("Could not open image: {error}")
+                        });
+                        return Task::none();
+                    }
+                };
+                if self.picture.is_none()
+                    && let Some(transition) = &mut self.transition
+                {
+                    let controls = if frame.animated() { 1. } else { 0. };
+                    // A GIF may turn out to be a still. Retarget the control space smoothly.
                     if transition.controls != controls {
                         transition.controls_motion = Some(Motion {
                             started: Instant::now(),
@@ -576,44 +559,31 @@ impl Viewer {
                         });
                     }
                 }
-                self.deadline = result.as_ref().ok().map(|f| Instant::now() + f[0].delay);
-                if result.is_err() {
-                    self.transition = None;
+                if frame.animated() {
+                    let (ready, next) = frame.present(self.picture.as_ref().map(|p| &p.allocation));
+                    if let Some(ready) = ready {
+                        self.picture = Some(ready);
+                    }
+                    return self.play(next);
                 }
-                self.frames = Some(result);
+                self.picture = Some(frame);
             }
-            Message::Toggle => {
-                self.playing = !self.playing;
-                if let Some(Ok(frames)) = &self.frames {
-                    self.deadline = Some(Instant::now() + frames[self.index].delay);
-                }
-            }
-            Message::Tick(now) if self.playing => {
-                if let Some(Ok(frames)) = &self.frames
-                    && self.deadline.is_some_and(|t| now >= t)
+            Message::Toggle if !self.cancel.load(Ordering::Relaxed) => {
+                if self.playback.take().is_some() {
+                    // A completion may already be queued when pause aborts the upload.
+                    self.generation = self.generation.wrapping_add(1);
+                } else if let Some(frame) = &self.picture
+                    && frame.animated()
                 {
-                    let cycle: Duration = frames.iter().map(|f| f.delay).sum();
-                    let mut deadline = self.deadline.expect("playing deadline");
-                    // Skip complete cycles after suspension, then preserve sub-frame lateness.
-                    let lag = now.saturating_duration_since(deadline);
-                    if lag >= cycle {
-                        deadline +=
-                            cycle.mul_f64((lag.as_secs_f64() / cycle.as_secs_f64()).floor());
-                    }
-                    while deadline <= now {
-                        self.index = (self.index + 1) % frames.len();
-                        deadline += frames[self.index].delay;
-                    }
-                    self.deadline = Some(deadline);
+                    return self.play(frame.resume());
                 }
             }
             _ => {}
         }
+        Task::none()
     }
     pub fn subscription(&self) -> Subscription<Message> {
-        if (self.playing && self.current.is_some())
-            || self.transition.as_ref().is_some_and(Transition::animating)
-        {
+        if self.transition.as_ref().is_some_and(Transition::animating) {
             iced::time::every(Duration::from_millis(16)).map(Message::Tick)
         } else {
             Subscription::none()
@@ -627,10 +597,10 @@ impl Viewer {
         height: f32,
     ) -> Element<'_, crate::ui::Message> {
         if let Some(transition) = &self.transition
-            && (transition.animating() || self.frames.is_none() || transition.closing)
+            && (transition.animating() || self.picture.is_none() || transition.closing)
         {
-            let handle = match &self.frames {
-                Some(Ok(frames)) => frames[self.index].handle.clone(),
+            let handle = match &self.picture {
+                Some(picture) => picture.allocation.handle().clone(),
                 _ => transition.source.handle.clone(),
             };
             let window = Size::new(width, height);
@@ -676,14 +646,13 @@ impl Viewer {
         }
         let available_width = (width - 2. * MODAL_MARGIN).max(1.);
         let available_height = (height - 2. * MODAL_MARGIN).max(1.);
-        let body: Element<'_, crate::ui::Message> = match &self.frames {
-            None => text("Loading image…").into(),
-            Some(Err(error)) => text(format!("Could not open image: {error}")).into(),
-            Some(Ok(frames)) => {
-                let animated = frames.len() > 1;
+        let body: Element<'_, crate::ui::Message> = match &self.picture {
+            None => text(self.error.as_deref().unwrap_or("Loading image…")).into(),
+            Some(loaded) => {
+                let animated = loaded.animated();
                 // Shrink sizing preserves natural dimensions, with no empty hit area
                 // around images that need to scale down to the available space.
-                let picture = container(image(frames[self.index].handle.clone()))
+                let picture = container(image(loaded.allocation.handle().clone()))
                     .max_width(available_width)
                     .max_height(
                         (available_height - if animated { GIF_CONTROLS_HEIGHT } else { 0. })
@@ -711,23 +680,20 @@ impl Viewer {
                     .spacing(8)
                     .align_x(iced::Center);
                 if animated {
+                    let (icon, label) = if self.playback.is_some() {
+                        (Icon::Pause, "Pause")
+                    } else {
+                        (Icon::Play, "Play")
+                    };
                     body = body.push(icon_tip(
-                        theme::button(
-                            container(
-                                (if self.playing {
-                                    Icon::Pause
-                                } else {
-                                    Icon::Play
-                                })
-                                .view(16.),
-                            )
-                            .center_x(20)
-                            .center_y(20),
-                        )
-                        .padding(6)
-                        .on_press(crate::ui::Message::Image(Message::Toggle)),
-                        if self.playing { "Pause" } else { "Play" },
+                        theme::button(container(icon.view(16.)).center(20))
+                            .padding(6)
+                            .on_press(crate::ui::Message::Image(Message::Toggle)),
+                        label,
                     ));
+                }
+                if let Some(error) = &self.error {
+                    body = body.push(text(error).size(12));
                 }
                 body.into()
             }
@@ -743,6 +709,7 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_renderer::upload;
     use iced::{
         Color,
         advanced::{layout, renderer, widget::Tree},
@@ -772,7 +739,7 @@ mod tests {
             panic!("image activation")
         };
         let mut viewer = Viewer::default();
-        let task = viewer.open_bytes("large.png", bytes);
+        let task = viewer.open_bytes(bytes);
         viewer.animate_from(source, natural, false);
         let mut stream = iced_runtime::task::into_stream(task).unwrap();
         let Some(iced_runtime::Action::Image(iced_runtime::image::Action::Allocate(
@@ -784,9 +751,9 @@ mod tests {
         };
         // Hold back the renderer completion past the entire zoom. No timer or
         // decode completion is a substitute for actual GPU readiness.
-        viewer.update(Message::Tick(Instant::now() + ZOOM_DURATION));
+        let _ = viewer.update(Message::Tick(Instant::now() + ZOOM_DURATION));
         assert!(stream.next().now_or_never().is_none());
-        assert!(viewer.frames.is_none());
+        assert!(viewer.picture.is_none());
         let (mut renderer, mut redraw) = crate::test_renderer::with_redraw(16.);
         let draw = |viewer: &Viewer, renderer: &mut iced::Renderer| {
             let window = Size::new(800., 600.);
@@ -832,7 +799,7 @@ mod tests {
                 }
             }
         };
-        viewer.update(message);
+        let _ = viewer.update(message);
         assert!(stream.next().await.is_none());
         let after = draw(&viewer, &mut renderer);
         assert_eq!(
@@ -845,11 +812,7 @@ mod tests {
             [0, 0, 0],
             "transparent pixels must not expose a retained thumbnail underneath"
         );
-        let pin = viewer.frames.as_ref().unwrap().as_ref().unwrap()[0]
-            .allocation
-            .as_ref()
-            .unwrap()
-            .downgrade();
+        let pin = viewer.picture.as_ref().unwrap().allocation.downgrade();
         assert!(pin.upgrade().is_some());
         viewer.close();
         assert!(
@@ -863,10 +826,7 @@ mod tests {
         use iced::{advanced::image::Renderer as _, futures::StreamExt};
         for close_before_ready in [false, true] {
             let mut viewer = Viewer::default();
-            let task = viewer.open_bytes(
-                "fixture.png",
-                Arc::new(include_bytes!("fixtures/media.png").to_vec()),
-            );
+            let task = viewer.open_bytes(Arc::new(include_bytes!("fixtures/media.png").to_vec()));
             let mut stream = iced_runtime::task::into_stream(task).unwrap();
             let Some(iced_runtime::Action::Image(iced_runtime::image::Action::Allocate(
                 handle,
@@ -881,18 +841,18 @@ mod tests {
                 sender.send(renderer.load_image(&handle)).unwrap();
             } else {
                 sender
-                    .send(Err(image_primitive::Error::OutOfMemory))
+                    .send(Err(iced_runtime::image::Error::OutOfMemory))
                     .unwrap();
             }
             let Some(iced_runtime::Action::Output(message)) = stream.next().await else {
                 panic!("allocation completion")
             };
-            viewer.update(message);
+            let _ = viewer.update(message);
             if close_before_ready {
-                assert!(viewer.frames.is_none());
-                assert!(viewer.current.is_none());
+                assert!(viewer.picture.is_none());
+                assert!(viewer.error.is_none());
             } else {
-                let error = viewer.frames.as_ref().unwrap().as_ref().unwrap_err();
+                let error = viewer.error.as_ref().unwrap();
                 assert!(!error.is_empty());
             }
             assert!(
@@ -975,8 +935,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn modal_keeps_natural_size_and_fits_both_window_axes() {
+    #[tokio::test]
+    async fn modal_keeps_natural_size_and_fits_both_window_axes() {
         let renderer = crate::test_renderer::new(16.);
         for (width, height, animated) in [
             (96, 64, false),
@@ -994,7 +954,11 @@ mod tests {
                 })
                 .collect();
             let viewer = Viewer {
-                frames: Some(Ok(handles(frames))),
+                picture: Some(
+                    upload(&renderer, gif::Ready::first(handles(frames)))
+                        .await
+                        .unwrap(),
+                ),
                 ..Default::default()
             };
             let mut view = viewer.view(
@@ -1030,21 +994,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn metadata_is_hover_only_and_playback_click_does_not_dismiss() {
+    #[tokio::test]
+    async fn metadata_is_hover_only_and_playback_click_does_not_dismiss() {
         use iced::Point;
-        let viewer = Viewer {
-            frames: Some(Ok(handles(
-                orbit_core::media::frames_from_bytes(
-                    include_bytes!("fixtures/media.gif"),
-                    &AtomicBool::new(false),
-                )
-                .unwrap(),
-            ))),
-            playing: true,
-            ..Default::default()
-        };
         let mut renderer = crate::test_renderer::new(16.);
+        let mut viewer = Viewer::default();
+        let load = viewer.open_bytes(Arc::new(include_bytes!("fixtures/media.gif").to_vec()));
+        let _next = viewer.update(upload(&renderer, load).await);
         let mut view = viewer.view("image.gif".into(), "96 × 64 · 123 bytes".into(), 800., 600.);
         let mut tree = Tree::new(view.as_widget());
         let node = view.as_widget_mut().layout(
@@ -1090,46 +1046,29 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stale_decodes_do_not_restore_closed_images_or_invisible_thumbnails() {
+    #[tokio::test]
+    async fn stale_decodes_do_not_restore_closed_images_or_invisible_thumbnails() {
         let dir = tempfile::tempdir().unwrap();
         let media = orbit_core::media::MediaStore::new(dir.path().into())
             .image(include_bytes!("fixtures/media.gif"))
             .unwrap();
-        let frames = handles(orbit_core::media::frames(&media.path).unwrap());
-        assert_eq!(frames.len(), 2);
+        let renderer = crate::test_renderer::new(16.);
         let mut viewer = Viewer::default();
         let mut recent = RecentPreviews::default();
-        let _task = viewer.open(media.path.clone());
-        let generation = viewer.generation;
+        let stale = upload(&renderer, viewer.open(media.path.clone())).await;
         viewer.close();
-        viewer.update(Message::Loaded(
-            generation,
-            media.path.clone(),
-            Ok(frames.clone()),
-        ));
-        assert!(viewer.frames.is_none());
-        assert!(!viewer.playing);
-        let _task = viewer.open(media.path.clone());
-        viewer.update(Message::Loaded(
-            generation,
-            media.path.clone(),
-            Ok(frames.clone()),
-        ));
-        assert!(viewer.frames.is_none());
-        viewer.update(Message::Loaded(
-            viewer.generation,
-            media.path.clone(),
-            Ok(frames.clone()),
-        ));
-        assert!(viewer.playing);
-        viewer.update(Message::Toggle);
-        assert!(!viewer.playing);
+        let _ = viewer.update(stale.clone());
+        assert!(viewer.picture.is_none());
+        let load = viewer.open(media.path.clone());
+        let _ = viewer.update(stale);
+        assert!(viewer.picture.is_none());
+        let _next = viewer.update(upload(&renderer, load).await);
+        let handle = viewer.picture.as_ref().unwrap().allocation.handle().clone();
         let _task = viewer.prepare(&mut recent, std::slice::from_ref(&media));
         let _task = viewer.prepare(&mut recent, &[]);
-        viewer.update(Message::Thumbnail(
+        let _ = viewer.update(Message::Thumbnail(
             media.thumbnail.unwrap(),
-            Some(Ok(frames[0].handle.clone())),
+            Some(Ok(handle.clone())),
         ));
         assert!(viewer.thumbnails.is_empty());
         // A skipped decode that arrives after reopening must not poison the cache.
@@ -1141,13 +1080,12 @@ mod tests {
         let _task = viewer.prepare(&mut recent, &[]);
         let _task = viewer.prepare(&mut recent, std::slice::from_ref(&media));
         let thumbnail = media.thumbnail.clone().unwrap();
-        viewer.update(Message::Thumbnail(thumbnail.clone(), None));
+        let _ = viewer.update(Message::Thumbnail(thumbnail.clone(), None));
         assert!(!viewer.thumbnails.contains_key(&thumbnail));
         assert!(!viewer.pending.contains(&thumbnail));
         let _retry = viewer.prepare(&mut recent, std::slice::from_ref(&media));
         assert!(viewer.pending.contains(&thumbnail));
-        let handle = frames[0].handle.clone();
-        viewer.update(Message::Thumbnail(
+        let _ = viewer.update(Message::Thumbnail(
             thumbnail.clone(),
             Some(Ok(handle.clone())),
         ));
@@ -1159,34 +1097,59 @@ mod tests {
             handle.id()
         );
     }
-    #[test]
-    fn playback_preserves_lateness_instead_of_slowing_each_frame() {
-        let frames = handles(vec![
-            Frame {
-                width: 1,
-                height: 1,
-                rgba: vec![255; 4],
-                delay: Duration::from_secs(1),
-            },
-            Frame {
-                width: 1,
-                height: 1,
-                rgba: vec![0; 4],
-                delay: Duration::from_secs(2),
-            },
-        ]);
-        let now = Instant::now();
-        let mut viewer = Viewer {
-            frames: Some(Ok(frames)),
-            playing: true,
-            deadline: Some(now - Duration::from_millis(1500)),
-            ..Default::default()
-        };
-        viewer.update(Message::Tick(now));
-        assert_eq!(viewer.index, 1);
-        viewer.update(Message::Tick(now + Duration::from_millis(499)));
-        assert_eq!(viewer.index, 1);
-        viewer.update(Message::Tick(now + Duration::from_millis(500)));
-        assert_eq!(viewer.index, 0);
+    #[tokio::test(start_paused = true)]
+    async fn playback_preserves_lateness_and_rejects_frames_queued_before_pause() {
+        use tokio::time::{Instant, advance};
+        let renderer = crate::test_renderer::new(16.);
+        let mut viewer = Viewer::default();
+        let load = viewer.open_bytes(Arc::new(include_bytes!("fixtures/media.gif").to_vec()));
+        let next = viewer.update(upload(&renderer, load).await);
+        let displayed = |viewer: &Viewer| viewer.picture.as_ref().unwrap().allocation.handle().id();
+        let first = displayed(&viewer);
+        assert!(
+            iced_runtime::futures::subscription::into_recipes(viewer.subscription()).is_empty()
+        );
+
+        // The second frame is ready but the UI receives it 150 ms late.
+        let second = upload(&renderer, next).await;
+        advance(Duration::from_millis(150)).await;
+        let next = viewer.update(second);
+        let other = displayed(&viewer);
+        assert_ne!(first, other);
+        let start = Instant::now();
+        let queued = upload(&renderer, next).await;
+        // The fixture's second frame lasts 230 ms, so only 80 ms remain.
+        assert!(start.elapsed().abs_diff(Duration::from_millis(80)) <= Duration::from_millis(1));
+
+        let _ = viewer.update(Message::Toggle);
+        advance(Duration::from_secs(3)).await;
+        let resumed = viewer.update(Message::Toggle);
+        let _ = viewer.update(queued);
+        assert_eq!(displayed(&viewer), other);
+        let start = Instant::now();
+        let next = viewer.update(upload(&renderer, resumed).await);
+        assert!(start.elapsed().abs_diff(Duration::from_millis(230)) <= Duration::from_millis(1));
+        assert_eq!(displayed(&viewer), first);
+
+        // Skip two whole cycles and 25 ms into the second frame. Do not
+        // upload the same frame again or restart its full 230 ms delay.
+        let second = upload(&renderer, next).await;
+        advance(Duration::from_millis(625)).await;
+        let next = viewer.update(second);
+        let start = Instant::now();
+        let next = viewer.update(upload(&renderer, next).await);
+        assert!(start.elapsed().abs_diff(Duration::from_millis(205)) <= Duration::from_millis(1));
+        assert_eq!(displayed(&viewer), first);
+
+        // A queued frame that has already expired must never replace the
+        // still-correct picture. The first frame has 60 ms left to display.
+        let expired = upload(&renderer, next).await;
+        advance(Duration::from_millis(240)).await;
+        let next = viewer.update(expired);
+        assert_eq!(displayed(&viewer), first);
+        let start = Instant::now();
+        let _next = viewer.update(upload(&renderer, next).await);
+        assert!(start.elapsed().abs_diff(Duration::from_millis(60)) <= Duration::from_millis(1));
+        assert_eq!(displayed(&viewer), other);
     }
 }

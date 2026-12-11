@@ -8,10 +8,9 @@ mod pdf;
 mod tests;
 use super::*;
 
+use crate::gif;
 use file::{Content, View};
 use iced::widget::{column, image, table};
-
-use tokio::time::Instant;
 
 const HEADER_HEIGHT: f32 = 32.;
 
@@ -19,7 +18,7 @@ const HEADER_HEIGHT: f32 = 32.;
 pub enum Action {
     Loaded(Result<Arc<file::File>, String>),
     ImageReady(Result<iced_runtime::image::Allocation, String>),
-    GifFrame(usize, Result<iced_runtime::image::Allocation, String>),
+    GifFrame(Result<gif::Ready, String>),
     ShowImage(String),
     HideImage(String),
     Thumbnail(String, Result<image::Handle, String>),
@@ -199,7 +198,7 @@ impl App {
                 if let Some(Ok(file)) = &preview.loaded
                     && let Content::Animation(frames) = &file.content
                 {
-                    return preview.upload_frame(0, Instant::now(), frames[0].1.clone());
+                    return preview.play(gif::Ready::first(frames.clone()));
                 }
                 return self.prepare_preview_swap(id);
             }
@@ -217,18 +216,15 @@ impl App {
                     return self.prepare_preview_swap(id);
                 }
             }
-            Action::GifFrame(index, result) => {
+            Action::GifFrame(result) => {
                 let next = match result {
                     Ok(frame) => {
-                        preview.allocation = Some(Ok(frame));
-                        let file = preview.loaded.as_ref().unwrap().as_ref().unwrap();
-                        let Content::Animation(frames) = &file.content else {
-                            unreachable!("GIF upload for another file")
-                        };
-                        // Time from presentation so even a late upload gets its full delay.
-                        let end = Instant::now() + frames[index].0;
-                        let next = (index + 1) % frames.len();
-                        preview.upload_frame(next, end, frames[next].1.clone())
+                        let current = preview.allocation.as_ref().and_then(|a| a.as_ref().ok());
+                        let (ready, next) = frame.present(current);
+                        if let Some(ready) = ready {
+                            preview.allocation = Some(Ok(ready.allocation));
+                        }
+                        preview.play(next)
                     }
                     Err(error) if preview.allocation.is_some() => {
                         self.notice = Some((
@@ -724,28 +720,11 @@ impl State {
 }
 
 impl Preview {
-    // Keep the displayed frame pinned while uploading just its successor. A
-    // large frame may not be drawable until the GPU allocation completes.
-    fn upload_frame(
-        &mut self,
-        index: usize,
-        target: Instant,
-        handle: image::Handle,
-    ) -> Task<Message> {
+    fn play(&mut self, frame: Task<Result<gif::Ready, String>>) -> Task<Message> {
         let id = self.id;
-        let (task, abort) = iced_runtime::image::allocate(handle)
-            .and_then(move |allocation| {
-                Task::perform(tokio::time::sleep_until(target), move |()| Ok(allocation))
-            })
-            .map(move |result| {
-                Message::Preview(
-                    id,
-                    Action::GifFrame(index, result.map_err(|e| e.to_string())),
-                )
-            })
-            .abortable();
+        let (task, abort) = frame.abortable();
         self.task = abort.abort_on_drop();
-        task
+        task.map(move |result| Message::Preview(id, Action::GifFrame(result)))
     }
 
     fn picture(&self, fallback: Option<&image::Handle>) -> Element<'_, Message> {

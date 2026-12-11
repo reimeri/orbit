@@ -9,6 +9,7 @@ mod editor_history;
 mod ellipsized_text;
 mod equations;
 mod file_completion;
+mod gif;
 mod git;
 mod growing_editor;
 mod icons;

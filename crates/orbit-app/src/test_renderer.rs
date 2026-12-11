@@ -61,6 +61,23 @@ pub fn new(text_size: f32) -> iced::Renderer {
     iced::Renderer::new(ENGINE.clone(), iced::Font::DEFAULT, iced::Pixels(text_size))
 }
 
+/// Complete a single image upload, not the next playback task it triggers.
+pub async fn upload<T: 'static>(renderer: &iced::Renderer, task: iced::Task<T>) -> T {
+    use iced::{advanced::image::Renderer as _, futures::StreamExt};
+    use iced_runtime::Action;
+    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+    let Some(Action::Image(iced_runtime::image::Action::Allocate(handle, sender))) =
+        stream.next().await
+    else {
+        panic!("expected image allocation");
+    };
+    sender.send(renderer.load_image(&handle)).unwrap();
+    let Some(Action::Output(message)) = stream.next().await else {
+        panic!("expected image completion");
+    };
+    message
+}
+
 /// Unlike the shared headless engine, this renderer can drive the window
 /// redraw requested when an asynchronous texture upload completes.
 pub fn with_redraw(text_size: f32) -> (iced::Renderer, tokio::sync::watch::Receiver<()>) {

@@ -275,8 +275,12 @@ Failed cleanup after a committed deletion is reported without recreating the ses
 
 Click a thumbnail to view the image at natural size, scaled down if needed
 to fit the window. Hover for the path, resolution and byte size. Use Play/Pause
-for GIFs; click the image or backdrop, or press Escape, to close. Closing the modal cancels
-obsolete decoding and stops animation subscriptions. Decoding runs on workers,
+for GIFs; click the image or backdrop, or press Escape, to close. The viewer
+and file preview use the same GIF playback clock. Both keep the current frame
+visible while preparing the next, then wait for its deadline. Late uploads get
+their full display time; after a UI stall, playback skips missed frames.
+Pausing cancels the pending frame. Closing cancels decoding and playback.
+Decoding runs on workers,
 with at most two UI decoders. Recently viewed decoded thumbnails can be reused
 when scrolling back, without rereading the saved thumbnail file.
 
