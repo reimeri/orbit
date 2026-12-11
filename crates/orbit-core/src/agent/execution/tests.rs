@@ -353,24 +353,50 @@ async fn context_limit_recovery_keeps_the_request_and_later_steering_in_order() 
 }
 
 #[tokio::test]
-async fn emitted_audio_survives_switching_to_a_text_model_and_back() -> Result<()> {
+async fn attached_tagged_and_emitted_audio_survive_model_switches() -> Result<()> {
     use crate::models::{ASTRA, SOL};
     let mut f = Fixture::new().await;
     f.finish().await;
     let settings = Settings::default();
     let id = f.c.id.clone();
     let clip = crate::media::tests::wav_url();
-    let send = |f: &Fixture, model, turn| -> Result<()> {
+    let tone = include_bytes!("../../../tests/fixtures/tone.wav");
+    let source = f.dir.path().join("drop.WAV");
+    std::fs::write(&source, tone)?;
+    let attachment = crate::chat_attachment::ChatAttachment::import(
+        &source,
+        &f.h.store.root().join("attachments"),
+    )?;
+    std::fs::remove_file(source)?;
+    let mut other = tone.to_vec();
+    *other.last_mut().unwrap() ^= 0x3f;
+    let tagged = f.dir.path().join("other.wav");
+    std::fs::write(&tagged, &other)?;
+    let mut message = crate::store::UserMessage::from("Compare with @other.wav");
+    message.attachments.push(attachment);
+    let send = |f: &Fixture, model, turn, message| -> Result<()> {
         f.h.edit(&id, |s| s.select_model(model, &settings))?;
-        f.h.send(&id, turn, "Check the clip.".into(), settings.clone())?;
+        f.h.send(&id, turn, message, settings.clone())?;
         Ok(())
     };
-    send(&f, ASTRA.id, "listen")?;
-    let js = format!("audio('{clip}');");
-    f.request()
-        .await
-        .reply
-        .send(completed(json!([call("clip", &js)])))?;
+    send(&f, ASTRA.id, "listen", message)?;
+    let native = json!({"type":"input_audio","audio_url":clip});
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let tagged_audio = json!({"type":"input_audio","audio_url":format!("data:audio/wav;base64,{}", STANDARD.encode(&other))});
+    fn attached(body: &Value) -> Vec<&Value> {
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["role"] == "user")
+            .flat_map(|item| item["content"].as_array().into_iter().flatten())
+            .filter(|part| part["type"] == "input_audio")
+            .collect()
+    }
+    let first = f.request().await;
+    assert_eq!(attached(&first.body), [&native, &tagged_audio]);
+    let js = format!("audio('{clip}'); audio({{path:'other.wav'}});");
+    first.reply.send(completed(json!([call("clip", &js)])))?;
     fn clip_output(body: &Value) -> &[Value] {
         body["input"]
             .as_array()
@@ -381,13 +407,21 @@ async fn emitted_audio_survives_switching_to_a_text_model_and_back() -> Result<(
             .as_array()
             .unwrap()
     }
+    let check_emitted = |body: &Value| {
+        let audio: Vec<_> = clip_output(body)
+            .iter()
+            .filter(|part| part["type"] == "input_audio")
+            .collect();
+        assert_eq!(audio, [&native, &tagged_audio]);
+    };
     let next = f.request().await;
-    let native = json!({"type":"input_audio","audio_url":clip});
-    assert!(clip_output(&next.body).contains(&native));
+    check_emitted(&next.body);
+    std::fs::remove_file(tagged)?;
     next.reply.send(completed(json!([])))?;
     f.settled().await;
-    send(&f, SOL.id, "switch")?;
+    send(&f, SOL.id, "switch", "Continue.".into())?;
     let next = f.request().await;
+    assert!(attached(&next.body).is_empty());
     let parts = clip_output(&next.body);
     assert!(!parts.iter().any(|p| p["type"] == "input_audio"));
     let saved = f.saved();
@@ -403,9 +437,10 @@ async fn emitted_audio_survives_switching_to_a_text_model_and_back() -> Result<(
     }));
     next.reply.send(completed(json!([])))?;
     f.settled().await;
-    send(&f, ASTRA.id, "return")?;
+    send(&f, ASTRA.id, "return", "Check again.".into())?;
     let next = f.request().await;
-    assert!(clip_output(&next.body).contains(&native));
+    assert_eq!(attached(&next.body), [&native, &tagged_audio]);
+    check_emitted(&next.body);
     next.reply.send(completed(json!([])))?;
     f.settled().await;
     Ok(())

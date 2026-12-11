@@ -9,6 +9,7 @@ use iced::{
 use orbit_core::{
     chat_attachment::ChatAttachment,
     media::{Frame, Media},
+    recording::Recording,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -165,15 +166,30 @@ fn file_icon(name: &str, mime: Option<&str>) -> Icon {
     }
 }
 
+fn recording_caption(mut caption: String, recording: Option<&Recording>) -> String {
+    match recording {
+        Some(Recording::Audio { .. }) => caption.push_str(" · Native audio on Astra"),
+        Some(Recording::LocalOnly { reason }) => {
+            caption.push_str(" · File only: ");
+            caption.push_str(reason);
+        }
+        None => {}
+    }
+    caption
+}
+
 pub fn file_row(
     name: &str,
     mime: Option<&str>,
+    recording: Option<&Recording>,
     caption: String,
     muted: iced::Color,
 ) -> Element<'static, crate::ui::Message> {
     row![
         file_icon(name, mime).colored(14., muted),
-        text(caption).size(11).color(muted)
+        text(recording_caption(caption, recording))
+            .size(11)
+            .color(muted)
     ]
     .spacing(5)
     .align_y(iced::Center)
@@ -295,6 +311,7 @@ impl Viewer {
             ChatAttachment::File(file) => theme::button(file_row(
                 &file.name,
                 file.mime.as_deref(),
+                file.recording.as_ref(),
                 format!("{} · {} bytes", file.name, file.bytes),
                 muted,
             ))
@@ -322,10 +339,13 @@ impl Viewer {
                 // control must be able to show its own overlay independently.
                 let label = iced::widget::tooltip(
                     label,
-                    text(match &file.mime {
-                        Some(mime) => format!("{} · {mime}", file.name),
-                        None => file.name.clone(),
-                    })
+                    text(recording_caption(
+                        match &file.mime {
+                            Some(mime) => format!("{} · {mime}", file.name),
+                            None => file.name.clone(),
+                        },
+                        file.recording.as_ref(),
+                    ))
                     .size(12),
                     iced::widget::tooltip::Position::Top,
                 )

@@ -51,7 +51,7 @@ Oversized text is saved in full under /tmp with its path and byte size. Read or 
 For new output, use wait with a running cell_id or write_stdin with a running shell session_id.
 Globals:
 - text(value): emit text or JSON.
-- image(value), audio(value): emit a base64 data URL, URL object or MCP media block.
+- image(value), audio(value): emit a base64 data URL, URL object or MCP media block. For local audio on audio-capable models use audio({path:"clip.wav"}) (WAV, MP3, M4A, audio WebM or Ogg, up to 20 min and 50 MiB encoded).
 - generatedImage(result): emit an image tool result and its output hint.
 - content(blockOrIterable): emit MCP text/image/audio/resource/resource_link blocks.
 - notify(value): emit an immediate notification.
@@ -623,17 +623,16 @@ fn run_cell(
             .map_err(js_error)?;
         let media_state=cell.state.clone();
         let media_tools=images.clone();
-        ctx.globals().set("__media", Function::new(ctx.clone(), move |url:String,audio:bool|->rquickjs::Result<()> {
+        let workspace = shell.cwd().to_owned();
+        ctx.globals().set("__media", Function::new(ctx.clone(), move |value:String,audio:bool,local:bool|->rquickjs::Result<()> {
             let result=(||->Result<()> {
                 if media_state.0.lock().expect("cell state").parts.iter().filter(|p|matches!(p,BufferedPart::Media(_))).count()>=64 {bail!("64 media items already emitted; yield or complete this cell before emitting more");}
                 let tools=media_tools.as_ref().context("Media storage is unavailable in this runtime")?;
-                let media=tools.media.from_url(&url,audio)?;
-                if audio && crate::media::short_wav(&media.path)? {
-                    let mut state=media_state.0.lock().expect("cell state");
-                    if !state.output.is_empty() {state.output.append(b"\n",OUTPUT_LIMIT);}
-                    state.output.append(b"Audio output omitted because the clip is shorter than 25 ms; use a longer clip.",OUTPUT_LIMIT);
-                    return Ok(());
-                }
+                let media=if local {
+                    tools.media.audio(&crate::media::read(&workspace.join(value))?, None)?
+                } else {
+                    tools.media.from_url(&value,audio)?
+                };
                 if audio && !tools.audio_supported()? {bail!("This chat model does not support audio input. Audio was preserved at {}; use text or select a model that supports audio.",media.path.display());}
                 let mut state=media_state.0.lock().expect("cell state");
                 if !state.output.is_empty() {let buffer=std::mem::take(&mut state.output);state.parts.push(BufferedPart::Text(buffer));}

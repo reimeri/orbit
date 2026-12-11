@@ -596,6 +596,11 @@ impl ResponseStream<'_> {
                 };
                 let message = safe_error(body);
                 let error = body.get("error").unwrap_or(body);
+                if error["code"] == "audio_too_large" {
+                    bail!(
+                        "ChatGPT rejected the audio in context (64 MiB decoded, including earlier turns). Your session and recordings are preserved. Start a new chat with fewer or shorter clips. {message}"
+                    );
+                }
                 if matches!(
                     error["code"].as_str(),
                     Some("server_overloaded" | "overloaded")

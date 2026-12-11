@@ -12,6 +12,11 @@
       runtimePath = lib.makeLibraryPath runtimeLibraries;
       testVulkanIcd = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
       fontConfig = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+      mediaTools = pkgs.runCommand "orbit-media-tools" { } ''
+        mkdir -p "$out/bin"
+        ln -s ${pkgs.ffmpeg-headless}/bin/ffprobe "$out/bin/"
+        ln -s ${pkgs.coreutils}/bin/timeout "$out/bin/"
+      '';
       enDictionary = pkgs.hunspellDicts.en_US;
       spellingData = pkgs.runCommand "orbit-dictionaries" { } ''
         mkdir -p "$out"
@@ -77,6 +82,7 @@
         doCheck = true;
         nativeCheckInputs = [ pkgs.git pkgs.valgrind pkgs.dbus pkgs.mesa ];
         ORBIT_TEST_VULKAN_ICD = testVulkanIcd;
+        ORBIT_MEDIA_TOOLS = "${mediaTools}/bin";
         ORBIT_PDF_TOOLS = "${pkgs.poppler-utils}/bin";
         ORBIT_DICTIONARY_DIR = spellingData;
         ORBIT_TEST_DICTIONARY_DIR = spellingData;
@@ -108,6 +114,7 @@
         '';
         postFixup = ''
           wrapProgram "$out/bin/orbit" \
+            --set ORBIT_MEDIA_TOOLS "${mediaTools}/bin" \
             --set ORBIT_PDF_TOOLS "${pkgs.poppler-utils}/bin" \
             --set ORBIT_BROWSER_HOST "${browser}/libexec/orbit/orbit-browser" \
             --prefix LD_LIBRARY_PATH : ${runtimePath} \
@@ -171,6 +178,7 @@
         FONTCONFIG_FILE = fontConfig;
         # Expose the test driver path, but do not select it for cargo run/the app.
         ORBIT_TEST_VULKAN_ICD = testVulkanIcd;
+        ORBIT_MEDIA_TOOLS = "${mediaTools}/bin";
         ORBIT_PDF_TOOLS = "${pkgs.poppler-utils}/bin";
         ORBIT_DICTIONARY_DIR = spellingData;
         ORBIT_TEST_DICTIONARY_DIR = spellingData;

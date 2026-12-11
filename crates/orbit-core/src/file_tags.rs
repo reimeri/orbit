@@ -24,6 +24,7 @@ pub struct Attachment {
     pub snapshot: PathBuf,
     pub inline: Option<String>,
     pub image: Option<crate::media::Media>,
+    pub recording: Option<crate::recording::Recording>,
     spill: PathBuf,
     source_version: SourceVersion,
 }
@@ -78,7 +79,18 @@ impl Attachment {
                 self.name
             ));
         }
-        self.materialize()?;
+        if let Err(error) = self.materialize() {
+            if self.recording.is_some()
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(format!(
+                    "{header} Recording snapshot missing. Ask the user to reattach the file."
+                ));
+            }
+            return Err(error);
+        }
         Ok(format!(
             "{header}\nComplete captured bytes saved at {} ({} bytes). Read/search this snapshot, not the potentially changed workspace file. The complete durable copy is {}.",
             self.spill.display(),
@@ -489,7 +501,8 @@ fn snapshot_file(
     } else {
         snapshot
     };
-    let attachment = Attachment {
+    let mut attachment = Attachment {
+        recording: None,
         name,
         bytes,
         snapshot: snapshot_path,
@@ -499,6 +512,11 @@ fn snapshot_file(
         spill: PathBuf::from(format!("/tmp/orbit-file-{}/snapshot", crate::store::id())),
     };
     if attachment.inline.is_none() && attachment.image.is_none() {
+        attachment.recording = crate::recording::Recording::inspect(
+            Path::new(&attachment.filename()),
+            &attachment.snapshot,
+            bytes,
+        );
         attachment.materialize()?;
     }
     scopeguard::ScopeGuard::into_inner(cleanup);

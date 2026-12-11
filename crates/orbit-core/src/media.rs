@@ -28,6 +28,17 @@ pub struct Media {
     pub thumbnail: Option<PathBuf>,
 }
 impl Media {
+    pub(crate) fn audio(path: PathBuf, mime: String, bytes: usize) -> Self {
+        Self {
+            path,
+            mime,
+            bytes,
+            width: 0,
+            height: 0,
+            prepared: None,
+            thumbnail: None,
+        }
+    }
     pub fn data_url(&self) -> Result<String> {
         data_url(&self.path, &self.mime)
     }
@@ -184,34 +195,25 @@ impl MediaStore {
             thumbnail: Some(thumbnail),
         })
     }
+    pub(crate) fn audio(&self, bytes: &[u8], declared: Option<&str>) -> Result<Media> {
+        let path = self.save(bytes, "audio")?;
+        let mime = crate::recording::probe_audio(&path, bytes.len() as u64)
+            .with_context(|| format!("Cannot emit audio. Original saved at {}", path.display()))?;
+        if let Some(declared) = declared
+            && declared != mime
+        {
+            bail!(
+                "Expected {mime}, not {declared}. Original saved at {}",
+                path.display()
+            );
+        }
+        Ok(Media::audio(path, mime.into(), bytes.len()))
+    }
+
     pub fn from_url(&self, url: &str, audio: bool) -> Result<Media> {
         let (mime, bytes) = parse_data_url(url)?;
         if audio {
-            let path = self.save(&bytes, "audio")?;
-            if !matches!(
-                mime.as_str(),
-                "audio/wav" | "audio/mpeg" | "audio/mp4" | "audio/webm" | "audio/ogg"
-            ) {
-                bail!(
-                    "Unsupported inline audio type {mime}. Convert the recording to WAV and emit it as audio/wav. Original saved at {}",
-                    path.display()
-                );
-            }
-            if url.len() > 50 * 1024 * 1024 {
-                bail!(
-                    "Inline audio exceeds the 50 MiB encoded limit. Emit a shorter clip. Original saved at {}",
-                    path.display()
-                );
-            }
-            Ok(Media {
-                path,
-                mime,
-                bytes: bytes.len(),
-                width: 0,
-                height: 0,
-                prepared: None,
-                thumbnail: None,
-            })
+            self.audio(&bytes, Some(&mime))
         } else {
             self.image(&bytes)
         }
@@ -379,10 +381,15 @@ pub fn project(value: &mut Value, audio_supported: bool) -> Result<()> {
             *value = if let Some(prepared) = &media.prepared {
                 json!({"type":"input_image", "image_url":data_url(prepared, "image/png")?, "detail":"original"})
             } else if audio_supported {
-                json!({"type":"input_audio", "audio_url":media.data_url()?})
+                match media.data_url() {
+                    Ok(url) => json!({"type":"input_audio", "audio_url":url}),
+                    Err(error) => {
+                        json!({"type":"input_text", "text":format!("Audio snapshot unavailable: {error:#}. Ask the user to reattach the recording.")})
+                    }
+                }
             } else {
                 // A later turn may replay a capable model's tool output on a text/image model.
-                json!({"type":"input_text", "text":format!("Earlier audio ({}); not sent to this model: {}", media.mime, media.description())})
+                json!({"type":"input_text", "text":format!("Audio ({}); not sent to this model: {}", media.mime, media.description())})
             };
         }
         Value::Object(map) => {
@@ -540,51 +547,6 @@ fn validate_gif_first_frame(bytes: &[u8]) -> Result<image::DynamicImage> {
     first.context("GIF contains no frames")
 }
 
-/// Codex omits PCM/float WAV clips shorter than 25ms, using actual available samples.
-pub(crate) fn short_wav(path: &Path) -> Result<bool> {
-    fn duration(bytes: &[u8]) -> Option<f64> {
-        if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" {
-            return None;
-        }
-        let mut offset = 12usize;
-        let mut format = None;
-        while let Some(header) = bytes.get(offset..offset.checked_add(8)?) {
-            let length = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
-            let rest = bytes.get(offset + 8..)?;
-            let chunk = &rest[..length.min(rest.len())];
-            if &header[..4] == b"fmt " {
-                let mut encoding = u16::from_le_bytes(chunk.get(..2)?.try_into().ok()?);
-                if encoding == 0xfffe {
-                    if chunk.get(26..40)?
-                        != [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]
-                    {
-                        return None;
-                    }
-                    encoding = u16::from_le_bytes(chunk.get(24..26)?.try_into().ok()?);
-                }
-                if encoding != 1 && encoding != 3 {
-                    return None;
-                }
-                let rate = u32::from_le_bytes(chunk.get(4..8)?.try_into().ok()?);
-                let align = u16::from_le_bytes(chunk.get(12..14)?.try_into().ok()?);
-                if rate == 0 || align == 0 {
-                    return None;
-                }
-                format = Some((rate, align));
-            } else if &header[..4] == b"data" {
-                let (rate, align) = format?;
-                return Some((chunk.len() / usize::from(align)) as f64 / f64::from(rate));
-            }
-            offset = offset
-                .checked_add(8)?
-                .checked_add(length)?
-                .checked_add(length % 2)?;
-        }
-        None
-    }
-    Ok(duration(&read(path)?).is_some_and(|s| s < 0.025))
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -732,20 +694,27 @@ pub(crate) mod tests {
         assert!(!wire.to_string().contains("orbit_media"));
     }
     #[test]
-    fn raw_pcm_is_preserved_instead_of_emitted_without_a_sample_rate() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = MediaStore::new(dir.path().into());
-        let err = store
-            .from_url("data:audio/pcm;base64,AQIDBA==", true)
-            .unwrap_err();
-        let original = fs::read_dir(dir.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        assert_eq!(fs::read(&original).unwrap(), [1, 2, 3, 4]);
-        assert!(err.to_string().contains(original.to_str().unwrap()));
+    fn raw_pcm_and_video_with_sound_are_preserved_but_not_emitted_as_audio() {
+        for (mime, bytes) in [
+            ("audio/pcm", &[1, 2, 3, 4][..]),
+            (
+                "audio/webm",
+                include_bytes!("../tests/fixtures/tone-video.webm").as_slice(),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = MediaStore::new(dir.path().into());
+            let url = format!("data:{mime};base64,{}", STANDARD.encode(bytes));
+            let err = store.from_url(&url, true).unwrap_err();
+            let original = fs::read_dir(dir.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(fs::read(&original).unwrap(), bytes);
+            assert!(err.to_string().contains(original.to_str().unwrap()));
+        }
     }
     #[test]
     fn recent_images_are_separate_from_previews() {

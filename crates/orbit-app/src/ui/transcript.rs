@@ -858,6 +858,7 @@ impl App {
                             theme::button(crate::image_view::file_row(
                                 &name.to_string_lossy(),
                                 None,
+                                file.recording.as_ref(),
                                 format!("{} · {} bytes captured", file.name, file.bytes),
                                 colors.muted,
                             ))

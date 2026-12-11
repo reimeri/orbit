@@ -29,7 +29,8 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
 
 Orbit uses [ChatGPT/Codex subscription models](https://developers.openai.com/codex/models):
 GPT-6.3 Astra, GPT-6.2 Sol (default), GPT-6.1 Terra, and GPT-6 Luna. All four
-accept images; Astra also accepts audio from the code-mode `audio()` helper.
+accept images. Astra also understands [audio](docs/images.md#native-audio)
+from pasted or dropped recordings, `@` file tags and code-mode `audio()` calls.
 Model availability depends on your plan and rollout. Set your preferred reasoning
 effort and Fast mode per family in Settings → Models. When a family gets a
 new model, existing sessions follow it and keep their own reasoning and speed
@@ -50,6 +51,7 @@ chmod +x Orbit-*-x86_64.AppImage
 ./Orbit-*-x86_64.AppImage
 ```
 
+For native audio, install FFmpeg (`ffprobe`) and coreutils (`timeout`).
 For PDF previews, the AppImage uses the system’s Poppler utilities
 (`poppler-utils` on Debian/Ubuntu/Fedora, `poppler` on Arch).
 

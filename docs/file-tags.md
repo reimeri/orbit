@@ -51,8 +51,9 @@ diff’s `@@`) stays plain text without blocking the message or its other attach
   Missing temporary copies are recreated from those durable bytes at projection.
 - PNG/JPEG/WebP/GIF data uses the existing image pipeline and its documented
   decode/size limits. If the bytes cannot be decoded within those limits, the complete
-  original is attached as a file instead. Other binary data remains a file reference, not an unsupported
-  audio input. Image-generation billing is not involved.
+  original is attached as a file instead. Image-generation billing is not involved.
+- With Astra, [supported recordings](images.md#native-audio) are sent as native audio
+  from the captured snapshot. Other models receive file references, as for other binary files.
 - File size/mtime/ctime are checked across capture. Once a file is opened for
   attachment, a concurrent modification or failure to read or preserve its bytes
   still blocks acceptance and keeps the draft.

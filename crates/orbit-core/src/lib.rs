@@ -19,6 +19,7 @@ pub(crate) mod priority_mutex;
 mod project_guidance;
 pub mod provider;
 pub mod questionnaire;
+pub mod recording;
 pub mod send_trace;
 pub mod shell;
 pub mod skills;

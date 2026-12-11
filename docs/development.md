@@ -184,6 +184,8 @@ and the reasoning behind the boundaries that were kept.
 `crates/orbit-core` owns persistence, OAuth, the provider, agent loop and tools.
 `crates/orbit-app` owns iced UI, clipboard, the browser panel and folder selection. `browser/host.cc` is the
 separate sandbox-enabled CEF host; see [the browser guide](browser.md).
+Audio inspection runs FFmpeg’s `ffprobe` under `timeout` from `ORBIT_MEDIA_TOOLS` (Nix shell
+and package) or `PATH` (install FFmpeg and coreutils on the AppImage host).
 PDF previews run Poppler’s `pdfinfo` and `pdftoppm` from `ORBIT_PDF_TOOLS`
 (the packaged tool directory; otherwise resolved on `PATH`). The Nix package and dev shell supply both tools.
 The AppImage uses the host’s Poppler installation, including its matching fonts

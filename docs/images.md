@@ -15,6 +15,8 @@ You can also drag one or more local files onto a main conversation window.
   images. The existing per-image limits apply (79 MiB encoded, bounded decoded
   pixels/animation memory). For a GIF the model sees the first frame; the
   original animation remains available locally.
+- **Audio recordings** are sent to Astra as [native audio](#native-audio) in addition
+  to the file reference. Other models receive just the reference.
 - **Videos and other files** show a file-type icon above the filename, centered
   together in the tile. Hover over a shortened filename to see the full name.
   Sent messages show the file-type icon next to the filename and byte count.
@@ -56,6 +58,27 @@ file manager. Drop a mixed selection including a filename with spaces. Check
 that order and sizes survive reopening the draft, and that removing or moving
 the original video before sending does not break the model's snapshot path.
 Smoke fixtures do not exercise transfers from another Wayland client.
+
+## Native audio
+
+With **GPT-6.3 Astra**, drop, paste or [tag](file-tags.md) a WAV, MP3, M4A,
+audio-only WebM or Ogg recording and ask about it. For example, “What sound
+interrupts the speaker, and when?” Orbit sends the original recording inline,
+including any embedded metadata, not a transcription. Switching to Astra also
+sends eligible recordings still in the conversation context.
+
+Orbit uses FFmpeg's `ffprobe` to identify audio and exclude video tracks.
+Nix supplies it. With the AppImage, install FFmpeg and coreutils (`timeout`) on the host.
+If inspection fails, the file stays available as a snapshot; check the attachment tooltip
+or transcript for the reason, then correct the problem and reattach the file.
+Videos are local file references, not native audio or video inputs.
+
+[Audio limits](https://developers.openai.com/api/docs/guides/audio-understanding#formats-and-limits):
+use clips between 25 ms and 20 minutes, within 50 MiB **after** base64 encoding
+(including the URL prefix). Orbit checks size and any duration reported by
+`ffprobe` before sending. Over-limit files remain complete local snapshots. The service also limits **decoded** audio to 64 MiB across the entire
+context, including earlier turns and tool results. If you hit this limit, start
+a new chat with fewer or shorter clips. Orbit does not truncate recordings.
 
 ## Paste images into project notes
 
@@ -214,14 +237,16 @@ Codex separately, not inferred from public API availability.
 ## Helpers, persistence and UI
 
 - `image(url | {image_url} | ImageContent)` emits an image.
-- `audio(url | {audio_url} | AudioContent)` emits audio for a capable chat model.
-  PCM/float WAV clips shorter than 25 ms produce Codex's explanatory text notice.
+- `audio(url | {audio_url} | AudioContent | {path})` emits audio for a capable chat model.
+  `audio({path: "sounds/intro.ogg"})` accepts absolute or workspace-relative paths
+  and snapshots the recording without passing base64 through JavaScript.
+  Clips that fail inspection are preserved and the helper reports an error.
 - `content(block | iterable)` emits MCP text, image, audio, resource and resource-link
   blocks in order. Invalid blocks fail without discarding preceding emissions;
   encrypted MCP text is not accepted by this helper.
 - `generatedImage({image_url, output_hint?})` emits image then optional hint.
 
-Only inline base64 data URLs are accepted, not HTTP(S) URLs or filesystem paths.
+Media URLs must be inline base64 data URLs, not HTTP(S) URLs or bare paths.
 `text`, `notify`, and existing text tools keep their text contracts.
 
 All four chat models accept images. With **GPT-6.3 Astra**, `audio()` sends a
@@ -233,8 +258,7 @@ With Sol, Terra, or Luna the helper preserves the artifact and reports a
 capability error rather than emitting unsupported audio.
 If you switch away from Astra after emitting a clip, subsequent requests carry
 the saved path instead of audio. The original remains available if you switch back.
-Dropping an audio file in the composer still attaches a local snapshot path;
-it does not automatically upload the recording.
+[Audio attachments](#native-audio) use the same model-dependent behavior.
 
 JavaScript sees Codex-shaped result objects. Rust, SQLite and UI snapshots use
 ordered typed text/media parts and private file references, not repeated base64
@@ -347,9 +371,9 @@ acceptance checks consume account usage and must be authorized separately:
    actionable errors and no remote request.
 5. Restart; move/delete the caller image. Open the saved tool thumbnail/modal.
 6. Switch sessions and inspect a child image. Confirm children cannot call imagegen.
-7. In an Astra session, emit a known WAV clip longer than 25 ms with `audio()`
-   and ask about its contents. Switch to Sol and continue with a text prompt;
-   the earlier clip should be a path reference. Emit the clip again on Sol and
+7. In an Astra session, attach a known WAV clip, tag a second recording and
+   ask about their contents. Try `audio({path: "clip.wav"})` in code mode.
+   Switch to Sol and continue with a text prompt; the earlier clip should be a path reference. Emit the clip again on Sol and
    verify the capability error identifies the saved artifact.
 8. Cancel a slow generation: confirm the uncertainty/recovery message; inspect the
    destination and recovery artifacts before choosing whether to repeat anything.

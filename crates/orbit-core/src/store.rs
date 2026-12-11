@@ -313,6 +313,9 @@ impl UserMessage {
                 parts.push(serde_json::json!({"type":"input_text", "text":format!("Attached workspace image {} ({} bytes)", file.name, file.bytes)}));
             }
             parts.push(file.content());
+            if let Some(recording) = &file.recording {
+                recording.append(&mut parts, &file.snapshot, file.bytes);
+            }
         }
         serde_json::json!(parts)
     }
@@ -330,6 +333,9 @@ impl UserMessage {
                         .map(|m| format!("; MIME: {m}"))
                         .unwrap_or_default();
                     parts.push(serde_json::json!({"type":"input_text", "text":format!("Attached file {} ({} bytes{mime}). Complete local snapshot: {}", file.name, file.bytes, file.snapshot.display())}));
+                    if let Some(recording) = &file.recording {
+                        recording.append(parts, &file.snapshot, file.bytes);
+                    }
                     continue;
                 }
             };

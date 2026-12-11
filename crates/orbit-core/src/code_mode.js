@@ -47,10 +47,10 @@
         if (typeof mime !== 'string') throw new TypeError(`Invalid ${kind} mimeType`);
         return `data:${mime};base64,${value.data}`;
     };
-    const emitImage = value => __media(mediaUrl(value, 'image'), false);
+    const emitImage = value => __media(mediaUrl(value, 'image'), false, false);
     const emitAudio = value => {
-        const url = mediaUrl(value, 'audio');
-        __media(url, true);
+        if (typeof value?.path === 'string') return __media(value.path, true, true);
+        __media(mediaUrl(value, 'audio'), true, false);
     };
     globalThis.image = emitImage;
     globalThis.audio = emitAudio;

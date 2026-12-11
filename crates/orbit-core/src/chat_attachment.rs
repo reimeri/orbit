@@ -1,4 +1,4 @@
-//! An imported chat attachment is either a model-visible image or a local file reference.
+//! Preserve imported images, recordings and ordinary files as durable snapshots.
 use crate::media::{MAX_BYTES, Media, MediaStore};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,7 @@ pub struct AttachedFile {
     pub snapshot: PathBuf,
     pub bytes: u64,
     pub mime: Option<String>,
+    pub recording: Option<crate::recording::Recording>,
 }
 
 impl ChatAttachment {
@@ -134,6 +135,7 @@ impl AttachedFile {
         dir.sync_all()?;
         Ok(Self {
             name,
+            recording: crate::recording::Recording::inspect(&snapshot, &snapshot, bytes),
             snapshot,
             bytes,
             mime,
