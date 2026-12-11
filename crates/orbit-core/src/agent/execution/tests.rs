@@ -496,7 +496,9 @@ async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
     let mut settings = Settings::default();
     settings.models.get_mut(ASTRA.family).unwrap().effort = "high".into();
     assert!(f.h.compact(&id, &settings).is_err(), "a turn is active");
+    let activity = f.h.store.subscribe_activity();
     f.finish().await;
+    assert!(activity.has_changed().unwrap());
     // Load a session from before its family upgrade, including a historical
     // effort update that must not reach the new provider.
     f.h.edit(&id, |s| {

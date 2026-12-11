@@ -271,8 +271,10 @@ require reparsing that block when text arrives.
   change sets; even a matching dirty result expires after one minute.
 
 - Account limits and visible reset credits refresh every minute while focused
-  and every five minutes otherwise. The visible Activity panel updates when
-  opened and on response commits, plus every five minutes while focused or
+  and every five minutes otherwise. On the project picker, Activity starts
+  folded and opens on the first nonempty summary. A manual toggle overrides
+  that behavior, and folding the panel stops updates. Summaries refresh on
+  opening and on response commits, plus every five minutes while focused or
   15 minutes while unfocused for rolling totals. Focus changes adjust the
   deadlines without restarting requests. Old activity is pruned at startup
   and hourly, independently of the minute-level WAL checkpoint check.

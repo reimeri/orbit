@@ -26,9 +26,26 @@ pub(super) fn toggle(collapsed: bool) -> Element<'static, Message> {
     )
 }
 
-pub(super) fn summaries(
-    data: &(Updates, WindowFocus),
-) -> iced::futures::stream::BoxStream<'static, Message> {
+impl App {
+    pub(super) fn usage_collapsed(&self) -> bool {
+        self.catalog.usage_collapsed.unwrap_or(true)
+    }
+
+    pub(super) fn usage_subscription(&self) -> Subscription<Message> {
+        // Waiting for the first activity looks folded, but still needs updates.
+        if let Some(harness) = &self.harness
+            && self.account.is_some()
+            && self.current().is_none()
+            && self.catalog.usage_collapsed != Some(true)
+        {
+            Subscription::run_with((Updates(harness.clone()), self.focus.clone()), summaries)
+        } else {
+            Subscription::none()
+        }
+    }
+}
+
+fn summaries(data: &(Updates, WindowFocus)) -> iced::futures::stream::BoxStream<'static, Message> {
     let (Updates(harness), focus) = data;
     let focus = focus.clone();
     let store = harness.store.clone();
@@ -107,7 +124,7 @@ pub(super) fn view(data: Option<&Result<Arc<Summary>, String>>) -> Element<'_, M
         Some(Err(e)) => return panel.push(text(e).size(12).style(theme::muted)).into(),
         Some(Ok(data)) => data,
     };
-    if data.tokens[2].total() == 0 && data.days.iter().all(|day| day.models.is_empty()) {
+    if data.is_empty() {
         return panel
             .push(label("Activity will appear after your next response.").style(theme::muted))
             .into();

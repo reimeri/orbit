@@ -162,19 +162,20 @@ async fn new_session_shows_projects_and_activity_only_while_connected() {
         favorite: false,
         stashed: false,
     });
-    app.catalog.usage_collapsed = false;
     dispatch(&mut app, Message::UsageSummary(Err(activity.into()))).await;
 
-    let check = |app: &App, visible| {
+    let check = |app: &App, projects_visible, activity_visible| {
         let view = displayed_text(app.new_session(), iced::Size::new(1200., 800.));
-        assert_eq!(view.contains(project), visible);
-        assert_eq!(view.contains(activity), visible);
+        assert_eq!(view.contains(project), projects_visible);
+        assert_eq!(view.contains(activity), activity_visible);
     };
-    check(&app, false);
+    check(&app, false, false);
     dispatch(&mut app, Message::LoggedIn(Ok("fixture account".into()))).await;
-    check(&app, true);
+    check(&app, true, false);
+    dispatch(&mut app, Message::ToggleUsagePanel).await;
+    check(&app, true, true);
     dispatch(&mut app, Message::Account(None)).await;
-    check(&app, false);
+    check(&app, false, false);
 }
 
 #[tokio::test]
@@ -259,14 +260,38 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
 }
 
 #[tokio::test]
-async fn usage_fold_persists() {
+async fn first_activity_expands_once_and_manual_folding_persists() {
+    use iced::futures::{StreamExt, stream};
+    use iced_runtime::futures::subscription;
+
     let mut app = app();
-    let initial = app.catalog.usage_collapsed;
-    for expected in [!initial, initial] {
+    dispatch(&mut app, Message::Account(Some("fixture account".into()))).await;
+    let store = app.harness.as_ref().unwrap().store.clone();
+
+    // A folded first-run panel must still subscribe to the initial summary.
+    let mut updates = stream::select_all(
+        subscription::into_recipes(app.usage_subscription())
+            .into_iter()
+            .map(|recipe| recipe.stream(stream::pending().boxed())),
+    );
+    let first = updates.next().await.expect("waiting for first activity");
+    assert!(matches!(&first, Message::UsageSummary(Ok(s)) if s.is_empty()));
+    dispatch(&mut app, first).await;
+    assert!(app.usage_collapsed());
+
+    let mut summary = store.activity_summary().unwrap();
+    summary.tokens[2].input = 42;
+    let activity = Message::UsageSummary(Ok(Arc::new(summary)));
+    dispatch(&mut app, activity.clone()).await;
+    assert!(!app.usage_collapsed());
+    assert_eq!(store.load().unwrap().0.usage_collapsed, Some(false));
+
+    for collapsed in [true, false] {
         dispatch(&mut app, Message::ToggleUsagePanel).await;
-        assert_eq!(app.catalog.usage_collapsed, expected);
-        let saved = app.harness.as_ref().unwrap().store.load().unwrap().0;
-        assert_eq!(saved.usage_collapsed, expected);
+        // A summary already in flight must not override a manual choice.
+        dispatch(&mut app, activity.clone()).await;
+        assert_eq!(app.usage_collapsed(), collapsed);
+        assert_eq!(store.load().unwrap().0.usage_collapsed, Some(collapsed));
     }
 }
 

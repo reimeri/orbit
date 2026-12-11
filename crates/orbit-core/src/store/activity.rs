@@ -118,6 +118,12 @@ pub struct Summary {
     pub generation: Vec<Generation>,
 }
 
+impl Summary {
+    pub fn is_empty(&self) -> bool {
+        self.tokens[2].total() == 0 && self.days.iter().all(|day| day.models.is_empty())
+    }
+}
+
 fn median(mut values: Vec<f64>) -> Option<f64> {
     if values.is_empty() {
         return None;

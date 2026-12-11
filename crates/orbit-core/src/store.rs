@@ -266,8 +266,9 @@ pub struct Catalog {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub worktree_origins: BTreeMap<PathBuf, PathBuf>,
     pub selected: Option<String>,
-    #[serde(default)]
-    pub usage_collapsed: bool,
+    /// None keeps Activity folded until the first nonempty summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_collapsed: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pinned_panels: BTreeSet<PanelShortcut>,
     pub settings: Settings,

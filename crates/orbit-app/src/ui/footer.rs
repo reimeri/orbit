@@ -205,10 +205,11 @@ impl App {
             let gutter = crate::scrollbar::GUTTER;
             let mut activity = row![].spacing(RAIL_GAP).align_y(iced::Center);
             if wide {
+                let collapsed = self.usage_collapsed();
                 activity = activity
                     .padding(iced::Padding::ZERO.left(DIVIDER_OVERLAP))
-                    .push(usage_panel::toggle(self.catalog.usage_collapsed));
-                if !self.catalog.usage_collapsed {
+                    .push(usage_panel::toggle(collapsed));
+                if !collapsed {
                     activity = activity.push(
                         scroll(usage_panel::view(self.usage_summary.as_ref()))
                             .width(usage_panel::WIDTH + gutter),

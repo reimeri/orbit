@@ -2089,10 +2089,18 @@ impl App {
                 }
             },
             Message::ToggleUsagePanel => {
-                self.catalog.usage_collapsed = !self.catalog.usage_collapsed;
+                self.catalog.usage_collapsed = Some(!self.usage_collapsed());
                 self.save_catalog();
             }
-            Message::UsageSummary(result) => self.usage_summary = Some(result),
+            Message::UsageSummary(result) => {
+                if self.catalog.usage_collapsed.is_none()
+                    && result.as_ref().is_ok_and(|summary| !summary.is_empty())
+                {
+                    self.catalog.usage_collapsed = Some(false);
+                    self.save_catalog();
+                }
+                self.usage_summary = Some(result);
+            }
             Message::SaveDraft => {
                 self.imports.retry_on_save = false;
                 self.save_draft();
@@ -3554,6 +3562,7 @@ impl App {
         let mut subscriptions = vec![
             window_events(),
             window::open_events().map(Message::WindowOpened),
+            self.usage_subscription(),
         ];
         if self.panel_motion.is_some() {
             subscriptions.push(window::frames().map(Message::PanelFrame));
@@ -3572,12 +3581,6 @@ impl App {
                     ),
                     account_limits::poll,
                 ));
-                if self.current().is_none() && !self.catalog.usage_collapsed {
-                    subscriptions.push(Subscription::run_with(
-                        (Updates(harness.clone()), self.focus.clone()),
-                        usage_panel::summaries,
-                    ));
-                }
                 if self.right_panel == Some(RightPanel::Settings)
                     && self.settings_tab == SettingsTab::Account
                 {
