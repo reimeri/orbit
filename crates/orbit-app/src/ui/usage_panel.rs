@@ -27,8 +27,12 @@ pub(super) fn toggle(collapsed: bool) -> Element<'static, Message> {
     )
 }
 
-pub(super) fn summaries(data: &Updates) -> iced::futures::stream::BoxStream<'static, Message> {
-    let store = data.0.store.clone();
+pub(super) fn summaries(
+    data: &(Updates, WindowFocus),
+) -> iced::futures::stream::BoxStream<'static, Message> {
+    let (Updates(harness), focus) = data;
+    let focus = focus.clone();
+    let store = harness.store.clone();
     let mut changes = store.subscribe_activity();
     Box::pin(iced::stream::channel(1, async move |mut output| {
         loop {
@@ -46,7 +50,7 @@ pub(super) fn summaries(data: &Updates) -> iced::futures::stream::BoxStream<'sta
             // Re-bucket visible activity even if there are no new responses.
             tokio::select! {
                 result = changes.changed() => if result.is_err() { break },
-                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                _ = focus.wait(Duration::from_secs(300), Duration::from_secs(900)) => {}
             }
         }
     }))

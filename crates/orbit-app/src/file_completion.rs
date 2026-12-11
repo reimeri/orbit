@@ -14,7 +14,6 @@ use orbit_core::{
     file_tags::{self, Token},
 };
 use std::{
-    collections::VecDeque,
     hash::{Hash, Hasher},
     path::PathBuf,
     sync::Arc,
@@ -36,7 +35,6 @@ pub enum Message {
 }
 #[derive(Default)]
 pub struct Completion {
-    services: VecDeque<Arc<Service>>,
     service: Option<Arc<Service>>,
     session: Option<String>,
     token: Option<(usize, Trigger, Token)>,
@@ -89,13 +87,12 @@ impl Completion {
         session: Option<(String, PathBuf)>,
         cache: PathBuf,
     ) -> Result<(), orbit_core::Error> {
-        if self.session.as_deref() == session.as_ref().map(|s| s.0.as_str())
-            && self.service.as_ref().map(|s| s.root.as_path())
-                == session.as_ref().map(|s| s.1.as_path())
-        {
+        let (id, root) = session.unzip();
+        let same_root = self.service.as_ref().map(|s| &s.root) == root.as_ref();
+        if self.session == id && same_root {
             return Ok(());
         }
-        self.session = session.as_ref().map(|s| s.0.clone());
+        self.session = id;
         self.token = None;
         self.skill_context = None;
         self.dismissed = None;
@@ -104,21 +101,11 @@ impl Completion {
         if let Some(service) = &self.service {
             service.cancel_query();
         }
-        self.service = None;
-        if let Some((_, root)) = session {
-            let service = if let Some(index) = self
-                .services
-                .iter()
-                .position(|service| service.root == root)
-            {
-                self.services.remove(index).expect("cached service")
-            } else {
-                Service::open(root, cache)?
-            };
-            self.services.push_back(service.clone());
-            self.service = Some(service);
-            while self.services.len() > 2 {
-                self.services.pop_front();
+        if !same_root {
+            // Dropping the old service stops discovery and its filesystem watches.
+            self.service = None;
+            if let Some(root) = root {
+                self.service = Some(Service::open(root, cache)?);
             }
         }
         Ok(())
@@ -737,6 +724,21 @@ mod tests {
         assert!(picker.is_open());
         assert!(picker.update(picker.accept_selected(), &mut editor));
         assert_eq!(editor.text(), "see @README.md");
+
+        // Switching sessions within the checkout keeps this search channel;
+        // leaving the checkout shuts down its workers and closes the channel.
+        picker
+            .workspace(
+                Some(("second".into(), root.path().into())),
+                cache.path().into(),
+            )
+            .unwrap();
+        editor.perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
+        picker.edited(&editor);
+        settle(&mut picker, &mut editor).await;
+        assert!(picker.is_open());
+        picker.workspace(None, cache.path().into()).unwrap();
+        while responses.changed().await.is_ok() {}
     }
 
     #[test]

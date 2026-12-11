@@ -662,9 +662,10 @@ impl App {
     }
 }
 
-pub(super) fn branch_subscription(path: &Path) -> Subscription<Message> {
-    Subscription::run_with(path.to_owned(), |path| {
+pub(super) fn branch_subscription(path: &Path, focus: WindowFocus) -> Subscription<Message> {
+    Subscription::run_with((path.to_owned(), focus), |(path, focus)| {
         let path = path.clone();
+        let focus = focus.clone();
         iced::stream::channel(1, async move |mut output| {
             let mut previous = None;
             loop {
@@ -683,7 +684,9 @@ pub(super) fn branch_subscription(path: &Path) -> Subscription<Message> {
                         break;
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                focus
+                    .wait(Duration::from_secs(30), Duration::from_secs(120))
+                    .await;
             }
         })
     })

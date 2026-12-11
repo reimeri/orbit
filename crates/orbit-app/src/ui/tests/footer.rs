@@ -90,31 +90,46 @@ async fn unfocused_checkout_still_polls_at_a_reduced_rate() {
 
     let mut app = app();
     let path = app.smoke_dir.clone().unwrap();
-    let _ = app.update(Message::Selected(Ok((Selection::Draft(path), None))));
-    for (event, background) in [
-        (window::Event::Focused, false),
-        (window::Event::Unfocused, true),
-    ] {
-        let _ = app.update(Message::Event(iced::Event::Window(event)));
+    let _ = app.update(Message::Selected(Ok((
+        Selection::Draft(path.clone()),
+        None,
+    ))));
+    let _ = app.update(Message::Event(iced::Event::Window(window::Event::Focused)));
+    let _ = app.update(Message::Git(path.clone(), None));
+
+    let next_tick = |app: &App| {
         let mut ticks = stream::select_all(
             subscription::into_recipes(app.subscription())
                 .into_iter()
                 .map(|recipe| recipe.stream(stream::pending().boxed())),
         )
         .filter(|m| std::future::ready(matches!(m, Message::GitTick)));
-        let tick = ticks.next();
-        tokio::pin!(tick);
-        assert!(iced::futures::poll!(&mut tick).is_pending());
-        tokio::time::advance(GIT_POLL_INTERVAL * 2).await;
-        if background {
-            assert!(iced::futures::poll!(&mut tick).is_pending());
-            tokio::time::advance(BACKGROUND_GIT_POLL_INTERVAL).await;
-        }
-        assert!(matches!(
-            iced::futures::poll!(&mut tick),
-            std::task::Poll::Ready(Some(Message::GitTick))
-        ));
-    }
+        async move { ticks.next().await.unwrap() }
+    };
+    let snapshot = || Message::Changes(changes::Action::Snapshot(path.clone(), None, None));
+    let start = tokio::time::Instant::now();
+    let _ = app.update(Message::Changes(changes::Action::Toggle));
+    let _ = app.update(snapshot());
+    let tick = next_tick(&app).await;
+    assert_eq!(start.elapsed(), ACTIVE_GIT_POLL_INTERVAL);
+    let _ = app.update(tick);
+    let _ = app.update(snapshot());
+
+    // Closing Changes partway through the next poll must not restart the clock.
+    let start = tokio::time::Instant::now();
+    tokio::time::advance(ACTIVE_GIT_POLL_INTERVAL / 2).await;
+    let _ = app.update(Message::Changes(changes::Action::Toggle));
+    let tick = next_tick(&app).await;
+    assert_eq!(start.elapsed(), GIT_POLL_INTERVAL);
+
+    let _ = app.update(tick);
+    let _ = app.update(Message::Git(path, None));
+    let _ = app.update(Message::Event(iced::Event::Window(
+        window::Event::Unfocused,
+    )));
+    let start = tokio::time::Instant::now();
+    next_tick(&app).await;
+    assert_eq!(start.elapsed(), BACKGROUND_GIT_POLL_INTERVAL);
 }
 
 #[tokio::test]

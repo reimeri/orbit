@@ -163,7 +163,8 @@ const COMPOSER_LINE_HEIGHT_FACTOR: f32 = 1.3;
 const COMPOSER_MIN_LINES: usize = 1;
 const COMPOSER_MAX_LINES: usize = 10;
 const NOTICE_DURATION: Duration = Duration::from_secs(8);
-const GIT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const ACTIVE_GIT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const GIT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const BACKGROUND_GIT_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const ACTIVITY_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -255,7 +256,7 @@ pub struct App {
     saving_new_draft: Option<DraftSave>,
     saving_session_drafts: HashMap<String, DraftSave>,
     acknowledging_completion: HashSet<String>,
-    pruning_activity: bool,
+    checkpoint_pending: bool,
     usage_summary: Option<Result<Arc<orbit_core::store::activity::Summary>, String>>,
     transcript: crate::virtual_list::List<ActivityRow>,
     activity: activity::Projection,
@@ -362,6 +363,7 @@ pub struct App {
     sidebar_branches: HashMap<PathBuf, String>,
     git: HashMap<PathBuf, crate::git::Info>,
     git_pending: HashSet<PathBuf>,
+    last_git_poll: tokio::time::Instant,
     git_counts: Arc<crate::git::LineCounts>,
     draft_dirty: bool,
     launch: crate::Launch,
@@ -374,7 +376,7 @@ pub struct App {
     smoke_passed: Arc<AtomicBool>,
     smoke_dir: Option<PathBuf>,
     window_id: Option<window::Id>,
-    window_focused: bool,
+    focus: WindowFocus,
     notifications: crate::notifications::Client,
     notification_selection: Option<String>,
 }
@@ -605,7 +607,8 @@ pub enum Message {
     External(Result<(), String>),
     Evicted(String, Result<(), String>),
     AgeTick,
-    ActivityPruned(Result<(), String>),
+    PruneActivity,
+    WalCheckpointed(Result<(), String>),
     ErrorDismiss,
     ResizeStart(bool, iced::Point),
     Event(iced::Event),
@@ -675,7 +678,7 @@ impl App {
             saving_new_draft: None,
             saving_session_drafts: HashMap::new(),
             acknowledging_completion: HashSet::new(),
-            pruning_activity: false,
+            checkpoint_pending: false,
             usage_summary: None,
             transcript: crate::virtual_list::List::with_overscan(CHAT_OVERSCAN),
             activity: activity::Projection::default(),
@@ -779,6 +782,7 @@ impl App {
             sidebar_branches: HashMap::new(),
             git: HashMap::new(),
             git_pending: HashSet::new(),
+            last_git_poll: tokio::time::Instant::now(),
             git_counts: Arc::default(),
             draft_dirty: false,
             launch,
@@ -791,7 +795,7 @@ impl App {
             smoke_passed,
             smoke_dir,
             window_id: None,
-            window_focused: false,
+            focus: WindowFocus(Arc::new(tokio::sync::watch::Sender::new(false))),
             notifications: Default::default(),
             notification_selection: None,
         };
@@ -864,6 +868,7 @@ impl App {
         if !self.git_pending.insert(path.clone()) {
             return Task::none();
         }
+        self.last_git_poll = tokio::time::Instant::now();
         let counts = self.git_counts.clone();
         let detailed = self.right_panel == Some(RightPanel::Changes);
         Task::future(async move {
@@ -942,7 +947,17 @@ impl App {
             self.active_questionnaire = active;
         }
     }
+    fn sync_notifications(&self) {
+        if self.smoke_dir.is_none()
+            && let Some(h) = &self.harness
+        {
+            self.notifications
+                .sync(h, self.focus.get(), self.selected.as_deref());
+        }
+    }
     fn refresh(&mut self) -> bool {
+        // Harness changes and committed session switches both pass through here.
+        self.sync_notifications();
         self.sync_questionnaires();
         let Some(h) = &self.harness else {
             return false;
@@ -1372,7 +1387,7 @@ impl App {
         }
     }
     fn acknowledge_focused_completion(&mut self) {
-        if self.window_focused {
+        if self.focus.get() {
             self.acknowledge_selected_completion();
         }
     }
@@ -1447,12 +1462,6 @@ impl App {
             )
         {
             self.image_view.invalidate_return();
-        }
-        if self.smoke_dir.is_none()
-            && let Some(h) = &self.harness
-        {
-            self.notifications
-                .sync(h, self.window_focused, self.selected.as_deref());
         }
         if !self.io_busy && !self.closing && !self.close_requested {
             if let Some(selection) = self.pending_selection.take() {
@@ -3245,27 +3254,36 @@ impl App {
                     return self.refresh_git();
                 }
             }
-            Message::AgeTick => {
+            Message::PruneActivity => {
                 if !self.closing
-                    && !self.pruning_activity
                     && let Some(h) = &self.harness
                 {
-                    self.pruning_activity = true;
                     let store = h.store.clone();
                     return self.io.run_in([Lane::Maintenance], move || {
-                        Message::ActivityPruned(
-                            store
-                                .prune_activity()
-                                .and_then(|()| store.checkpoint_wal())
-                                .map_err(|e| {
-                                    format!("Could not expire activity measurements: {e:#}")
-                                }),
+                        Message::External(
+                            store.prune_activity().map_err(|e| {
+                                format!("Could not expire activity measurements: {e:#}")
+                            }),
                         )
                     });
                 }
             }
-            Message::ActivityPruned(result) => {
-                self.pruning_activity = false;
+            Message::AgeTick => {
+                if !self.closing
+                    && !self.checkpoint_pending
+                    && let Some(h) = &self.harness
+                {
+                    self.checkpoint_pending = true;
+                    let store = h.store.clone();
+                    return self.io.run_in([Lane::Maintenance], move || {
+                        Message::WalCheckpointed(store.checkpoint_wal().map_err(|e| {
+                            format!("Could not checkpoint the session database: {e:#}")
+                        }))
+                    });
+                }
+            }
+            Message::WalCheckpointed(result) => {
+                self.checkpoint_pending = false;
                 self.fail(result);
             }
             Message::Evicted(id, result) => {
@@ -3562,6 +3580,7 @@ impl App {
             subscriptions.push(window::frames().map(Message::PanelFrame));
         }
         let mounted_rows = &self.sidebar_rows[self.sidebar_list.visible()];
+        let running = self.running();
         if let Some(harness) = &self.harness {
             subscriptions.push(Subscription::run_with(Updates(harness.clone()), updates));
             if self.account.is_some() {
@@ -3570,6 +3589,7 @@ impl App {
                         Updates(harness.clone()),
                         self.account_generation,
                         account_limits::Query::Limits,
+                        self.focus.clone(),
                     ),
                     account_limits::poll,
                 ));
@@ -3581,6 +3601,7 @@ impl App {
                             Updates(harness.clone()),
                             self.account_generation,
                             account_limits::Query::Resets,
+                            self.focus.clone(),
                         ),
                         account_limits::poll,
                     ));
@@ -3594,14 +3615,16 @@ impl App {
             }
             subscriptions
                 .push(iced::time::every(Duration::from_secs(60)).map(|_| Message::AgeTick));
+            subscriptions
+                .push(iced::time::every(Duration::from_secs(3600)).map(|_| Message::PruneActivity));
             if self.current().is_none() && !self.catalog.usage_collapsed {
                 subscriptions.push(Subscription::run_with(
-                    Updates(harness.clone()),
+                    (Updates(harness.clone()), self.focus.clone()),
                     usage_panel::summaries,
                 ));
             }
             // Only the selected turn and mounted Working rows use the activity clock.
-            if self.running()
+            if running
                 || mounted_rows
                     .iter()
                     .any(|row| matches!(row, SidebarRow::Session(_, SessionStatus::Working)))
@@ -3610,25 +3633,36 @@ impl App {
                 subscriptions.push(iced::time::every(ACTIVITY_INTERVAL).map(|_| Message::Tick));
             }
         }
-        // Sidebar branch names do not need background polling.
-        if self.window_focused {
-            let mut checkouts = HashSet::new();
-            for row in mounted_rows {
-                if let SidebarRow::Session(index, _) = row {
-                    let path = &self.sessions[*index].project;
-                    if checkouts.insert(path) {
-                        subscriptions.push(sidebar::branch_subscription(path));
-                    }
+        let mut checkouts = HashSet::new();
+        for row in mounted_rows {
+            if let SidebarRow::Session(index, _) = row {
+                let path = &self.sessions[*index].project;
+                if checkouts.insert(path) {
+                    subscriptions.push(sidebar::branch_subscription(path, self.focus.clone()));
                 }
             }
         }
-        if self.current().is_some() {
-            let interval = if self.window_focused {
-                GIT_POLL_INTERVAL
-            } else {
+        if let Some(current) = self.current()
+            && !self.git_pending.contains(&current.project)
+        {
+            let interval = if !self.focus.get() {
                 BACKGROUND_GIT_POLL_INTERVAL
+            } else if running || self.right_panel == Some(RightPanel::Changes) {
+                ACTIVE_GIT_POLL_INTERVAL
+            } else {
+                GIT_POLL_INTERVAL
             };
-            subscriptions.push(iced::time::every(interval).map(|_| Message::GitTick));
+            // Short turns can change the interval repeatedly. Anchor the deadline
+            // to the last capture so a mode change never restarts the countdown.
+            subscriptions.push(Subscription::run_with(
+                self.last_git_poll + interval,
+                |&due| {
+                    iced::futures::stream::once(async move {
+                        tokio::time::sleep_until(due).await;
+                        Message::GitTick
+                    })
+                },
+            ));
         }
         if self.notice.is_some() {
             subscriptions
@@ -4713,6 +4747,38 @@ fn effort_name(effort: &str) -> &'static str {
         "xhigh" => "Extra High",
         "max" => "Max",
         _ => unreachable!("catalog effort"),
+    }
+}
+
+// Keep in-flight requests and the time of the last poll across focus changes.
+// Recreating subscriptions on every switch would issue extra Git/API requests.
+#[derive(Clone)]
+struct WindowFocus(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl std::hash::Hash for WindowFocus {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(Arc::as_ptr(&self.0), state);
+    }
+}
+impl WindowFocus {
+    fn get(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    async fn wait(&self, foreground: Duration, background: Duration) {
+        let start = tokio::time::Instant::now();
+        let mut focus = self.0.subscribe();
+        loop {
+            let delay = if *focus.borrow_and_update() {
+                foreground
+            } else {
+                background
+            };
+            tokio::select! {
+                _ = tokio::time::sleep_until(start + delay) => return,
+                _ = focus.changed() => {}
+            }
+        }
     }
 }
 

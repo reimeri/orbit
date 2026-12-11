@@ -1,5 +1,37 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn background_polling_adjusts_an_existing_wait_without_restarting_it() {
+    let mut app = app();
+    let focus = app.focus.clone();
+    let foreground = Duration::from_secs(3);
+    let background = Duration::from_secs(10);
+    let set_focus = |app: &mut App, event| {
+        let _ = app.update(Message::Event(iced::Event::Window(event)));
+    };
+    set_focus(&mut app, window::Event::Focused);
+    let start = tokio::time::Instant::now();
+    let wait = focus.wait(foreground, background);
+    tokio::pin!(wait);
+    assert!(iced::futures::poll!(&mut wait).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    set_focus(&mut app, window::Event::Unfocused);
+    assert!(iced::futures::poll!(&mut wait).is_pending());
+    tokio::time::advance(foreground).await;
+    assert!(iced::futures::poll!(&mut wait).is_pending());
+    wait.await;
+    assert_eq!(start.elapsed(), background);
+
+    let start = tokio::time::Instant::now();
+    let next = focus.wait(foreground, background);
+    tokio::pin!(next);
+    assert!(iced::futures::poll!(&mut next).is_pending());
+    tokio::time::advance(foreground).await;
+    set_focus(&mut app, window::Event::Focused);
+    next.await;
+    assert_eq!(start.elapsed(), foreground);
+}
+
 #[tokio::test]
 async fn window_subscription_ignores_motion_and_redraws() {
     use iced::futures::{StreamExt, stream};

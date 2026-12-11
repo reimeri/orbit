@@ -259,10 +259,11 @@ require reparsing that block when text arrives.
   retain dedicated worker threads, bounded by the existing per-conversation limits.
   Waiting cells wake on completion, cancellation or their next timer deadline,
   not a 2 ms polling cycle. Output/store size accounting is incremental.
-- Git status for the selected checkout refreshes every five seconds while focused
-  and every 30 seconds while unfocused, including the file list when Changes is
-  open. Project selection, opening Changes and regaining focus request an
-  immediate refresh. Sidebar branch polling stays paused while unfocused.
+- Git status for the selected checkout refreshes every 15 seconds while focused,
+  every five seconds if the selected agent is running or Changes is open, and
+  every 30 seconds while unfocused. Project selection, opening Changes and
+  regaining focus request an immediate refresh. Visible sidebar checkouts poll
+  branch labels every 30 seconds while focused and every two minutes otherwise.
   Captures coalesce per project, run off the UI thread and time out after 15
   seconds. Unchanged untracked files reuse cached line counts.
   For tracked files Git checks membership and object IDs without computing a patch.
@@ -270,6 +271,15 @@ require reparsing that block when text arrives.
   effective attributes and diff settings still match. The full diff remains the
   fallback for unmerged paths, changed submodules, external filters and large
   change sets; even a matching dirty result expires after one minute.
+
+- Account limits and visible reset credits refresh every minute while focused
+  and every five minutes otherwise. The visible Activity panel updates when
+  opened and on response commits, plus every five minutes while focused or
+  15 minutes while unfocused for rolling totals. Focus changes adjust the
+  deadlines without restarting requests. Old activity is pruned at startup
+  and hourly, independently of the minute-level WAL checkpoint check.
+- Desktop notifications reconcile on harness refreshes, session switches
+  and focus changes, not on unrelated UI input.
 
 ## Measurements
 

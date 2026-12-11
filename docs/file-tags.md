@@ -71,10 +71,11 @@ and strips internal `orbit_file` records from wire input.
 `orbit-core/src/file_index.rs` owns the UI-independent service;
 `orbit-app/src/file_completion.rs` owns session/token state and presentation.
 
-- Two services at most are retained in an app-local LRU, shared between sessions
-  with the same workspace root. Selecting a workspace starts discovery early.
+- Only the active composer workspace has a live index. Sessions in the same
+  workspace share it. Switching roots or leaving the workspace stops the old
+  workers and watches; returning can reuse the on-disk filename cache.
 - Discovery/watch and search have independent workers. Latest-only query state
-  and a coalescing result channel bound pending work. Closing an evicted service
+  and a coalescing result channel bound pending work. Closing a service
   cancels without joining on the UI thread.
 - A snapshot contains one byte arena, compact entry offsets, and full-path and
   basename sort orders. ASCII-insensitive matching preserves all original path bytes.
@@ -128,8 +129,8 @@ sort indexes and merge scratch. Exceeding it rejects the replacement, not silent
 truncates the searchable corpus; narrow the workspace or ignore generated trees.
 Watch bookkeeping has separate 8,192-path/8 MiB bounds. These are **not process RSS
 limits**: current/replacement/search-pinned snapshots, cache serialization,
-enumerator buffers, watcher internals and both LRU services can coexist. Retention
-and worker counts are bounded, but peak RSS needs workload-specific measurement.
+enumerator buffers and watcher internals can coexist. A new workspace can start
+while the previous workers finish cancelling. Peak RSS needs workload-specific measurement.
 
 ## Verification and benchmarks
 

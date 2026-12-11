@@ -24,7 +24,7 @@ use std::{
 };
 
 pub const RESULTS: usize = 24;
-// The app keeps at most two services. Budget includes arena, entries and both sort indexes.
+// Budget includes arena, entries and both sort indexes.
 const SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
 const RECONCILE: Duration = Duration::from_secs(30);
 const DEBOUNCE: Duration = Duration::from_millis(250);

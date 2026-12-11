@@ -94,7 +94,9 @@ async fn sidebar_labels_visible_checkouts_even_without_a_selected_session() {
         )));
     }
     app.prepare_sidebar();
-    let _ = app.update(Message::Event(iced::Event::Window(window::Event::Focused)));
+    let _ = app.update(Message::Event(iced::Event::Window(
+        window::Event::Unfocused,
+    )));
     assert!(app.current().is_none());
     let mut messages = stream::select_all(
         subscription::into_recipes(app.subscription())

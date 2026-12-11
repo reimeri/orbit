@@ -42,16 +42,18 @@ impl Client {
     pub fn sync(&self, harness: &Harness, focused: bool, selected: Option<&str>) {
         let events = harness.take_notifications();
         self.0.send_if_modified(|desired| {
-            let before = desired.clone();
+            let before = desired.len();
             desired.retain(|session, event| {
                 should_notify(focused, selected, session) && harness.notification_is_current(event)
             });
+            let mut changed = desired.len() != before;
             for event in events {
                 if should_notify(focused, selected, &event.session_id) {
                     desired.insert(event.session_id.clone(), event);
+                    changed = true;
                 }
             }
-            *desired != before
+            changed
         });
     }
     pub fn contains(&self, event: &Event) -> bool {

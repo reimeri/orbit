@@ -84,9 +84,10 @@ pub(super) struct Resets {
 }
 
 pub(super) fn poll(
-    data: &(Updates, u64, Query),
+    data: &(Updates, u64, Query, WindowFocus),
 ) -> iced::futures::stream::BoxStream<'static, Message> {
-    let (Updates(harness), generation, query) = data;
+    let (Updates(harness), generation, query, focus) = data;
+    let focus = focus.clone();
     let query = *query;
     let auth = harness.auth.clone();
     let generation = *generation;
@@ -105,7 +106,9 @@ pub(super) fn poll(
             if output.send(message).await.is_err() {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            focus
+                .wait(Duration::from_secs(60), Duration::from_secs(300))
+                .await;
         }
     }))
 }
