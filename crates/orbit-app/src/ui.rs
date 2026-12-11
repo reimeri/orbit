@@ -2370,7 +2370,6 @@ impl App {
                     &message,
                     crate::file_completion::Message::Accept { .. }
                         | crate::file_completion::Message::Refresh
-                        | crate::file_completion::Message::Ignored
                 );
                 let before = spellcheck::BeforeEdit::capture(&self.editor);
                 let accepting = matches!(message, crate::file_completion::Message::Accept { .. });

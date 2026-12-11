@@ -10,7 +10,7 @@ use std::{
     io::{BufRead, BufReader, BufWriter, Read, Write},
     os::fd::AsRawFd,
     os::unix::{
-        ffi::{OsStrExt, OsStringExt},
+        ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         process::CommandExt,
     },
@@ -55,7 +55,6 @@ struct Request {
     id: u64,
     query: Vec<u8>,
     full_path: Option<Vec<u8>>,
-    ignored: bool,
 }
 #[derive(Clone, Copy)]
 struct Entry {
@@ -301,9 +300,6 @@ struct State {
     refreshing: bool,
     dirty: Option<Instant>,
     force: bool,
-    explicit_scope: Option<PathBuf>,
-    // Invalidates scoped snapshots after watch setup or reconciliation.
-    scope_revision: u64,
 }
 struct Shared {
     state: Mutex<State>,
@@ -332,8 +328,6 @@ impl Service {
                 refreshing: true,
                 dirty: None,
                 force: false,
-                explicit_scope: None,
-                scope_revision: 0,
             }),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -345,10 +339,9 @@ impl Service {
             root: root.clone(),
         });
         let worker = shared.clone();
-        let search_root = root.clone();
         std::thread::Builder::new()
             .name("orbit-file-search".into())
-            .spawn(move || search_worker(worker, search_root))?;
+            .spawn(move || search_worker(worker))?;
         std::thread::Builder::new()
             .name("orbit-file-discovery".into())
             .spawn(move || discovery_worker(shared, root, cache, reconcile))?;
@@ -357,24 +350,13 @@ impl Service {
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<Response> {
         self.shared.responses.subscribe()
     }
-    pub fn query(&self, request: u64, query: Vec<u8>, full_path: Option<Vec<u8>>, ignored: bool) {
+    pub fn query(&self, request: u64, query: Vec<u8>, full_path: Option<Vec<u8>>) {
         self.shared.serial.store(request, Ordering::Relaxed);
         let mut state = self.shared.state.lock().expect("file index");
-        let scope = if ignored {
-            query
-                .iter()
-                .rposition(|b| *b == b'/')
-                .map(|slash| PathBuf::from(std::ffi::OsString::from_vec(query[..slash].to_vec())))
-                .filter(|path| safe(path) && !internal(path))
-        } else {
-            None
-        };
-        state.explicit_scope = scope;
         state.request = Some(Request {
             id: request,
             query,
             full_path,
-            ignored,
         });
         state.revision += 1;
         self.shared.wake.notify_all();
@@ -383,7 +365,6 @@ impl Service {
         self.shared.serial.fetch_add(1, Ordering::Relaxed);
         let mut state = self.shared.state.lock().expect("file index");
         state.request = None;
-        state.explicit_scope = None;
         state.revision += 1;
         self.shared.wake.notify_all();
     }
@@ -405,11 +386,10 @@ impl Drop for Service {
 fn stopped(shared: &Shared) -> bool {
     shared.stop.load(Ordering::Relaxed)
 }
-fn search_worker(shared: Arc<Shared>, root: PathBuf) {
+fn search_worker(shared: Arc<Shared>) {
     let mut done = u64::MAX;
-    let mut scope_cache: Option<(Vec<u8>, u64, Snapshot)> = None;
     loop {
-        let (request, snapshot, generation, scope_revision, revision, status, refreshing) = {
+        let (request, snapshot, generation, revision, status, refreshing) = {
             let mut state = shared.state.lock().expect("file index");
             while !stopped(&shared) && (state.request.is_none() || state.revision == done) {
                 state = shared.wake.wait(state).expect("file index");
@@ -421,7 +401,6 @@ fn search_worker(shared: Arc<Shared>, root: PathBuf) {
                 state.request.clone().expect("request"),
                 state.snapshot.clone(),
                 state.generation,
-                state.scope_revision,
                 state.revision,
                 state.status.clone(),
                 state.refreshing || state.force,
@@ -440,46 +419,7 @@ fn search_worker(shared: Arc<Shared>, root: PathBuf) {
             },
             status,
         };
-        let mut source = snapshot.as_deref();
-        if request.ignored
-            && let Some(slash) = request.query.iter().rposition(|b| *b == b'/')
-        {
-            let scope = &request.query[..slash];
-            if scope_cache
-                .as_ref()
-                .is_none_or(|(old, g, _)| old != scope || *g != scope_revision)
-            {
-                let dir = PathBuf::from(std::ffi::OsString::from_vec(scope.to_vec()));
-                let result = (|| {
-                    anyhow::ensure!(
-                        safe(&dir) && !internal(&dir),
-                        "Ignored scope must be a workspace directory"
-                    );
-                    let target = root.join(&dir);
-                    let meta = fs::symlink_metadata(&target)?;
-                    anyhow::ensure!(meta.is_dir(), "Ignored scope must be a directory");
-                    walk_scope(&root, dir, &cancelled)
-                })();
-                match result {
-                    Ok(index) => scope_cache = Some((scope.to_vec(), scope_revision, index)),
-                    Err(error) => {
-                        response.status = format!("Could not search ignored directory: {error:#}");
-                        source = None;
-                        response.phase = SearchPhase::Complete;
-                    }
-                }
-            }
-            if let Some((old, g, index)) = &scope_cache
-                && old == scope
-                && *g == scope_revision
-            {
-                source = Some(index);
-                response.status = "Including ignored files in this directory".into();
-            }
-        } else {
-            scope_cache = None;
-        }
-        if let Some(snapshot) = source {
+        if let Some(snapshot) = snapshot {
             // The caret prefix may match more than RESULTS files. Check the whole
             // tag against the path index, not just the ranked suggestion rows.
             response.exact_path = request.full_path.as_ref().is_some_and(|full| {
@@ -543,73 +483,6 @@ fn discovery_walk(root: &Path, cache: &Path) -> ignore::Walk {
             }
         })
         .build()
-}
-// Enumerate explicit ignored directories without following directory symlinks.
-// Transient ENOENT and unreadable subdirectories are skipped rather than aborting.
-fn visit_scope(
-    root: &Path,
-    relative: PathBuf,
-    cancelled: &impl Fn() -> bool,
-    mut visit: impl FnMut(&Path, bool) -> Result<bool>,
-) -> Result<()> {
-    use std::io::ErrorKind;
-    if !visit(&relative, true)? {
-        return Ok(());
-    }
-    let entries = fs::read_dir(root.join(&relative))?;
-    let mut stack = vec![(relative, entries)];
-    while let Some((relative, entries)) = stack.last_mut() {
-        anyhow::ensure!(!cancelled(), "Scoped file discovery cancelled");
-        let Some(entry) = entries.next() else {
-            stack.pop();
-            continue;
-        };
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let name = entry.file_name();
-        let path = relative.join(&name);
-        if internal(&path) {
-            continue;
-        }
-        let kind = match entry.file_type() {
-            Ok(kind) => kind,
-            Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if kind.is_dir() {
-            let child_entries = match fs::read_dir(root.join(&path)) {
-                Ok(entries) => entries,
-                Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if !visit(&path, true)? {
-                return Ok(());
-            }
-            stack.push((path, child_entries));
-        } else if kind.is_file() && !visit(&path, false)? {
-            return Ok(());
-        }
-    }
-    Ok(())
-}
-fn walk_scope(root: &Path, relative: PathBuf, cancelled: &impl Fn() -> bool) -> Result<Snapshot> {
-    let mut index = Snapshot::new();
-    visit_scope(root, relative, cancelled, |path, directory| {
-        if !directory {
-            index.append(path.as_os_str().as_bytes())?;
-        }
-        Ok(true)
-    })?;
-    index.finish(cancelled)
 }
 struct Discovery {
     index: Snapshot,
@@ -909,18 +782,6 @@ fn prune_cache_files(cache: &Path) {
 }
 const MAX_WATCHES: usize = 8192;
 const WATCH_BYTES: usize = 8 * 1024 * 1024;
-fn add_watch_path(paths: &mut HashSet<PathBuf>, bytes: &mut usize, path: PathBuf) -> bool {
-    if paths.contains(&path) {
-        return true;
-    }
-    let size = path.as_os_str().len() + std::mem::size_of::<PathBuf>() * 2;
-    if paths.len() == MAX_WATCHES || *bytes + size > WATCH_BYTES {
-        return false;
-    }
-    *bytes += size;
-    paths.insert(path);
-    true
-}
 fn global_policies() -> impl Iterator<Item = PathBuf> {
     std::env::var_os("HOME").into_iter().flat_map(|home| {
         let home = PathBuf::from(home);
@@ -935,9 +796,16 @@ struct WatchPaths {
 }
 impl WatchPaths {
     fn add(&mut self, path: PathBuf) {
-        if !self.incomplete {
-            self.incomplete = !add_watch_path(&mut self.paths, &mut self.bytes, path);
+        if self.incomplete || self.paths.contains(&path) {
+            return;
         }
+        let size = path.as_os_str().len() + std::mem::size_of::<PathBuf>() * 2;
+        if self.paths.len() == MAX_WATCHES || self.bytes + size > WATCH_BYTES {
+            self.incomplete = true;
+            return;
+        }
+        self.bytes += size;
+        self.paths.insert(path);
     }
     fn add_policy_paths(&mut self, root: &Path) {
         self.add(root.to_path_buf());
@@ -971,45 +839,6 @@ impl WatchPaths {
             }
         }
     }
-}
-// Reuse the normal directory set when the active ignored scope changes. This
-// traversal must not rediscover, sort or serialize the main filename corpus.
-fn scope_watch_paths(
-    root: &Path,
-    scope: Option<&Path>,
-    shared: &Shared,
-    base: &HashSet<PathBuf>,
-) -> (HashSet<PathBuf>, bool) {
-    let mut paths = base.clone();
-    let mut bytes = paths
-        .iter()
-        .map(|path| path.as_os_str().len() + std::mem::size_of::<PathBuf>() * 2)
-        .sum();
-    if let Some(scope) = scope {
-        let mut complete = true;
-        let result = (|| -> Result<()> {
-            let target = root.join(scope);
-            let meta = fs::symlink_metadata(&target)?;
-            anyhow::ensure!(meta.is_dir(), "Scope is not a directory");
-            visit_scope(
-                root,
-                scope.to_path_buf(),
-                &|| stopped(shared),
-                |path, directory| {
-                    if directory && !add_watch_path(&mut paths, &mut bytes, root.join(path)) {
-                        complete = false;
-                        return Ok(false);
-                    }
-                    Ok(true)
-                },
-            )
-        })();
-        if result.is_err() || !complete {
-            return (paths, false);
-        }
-    }
-
-    (paths, true)
 }
 // Unlike workspace directory entries, absent external ignore files can't be
 // covered by our directory watches. Sample their metadata before discovery,
@@ -1207,115 +1036,90 @@ fn discovery_worker(shared: Arc<Shared>, root: PathBuf, cache: PathBuf, reconcil
         state.status = "Cached filenames".into();
         shared.wake.notify_all();
     }
-    let mut base_paths = HashSet::new();
-    let mut base_complete = true;
-    let mut status = String::new();
-    let mut rebuild = true;
-    let mut next = Instant::now();
-    let mut baseline = None;
     loop {
-        if stopped(&shared) {
-            return;
-        }
-        let mut replacement = None;
-        if rebuild {
-            {
-                let mut state = shared.state.lock().expect("file index");
-                state.refreshing = true;
-                state.force = false;
-                state.dirty = None;
+        {
+            let mut state = shared.state.lock().expect("file index");
+            if stopped(&shared) {
+                return;
             }
-            let started = SystemTime::now();
-            let policy = policy_stamp(&root, &shared).ok();
-            baseline = None;
-            match discover(&root, &shared, &cache, watcher.is_some()) {
-                Ok(Discovery {
-                    index,
-                    status: mut discovered_status,
-                    watches,
-                }) => {
-                    if stopped(&shared) {
-                        return;
-                    }
-                    base_paths = watches.paths;
-                    base_complete = !watches.incomplete;
-                    baseline = policy.map(|stamp| (started, stamp));
-                    if let Err(error) = save_cache(&root, &cache, &index) {
-                        discovered_status.push_str(&format!(
-                            " Cache unavailable: {error:#}; live search remains available."
-                        ));
-                    }
-                    status = discovered_status;
-                    replacement = Some(index);
+            state.refreshing = true;
+            state.force = false;
+            state.dirty = None;
+        }
+        let started = SystemTime::now();
+        let policy = policy_stamp(&root, &shared).ok();
+        let mut baseline = None;
+        let (replacement, mut status) = match discover(&root, &shared, &cache, watcher.is_some()) {
+            Ok(Discovery {
+                index,
+                mut status,
+                watches,
+            }) => {
+                if stopped(&shared) {
+                    return;
                 }
-                Err(error) => {
-                    status = format!(
-                        "File refresh failed: {error:#}. Retaining previous results; retrying automatically."
-                    );
+                if let Err(error) = save_cache(&root, &cache, &index) {
+                    status.push_str(&format!(
+                        " Cache unavailable: {error:#}; live search remains available."
+                    ));
                 }
+                if let Some(watcher) = &mut watcher {
+                    watch_error =
+                        update_watches(watcher, &mut watched, watches.paths, watch_error.is_some());
+                    if watches.incomplete {
+                        watch_error = Some("Directory-watch budget/availability exceeded; unwatched directories reconcile periodically.".into());
+                    }
+                }
+                baseline = policy;
+                (Some(index), status)
             }
-            next = Instant::now() + reconcile;
+            Err(error) => (
+                None,
+                format!(
+                    "File refresh failed: {error:#}. Retaining previous results; retrying automatically."
+                ),
+            ),
+        };
+        if let Some(error) = &watch_error {
+            status.push_str(error);
         }
-        let scope = shared
-            .state
-            .lock()
-            .expect("file index")
-            .explicit_scope
-            .clone();
-        let mut watches_changed = false;
-        if let Some(watcher) = &mut watcher {
-            let (desired, complete) =
-                scope_watch_paths(&root, scope.as_deref(), &shared, &base_paths);
-            let reinstall = watch_error.is_some();
-            let (error, changed) = update_watches(watcher, &mut watched, desired, reinstall);
-            watch_error = error;
-            watches_changed = changed;
-            if !complete || !base_complete {
-                watch_error = Some("Directory-watch budget/availability exceeded; unwatched directories reconcile periodically.".into());
-            }
-        }
+        let mut next = Instant::now() + reconcile;
         let mut state = shared.state.lock().expect("file index");
-        let replaced = replacement.is_some();
         if let Some(index) = replacement {
             state.snapshot = Some(Arc::new(index));
             state.generation += 1;
         }
-        if replaced || watches_changed {
-            state.scope_revision += 1;
-        }
         state.revision += 1;
         state.refreshing = false;
-        state.status = status.clone();
-        if let Some(error) = &watch_error {
-            state.status.push_str(error);
-        }
+        state.status = status;
         shared.wake.notify_all();
         loop {
             if stopped(&shared) {
                 return;
             }
             let now = Instant::now();
-            rebuild = state.force
+            if state.force
                 || state
                     .dirty
-                    .is_some_and(|last| now.duration_since(last) >= DEBOUNCE || now >= next);
-            if !rebuild && now >= next {
+                    .is_some_and(|last| now.duration_since(last) >= DEBOUNCE || now >= next)
+            {
+                break;
+            }
+            if now >= next {
                 drop(state);
                 // Failed discovery, missing watches, or an inconclusive probe
                 // take the full recovery path. Never do filesystem I/O under the lock.
-                rebuild = watch_error.is_some()
-                    || !baseline.is_some_and(|(started, original)| {
+                if watch_error.is_some()
+                    || !baseline.is_some_and(|original| {
                         watches_unchanged(&watched, started, &shared)
                             && policy_stamp(&root, &shared).is_ok_and(|current| current == original)
-                    });
+                    })
+                {
+                    break;
+                }
                 state = shared.state.lock().expect("file index");
                 next = Instant::now() + reconcile;
-                if !rebuild {
-                    continue; // Recheck events/force/scope that arrived during the probe.
-                }
-            }
-            if rebuild || state.explicit_scope != scope {
-                break;
+                continue; // Recheck events or manual refresh requests received during the probe.
             }
             let deadline = state.dirty.map_or(next, |last| (last + DEBOUNCE).min(next));
             state = shared
@@ -1333,8 +1137,7 @@ fn update_watches(
     watched: &mut HashMap<PathBuf, (u64, u64)>,
     desired: HashSet<PathBuf>,
     reinstall: bool,
-) -> (Option<String>, bool) {
-    let mut changed = false;
+) -> Option<String> {
     let obsolete: Vec<_> = watched
         .keys()
         .filter(|path| !desired.contains(*path))
@@ -1343,7 +1146,6 @@ fn update_watches(
     for path in obsolete {
         let _ = watcher.unwatch(&path);
         watched.remove(&path);
-        changed = true;
     }
     let mut error = None;
     for path in desired {
@@ -1354,7 +1156,6 @@ fn update_watches(
             }
             watched.remove(&path);
             let _ = watcher.unwatch(&path);
-            changed = true;
         }
         let Some(id) = current_id else {
             continue;
@@ -1362,7 +1163,6 @@ fn update_watches(
         match watcher.watch(&path, RecursiveMode::NonRecursive) {
             Ok(()) => {
                 watched.insert(path, id);
-                changed = true;
             }
             Err(e) if path.exists() => {
                 error = Some(format!(
@@ -1372,7 +1172,7 @@ fn update_watches(
             Err(_) => {}
         }
     }
-    (error, changed)
+    error
 }
 /// Disk caches are hints; absence of a cache directory never prevents live search.
 pub fn cache_dir() -> PathBuf {
@@ -1466,7 +1266,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ignore_aware_discovery_cache_and_explicit_scope() {
+    async fn ignore_aware_discovery_cache_and_manual_tags() {
         let root = tempfile::tempdir().unwrap();
         let cache = private_cache_dir();
         fs::write(root.path().join(".gitignore"), "generated/\n").unwrap();
@@ -1476,32 +1276,43 @@ mod tests {
 
         let service = Service::open(root.path().into(), cache.path().into()).unwrap();
         let mut rx = service.subscribe();
-        service.query(1, b"visible".to_vec(), None, false);
-        until(&mut rx, |r| {
-            r.request == 1 && r.phase == SearchPhase::Complete && r.paths == ["@visible"]
+        service.query(1, b"visible".to_vec(), None);
+        let visible = until(&mut rx, |r| {
+            r.request == 1 && r.phase == SearchPhase::Complete
         })
         .await;
-        service.query(2, b"hidden".to_vec(), None, false);
-        until(&mut rx, |r| {
-            r.request == 2 && r.phase == SearchPhase::Complete && r.paths.is_empty()
-        })
-        .await;
-        service.query(3, b"generated/hidden".to_vec(), None, true);
-        until(&mut rx, |r| {
-            r.request == 3 && r.phase == SearchPhase::Complete && r.paths == ["@generated/hidden"]
-        })
-        .await;
+        assert_eq!(visible.paths, ["@visible"]);
+        for (request, query) in [(2, "hidden"), (3, "generated/hid")] {
+            service.query(request, query.as_bytes().to_vec(), None);
+            let result = until(&mut rx, |r| {
+                r.request == request && r.phase == SearchPhase::Complete
+            })
+            .await;
+            assert!(
+                result.paths.is_empty(),
+                "unexpected matches for {query}: {:?}",
+                result.paths
+            );
+        }
+
+        // Explicit tags resolve files directly, independently of autocomplete.
+        let storage = tempfile::tempdir().unwrap();
+        let files =
+            crate::file_tags::capture(root.path(), storage.path(), "@generated/hidden").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].inline.as_deref(), Some("x"));
         drop(service);
         while rx.changed().await.is_ok() {}
 
         fs::write(cache_path(root.path(), cache.path()), "broken").unwrap();
         let recovered = Service::open(root.path().into(), cache.path().into()).unwrap();
         let mut rx = recovered.subscribe();
-        recovered.query(1, b"vis".to_vec(), None, false);
-        until(&mut rx, |r| {
-            r.request == 1 && r.phase == SearchPhase::Complete && r.paths == ["@visible"]
+        recovered.query(1, b"vis".to_vec(), None);
+        let result = until(&mut rx, |r| {
+            r.request == 1 && r.phase == SearchPhase::Complete
         })
         .await;
+        assert_eq!(result.paths, ["@visible"]);
     }
 
     #[tokio::test]
@@ -1512,8 +1323,8 @@ mod tests {
         fs::create_dir(root.path().join("empty")).unwrap();
         let service = Service::open(root.path().into(), cache.path().into()).unwrap();
         let mut rx = service.subscribe();
-        service.query(1, b"wrong".to_vec(), None, false);
-        service.query(2, b"first".to_vec(), None, false);
+        service.query(1, b"wrong".to_vec(), None);
+        service.query(2, b"first".to_vec(), None);
         {
             loop {
                 rx.changed().await.unwrap();
@@ -1524,7 +1335,7 @@ mod tests {
                 }
             }
             fs::write(root.path().join("empty/second"), "body").unwrap();
-            service.query(3, b"second".to_vec(), None, false);
+            service.query(3, b"second".to_vec(), None);
             // No explicit refresh: an existing empty directory must be watched.
             let found_second = until(&mut rx, |r| {
                 r.request == 3
@@ -1545,7 +1356,7 @@ mod tests {
             })
             .await;
             fs::write(root.path().join("empty/third"), "body").unwrap();
-            service.query(4, b"third".to_vec(), None, false);
+            service.query(4, b"third".to_vec(), None);
             until(&mut rx, |r| {
                 r.request == 4 && r.phase != SearchPhase::Pending && r.paths == vec!["@empty/third"]
             })
@@ -1584,7 +1395,7 @@ mod tests {
         )
         .unwrap();
         let mut rx = service.subscribe();
-        service.query(1, b"tracked".to_vec(), None, false);
+        service.query(1, b"tracked".to_vec(), None);
         let found = until(&mut rx, |r| {
             r.request == 1
                 && r.phase == SearchPhase::Complete
@@ -1599,65 +1410,5 @@ mod tests {
                 && r.paths.is_empty()
         })
         .await;
-    }
-
-    #[tokio::test]
-    async fn ignored_scope_changes_keep_main_index_and_refresh_live() {
-        let root = tempfile::tempdir().unwrap();
-        let cache = private_cache_dir();
-        fs::write(
-            root.path().join(".gitignore"),
-            "generated-a/\ngenerated-b/\n",
-        )
-        .unwrap();
-        for dir in ["generated-a", "generated-b"] {
-            fs::create_dir_all(root.path().join(dir).join("nested")).unwrap();
-            fs::write(root.path().join(dir).join("nested/first"), "x").unwrap();
-        }
-        fs::write(root.path().join("visible"), "x").unwrap();
-        let service = Service::open(root.path().into(), cache.path().into()).unwrap();
-        let mut rx = service.subscribe();
-        service.query(1, b"visible".to_vec(), None, false);
-        let initial = until(&mut rx, |r| {
-            r.phase != SearchPhase::Pending && r.paths == ["@visible"]
-        })
-        .await;
-        for (request, scope) in [(2, "generated-a"), (3, "generated-b")] {
-            service.query(request, format!("{scope}/").into_bytes(), None, true);
-            let scoped = until(&mut rx, |r| {
-                r.request == request
-                    && r.phase != SearchPhase::Pending
-                    && r.paths == [format!("@{scope}/nested/first")]
-            })
-            .await;
-            assert_eq!(
-                scoped.generation, initial.generation,
-                "scope changes must not replace the main filename index"
-            );
-        }
-        // A nested ignored-directory event must update the current query live.
-        fs::write(root.path().join("generated-b/nested/second"), "x").unwrap();
-        let refreshed = until(&mut rx, |r| {
-            r.request == 3
-                && r.phase != SearchPhase::Pending
-                && r.paths == ["@generated-b/nested/first", "@generated-b/nested/second"]
-        })
-        .await;
-        assert_eq!(refreshed.generation, initial.generation);
-        service.cancel_query();
-        fs::write(root.path().join("generated-b/nested/third"), "x").unwrap();
-        service.query(4, b"generated-b/".to_vec(), None, true);
-        let reopened = until(&mut rx, |r| {
-            r.request == 4
-                && r.phase != SearchPhase::Pending
-                && r.paths
-                    == [
-                        "@generated-b/nested/first",
-                        "@generated-b/nested/second",
-                        "@generated-b/nested/third",
-                    ]
-        })
-        .await;
-        assert_eq!(reopened.generation, initial.generation);
     }
 }

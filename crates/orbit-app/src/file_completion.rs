@@ -33,7 +33,6 @@ pub enum Message {
         path: Option<String>,
     },
     Refresh,
-    Ignored,
 }
 #[derive(Default)]
 pub struct Completion {
@@ -51,7 +50,6 @@ pub struct Completion {
     request: u64,
     response: Response,
     selected: usize,
-    ignored: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Trigger {
@@ -103,7 +101,6 @@ impl Completion {
         self.dismissed = None;
         self.response = Response::default();
         self.request += 1;
-        self.ignored = false;
         if let Some(service) = &self.service {
             service.cancel_query();
         }
@@ -192,7 +189,6 @@ impl Completion {
             self.skill_rows.clear();
             self.response = Response::default();
             self.selected = 0;
-            self.ignored = false;
         }
         self.token = next;
         if self.active_query() {
@@ -252,12 +248,7 @@ impl Completion {
                 }
                 self.selected = 0;
             } else {
-                service.query(
-                    self.request,
-                    token.query.clone(),
-                    token.full_path.clone(),
-                    self.ignored,
-                );
+                service.query(self.request, token.query.clone(), token.full_path.clone());
             }
         }
     }
@@ -359,10 +350,6 @@ impl Completion {
                 } else if let Some(service) = &self.service {
                     service.refresh();
                 }
-                self.query();
-            }
-            Message::Ignored => {
-                self.ignored = !self.ignored;
                 self.query();
             }
             _ => {}
@@ -522,25 +509,6 @@ impl Completion {
         if let Some(status) = status {
             rows = rows.push(
                 container(text(status).size(LABEL_SIZE).style(theme::muted)).padding(ROW_PADDING),
-            );
-        }
-        if !self.picking_skill()
-            && self
-                .token
-                .as_ref()
-                .is_some_and(|(_, _, token)| token.query.contains(&b'/'))
-        {
-            rows = rows.push(
-                theme::button(
-                    text(if self.ignored {
-                        "Hide ignored"
-                    } else {
-                        "Include ignored directory"
-                    })
-                    .size(11),
-                )
-                .on_press(Message::Ignored)
-                .style(theme::text_button),
             );
         }
         let mut panel = row![rows].spacing(4);

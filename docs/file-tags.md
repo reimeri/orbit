@@ -31,14 +31,12 @@ A fork draft is the exception: original file tags reuse their captured snapshots
 This applies to first messages, ordinary messages and steering. The authored text
 is unchanged in the transcript; a small manifest records each captured file's name
 and exact byte size, with thumbnails for supported images. A tag that does not resolve
-to a readable regular file inside the workspace (for example, `@missing` or a Git
-diff’s `@@`) stays plain text without blocking the message or its other attachments.
+to a readable regular file (for example, `@missing` or a Git diff’s `@@`) stays plain
+text without blocking the message or its other attachments.
 
-- Paths are workspace-relative. Absolute paths and `..` components are rejected.
-- Linux `openat2(BENEATH | NO_MAGICLINKS)` enforces containment while opening, not
-  just during an earlier pathname check. Relative symlinks resolving inside the workspace can be used manually;
-  absolute and escaping symlinks are rejected. Only regular files are accepted, with nonblocking
-  opening so FIFOs cannot hang submission.
+- Explicit tags resolve directly, independently of autocomplete. You can type an
+  ignored file’s path (e.g. `@target/build.log`), follow symlinks, or use absolute
+  or parent-relative paths. Relative paths start at the workspace root.
 - Repeated references to the same file version attach once, in first-mention order.
   A fork can include both saved and newer bytes when the original file has changed.
 - The current shared policy in `file_tags.rs` inlines at most **64 KiB per text file**
@@ -99,20 +97,15 @@ and strips internal `orbit_file` records from wire input.
 - Directory symlinks are not recursively followed. `.git`, `.orbit`, and the service's own cache
   are excluded from normal discovery. Files under the Orbit config directory,
   including managed worktrees, follow the workspace's normal ignore rules.
-- A directory-qualified query offers **Include ignored directory**. This explicit
-  opt-in uses a separately cached, descriptor-pinned directory traversal. It does
-  not change the main corpus's ignore policy or allow traversal outside the root.
-  Manually entered workspace paths can also refer to ignored files.
+- All autocomplete queries, including directory prefixes, search the same
+  ignore-aware workspace index. Typing a directory does not trigger a separate scan.
 - Path-only, versioned, private caches live under `$XDG_CACHE_HOME/orbit/files`
   (normally `~/.cache/orbit/files`). Cache identity includes root bytes and
   device/inode. Cached results are labelled provisional while live refresh runs.
   Invalid caches are rebuilt; cache write failure does not disable live search.
 - Nonrecursive watches cover indexed parent directories, discovered empty
-  directories, the active explicit ignored scope, Git/worktree metadata and
-  conventional ignore-policy locations. Changing or dismissing the scope updates
-  only its watch extension, without rebuilding the main filename index or rewriting
-  its cache. Watches shared with normal discovery remain installed. Content writes
-  do not reindex filenames. Event bursts debounce for 250 ms, with a 30-second limit
+  directories, Git/worktree metadata and conventional ignore-policy locations.
+  Content writes do not reindex filenames. Event bursts debounce for 250 ms, with a 30-second limit
   on deferral during continuous changes. Manual Refresh still forces discovery.
 - The 30-second safety check no longer unconditionally rebuilds the index. With
   healthy watches it checks metadata for watched directories and ignore-policy
@@ -134,7 +127,7 @@ The snapshot construction budget is 512 MiB, accounting for arena/entry capaciti
 sort indexes and merge scratch. Exceeding it rejects the replacement, not silently
 truncates the searchable corpus; narrow the workspace or ignore generated trees.
 Watch bookkeeping has separate 8,192-path/8 MiB bounds. These are **not process RSS
-limits**: current/replacement/search-pinned/scoped snapshots, cache serialization,
+limits**: current/replacement/search-pinned snapshots, cache serialization,
 enumerator buffers, watcher internals and both LRU services can coexist. Retention
 and worker counts are bounded, but peak RSS needs workload-specific measurement.
 

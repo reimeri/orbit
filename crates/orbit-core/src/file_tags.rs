@@ -1,4 +1,4 @@
-//! Lossless file-mention syntax and immutable, workspace-contained submission snapshots.
+//! Lossless file-mention syntax and immutable submission snapshots.
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -325,7 +325,7 @@ pub fn mentions(text: &str) -> Vec<PathBuf> {
         .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)))
         .collect()
 }
-/// An unresolvable, inaccessible or out-of-workspace path is just literal text.
+/// An unresolvable or inaccessible path is just literal text.
 fn resolve_path(
     result: rustix::io::Result<rustix::fd::OwnedFd>,
 ) -> rustix::io::Result<Option<File>> {
