@@ -341,9 +341,6 @@ impl App {
             0.
         };
         let used = session.usage.input;
-        let cache = (session.usage.total_cached as f64 * 100.
-            / session.usage.total_input.max(1) as f64)
-            .round();
         let tokens = format!(
             "{} / {} tokens",
             compact_tokens(used),
@@ -375,7 +372,14 @@ impl App {
         };
         let name_width = label_width(&name).min(160.);
         let rate_label = format!("TPS: {rate:.0}");
-        let cache_label = format!("{cache:.0}% cache");
+        let cache =
+            session.usage.total_cached as f64 * 100. / session.usage.total_input.max(1) as f64;
+        let cache_label = if cache > 99. {
+            let tenths = (cache * 10.).round() as u64;
+            format!("{},{}% cache", tenths / 10, tenths % 10)
+        } else {
+            format!("{}% cache", cache.round())
+        };
         let draft = self.draft_session.is_some();
         let branch_icon_size = 12.;
         let chevron_size = 10.;
