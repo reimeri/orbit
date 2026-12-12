@@ -8,7 +8,7 @@ use iced::theme::{
     palette::{Pair, mix},
 };
 use iced::{
-    Color, Element, Theme,
+    Color, Degrees, Element, Theme, gradient,
     widget::{
         self, button as button_widget, container, markdown, overlay::menu,
         pick_list as pick_list_widget, text_editor, text_input, toggler,
@@ -528,13 +528,42 @@ pub fn secondary(theme: &Theme, status: button_widget::Status) -> button_widget:
     style
 }
 
+pub fn prompt_fade(theme: &Theme) -> container::Style {
+    let panel = colors(theme).panel;
+    // In linear RGB, fading light text into a dark panel takes more opacity.
+    let midpoint = if theme.extended_palette().is_dark {
+        0.8
+    } else {
+        0.4
+    };
+    container::background(
+        gradient::Linear::new(Degrees(180.))
+            .add_stop(0., panel.scale_alpha(0.))
+            .add_stop(0.5, panel.scale_alpha(midpoint))
+            .add_stop(1., panel.scale_alpha(0.98)),
+    )
+}
+
+pub fn prompt_divider(theme: &Theme, angle: f32) -> container::Style {
+    let c = colors(theme);
+    let line = mix(c.border, c.text, 0.06);
+    container::background(
+        gradient::Linear::new(Degrees(angle))
+            .add_stop(0., line.scale_alpha(0.15))
+            .add_stop(1., line),
+    )
+}
+
 pub fn prompt_disclosure(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
     let c = colors(theme);
-    let mut style = secondary(theme, status);
-    style.border = iced::border::rounded(20.)
-        .width(BORDER_WIDTH)
-        .color(mix(c.border, c.text, 0.25));
-    style.text_color = c.text;
+    let mut style = text_button(theme, status);
+    style.text_color = match status {
+        button_widget::Status::Hovered | button_widget::Status::Pressed => c.accent,
+        button_widget::Status::Active if theme.extended_palette().is_dark => {
+            mix(c.text, Color::WHITE, 0.45)
+        }
+        _ => c.text,
+    };
     style
 }
 

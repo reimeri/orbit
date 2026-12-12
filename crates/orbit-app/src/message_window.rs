@@ -5,6 +5,7 @@ use crate::{
     conversation_find::Paint,
     icons::Icon,
     keyed_column::keyed_column,
+    theme,
     ui::Message,
     virtual_list::List,
 };
@@ -13,7 +14,7 @@ use iced::{
     widget::{
         container,
         markdown::{self, Item},
-        responsive, row, space, text, tooltip,
+        responsive, row, space, stack, text, tooltip,
     },
 };
 use std::{
@@ -606,7 +607,7 @@ impl Prompt {
                     .max_width(600),
                     tooltip::Position::Top,
                 )
-                .style(crate::theme::card)
+                .style(theme::card)
                 .into()
             })
             .height(line_height)
@@ -711,7 +712,22 @@ impl Prompt {
             let folded = cut.as_deref().filter(|_| !view.expanded);
             let row = |i| self.row(i, folded, &attachment_view, &view);
             let body = if let Some(cut) = folded {
-                iced::widget::Column::with_children((0..=cut.row).map(row)).into()
+                let preview = iced::widget::Column::with_children((0..=cut.row).map(row));
+                // Keep the fade off questionnaire attachments, even when a
+                // single question follows the last tile before the cut.
+                let fade_lines = self
+                    .attachment_rows
+                    .range(..=cut.row)
+                    .next_back()
+                    .map_or(2, |(&tile, _)| (cut.row - tile).min(2));
+                if fade_lines == 0 {
+                    preview.into()
+                } else {
+                    let line = text::LineHeight::default().to_absolute(view.size.into());
+                    let fade = container(space::horizontal().height(fade_lines as f32 * line.0))
+                        .style(theme::prompt_fade);
+                    stack![preview, container(fade).align_bottom(Length::Fill)].into()
+                }
             } else if self.plain {
                 chat_selection::prompt_find(
                     &self.text.entry().text,
@@ -726,26 +742,31 @@ impl Prompt {
             if cut.is_none() {
                 return body;
             }
-            let (label, chevron) = if view.expanded {
-                ("Show less", Icon::ChevronUp)
+            let label = if view.expanded {
+                "Show less"
             } else {
-                ("Read more", Icon::ChevronDown)
+                "Read more"
             };
-            iced::widget::column![
-                body,
-                crate::theme::button(
-                    row![text(label).size(12), chevron.view(14.)]
-                        .spacing(6)
-                        .align_y(iced::Center)
-                )
-                .padding([5, 10])
-                .style(crate::theme::prompt_disclosure)
-                .on_press(Message::TogglePrompt(self.text.entry().id.clone()))
-            ]
-            // Lay out the rows at the same width used to count their visual lines.
-            .width(available.width)
-            .spacing(8)
-            .into()
+            let label = text(label).size(14).font(iced::Font {
+                weight: iced::font::Weight::Medium,
+                ..iced::Font::DEFAULT
+            });
+            let divider = |angle| {
+                container(space::horizontal().height(theme::BORDER_WIDTH))
+                    .style(move |theme| theme::prompt_divider(theme, angle))
+            };
+            let disclosure = theme::button(
+                row![divider(90.), label, divider(270.)]
+                    .spacing(12)
+                    .align_y(iced::Center),
+            )
+            .padding(Padding::ZERO.top(10.))
+            .style(theme::prompt_disclosure)
+            .on_press(Message::TogglePrompt(self.text.entry().id.clone()));
+            iced::widget::column![body, disclosure]
+                // Lay out the rows at the same width used to count their visual lines.
+                .width(available.width)
+                .into()
         })
         .width(if self.plain {
             Length::Shrink
