@@ -735,6 +735,9 @@ static void command(Json j) {
           {"error", err.what()}});
   }
 }
+
+// Chromium resets the stack canary in forked children that return through main (CEF #3912).
+NO_STACK_PROTECTOR
 int main(int argc, char **argv) {
   CefMainArgs args(argc, argv);
   int sub = CefExecuteProcess(args, nullptr, nullptr);
