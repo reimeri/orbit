@@ -132,10 +132,13 @@ impl Provider {
 
     fn turn_request(session: &Session, instructions: &str) -> Value {
         let mut body = request_base(session, instructions);
-        if let Some(base) = &session.effort_baseline {
-            body["reasoning"]["effort"] = json!(base.effort);
-        }
         body["tools"] = code_mode::tools(session.child.is_some(), &session.project);
+        if session.effort == crate::models::PERSISTENT {
+            body["tools"]
+                .as_array_mut()
+                .expect("tool list")
+                .push(crate::agent::persistent::clock_tools());
+        }
         body["parallel_tool_calls"] = json!(true);
         body
     }
@@ -147,7 +150,15 @@ impl Provider {
         emit: &(dyn Fn(Delta) + Send + Sync),
     ) -> Result<Response> {
         let body = Self::turn_request(session, instructions);
-        tokio::select! { biased; _ = cancel.cancelled() => bail!("Turn cancelled"), r = self.websocket_request(&session.id, body, Some(&session.input), emit) => r }
+        self.request(
+            &session.id,
+            body,
+            Some(&session.input),
+            session.persistent_deadline,
+            cancel,
+            emit,
+        )
+        .await
     }
     /// A separate, tools-disabled request: never add naming context to the conversation.
     pub(crate) async fn session_title(
@@ -167,7 +178,9 @@ impl Provider {
             "store": false,
             "prompt_cache_key": request_id,
         });
-        let response = self.request(&request_id, body, cancel, &|_| {}).await?;
+        let response = self
+            .request(&request_id, body, None, None, cancel, &|_| {})
+            .await?;
         let title = generated_text(&response.output)?;
         let title = title.trim();
         if title.is_empty() || title.chars().count() > 80 || title.chars().any(char::is_control) {
@@ -195,7 +208,17 @@ impl Provider {
                     .map(crate::project_guidance::wire_item),
             );
             input.push(json!({"type":"compaction_trigger"}));
-            match self.request(&session.id, body, cancel, &|_| {}).await {
+            match self
+                .request(
+                    &session.id,
+                    body,
+                    None,
+                    session.persistent_deadline,
+                    cancel,
+                    &|_| {},
+                )
+                .await
+            {
                 Ok(response) => {
                     account(&response);
                     anyhow::ensure!(
@@ -217,10 +240,16 @@ impl Provider {
         &self,
         session_id: &str,
         body: Value,
+        history: Option<&History<Value>>,
+        deadline: Option<chrono::DateTime<chrono::Utc>>,
         cancel: &CancellationToken,
         emit: &(dyn Fn(Delta) + Send + Sync),
     ) -> Result<Response> {
-        tokio::select! { biased; _ = cancel.cancelled() => bail!("Turn cancelled"), result = self.websocket_request(session_id, body, None, emit) => result }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Turn cancelled"),
+            result = self.websocket_request(session_id, body, history, deadline, emit) => result,
+        }
     }
 }
 fn valid_compaction(output: &[Value]) -> bool {
@@ -279,7 +308,11 @@ fn request_base(session: &Session, instructions: &str) -> Value {
     if session.fast {
         body["service_tier"] = json!("priority");
     }
-    body["reasoning"] = json!({"effort":session.effort,"summary":"auto"});
+    let effort = session.effort_baseline.as_ref().map_or_else(
+        || crate::models::provider_effort(&session.effort),
+        |base| &base.effort,
+    );
+    body["reasoning"] = json!({"effort":effort,"summary":"auto"});
     body
 }
 struct ResponseStream<'a> {

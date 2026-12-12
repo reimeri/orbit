@@ -66,7 +66,7 @@ use orbit_core::{
         limits::{AccountLimits, ResetCredit, ResetOutcome},
     },
     code_mode::ToolStop,
-    models::{MODELS, model},
+    models::{MODELS, PERSISTENT, model},
     shell::CommandStatus,
     store::{
         Catalog, Entry, EntryKind, FilingKind, NewSessionDraft, PanelShortcut, Project, Session,
@@ -4445,7 +4445,7 @@ fn compact_tokens(tokens: u64) -> String {
         )
     }
 }
-// Match the label renderer so wide glyphs also get a full-value tooltip.
+// Match ellipsized_text, including font fallback for non-ASCII labels.
 fn text_width(value: &str, size: f32) -> f32 {
     use iced::advanced::text::{Paragraph, Renderer};
     <iced::Renderer as Renderer>::Paragraph::with_text(iced::advanced::Text {
@@ -4456,7 +4456,7 @@ fn text_width(value: &str, size: f32) -> f32 {
         font: iced::Font::DEFAULT,
         align_x: Default::default(),
         align_y: iced::alignment::Vertical::Top,
-        shaping: text::Shaping::Basic,
+        shaping: text::Shaping::default(),
         wrapping: text::Wrapping::None,
     })
     .min_width()
@@ -4701,6 +4701,7 @@ fn effort_name(effort: &str) -> &'static str {
         "high" => "High",
         "xhigh" => "Extra High",
         "max" => "Max",
+        PERSISTENT => "Persistent",
         _ => unreachable!("catalog effort"),
     }
 }

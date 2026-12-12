@@ -150,7 +150,7 @@ async fn model_defaults_footer_fast_and_retired_session_recovery_persist() {
     let mut app = app();
     let h = app.harness.as_ref().unwrap().clone();
     let luna_effort = LUNA.efforts[LUNA.efforts.len() / 2];
-    let astra_effort = *ASTRA.efforts.last().unwrap();
+    let astra_effort = PERSISTENT;
     let next_effort = LUNA
         .efforts
         .iter()
@@ -173,6 +173,7 @@ async fn model_defaults_footer_fast_and_retired_session_recovery_persist() {
     dispatch(&mut app, Message::ApplySettings).await;
     let (catalog, _, _) = h.store.load().unwrap();
     assert_eq!(catalog.settings.model, ASTRA.id);
+    assert_eq!(catalog.settings.models[ASTRA.family].effort, astra_effort);
     assert!(catalog.settings.models[ASTRA.family].fast);
 
     dispatch(&mut app, Message::Create(PathBuf::from("/models"))).await;

@@ -74,3 +74,31 @@ This uses local fixtures, not a live subscription.
 The [reasoning guide](https://developers.openai.com/api/docs/guides/reasoning#change-reasoning-mid-conversation)
 specifies that the response echoes the request-level effort, not the effective
 effort. The fixture checks the request sequence, not live model acceptance or speed.
+
+## Persistent mode
+
+Astra’s **Persistent** selection is saved as `persistent`. Orbit follows the
+[Codex inference mapping](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/openai_models/reasoning_effort.rs):
+the corresponding wire effort is `disabled`, whether in the initial request or
+an ordered `configuration_update`. Switching modes changes the available tools
+and instructions, so Orbit sends a full request with the updated history.
+Orbit does not request the [public API beta](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+or its hosted clock.
+
+Like [Codex](https://github.com/openai/codex/blob/main/codex-rs/core/src/session/time_reminder.rs),
+Orbit provides UTC reminders and a local clock. The `clock` namespace exposes
+`curr_time()` and `sleep({duration_ms})`. New input (including steering and child
+results) interrupts sleep. You can also stop the sleep tool or the whole turn.
+
+A new user turn or child assignment gets a 24-hour budget. Steering, automatic
+child wakeups, reconnects and compaction do not extend it. After compaction
+Orbit sends the current time and the same cutoff again. This is a limit on
+starting new steps, not a timer that kills running commands. When the budget
+expires, send a message to continue from saved progress. Closing Orbit stops
+the work; it does not run remotely in the background.
+
+Run `nix develop --command cargo test --locked -p orbit-core persistent` for
+local checks. For an authorized live check, select Astra → Persistent, ask it
+to read the clock and wait, then send another message while it sleeps. Check
+that it responds to the new input and that switching back to a fixed effort
+works in the same conversation.

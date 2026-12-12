@@ -4,6 +4,7 @@ mod lifecycle;
 pub use lifecycle::DeletionCommitted;
 mod naming;
 pub mod notifications;
+pub(crate) mod persistent;
 pub mod subagents;
 mod turn;
 use crate::{

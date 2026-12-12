@@ -208,7 +208,7 @@ impl CodeMode {
                 let _live = calls.register(id.to_owned(), &stop);
                 self.wait_cell(input, cancel, &stop)
             }
-            _ => bail!("Unknown tool {name}; only exec and wait are top-level tools"),
+            _ => bail!("Unknown code-mode tool {name}; use exec or wait"),
         }
     }
     fn exec_cell(

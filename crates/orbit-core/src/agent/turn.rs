@@ -73,6 +73,7 @@ impl Harness {
             // token between publishing a running turn and installing its token.
             let generation = conversation.turn_generation.fetch_add(1, Ordering::AcqRel) + 1;
             state.reconcile_model(&settings);
+            state.start_budget(chrono::Utc::now());
             state.unchecked_completion = false;
             // All starts, including automatic child-completion wakeups, return
             // the conversation to the main list before publishing active work.
@@ -227,7 +228,9 @@ impl Harness {
         runtime.spawn(async move {
             let result = async {
                 let instructions = harness.prepare_context(&conversation, &cancel).await?;
-                let snapshot = conversation.snapshot();
+                let mut snapshot = conversation.snapshot();
+                // This user-requested operation is outside the previous turn's budget.
+                snapshot.persistent_deadline = None;
                 harness
                     .compact_context(&conversation, &snapshot, &instructions, &cancel)
                     .await
@@ -296,11 +299,12 @@ impl Harness {
             conversation.changed();
         }
         conversation.save_async().await?;
-        let (cwd, profile) = {
+        let (cwd, profile, persistent) = {
             let session = conversation.state.lock().expect("session lock");
             (
                 session.project.clone(),
                 session.child.as_ref().map(|child| child.profile),
+                session.effort == crate::models::PERSISTENT,
             )
         };
         let workspace = cwd.clone();
@@ -317,6 +321,9 @@ impl Harness {
         {
             let mut s = conversation.state.lock().expect("session lock");
             s.prepare_effort();
+            if !persistent {
+                crate::project_guidance::Fragment::Clock.apply(&mut s.input, None);
+            }
             crate::project_guidance::Fragment::Skills.apply(&mut s.input, catalog.as_deref());
             crate::project_guidance::Fragment::Project
                 .apply(&mut s.input, project_guidance.as_deref());
@@ -335,6 +342,9 @@ impl Harness {
             );
             instructions.push_str("For larger changes, run a review subagent on the diff and address its findings before handoff.\n");
             instructions.push_str(crate::questionnaire::INSTRUCTIONS);
+        }
+        if persistent {
+            instructions.push_str(persistent::INSTRUCTIONS);
         }
         Ok(instructions)
     }
@@ -364,15 +374,24 @@ impl Harness {
                 let mut s = conversation.state.lock().expect("session lock");
                 s.prepare_effort();
                 s.consume_pending();
+                s.remind_time(chrono::Utc::now())?;
                 conversation.changed();
                 s.clone()
             };
             conversation.save_async().await?;
+            // A fresh time reminder after compaction isn't new work. If the
+            // shortened context still fails, don't compact it in a loop.
+            let can_compact = compacted_size.is_none_or(|size| {
+                snapshot
+                    .input
+                    .range(size)
+                    .any(|item| !crate::project_guidance::is_fragment(item))
+            });
             // Serialized provider context includes opaque encrypted payloads, whose byte
             // size does not represent model tokens. Use the provider's reported usage.
             if snapshot.usage.input
                 > settings.context_limit * u64::from(settings.compact_percent) / 100
-                && compacted_size != Some(snapshot.input.len())
+                && can_compact
             {
                 conversation.set_status(ConversationStatus::CompactingContext);
                 conversation.changed();
@@ -413,7 +432,7 @@ impl Harness {
                             .in_progress_response
                             .as_ref()
                             .is_some_and(|response| response.items.is_empty())
-                        && compacted_size != Some(snapshot.input.len()) =>
+                        && can_compact =>
                 {
                     conversation
                         .state

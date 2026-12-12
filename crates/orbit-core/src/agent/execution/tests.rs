@@ -81,6 +81,134 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn persistent_clock_wakes_for_steering_and_survives_compaction() -> Result<()> {
+    use crate::models::{ASTRA, PERSISTENT};
+    let mut f = Fixture::new().await;
+    f.finish().await;
+    let settings = Settings::default();
+    let id = f.c.id.clone();
+    f.h.edit(&id, |s| {
+        s.select_model(ASTRA.id, &settings);
+        s.effort = PERSISTENT.into();
+    })?;
+    f.h.send(&id, "monitor", "Monitor the job".into(), settings.clone())?;
+    let first = f.request().await;
+    fn clock(body: &Value) -> Option<&Value> {
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["type"] == "namespace" && t["name"] == "clock")
+    }
+    fn cutoff(body: &Value) -> &str {
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|item| {
+                let text = item["content"].as_str()?;
+                Some(text.split_once("</current_time_reminder>")?.1.trim())
+            })
+            .expect("deadline after current time")
+    }
+    let tools = clock(&first.body).unwrap()["tools"].as_array().unwrap();
+    for name in ["curr_time", "sleep"] {
+        assert!(tools.iter().any(|tool| tool["name"] == name));
+    }
+    assert_eq!(first.body["reasoning"]["effort"], "disabled");
+    let deadline = cutoff(&first.body);
+    assert!(!deadline.is_empty());
+
+    first.reply.send(json!({"type":"response.completed", "response":{
+        "status":"completed", "usage":{"input_tokens":settings.context_limit},
+        "output":[
+            {"type":"function_call","namespace":"clock","name":"curr_time","arguments":"{}","call_id":"read"},
+            {"type":"function_call","namespace":"clock","name":"sleep","arguments":r#"{"duration_ms":3600000}"#,"call_id":"nap"}
+        ]
+    }}).to_string())?;
+    until(f.h.subscribe(), || {
+        f.c.tool_stop_state("nap").is_some() || !f.c.is_turn_active()
+    })
+    .await;
+    assert!(f.c.tool_stop_state("nap").is_some());
+    f.h.send(&id, "steer", "Check now".into(), settings.clone())?;
+    let compact = f.request().await;
+    let input = compact.body["input"].as_array().unwrap();
+    assert_eq!(input.last().unwrap()["type"], "compaction_trigger");
+    for call in ["read", "nap"] {
+        assert!(
+            input
+                .iter()
+                .any(|item| item["type"] == "function_call_output" && item["call_id"] == call)
+        );
+        assert!(matches!(
+            f.saved().entries.by_id(call).unwrap().kind,
+            EntryKind::Tool {
+                complete: true,
+                failed: false,
+                ..
+            }
+        ));
+    }
+    compact.reply.send(completed(
+        json!([{"type":"compaction","encrypted_content":"opaque"}]),
+    ))?;
+    let resumed = f.request().await;
+    assert!(clock(&resumed.body).is_some());
+    assert_eq!(resumed.body["reasoning"]["effort"], "disabled");
+    assert_eq!(cutoff(&resumed.body), deadline);
+    assert!(
+        resumed.body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["content"] == "Check now")
+    );
+    // The reminder alone must not trigger another compaction of the same context.
+    resumed
+        .reply
+        .send(json!({"type":"error","error":{"code":"context_length_exceeded"}}).to_string())?;
+    tokio::select! {
+        _ = until(f.h.subscribe(), || !f.c.is_turn_active()) => {},
+        _ = f.requests.recv() => panic!("recompacted without new work"),
+    }
+    assert_eq!(f.c.status(), ConversationStatus::NeedsAttention);
+
+    for (choice, wire) in [("high", "high"), (PERSISTENT, "disabled")] {
+        f.h.edit(&id, |s| s.effort = choice.into())?;
+        f.h.send(&id, choice, "Another task".into(), settings.clone())?;
+        let req = f.request().await;
+        assert_eq!(clock(&req.body).is_some(), choice == PERSISTENT);
+        let update = req.body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|item| item["type"] == "configuration_update")
+            .unwrap();
+        assert_eq!(update["reasoning"]["effort"], wire);
+        req.reply.send(completed(json!([])))?;
+        f.settled().await;
+    }
+    f.h.edit(&id, |s| s.select_model(crate::models::SOL.id, &settings))?;
+    f.h.send(&id, "switch", "Continue".into(), settings)?;
+    let switched = f.request().await;
+    assert!(clock(&switched.body).is_none());
+    assert_eq!(switched.body["reasoning"]["effort"], f.saved().effort);
+    assert!(
+        !switched.body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "configuration_update")
+    );
+    switched.reply.send(completed(json!([])))?;
+    f.settled().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn reasoning_drop_notices_survive_clean_continuation_and_full_replay() -> Result<()> {
     use crate::store::ReasoningDrop;
     let mut f = Fixture::new().await;

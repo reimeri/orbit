@@ -19,7 +19,7 @@ impl Calls {
         }
     }
 
-    pub(super) fn register(self: &Arc<Self>, id: String, token: &CancellationToken) -> Call {
+    pub(crate) fn register(self: &Arc<Self>, id: String, token: &CancellationToken) -> Call {
         self.tokens
             .lock()
             .expect("live calls")
@@ -53,7 +53,7 @@ impl Calls {
     }
 }
 
-pub(super) struct Call {
+pub(crate) struct Call {
     id: String,
     calls: Arc<Calls>,
 }

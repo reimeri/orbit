@@ -45,6 +45,10 @@ Current capability reference links (refreshed 2026-12-11):
 - Keep effort lists model-specific. The current catalog has low, medium, high,
   xhigh, max for Astra/Sol; Terra and Luna additionally have none. Do not carry these lists
   forward without checking the replacement models' documentation.
+  Astra also offers **Persistent** as a local selection, not a fixed effort.
+  Verify [Codex subscription mapping](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/openai_models/reasoning_effort.rs)
+  and [Orbit’s clock contract](../../../docs/responses-websocket.md#persistent-mode)
+  separately from the public Responses API beta when replacing Astra.
 - Preferences belong to **families**, not provider versions. Never discard an
   existing family's saved effort or Fast choice on an upgrade. Only a genuinely
   new family starts at Medium (or a supported effort) with Fast off.

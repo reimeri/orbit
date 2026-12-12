@@ -238,6 +238,28 @@ async fn footer_hides_whole_items_in_priority_order_without_wrapping() {
 }
 
 #[tokio::test]
+async fn persistent_picker_reserves_the_full_shaped_label_width() {
+    let app = app();
+    let mut session = Session::new("/picker".into(), &app.catalog.settings);
+    session.select_model(orbit_core::models::ASTRA.id, &app.catalog.settings);
+    session.effort = PERSISTENT.into();
+    let size = Size::new(600., 60.);
+    for fast in [false, true] {
+        session.fast = fast;
+        let picker = ui_bounds(app.model_selector(&session, false), size);
+        let (label, allocated) = &picker.labels[0];
+        let natural = ui_bounds(
+            crate::ellipsized_text::shrinking_ellipsized_text(label, 12., None),
+            size,
+        );
+        assert!(
+            allocated.width >= natural.labels[0].1.width,
+            "{label} was clipped (fast={fast})"
+        );
+    }
+}
+
+#[tokio::test]
 async fn footer_selector_outside_click_focuses_editor_and_activates_buttons() {
     use iced_runtime::{UserInterface, user_interface::Cache};
 

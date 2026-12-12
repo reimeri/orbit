@@ -49,32 +49,39 @@ impl App {
     }
 
     pub(super) fn model_selector(&self, session: &Session, running: bool) -> Element<'_, Message> {
-        let label = format!(
-            "{} {}",
-            model(&session.model).expect("catalog model").name,
-            effort_name(&session.effort)
-        );
-        let width = (text_width(&label, 12.).ceil() + 28. + if session.fast { 16. } else { 0. })
-            .min(
-                self.center_dimensions().1
-                    - 2. * self.chat_inset()
-                    - 2. * TOOLBAR_INSET
-                    - TOOLBAR_BUTTON_HEIGHT,
-            );
+        let name = model(&session.model).expect("catalog model").name;
+        let persistent = session.effort == PERSISTENT;
+        let label = if persistent {
+            name.to_owned()
+        } else {
+            format!("{name} {}", effort_name(&session.effort))
+        };
+        let gap = 4.;
+        let mut width = text_width(&label, 12.).ceil() + 28.;
         let mut contents = row![ellipsized_text(&label, 12., None)]
-            .spacing(4)
+            .spacing(gap)
             .height(Fill)
             .align_y(iced::Center);
+        if persistent {
+            let size = 16.;
+            width += gap + text_width("∞", size).ceil();
+            contents = contents.push(text("∞").size(size).line_height(1.));
+        }
         if session.fast {
+            width += gap + 12.;
             contents = contents.push(Icon::Zap.view(12.));
         }
+        let max_width = self.center_dimensions().1
+            - 2. * self.chat_inset()
+            - 2. * TOOLBAR_INSET
+            - TOOLBAR_BUTTON_HEIGHT;
         let chevron = if self.footer_menu_open {
             Icon::ChevronUp
         } else {
             Icon::ChevronDown
         };
         theme::button(contents.push(chevron.view(12.)))
-            .width(width)
+            .width(width.min(max_width))
             .height(TOOLBAR_BUTTON_HEIGHT)
             .padding([4, 6])
             .style(|theme, status| {

@@ -6,7 +6,7 @@ mod reasoning_drops;
 use crate::{
     agent::subagents::Profile,
     history::{History, Record},
-    models::{DEFAULT_MODEL, MODELS, model, saved_model},
+    models::{DEFAULT_MODEL, MODELS, model, provider_effort, saved_model},
     priority_mutex::{Priority, PriorityGuard, PriorityMutex},
 };
 use anyhow::{Context, Result, bail};
@@ -528,6 +528,9 @@ pub struct Session {
     pub model: String,
     pub effort: String,
     pub(crate) effort_baseline: Option<EffortBaseline>,
+    /// Retained for automatic child-completion wakeups, including after reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) persistent_deadline: Option<chrono::DateTime<chrono::Utc>>,
     pub fast: bool,
     #[serde(skip)]
     pub entries: History<Entry>,
@@ -593,6 +596,7 @@ impl Session {
             model: settings.model.clone(),
             effort: defaults.effort,
             effort_baseline: None,
+            persistent_deadline: None,
             fast: defaults.fast,
             entries: History::default(),
             input: History::default(),
@@ -621,6 +625,7 @@ impl Session {
 
     /// Run at the turn boundary, before appending project guidance or the user's message.
     pub(crate) fn prepare_effort(&mut self) {
+        let effort = provider_effort(&self.effort);
         let Some(base) = self
             .effort_baseline
             .as_ref()
@@ -638,7 +643,7 @@ impl Session {
             }
             self.effort_baseline = Some(EffortBaseline {
                 model: self.model.clone(),
-                effort: self.effort.clone(),
+                effort: effort.into(),
             });
             return;
         };
@@ -646,8 +651,10 @@ impl Session {
             .latest_effort_update()
             .and_then(|item| item["reasoning"]["effort"].as_str())
             .unwrap_or(&base.effort);
-        if effective != self.effort {
-            self.input.push(serde_json::json!({"type":"configuration_update","reasoning":{"effort":self.effort}}));
+        if effective != effort {
+            self.input.push(
+                serde_json::json!({"type":"configuration_update","reasoning":{"effort":effort}}),
+            );
         }
     }
 

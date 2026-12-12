@@ -224,8 +224,17 @@ impl Provider {
         session_id: &str,
         properties: Value,
         history: Option<&History<Value>>,
+        deadline: Option<chrono::DateTime<chrono::Utc>>,
         emit: &(dyn Fn(Delta) + Send + Sync),
     ) -> Result<Response> {
+        let check_deadline = || -> Result<()> {
+            anyhow::ensure!(
+                deadline.is_none_or(|end| chrono::Utc::now() < end),
+                crate::agent::persistent::EXPIRED
+            );
+            Ok(())
+        };
+        check_deadline()?;
         let mut credentials = self.auth.token(None).await?;
         let mut cached = if history.is_some() {
             self.sockets.take(session_id).await
@@ -277,6 +286,9 @@ impl Provider {
                 self.connect(session_id, &hint, &mut credentials, &mut attempts, emit)
                     .await?
             };
+            // Connecting, projecting media or waiting for retry backoff can
+            // cross the deadline. Don't dispatch another inference after it.
+            check_deadline()?;
             let sent_at = Instant::now();
             let sent = timeout(Duration::from_secs(90), send_create(&mut socket, frame))
                 .await

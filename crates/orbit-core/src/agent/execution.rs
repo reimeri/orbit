@@ -389,14 +389,20 @@ async fn execute_call(
         .as_str()
         .expect("validated tool input")
         .to_owned();
-    conversation.set_status(ConversationStatus::RunningTool(name.clone()));
-    {
+    let clock = call["namespace"] == "clock";
+    let label = if clock {
+        format!("clock.{name}")
+    } else {
+        name.clone()
+    };
+    conversation.set_status(ConversationStatus::RunningTool(label.clone()));
+    let deadline = {
         let mut session = conversation.state.lock().expect("session lock");
         session.entries.push(Entry {
             id: call_id.clone(),
             text: String::new(),
             kind: EntryKind::Tool {
-                name: name.clone(),
+                name: label,
                 input: input.clone(),
                 output: String::new(),
                 complete: false,
@@ -409,16 +415,24 @@ async fn execute_call(
             },
         });
         conversation.changed();
-    }
+        session.persistent_deadline
+    };
     conversation.save_async().await?;
-    let conv = conversation.clone();
-    let token = cancel.clone();
-    let parent = call_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        conv.code
-            .invoke(&name, &input, &parent, &token, &conv.live_calls)
-    })
-    .await?;
+    let result = if deadline.is_some_and(|end| chrono::Utc::now() >= end) {
+        Err(anyhow::anyhow!("Not executed: Persistent deadline reached"))
+    } else if clock {
+        conversation
+            .clock_call(&name, &input, &call_id, &cancel, deadline)
+            .await
+    } else {
+        let conv = conversation.clone();
+        let parent = call_id.clone();
+        tokio::task::spawn_blocking(move || {
+            conv.code
+                .invoke(&name, &input, &parent, &cancel, &conv.live_calls)
+        })
+        .await?
+    };
     let output = result.unwrap_or_else(|error| {
         let mut output = crate::media::Output::text(format!("Tool error: {error:#}"));
         output.failed = true;

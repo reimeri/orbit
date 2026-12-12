@@ -33,6 +33,18 @@ impl std::fmt::Display for Model {
     }
 }
 
+/// A reasoning selection, not a value for the provider's reasoning.effort field.
+pub const PERSISTENT: &str = "persistent";
+
+/// Codex subscription inference uses "disabled", including in configuration updates.
+pub(crate) fn provider_effort(selection: &str) -> &str {
+    match selection {
+        PERSISTENT => "disabled",
+        effort => effort,
+    }
+}
+
+const ASTRA_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", PERSISTENT];
 const STANDARD_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const EFFORTS_WITH_NONE: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
@@ -42,7 +54,7 @@ pub const ASTRA: Model = Model {
     name: "Astra",
     supports_fast: true,
     audio_input: true,
-    efforts: STANDARD_EFFORTS,
+    efforts: ASTRA_EFFORTS,
 };
 pub const SOL: Model = Model {
     id: "gpt-6.2-sol",

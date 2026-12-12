@@ -21,7 +21,9 @@ cannot delegate.
 
 ## Tools
 
-Only `exec` and `wait` are top-level Responses tools. Main conversations have
+Parent and child conversations have top-level `exec` and `wait` tools. An Astra
+profile set to [Persistent](responses-websocket.md#persistent-mode) also gets
+its own clock and deadline per assignment. Main conversations have
 three additional delegation tools on `tools`; children have shell tools, `view_image`,
 and live web search (`web__run`), but cannot generate images. Children use
 their own web conversation identity and profile model; pass source URLs, not

@@ -12,6 +12,33 @@ use orbit_core::{
 };
 
 #[derive(Clone, Copy, PartialEq)]
+struct EffortChoice<'a>(&'a str);
+
+impl std::fmt::Display for EffortChoice<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(super::effort_name(self.0))
+    }
+}
+
+fn effort_dropdown<'a>(
+    model: &orbit_core::models::Model,
+    selected: &'a str,
+    on_selected: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    theme::dropdown(
+        model
+            .efforts
+            .iter()
+            .copied()
+            .map(EffortChoice)
+            .collect::<Vec<_>>(),
+        Some(EffortChoice(selected)),
+        move |e| on_selected(e.0.into()),
+    )
+    .into()
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct DictionaryChoice<'a> {
     language: &'a str,
     missing: bool,
@@ -149,7 +176,7 @@ impl App {
 
     fn model_settings_table<'a>(&'a self) -> Column<'a, Message> {
         let colors = &self.preset().colors;
-        let effort_width = (self.panel_width() * 0.30).clamp(84., 140.);
+        let effort_width = (self.panel_width() * 0.30).clamp(108., 140.);
         let tracks = |name: Element<'a, Message>, effort, fast| {
             row![
                 container(name).width(Fill),
@@ -189,12 +216,9 @@ impl App {
             table = table
                 .push(table_row(
                     name.into(),
-                    theme::dropdown(
-                        model.efforts,
-                        Some(defaults.effort.as_str()),
-                        move |effort| Message::ModelEffort(model.family.into(), effort.into()),
-                    )
-                    .into(),
+                    effort_dropdown(model, &defaults.effort, move |effort| {
+                        Message::ModelEffort(model.family.into(), effort)
+                    }),
                     theme::switch(defaults.fast)
                         .on_toggle_maybe(
                             model
@@ -235,10 +259,9 @@ impl App {
             let model = theme::dropdown(MODELS, Some(selected), move |m| {
                 Message::SubagentModel(profile, m)
             });
-            let effort =
-                theme::dropdown(selected.efforts, Some(config.effort.as_str()), move |e| {
-                    Message::SubagentEffort(profile, e.into())
-                });
+            let effort = effort_dropdown(selected, &config.effort, move |e| {
+                Message::SubagentEffort(profile, e)
+            });
             let fast = theme::switch(config.fast).on_toggle_maybe(
                 selected
                     .supports_fast
@@ -263,7 +286,7 @@ impl App {
             } else {
                 table.push(table_row(
                     role_and_model(name.into(), model.into()),
-                    effort.into(),
+                    effort,
                     fast.into(),
                 ))
             }
