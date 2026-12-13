@@ -199,6 +199,48 @@ async fn new_session_shows_projects_and_activity_only_while_connected() {
 }
 
 #[tokio::test]
+async fn narrow_picker_keeps_add_and_project_names_clickable() {
+    let mut app = app();
+    app.account = Some("fixture account".into());
+    let mut renderer = header_renderer();
+    let size = Size::new(150., 540.);
+    let path = PathBuf::from("/work/atlas");
+    for populated in [false, true] {
+        if populated {
+            app.catalog.projects.push(Project {
+                path: path.clone(),
+                display_name: None,
+                favorite: false,
+                stashed: false,
+            });
+        }
+        let mut ui = iced_runtime::UserInterface::build(
+            app.new_session(),
+            size,
+            Default::default(),
+            &mut renderer,
+        );
+        let mut bounds = UiBounds::default();
+        ui.operate(&renderer, &mut bounds);
+        if populated {
+            let name = bounds.label("atlas");
+            assert!(name.width > 0. && name.x + name.width <= size.width);
+            assert!(
+                matches!(click_at(&mut ui, &mut renderer, name.center()).as_slice(),
+                [Message::Create(project)] if project == &path)
+            );
+        }
+        assert!(bounds.labels.iter().any(|(_, label)| {
+            label.width > 0.
+                && matches!(
+                    click_at(&mut ui, &mut renderer, label.center()).as_slice(),
+                    [Message::AddProject]
+                )
+        }));
+    }
+}
+
+#[tokio::test]
 async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
     use iced_runtime::{UserInterface, user_interface::Cache};
     let mut app = app();
@@ -212,7 +254,7 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
     .into_iter()
     .enumerate()
     .map(|(i, name)| Project {
-        path: PathBuf::from(format!("/project-{i}")),
+        path: PathBuf::from(format!("/workspace-{i}/client")),
         display_name: Some(name.into()),
         favorite: i == 1,
         stashed: i == 2,
@@ -243,12 +285,19 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
     );
     assert!(
         matches!(click_at(&mut ui, &mut renderer, beta.center()).as_slice(),
-        [Message::Create(path)] if path == Path::new("/project-1"))
+        [Message::Create(path)] if path == Path::new("/workspace-1/client"))
+    );
+    // The parent path is part of the same target, even after sorting favorites.
+    let folder = bounds.label("/workspace-0");
+    assert!(folder.x >= alpha.x + alpha.width);
+    assert!(
+        matches!(click_at(&mut ui, &mut renderer, folder.center()).as_slice(),
+        [Message::Create(path)] if path == Path::new("/workspace-0/client"))
     );
     let star = bounds.rightmost_control_at(beta.center_y());
     assert!(
         matches!(click_at(&mut ui, &mut renderer, star.center()).as_slice(),
-        [Message::Favorite(path)] if path == Path::new("/project-1"))
+        [Message::Favorite(path)] if path == Path::new("/workspace-1/client"))
     );
     let mut messages = Vec::new();
     ui.update(
@@ -261,7 +310,7 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
         &mut messages,
     );
     assert!(matches!(messages.as_slice(),
-        [Message::ProjectMenu(path, position)] if path == Path::new("/project-0") && *position == alpha.center()));
+        [Message::ProjectMenu(path, position)] if path == Path::new("/workspace-0/client") && *position == alpha.center()));
     drop(ui);
 
     dispatch(&mut app, Message::ToggleStashed).await;
@@ -270,11 +319,18 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
     );
     dispatch(
         &mut app,
-        Message::ProjectMenu(PathBuf::from("/project-2"), iced::Point::new(300., 200.)),
+        Message::ProjectMenu(
+            PathBuf::from("/workspace-2/client"),
+            iced::Point::new(300., 200.),
+        ),
     )
     .await;
     assert!(app.context_menu.is_some());
-    dispatch(&mut app, Message::StashProject(PathBuf::from("/project-2"))).await;
+    dispatch(
+        &mut app,
+        Message::StashProject(PathBuf::from("/workspace-2/client")),
+    )
+    .await;
     assert!(app.context_menu.is_none());
     assert!(!app.catalog.projects[2].stashed);
 }

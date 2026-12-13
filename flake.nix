@@ -185,6 +185,19 @@
         ORBIT_BROWSER_HOST = "${browser}/libexec/orbit/orbit-browser";
         RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
         shellHook = ''
+          # Outside NixOS the host's Vulkan manifests can reference libraries
+          # the Nix loader cannot find. Add Mesa's absolute paths, not Lavapipe.
+          if [[ ! -d /run/opengl-driver &&
+                -z "''${VK_DRIVER_FILES:-}" && -z "''${VK_ICD_FILENAMES:-}" &&
+                -z "''${VK_ADD_DRIVER_FILES:-}" ]]; then
+            for icd in ${pkgs.mesa}/share/vulkan/icd.d/*.json; do
+              [[ "$icd" == "$ORBIT_TEST_VULKAN_ICD" ]] && continue
+              VK_ADD_DRIVER_FILES="''${VK_ADD_DRIVER_FILES:+$VK_ADD_DRIVER_FILES:}$icd"
+            done
+            export VK_ADD_DRIVER_FILES
+            unset icd
+          fi
+
           # Locate this checkout even when entering from a package subdirectory.
           root="$PWD"
           while [[ ! -f "$root/patches/winit/default.nix" ]]; do

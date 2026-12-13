@@ -155,11 +155,13 @@ inside the dev shell.
   For SSH/CI use `just smoke` instead of inventing a display value.
 - **GPU startup trouble:** verify the host's Vulkan/graphics driver installation
   and Wayland session, then retry. On NixOS keep `hardware.graphics.enable` and
-  the appropriate vendor driver enabled. Re-enter `nix develop` if loader libraries
-  are missing. There is no application software fallback. Remove stale
-  `ICED_BACKEND`, `WGPU_BACKEND`, `VK_DRIVER_FILES` or `VK_ICD_FILENAMES` overrides
-  when testing normal startup; the installed wrapper supplies loaders, not a
-  machine-specific graphics driver.
+  the appropriate vendor driver enabled. On other distributions, `nix develop`
+  adds the pinned Mesa hardware drivers to Vulkan discovery unless you set
+  `VK_DRIVER_FILES`, `VK_ICD_FILENAMES` or `VK_ADD_DRIVER_FILES`. Clear stale
+  overrides (including `ICED_BACKEND` and `WGPU_BACKEND`) before re-entering the
+  shell and run `just smoke-gpu` to check the GPU. Proprietary drivers still need
+  a working host setup. The installed wrapper supplies loaders, not a
+  machine-specific graphics driver. There is no application software fallback.
 - **No Vulkan adapter for tests:** run `just test` inside `nix develop` to select
   the pinned CPU driver, or use `scripts/test-renderer.sh` for a focused Cargo
   command. Do not export its ICD selection in your normal desktop environment.
