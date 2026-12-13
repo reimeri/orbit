@@ -13,6 +13,7 @@ mod imports;
 #[cfg(any(test, feature = "staged-capture"))]
 mod marketing;
 mod modals;
+mod new_session;
 mod notes;
 mod panel_slide;
 mod panels;

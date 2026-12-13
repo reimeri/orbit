@@ -4,6 +4,11 @@ use iced::widget::column;
 use orbit_core::store::activity::{DAYS, Summary};
 
 pub(super) const WIDTH: f32 = 280.;
+pub(super) const INSET: f32 = 14.;
+
+pub(super) fn fits(width: f32) -> bool {
+    width >= 2. * INSET + WIDTH + crate::scrollbar::GUTTER
+}
 
 pub(super) fn toggle(collapsed: bool) -> Element<'static, Message> {
     let chevron = if collapsed {
