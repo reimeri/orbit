@@ -1,4 +1,5 @@
 mod account_limits;
+mod add_project;
 mod browser;
 mod capture;
 mod changes;
@@ -338,6 +339,7 @@ pub struct App {
     modal: Option<Modal>,
     modal_input: String,
     project_request: u64,
+    add_project: add_project::Picker,
     error: Option<String>,
     account: Option<String>,
     account_generation: u64,
@@ -560,6 +562,7 @@ pub enum Message {
     HideWorking(bool),
     AddProject,
     Browse,
+    ProjectPicker(add_project::Action),
     Folder(u64, Option<PathBuf>),
     ProjectResolved(u64, Result<PathBuf, String>),
     ModalInput(String),
@@ -762,6 +765,7 @@ impl App {
             modal: None,
             modal_input: String::new(),
             project_request: 0,
+            add_project: Default::default(),
             error,
             account: None,
             account_generation: 0,
@@ -1424,7 +1428,11 @@ impl App {
             self.transcript.viewport,
             self.transcript.total(),
         );
+        let adding = matches!(self.modal, Some(Modal::AddProject));
         let task = self.update_inner(message);
+        if adding && !matches!(self.modal, Some(Modal::AddProject)) {
+            self.add_project = Default::default();
+        }
         self.sync_browser();
         self.sync_notes();
         if self.right_panel == Some(RightPanel::Preview)
@@ -2672,13 +2680,10 @@ impl App {
             }
             Message::SessionEffort(value) => self.edit_session_settings(move |s| s.effort = value),
             Message::SessionFast(value) => self.edit_session_settings(move |s| s.fast = value),
-            Message::AddProject => {
-                self.project_request += 1;
-                self.modal_input = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-                self.modal = Some(Modal::AddProject);
-                return widget::operation::focus("modal-input");
-            }
+            Message::AddProject => return self.open_add_project(std::env::home_dir()),
+            Message::ProjectPicker(action) => return self.project_picker_action(action),
             Message::Browse => {
+                self.add_project.after_load.clear();
                 self.project_request += 1;
                 let request = self.project_request;
                 return Task::perform(
@@ -2696,7 +2701,7 @@ impl App {
                 if request == self.project_request
                     && matches!(self.modal, Some(Modal::AddProject)) =>
             {
-                self.modal_input = path.display().to_string()
+                return self.choose_project_folder(path);
             }
             Message::Folder(..) => {}
             Message::ProjectResolved(request, result) => {
@@ -2725,6 +2730,9 @@ impl App {
             Message::ModalInput(value) => {
                 self.project_request += 1;
                 self.modal_input = value;
+                if matches!(self.modal, Some(Modal::AddProject)) {
+                    return self.update_project_folders();
+                }
             }
             Message::Dismiss => {
                 if matches!(self.modal, Some(Modal::Quit)) {
@@ -3312,9 +3320,11 @@ impl App {
         }
         match self.modal.clone() {
             Some(Modal::AddProject) => {
+                let Some(path) = self.project_to_add() else {
+                    return Task::none();
+                };
                 self.project_request += 1;
                 let request = self.project_request;
-                let path = self.modal_input.trim().to_owned();
                 return Task::perform(
                     async move {
                         let path = tokio::fs::canonicalize(path).await.map_err(|e| {

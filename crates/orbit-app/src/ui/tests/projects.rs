@@ -485,3 +485,110 @@ async fn dismissed_project_operations_cannot_update_a_new_modal() {
     assert!(matches!(app.modal, Some(Modal::AddProject)));
     assert!(app.catalog.projects.is_empty());
 }
+
+#[tokio::test]
+async fn project_palette_completes_folders_and_adds_the_selected_target() {
+    use keyboard::key::Named;
+    let mut app = app();
+    let home = tempfile::tempdir().unwrap();
+    let work = home.path().join("Work");
+    let target = home.path().join("My project");
+    for path in [
+        &target,
+        &work,
+        &home.path().join("Artwork"),
+        &work.join(".atlas"),
+        &work.join("atlas"),
+    ] {
+        std::fs::create_dir(path).unwrap();
+    }
+    std::fs::write(home.path().join("wood.txt"), "").unwrap();
+    std::os::unix::fs::symlink(&target, work.join("atlas-web")).unwrap();
+
+    let open = app.open_add_project(Some(home.path().to_owned()));
+    drain(&mut app, open).await;
+    assert_eq!(app.modal_input, "~/");
+    dispatch(&mut app, Message::ModalInput("~/wo".into())).await;
+    dispatch(&mut app, footer_key(Named::Tab)).await;
+    assert_eq!(app.modal_input, "~/Work/");
+    dispatch(&mut app, footer_key(Named::ArrowDown)).await;
+    dispatch(&mut app, footer_key(Named::Tab)).await;
+    assert_eq!(app.modal_input, "~/Work/atlas/");
+
+    dispatch(&mut app, Message::ModalInput("~/Work/.at".into())).await;
+    let size = Size::new(860., 560.);
+    let mut renderer = header_renderer();
+    let mut cache = Default::default();
+    drive_ui_messages(
+        App::add_project_view,
+        &mut app,
+        &mut renderer,
+        &mut cache,
+        size,
+        vec![footer_key(Named::Tab)],
+    )
+    .await;
+    assert_eq!(app.modal_input, "~/Work/.atlas/");
+    dispatch(&mut app, Message::ModalInput("~/Work/at".into())).await;
+
+    // In a single input batch the focused widget publishes messages before
+    // window subscriptions. Enter must not jump ahead of the selection change.
+    let events = [Named::ArrowDown, Named::Enter].map(|key| {
+        let Message::Event(event) = footer_key(key) else {
+            unreachable!()
+        };
+        event
+    });
+    let mut messages = Vec::new();
+    iced_runtime::UserInterface::build(app.add_project_view(), size, cache, &mut renderer).update(
+        &events,
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut messages,
+    );
+    for message in messages.into_iter().chain(events.map(Message::Event)) {
+        dispatch(&mut app, message).await;
+    }
+    assert!(app.modal.is_none());
+    assert_eq!(app.catalog.projects[0].path, target);
+}
+
+#[tokio::test]
+async fn project_palette_uses_latest_input_when_directory_results_arrive_out_of_order() {
+    use keyboard::key::Named;
+    let mut app = app();
+    let home = tempfile::tempdir().unwrap();
+    for dir in ["old/apple", "new/anchor", "new/apple", "new/apple tree"] {
+        std::fs::create_dir_all(home.path().join(dir)).unwrap();
+    }
+    let open = app.open_add_project(Some(home.path().to_owned()));
+    drain(&mut app, open).await;
+    let old = app.update(Message::ModalInput("~/old/a".into()));
+    let new = app.update(Message::ModalInput("~/new/a".into()));
+    dispatch(&mut app, Message::ModalInput("~/new/ap".into())).await;
+    dispatch(&mut app, footer_key(Named::ArrowDown)).await;
+    dispatch(&mut app, footer_key(Named::Enter)).await;
+    drain(&mut app, old).await;
+    drain(&mut app, new).await;
+    assert_eq!(
+        app.catalog.projects[0].path,
+        home.path().join("new/apple tree")
+    );
+}
+
+#[tokio::test]
+async fn project_palette_can_retry_a_missing_directory_without_retyping_the_path() {
+    let mut app = app();
+    let home = tempfile::tempdir().unwrap();
+    let open = app.open_add_project(Some(home.path().to_owned()));
+    drain(&mut app, open).await;
+    dispatch(&mut app, Message::ModalInput("~/mounted/pr".into())).await;
+    std::fs::create_dir_all(home.path().join("mounted/project")).unwrap();
+    dispatch(&mut app, footer_key(keyboard::key::Named::Tab)).await;
+    dispatch(&mut app, Message::Confirm).await;
+    assert_eq!(
+        app.catalog.projects[0].path,
+        home.path().join("mounted/project")
+    );
+}

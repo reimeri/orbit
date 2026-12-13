@@ -191,11 +191,7 @@ impl App {
                     self.window_height,
                 );
             }
-            Modal::AddProject => (
-                "Add project",
-                "Choose a local folder. Commands run without approval prompts and can access files outside this folder.",
-                "Add project",
-            ),
+            Modal::AddProject => return self.add_project_view(),
             Modal::RenameProject(_) => (
                 "Rename project",
                 "Change the display name in Orbit. The folder on disk is not renamed.",
@@ -259,7 +255,7 @@ impl App {
         ]
         .spacing(18);
         match modal {
-            Modal::AddProject | Modal::Rename(_) | Modal::RenameProject(_) => {
+            Modal::Rename(_) | Modal::RenameProject(_) => {
                 content = content.push(
                     text_input("", &self.modal_input)
                         .style(theme::input)
@@ -268,13 +264,6 @@ impl App {
                         .on_submit(Message::Confirm)
                         .padding(10),
                 );
-                if matches!(modal, Modal::AddProject) {
-                    content = content.push(
-                        theme::button(Icon::FolderOpen.label("Browse folders…", 16.))
-                            .on_press(Message::Browse)
-                            .style(secondary),
-                    );
-                }
             }
             Modal::DeleteProject(path) => {
                 if let Some(project) = self.catalog.projects.iter().find(|p| p.path == *path) {

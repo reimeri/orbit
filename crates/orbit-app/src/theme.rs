@@ -343,6 +343,53 @@ pub fn input(theme: &Theme, status: text_input::Status) -> text_input::Style {
     style
 }
 
+pub fn palette_input(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: Color::TRANSPARENT.into(),
+        border: Default::default(),
+        value: colors(theme).text,
+        ..input(theme, status)
+    }
+}
+
+pub fn palette_row(
+    theme: &Theme,
+    status: button_widget::Status,
+    selected: bool,
+) -> button_widget::Style {
+    if selected {
+        primary(theme, status)
+    } else {
+        menu_button(theme, status, false)
+    }
+}
+
+pub fn palette_action(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
+    button_widget::Style {
+        border: iced::border::rounded(RADIUS_CONTROL),
+        ..button_widget::primary(theme, status)
+    }
+}
+
+pub fn keycap(theme: &Theme) -> container::Style {
+    let c = colors(theme);
+    container::Style {
+        background: Some(c.text.scale_alpha(0.04).into()),
+        border: iced::border::rounded(RADIUS_SMALL)
+            .width(BORDER_WIDTH)
+            .color(c.text.scale_alpha(0.08)),
+        ..Default::default()
+    }
+}
+
+pub fn palette_footer(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(colors(theme).secondary.into()),
+        border: iced::border::rounded(iced::border::bottom(RADIUS_SURFACE - BORDER_WIDTH)),
+        ..Default::default()
+    }
+}
+
 pub fn search_input(theme: &Theme, status: text_input::Status) -> text_input::Style {
     let c = colors(theme);
     let mut style = input(theme, status);

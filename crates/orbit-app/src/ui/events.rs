@@ -134,6 +134,20 @@ impl App {
                 {
                     return Task::none();
                 }
+                // Keep confirmation and navigation on the same ordered event stream.
+                if matches!(self.modal, Some(Modal::AddProject))
+                    && modifiers.is_empty()
+                    && let keyboard::Key::Named(key) = &key
+                {
+                    use keyboard::key::Named;
+                    match key {
+                        Named::Enter => return self.update_inner(Message::Confirm),
+                        Named::ArrowUp | Named::ArrowDown | Named::Tab => {
+                            return self.project_picker_key(*key);
+                        }
+                        _ => {}
+                    }
+                }
                 if self.worktrees.popup.is_some() {
                     return self.worktree_key(key);
                 }

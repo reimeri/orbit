@@ -18,7 +18,7 @@ use iced::{
     window,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Icon {
     Activity,
     File,
@@ -66,6 +66,11 @@ pub enum Icon {
     Check,
     Zap,
     Undo2,
+    Folder,
+    Monitor,
+    Briefcase,
+    Download,
+    CornerDownLeft,
     FolderPlus,
     FolderOpen,
     User,
@@ -145,6 +150,11 @@ impl Icon {
             Self::Clock => asset!("icons/clock.svg"),
             Self::Check => asset!("icons/check.svg"),
             Self::Undo2 => asset!("icons/undo-2.svg"),
+            Self::Folder => asset!("icons/folder.svg"),
+            Self::Monitor => asset!("icons/monitor.svg"),
+            Self::Briefcase => asset!("icons/briefcase.svg"),
+            Self::Download => asset!("icons/download.svg"),
+            Self::CornerDownLeft => asset!("icons/corner-down-left.svg"),
             Self::FolderPlus => asset!("icons/folder-plus.svg"),
             Self::User => asset!("icons/user.svg"),
             Self::FolderOpen => asset!("icons/folder-open.svg"),
