@@ -62,7 +62,13 @@ make successful assertions depend on a busy machine meeting a deadline.
 
 Keep `target/` and the same toolchain, linker (mold), profile and compiler flags
 between builds. Dev/test profiles are incremental and retain line tables, not
-full dependency debug info. Nix packaging builds do not reuse local artifacts.
+full dependency debug info. `nix flake check` builds and tests the actual release
+package, not the local `target/` tree. Nix caches compiled dependencies for both
+the binary and workspace tests separately from Orbit's sources. After a Rust
+source edit only Orbit needs recompiling; changing Cargo manifests, the lockfile,
+Cargo configuration, patched dependencies or the toolchain can trigger a cold
+build. Use `nix flake check -L` to see which crates are compiling.
+
 Use `just timings` for a Cargo timing report, a temporary `CARGO_TARGET_DIR`
 for cold measurements, or `CARGO_BUILD_JOBS=4` if memory is constrained.
 

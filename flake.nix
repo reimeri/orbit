@@ -37,13 +37,15 @@
       projectSrc = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
-          ./Cargo.toml ./Cargo.lock ./.cargo ./crates ./scripts ./patches
+          ./Cargo.toml ./Cargo.lock ./.cargo ./crates
+          ./scripts/check-quickjs-memory.sh ./patches/quickjs/bytecode-lifetime.c
+          ./scripts/smoke-wayland.sh ./scripts/test-renderer.sh
         ];
       };
       # The same generated Cargo path is used by package and formatting checks.
       # Upstream source stays in the Nix store, never in the tracked project.
-      src = pkgs.runCommand "orbit-source" { } ''
-        cp -R ${projectSrc} "$out"
+      withPatches = source: pkgs.runCommand "orbit-source" { } ''
+        cp -R ${source} "$out"
         chmod u+w "$out"
         mkdir "$out/.build-deps"
         ln -s ${patchedWinit} "$out/.build-deps/winit"
@@ -58,6 +60,7 @@
         ln -s ${patchedQuickjs.sys} "$out/.build-deps/rquickjs-sys"
         ln -s ${patchedQuickjs.core} "$out/.build-deps/rquickjs-core"
       '';
+      src = withPatches projectSrc;
       browser = import ./browser { inherit pkgs; };
       desktopItem = pkgs.makeDesktopItem {
         name = "orbit";
@@ -68,14 +71,47 @@
         terminal = false;
         categories = [ "Development" ];
       };
-      orbit = pkgs.rustPlatform.buildRustPackage {
-        pname = "orbit";
+      rustArgs = {
         version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
-        inherit src;
         cargoLock.lockFile = ./Cargo.lock;
         strictDeps = true;
         nativeBuildInputs = with pkgs; [ pkg-config mold makeWrapper ];
         buildInputs = runtimeLibraries ++ [ pkgs.sqlite ];
+      };
+      # Cache both dependency graphs: workspace tests enable extra features
+      # (notably tokio/test-util) that the shipped binary must not enable.
+      rustDeps = pkgs.rustPlatform.buildRustPackage (rustArgs // {
+        pname = "orbit-deps";
+        src = withPatches (lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            ./Cargo.toml ./Cargo.lock ./.cargo
+            ./crates/orbit-app/Cargo.toml ./crates/orbit-core/Cargo.toml
+          ];
+        });
+        preBuild = ''
+          mkdir -p crates/{orbit-app,orbit-core}/src
+          echo 'fn main() {}' > crates/orbit-app/src/main.rs
+          touch crates/orbit-core/src/lib.rs
+        '';
+        cargoTestFlags = [ "--workspace" "--no-run" ];
+        installPhase = ''
+          # Never let Cargo reuse the placeholder crates, even with Nix mtimes.
+          cargo clean --offline -p orbit -p orbit-core --release --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget}
+          mv target "$out"
+        '';
+        dontFixup = true;
+      });
+      orbit = pkgs.rustPlatform.buildRustPackage (rustArgs // {
+        pname = "orbit";
+        inherit src;
+        preBuild = ''
+          cp -R --reflink=auto ${rustDeps} target
+          chmod -R u+w target
+          # The vendor hook copies sources with fresh timestamps. Keep all
+          # cached artifacts equally fresh so build scripts stay up to date.
+          find target -exec touch -r target {} +
+        '';
         # Rendered unit tests need fonts inside the build sandbox too, not only
         # in the development shell and installed wrapper.
         FONTCONFIG_FILE = fontConfig;
@@ -93,8 +129,10 @@
           export LD_LIBRARY_PATH="${runtimePath}:''${LD_LIBRARY_PATH:-}"
         '';
         postCheck = ''
+          # Match cargoCheckHook's compiler environment so Cargo can reuse the test binary.
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="${pkgs.bash}/bin/bash $PWD/scripts/check-quickjs-memory.sh" \
-            cargo test --locked --offline --release --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget} \
+            ${pkgs.rust.envVars.setEnv} cargo test --locked --offline --release \
+              --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget} \
               --workspace --test quickjs_lifetime -- --test-threads=1
           bash scripts/check-quickjs-memory.sh
         '';
@@ -132,7 +170,7 @@
           mainProgram = "orbit";
           platforms = [ system ];
         };
-      };
+      });
     in {
       packages.${system} = {
         default = orbit;
