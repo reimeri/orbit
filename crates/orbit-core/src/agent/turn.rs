@@ -534,7 +534,6 @@ impl Harness {
                     " The server's context limit required omitting {omitted} older context items."
                 ));
             }
-            notice.push_str(" The complete transcript is preserved.");
             session.entries.push(Entry::new(EntryKind::Notice, notice));
             conversation.set_status(if manual {
                 ConversationStatus::Ready

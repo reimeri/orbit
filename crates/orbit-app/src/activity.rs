@@ -9,6 +9,8 @@ use std::{
     ops::Range,
 };
 
+pub const ENTRY_SPACING: f32 = 8.;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     Entry,
@@ -40,7 +42,7 @@ impl Row {
     }
     pub fn spacing(self, entries: &History<Entry>) -> f32 {
         match self.role() {
-            Role::Entry if !is_activity(&entries[self.source()]) => 8.,
+            Role::Entry if !is_activity(&entries[self.source()]) => ENTRY_SPACING,
             Role::Activity | Role::Working => 6.,
             _ => 2.,
         }

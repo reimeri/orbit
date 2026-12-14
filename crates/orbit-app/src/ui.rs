@@ -4164,12 +4164,17 @@ impl App {
                     .into(),
             ));
             if compacting {
+                let bubble = transcript::message_bubble(
+                    row![
+                        crate::status_circle::status_circle(true, self.tick),
+                        text(ConversationStatus::CompactingContext.to_string()).size(12),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center),
+                );
                 children.push((
                     TranscriptKey::Compacting,
-                    text(ConversationStatus::CompactingContext.to_string())
-                        .size(12)
-                        .style(theme::muted)
-                        .into(),
+                    column![bubble, space().height(activity::ENTRY_SPACING)].into(),
                 ));
             }
             let transcript = crate::keyed_column::keyed_column(children);

@@ -1,6 +1,10 @@
 use super::*;
 use iced::widget::column;
 
+pub(super) fn message_bubble<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content).padding(12).style(card).into()
+}
+
 pub(super) fn reasoning_drop_details(items: &[orbit_core::store::ReasoningDrop]) -> String {
     items
         .iter()
@@ -804,7 +808,7 @@ impl App {
                         ));
                     }
                 }
-                container(block).padding(12).style(card).into()
+                message_bubble(block)
             }
             EntryKind::Reasoning => {
                 let content: Element<'_, Message> = if let Some(markdown) =
@@ -921,7 +925,7 @@ impl App {
                     ));
                 }
                 if let EntryKind::User { steering, .. } = entry.kind {
-                    let bubble = container(content).padding(12).style(card);
+                    let bubble = message_bubble(content);
                     if steering {
                         // Blend the whole bubble, including thumbnails, into the chat background.
                         stack![
@@ -932,7 +936,7 @@ impl App {
                         ]
                         .into()
                     } else {
-                        bubble.into()
+                        bubble
                     }
                 } else {
                     container(content).padding([6, 12]).width(Fill).into()
