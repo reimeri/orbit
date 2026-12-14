@@ -108,8 +108,7 @@ fn preferred(mimes: &[String], files: bool, allow_text: bool) -> Option<(&str, F
     mimes
         .iter()
         .filter_map(|raw| {
-            let mut parts = raw.split(';');
-            let essence = parts.next()?.trim().to_ascii_lowercase();
+            let essence = raw.split(';').next()?.trim().to_ascii_lowercase();
             let (rank, format) = match essence.as_str() {
                 "x-special/gnome-copied-files" if files => (0, Format::GnomeFiles),
                 "text/uri-list" if files => (1, Format::UriList),
@@ -117,19 +116,7 @@ fn preferred(mimes: &[String], files: bool, allow_text: bool) -> Option<(&str, F
                 "image/jpeg" => (4, Format::Inline(Inline::Image)),
                 "image/webp" => (5, Format::Inline(Inline::Image)),
                 "image/gif" => (6, Format::Inline(Inline::Image)),
-                "text/plain" | "utf8_string" if allow_text => {
-                    let utf8 = parts
-                        .filter_map(|p| p.split_once('='))
-                        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("charset"))
-                        .all(|(_, v)| {
-                            matches!(
-                                v.trim().trim_matches('"').to_ascii_lowercase().as_str(),
-                                "utf-8" | "utf8" | "us-ascii"
-                            )
-                        });
-                    if !utf8 {
-                        return None;
-                    }
+                _ if allow_text && winit::platform::wayland::ClipboardOffer::is_text(raw) => {
                     (7, Format::Inline(Inline::Text))
                 }
                 mime if files => {

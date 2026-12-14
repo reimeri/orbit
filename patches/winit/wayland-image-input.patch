@@ -47,10 +47,10 @@ index 9c1a8e4..ab7e7cd 100644
 +}
 diff --git a/src/platform_impl/linux/wayland/data_device.rs b/src/platform_impl/linux/wayland/data_device.rs
 new file mode 100644
-index 0000000..e0e900b
+index 0000000..69eaaaa
 --- /dev/null
 +++ b/src/platform_impl/linux/wayland/data_device.rs
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,469 @@
 +//! Ordinary wl_data_device offers for file drops and image paste. Own dropped
 +//! offers until their transfers finish, independently of the next drag/selection.
 +mod uri_list;
@@ -124,6 +124,49 @@ index 0000000..e0e900b
 +impl ClipboardOffer {
 +    /// MIME names as advertised by the source, including parameters.
 +    pub fn mime_types(&self) -> &[String] { &self.mimes }
++
++    /// Accept plain text with a UTF-8 compatible charset.
++    pub fn is_text(mime: &str) -> bool {
++        let mut parts = mime.split(';');
++        let essence = parts.next().unwrap().trim();
++        (essence.eq_ignore_ascii_case("text/plain") || essence.eq_ignore_ascii_case("UTF8_STRING"))
++            && parts.filter_map(|p| p.split_once('='))
++                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("charset"))
++                .all(|(_, v)| matches!(v.trim().trim_matches('"').to_ascii_lowercase().as_str(),
++                    "utf-8" | "utf8" | "us-ascii"))
++    }
++
++    /// Iced needs text synchronously. Bound the wait and only return complete transfers.
++    pub fn read_text(&self) -> Option<String> {
++        use rustix::event::{poll, PollFd, PollFlags};
++        // Preserve iced's UTF-8 preference and plain-text fallback.
++        let mime = self.mimes.iter().filter(|m| Self::is_text(m))
++            .min_by_key(|m| match m.as_str() {
++                "text/plain;charset=utf-8" | "UTF8_STRING" => 0,
++                "text/plain" => 1,
++                _ => 2,
++            })?;
++        let fd = self.receive(mime).ok()?;
++        let deadline = std::time::Instant::now() + Duration::from_secs(1);
++        let mut bytes = Vec::new();
++        let mut buffer = [0; 16384];
++        loop {
++            let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
++            if poll(&mut [PollFd::new(&fd, PollFlags::IN)], remaining.as_millis() as i32).ok()? == 0 {
++                return None;
++            }
++            let n = rustix::io::read(&fd, &mut buffer).ok()?;
++            if n == 0 {
++                let text = String::from_utf8_lossy(&bytes);
++                return Some(if mime == "UTF8_STRING" {
++                    text.into_owned()
++                } else {
++                    text.replace("\r\n", "\n").replace('\r', "\n")
++                });
++            }
++            bytes.extend_from_slice(&buffer[..n]);
++        }
++    }
 +
 +    /// Request a representation. Flush explicitly: a deferred receive may run
 +    /// on a worker while the Wayland event loop is asleep.

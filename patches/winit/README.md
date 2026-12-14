@@ -15,6 +15,11 @@ on that same offer. Expired offers fail with a request to copy and paste again;
 Orbit does not read a replacement selection. Notes selects only images or UTF-8 text. Recognized raw
 file formats stream to disk; image, text and URI-list reads are bounded. No X11, helper executable or clipboard-manager protocol is involved.
 
+On Hyprland only the first data device on a connection receives the selection.
+The iced-winit `wayland-clipboard.patch` reads standard text from that same
+winit offer, leaving writes and primary selection to iced. Only synchronous
+text reads wait on the UI thread, with a one-second deadline.
+
 For a copy, `copy_clipboard_file` sets the selection during the button action,
 using the seat's input serial and an open file. It does not first read the image
 or round-trip through the storage worker. Requests from paste targets stream the

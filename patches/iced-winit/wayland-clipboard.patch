@@ -1,0 +1,11 @@
+--- a/src/clipboard.rs
++++ b/src/clipboard.rs
+@@ -54,7 +54,7 @@
+     pub fn read(&self, kind: Kind) -> Option<String> {
+         match &self.state {
+             State::Connected { clipboard, .. } => match kind {
+-                Kind::Standard => clipboard.read().ok(),
++                Kind::Standard => winit::platform::wayland::clipboard_offer()?.read_text(),
+                 Kind::Primary => clipboard.read_primary().and_then(Result::ok),
+             },
+             State::Unavailable => None,
