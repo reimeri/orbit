@@ -78,6 +78,7 @@ jobs:
           export ORBIT_TEST_VULKAN_ICD
           APPIMAGE_EXTRACT_AND_RUN=1 ../scripts/smoke-wayland.sh "./$image"
           "./$image" --appimage-extract >/dev/null
+          grep -Fxq "X-AppImage-Version=${GITHUB_REF_NAME#v}" squashfs-root/orbit.desktop
           browser=squashfs-root/usr/lib/orbit/browser
           test "$(ls -A "$browser/locales")" = en-US.pak
           readelf -SW "$browser/libcef.so" > cef-sections.txt

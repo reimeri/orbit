@@ -42,6 +42,7 @@ install -m644 packaging/appimage/runtime-LICENSE.txt "$app/usr/share/licenses/or
 # Stage the files, not their read-only Nix store directory, so cleanup can unlink them.
 install -Dm644 -t "$app/usr/share/orbit/dictionaries" "$inputs/dictionaries/"*
 install -Dm644 "$inputs/orbit.desktop" "$app/usr/share/applications/orbit.desktop"
+echo "X-AppImage-Version=$version" >> "$app/usr/share/applications/orbit.desktop"
 install -Dm644 "$inputs/orbit.png" "$app/usr/share/pixmaps/orbit.png"
 ln -s usr/share/applications/orbit.desktop "$app/orbit.desktop"
 ln -s usr/share/pixmaps/orbit.png "$app/orbit.png"
