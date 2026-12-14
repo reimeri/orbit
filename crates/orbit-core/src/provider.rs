@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 mod websocket;
+use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -20,7 +21,7 @@ pub enum RetryStatus {
     Reconnecting {
         retry: u8,
     },
-    Overloaded {
+    ServiceError {
         delay_secs: u64,
     },
     ServiceBusy {
@@ -35,8 +36,11 @@ impl std::fmt::Display for RetryStatus {
                 f,
                 "Connection interrupted; reconnecting ({retry}/{MAX_TRANSIENT_RETRIES})…"
             ),
-            Self::Overloaded { delay_secs } => {
-                write!(f, "ChatGPT is overloaded; retrying in {delay_secs}s…")
+            Self::ServiceError { delay_secs } => {
+                write!(
+                    f,
+                    "ChatGPT couldn’t process the request; retrying in {delay_secs}s…"
+                )
             }
             Self::ServiceBusy { status, delay_secs } => {
                 write!(f, "Service busy ({status}); retrying in {delay_secs}s…")
@@ -70,7 +74,7 @@ pub struct Response {
 pub(crate) enum FailureKind {
     Interrupted,
     ContextLimit,
-    Overload,
+    Transient,
     Other,
 }
 impl FailureKind {
@@ -109,6 +113,22 @@ fn diagnostic_code(body: &Value) -> Option<&str> {
         .as_str()
         .or_else(|| body["code"].as_str())
         .filter(|code| !code.is_empty())
+}
+
+fn event_status(event: &Value) -> Option<StatusCode> {
+    let status = event
+        .get("status")
+        .or_else(|| event.get("status_code"))?
+        .as_u64()?;
+    StatusCode::from_u16(u16::try_from(status).ok()?).ok()
+}
+
+fn retryable_status(status: StatusCode, code: Option<&str>) -> bool {
+    (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+        && !matches!(
+            code,
+            Some("insufficient_quota" | "invalid_request_error" | "audio_too_large")
+        )
 }
 
 fn error_details(body: &Value) -> (Option<String>, String) {
@@ -483,6 +503,10 @@ impl ResponseStream<'_> {
         }
     }
 
+    fn before_output(&self) -> bool {
+        self.first_token.is_none() && self.completed_items.is_empty()
+    }
+
     fn complete_item(
         &mut self,
         index: usize,
@@ -676,32 +700,32 @@ impl ResponseStream<'_> {
                     &event
                 };
                 let (code, message) = error_details(body);
-                let error = body.get("error").unwrap_or(body);
-                let (kind, message) = if error["code"] == "audio_too_large" {
-                    (
-                        FailureKind::Other,
-                        format!(
-                            "ChatGPT rejected the audio in context (64 MiB decoded, including earlier turns). Your session and recordings are preserved. Start a new chat with fewer or shorter clips. {message}"
-                        ),
+                let transient = event_status(&event).is_some_and(|s| retryable_status(s, code.as_deref()))
+                    || match code.as_deref() {
+                        Some("server_overloaded" | "overloaded" | "server_error" | "internal_server_error") => true,
+                        // Some Responses failures give only a message and a request ID.
+                        None => error_message(body).is_some_and(|text| {
+                            let text = text.trim();
+                            text.eq_ignore_ascii_case("Our servers are currently overloaded. Please try again later.")
+                                || text.starts_with("An error occurred while processing your request. You can retry your request")
+                        }),
+                        Some(_) => false,
+                    };
+                let kind = if !transient {
+                    FailureKind::Other
+                } else if self.before_output() {
+                    FailureKind::Transient
+                } else {
+                    // Only the agent can settle running calls and commit completed
+                    // items before asking for a new response from repaired history.
+                    FailureKind::Interrupted
+                };
+                let message = if code.as_deref() == Some("audio_too_large") {
+                    format!(
+                        "ChatGPT rejected the audio in context (64 MiB decoded, including earlier turns). Your session and recordings are preserved. Start a new chat with fewer or shorter clips. {message}"
                     )
                 } else {
-                    let overloaded = matches!(
-                        error["code"].as_str(),
-                        Some("server_overloaded" | "overloaded")
-                    ) || error_message(body).is_some_and(|text| {
-                        text.trim().eq_ignore_ascii_case(
-                            "Our servers are currently overloaded. Please try again later.",
-                        )
-                    });
-                    let kind = if overloaded {
-                        FailureKind::Overload
-                    } else {
-                        FailureKind::Other
-                    };
-                    (
-                        kind,
-                        format!("ChatGPT response failed or incomplete: {message}"),
-                    )
+                    format!("ChatGPT response failed or incomplete: {message}")
                 };
                 return Err(ProviderError {
                     kind,
@@ -801,14 +825,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn overload_retries_before_output_but_not_after_partial_or_completed_output() {
-        let overloaded = json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"Our servers are currently overloaded. Please try again later."}}});
-        let failure = format!("{overloaded}\n\n");
+    async fn transient_failures_retry_only_before_partial_or_completed_output() {
+        let overloaded = json!({"type":"response.failed","response":{"error":{"message":"Our servers are currently overloaded. Please try again later."}}});
+        let failure = json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"Processing failed"}}});
         let call = json!({"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","call_id":"c","name":"exec","input":"text(1)"}});
         let partial =
             "{\"type\":\"response.output_text.delta\",\"item_id\":\"a\",\"delta\":\"partial\"}\n\n";
         let (dir, _, provider, mut requests, server) = fixture([
-            (200, failure.clone()),
+            (200, overloaded.to_string()),
+            (200, failure.to_string()),
             (200, crate::test_support::completed(json!([]))),
             (200, format!("{call}\n\n{failure}")),
             (200, partial.into()),
@@ -822,16 +847,19 @@ mod tests {
             .await
             .unwrap();
         let original = requests.recv().await.unwrap();
-        let retry = requests.recv().await.unwrap();
-        assert_eq!(
-            original.split_once("\r\n\r\n").unwrap().1,
-            retry.split_once("\r\n\r\n").unwrap().1
-        );
+        for _ in 0..2 {
+            let retry = requests.recv().await.unwrap();
+            assert_eq!(
+                original.split_once("\r\n\r\n").unwrap().1,
+                retry.split_once("\r\n\r\n").unwrap().1
+            );
+        }
         let error = provider
             .respond(&session, "fixture", &cancel, &|_| {})
             .await
             .unwrap_err();
-        assert!(FailureKind::Overload.matches(&error), "{error:#}");
+        assert!(FailureKind::Interrupted.matches(&error), "{error:#}");
+        assert_eq!(error_code(&error), Some("server_error"));
         requests.recv().await.unwrap();
         let error = provider
             .respond(&session, "fixture", &cancel, &|_| {})
@@ -844,6 +872,29 @@ mod tests {
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn transient_failures_share_the_http_retry_budget_and_keep_the_final_error() {
+        let failure = json!({"type":"error","code":"internal_server_error"}).to_string();
+        let replies =
+            std::iter::repeat_n((503, "busy".into()), usize::from(MAX_TRANSIENT_RETRIES) - 1)
+                .chain([
+                    (200, failure),
+                    (
+                        200,
+                        json!({"type":"error","code":"server_error"}).to_string(),
+                    ),
+                ]);
+        let (dir, _, provider, _requests, server) = fixture(replies).await;
+        let session = Session::new(dir.path().into(), &crate::store::Settings::default());
+        let error = provider
+            .respond(&session, "fixture", &CancellationToken::new(), &|_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&error), Some("server_error"));
+        assert!(FailureKind::Transient.matches(&error));
+        server.await.unwrap();
     }
 
     #[tokio::test]

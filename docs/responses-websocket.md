@@ -45,6 +45,20 @@ an authorized subscription, compare frame sizes for an image prompt, its tool
 result and a later user message without logging content. Only the first frame
 should upload the original image; a new image must still be uploaded when added.
 
+## Transient provider failures
+
+Before any generated output, Orbit retries server errors and overloads on a
+fresh socket. These share the five-retry budget and exponential backoff used
+for HTTP 429 and 5xx responses. Orbit recognizes `server_error`,
+`internal_server_error`, `server_overloaded` and `overloaded`. With no code,
+it also recognizes ChatGPT's standard overload and retryable processing-error
+messages. Explicit quota exhaustion is not retried. An incomplete response
+alone is not a reason to retry.
+
+Once generation begins, even a reasoning summary counts as output. A transient
+failure then follows [stream recovery](code-mode.md#early-execution-and-recovery)
+instead of replaying the request. Stop cancels either kind of retry.
+
 ## Provider error diagnostics
 
 When a turn or compaction ends with a structured provider error code, Orbit

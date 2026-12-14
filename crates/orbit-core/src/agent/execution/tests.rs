@@ -405,6 +405,55 @@ fn result(session: &Session, id: &str) -> Option<String> {
 const HOLD: &str = "while (!load('release')) await new Promise(r => setTimeout(r, 1));";
 
 #[tokio::test]
+async fn transient_recovery_preserves_partial_reasoning_and_reuses_completed_tool_results()
+-> Result<()> {
+    let mut f = Fixture::new().await;
+    let summary = json!({"type":"response.reasoning_summary_text.delta",
+        "item_id":"rs_partial","summary_index":0,"delta":"Reviewing the fixture"});
+    let failure = json!({"type":"response.failed","response":{"error":{
+        "message":"An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists. Please include the request ID req_fixture in your message."
+    }}});
+    let first = f.request().await;
+    first.reply.send(failure.to_string())?;
+    let request = f.request().await;
+    assert_eq!(request.body["input"], first.body["input"]);
+    request.reply.send(format!("{summary}\n{failure}"))?;
+
+    let resumed = f.request().await;
+    assert!(
+        f.saved()
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.kind, EntryKind::Notice)
+                && entry.text.contains("Reviewing the fixture"))
+    );
+    assert!(!resumed.body.to_string().contains("Reviewing the fixture"));
+    let tool = call("inspect", "text('inspected fixture')");
+    resumed.reply.send(done(0, &tool))?;
+    poll_until(|| result(&f.saved(), "inspect").is_some()).await;
+    resumed
+        .reply
+        .send(json!({"type":"error","status":503,"error":{"message":"Unavailable"}}).to_string())?;
+
+    let retry = f.request().await;
+    assert!(retry.body.get("previous_response_id").is_none());
+    let history = retry.body["input"].as_array().unwrap();
+    assert!(history.contains(&tool));
+    assert!(history.iter().any(|item| {
+        item["call_id"] == "inspect"
+            && item["output"]
+                .as_str()
+                .is_some_and(|text| text.contains("inspected fixture"))
+    }));
+    assert!(!retry.body.to_string().contains("Reviewing the fixture"));
+    retry.reply.send(completed(json!([])))?;
+    f.settled().await;
+    assert_eq!(f.c.status(), ConversationStatus::Completed);
+    assert!(!f.saved().needs_attention);
+    Ok(())
+}
+
+#[tokio::test]
 async fn provider_codes_survive_repeated_failures_without_entering_chat_or_replay() -> Result<()> {
     let mut f = Fixture::new().await;
     let summary = json!({"type":"response.reasoning_summary_text.delta",
@@ -412,17 +461,19 @@ async fn provider_codes_survive_repeated_failures_without_entering_chat_or_repla
     let failure = json!({"type":"response.failed","response":{"error":{
         "code":"server_overloaded","message":"Fixture failure (server_overloaded), request ID req_123"
     }}});
-    f.request()
-        .await
-        .reply
-        .send(format!("{summary}\n{failure}"))?;
+    for _ in 0..=MAX_RECOVERIES {
+        let request = f.request().await;
+        assert!(!request.body.to_string().contains("server_overloaded"));
+        request.reply.send(format!("{summary}\n{failure}"))?;
+    }
     f.settled().await;
+    assert!(f.saved().needs_attention);
     f.h.send(&f.c.id, "retry", "Continue".into(), Settings::default())?;
     let retry = f.request().await;
     assert!(!retry.body.to_string().contains("server_overloaded"));
     retry
         .reply
-        .send(json!({"type":"error","code":"fixture_code_only"}).to_string())?;
+        .send(json!({"type":"error","status":429,"code":"insufficient_quota"}).to_string())?;
     f.settled().await;
 
     let saved = f.saved();
@@ -440,7 +491,7 @@ async fn provider_codes_survive_repeated_failures_without_entering_chat_or_repla
     assert_eq!(errors.len(), 2);
     assert_eq!(errors[0].0, "server_overloaded");
     assert!(errors[0].1.contains("req_123"));
-    assert_eq!(errors[1].0, "fixture_code_only");
+    assert_eq!(errors[1].0, "insufficient_quota");
     Ok(())
 }
 

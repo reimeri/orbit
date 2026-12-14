@@ -122,12 +122,14 @@ next invocation. Final response reconciliation does not rerun early calls. Image
 emitted by an earlier invocation are available to subsequent image-edit requests
 even before the model response finishes.
 
-On a dropped WebSocket, no more calls from that response start. A running
-invocation can finish or yield; its result is saved before reconnecting. Calls
+On a dropped WebSocket or a [transient provider failure](responses-websocket.md#transient-provider-failures)
+during generation, no more calls from that response start. A running invocation
+can finish or yield; its result is saved before reconnecting. Calls
 that never started get explicit not-executed results. Orbit opens a new socket
-and requests a new response from repaired local history (at most three times
-per turn). It does not resume partial text or redispatch old calls. Stop still
-cancels the invocation and reconnection.
+and requests a new response from repaired local history (at most three
+consecutive recovery attempts, reset by a completed response). It does not
+resume partial text or redispatch old calls. Stop still cancels the invocation
+and reconnection.
 Provider protocol errors, unaccounted-for side effects, and storage failures
 are not transport retries. Restart repair never automatically starts work.
 

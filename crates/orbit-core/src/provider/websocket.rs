@@ -2,7 +2,7 @@
 use super::*;
 use crate::history::History;
 use futures_util::{SinkExt, StreamExt};
-use reqwest::{StatusCode, header::HeaderMap};
+use reqwest::header::HeaderMap;
 use std::{collections::HashMap, sync::Mutex};
 use tokio::time::timeout;
 use tokio_tungstenite::{
@@ -95,6 +95,7 @@ impl Attempts {
     async fn rejected(
         &mut self,
         status: StatusCode,
+        code: Option<&str>,
         retry_after: Option<u64>,
         provider: &Provider,
         credentials: &mut crate::auth::Credentials,
@@ -105,9 +106,7 @@ impl Attempts {
             self.refreshed = true;
             return Ok(true);
         }
-        if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-            && self.transient < MAX_TRANSIENT_RETRIES
-        {
+        if retryable_status(status, code) && self.transient < MAX_TRANSIENT_RETRIES {
             let delay_secs = retry_after.unwrap_or(1 << self.transient).min(30);
             self.transient += 1;
             emit(Delta::Retrying(RetryStatus::ServiceBusy {
@@ -191,16 +190,28 @@ impl Provider {
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse().ok());
+                // A failed diagnostic read must not block recovery from the status.
+                let bytes = response.bytes().await;
+                let body = bytes
+                    .as_ref()
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(b).ok());
                 if attempts
-                    .rejected(status, retry_after, self, credentials, emit)
+                    .rejected(
+                        status,
+                        body.as_ref().and_then(diagnostic_code),
+                        retry_after,
+                        self,
+                        credentials,
+                        emit,
+                    )
                     .await?
                 {
                     continue;
                 }
-                let bytes = response.bytes().await?;
-                let (code, error) = match serde_json::from_slice(&bytes) {
-                    Ok(v) => error_details(&v),
-                    Err(_) => (None, crate::output::preserve_bytes(&bytes, 500)),
+                let (code, error) = match body {
+                    Some(v) => error_details(&v),
+                    None => (None, crate::output::preserve_bytes(&bytes?, 500)),
                 };
                 if status == StatusCode::UNAUTHORIZED {
                     return Err(login_rejected(code));
@@ -323,8 +334,7 @@ impl Provider {
                 ..ResponseStream::new(sent_at)
             };
             loop {
-                let before_output =
-                    stream.first_token.is_none() && stream.completed_items.is_empty();
+                let before_output = stream.before_output();
                 let msg = match timeout(Duration::from_secs(120), socket.next()).await {
                     Ok(Some(Ok(msg))) if !msg.is_close() => msg,
                     Ok(Some(Err(error))) => {
@@ -362,12 +372,7 @@ impl Provider {
                     }
                     if before_output
                         && context_limit_code(&event).is_none()
-                        && let Some(status) = event
-                            .get("status")
-                            .or_else(|| event.get("status_code"))
-                            .and_then(Value::as_u64)
-                            .and_then(|n| u16::try_from(n).ok())
-                            .and_then(|n| StatusCode::from_u16(n).ok())
+                        && let Some(status) = event_status(&event)
                     {
                         let retry_after = [&event["error"]["headers"], &event["headers"]]
                             .into_iter()
@@ -376,7 +381,14 @@ impl Provider {
                             .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
                             .and_then(|(_, v)| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
                         if attempts
-                            .rejected(status, retry_after, self, &mut credentials, emit)
+                            .rejected(
+                                status,
+                                diagnostic_code(&event),
+                                retry_after,
+                                self,
+                                &mut credentials,
+                                emit,
+                            )
                             .await?
                         {
                             continue 'attempt;
@@ -411,13 +423,12 @@ impl Provider {
                     }
                     Ok(None) => {}
                     Err(error)
-                        if FailureKind::Overload.matches(&error)
-                            && before_output
+                        if FailureKind::Transient.matches(&error)
                             && attempts.transient < MAX_TRANSIENT_RETRIES =>
                     {
                         let delay_secs = 1 << attempts.transient;
                         attempts.transient += 1;
-                        emit(Delta::Retrying(RetryStatus::Overloaded { delay_secs }));
+                        emit(Delta::Retrying(RetryStatus::ServiceError { delay_secs }));
                         self.retry_delay(Duration::from_secs(delay_secs)).await;
                         continue 'attempt;
                     }
