@@ -26,6 +26,7 @@ impl Recovery {
     pub(super) async fn retry(
         &mut self,
         provider: &Provider,
+        error: anyhow::Error,
         conversation: &Arc<Conversation>,
         cancel: &CancellationToken,
     ) -> Result<()> {
@@ -34,7 +35,7 @@ impl Recovery {
                 conversation,
                 "Reconnection attempts exhausted. Saved progress is retained.".into(),
             );
-            bail!(
+            return Err(error).context(
                 "Could not keep a connection to ChatGPT. Check your network, then send a message to continue from saved progress."
             );
         }
@@ -230,7 +231,7 @@ impl Harness {
         if result.is_err() {
             let dropped = result
                 .as_ref()
-                .is_err_and(|error| error.is::<crate::provider::StreamInterrupted>())
+                .is_err_and(|error| crate::provider::FailureKind::Interrupted.matches(error))
                 && !cancel.is_cancelled();
             if !dropped {
                 work_cancel.cancel();

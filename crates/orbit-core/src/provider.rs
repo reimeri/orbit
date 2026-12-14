@@ -1,5 +1,5 @@
 use crate::{
-    auth::{Auth, safe_error},
+    auth::{Auth, error_message},
     code_mode,
     history::History,
     store::{ReasoningDrop, Session, Usage},
@@ -12,7 +12,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
-pub(crate) use websocket::StreamInterrupted;
 
 const MAX_TRANSIENT_RETRIES: u8 = 5;
 
@@ -67,29 +66,65 @@ pub struct Response {
     pub output: Vec<Value>,
     pub usage: Usage,
 }
-#[derive(Debug)]
-pub struct ContextLimit;
-impl std::fmt::Display for ContextLimit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The model's context window was exceeded")
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    Interrupted,
+    ContextLimit,
+    Overload,
+    Other,
+}
+impl FailureKind {
+    pub(crate) fn matches(self, error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<ProviderError>()
+            .is_some_and(|e| e.kind == self)
     }
 }
-impl std::error::Error for ContextLimit {}
-#[derive(Debug)]
-struct Overload(String);
-impl std::fmt::Display for Overload {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ChatGPT response failed or incomplete: {}", self.0)
-    }
-}
-impl std::error::Error for Overload {}
 
-fn is_context_limit(body: &Value) -> bool {
-    matches!(
-        body["error"]["code"].as_str(),
-        Some("context_length_exceeded" | "context_window_exceeded")
-    )
+#[derive(Debug)]
+struct ProviderError {
+    kind: FailureKind,
+    code: Option<String>,
+    message: String,
 }
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ProviderError {}
+
+pub(crate) fn error_code(error: &anyhow::Error) -> Option<&str> {
+    error.downcast_ref::<ProviderError>()?.code.as_deref()
+}
+
+fn context_limit_code(body: &Value) -> Option<&str> {
+    body["error"]["code"]
+        .as_str()
+        .filter(|code| matches!(*code, "context_length_exceeded" | "context_window_exceeded"))
+}
+
+fn diagnostic_code(body: &Value) -> Option<&str> {
+    body["error"]["code"]
+        .as_str()
+        .or_else(|| body["code"].as_str())
+        .filter(|code| !code.is_empty())
+}
+
+fn error_details(body: &Value) -> (Option<String>, String) {
+    let code = diagnostic_code(body);
+    let message = match (code, error_message(body)) {
+        (Some(code), Some(text)) if text.contains(code) => {
+            crate::output::preserve_text(&text.replace(code, "…"), 500)
+        }
+        (_, Some(text)) => crate::output::preserve_text(text, 500),
+        // A raw JSON fallback would leak the diagnostic into the transcript.
+        (Some(_), None) => "No error message was provided.".into(),
+        (None, None) => crate::output::preserve_text(&body.to_string(), 500),
+    };
+    (code.map(str::to_owned), message)
+}
+
 pub struct Provider {
     sockets: websocket::Sockets,
     upgrade_client: reqwest::Client,
@@ -227,7 +262,9 @@ impl Provider {
                     );
                     return Ok((response.output, start));
                 }
-                Err(error) if error.is::<ContextLimit>() && !cancel.is_cancelled() => {
+                Err(error)
+                    if FailureKind::ContextLimit.matches(&error) && !cancel.is_cancelled() =>
+                {
                     let starts = retries
                         .get_or_insert_with(|| compaction_retry_starts(&session.input).into_iter());
                     start = starts.next().ok_or(error).context("Even the smallest usable context was rejected. The transcript is preserved; start a new session to continue")?;
@@ -535,8 +572,15 @@ impl ResponseStream<'_> {
         {
             self.first_token.get_or_insert(now);
         }
-        if is_context_limit(&event) || is_context_limit(&event["response"]) {
-            return Err(ContextLimit.into());
+        if let Some(code) =
+            context_limit_code(&event).or_else(|| context_limit_code(&event["response"]))
+        {
+            return Err(ProviderError {
+                kind: FailureKind::ContextLimit,
+                code: Some(code.to_owned()),
+                message: "The model's context window was exceeded".into(),
+            }
+            .into());
         }
         match event["type"].as_str().unwrap_or("") {
             "response.output_text.delta"
@@ -631,22 +675,40 @@ impl ResponseStream<'_> {
                 } else {
                     &event
                 };
-                let message = safe_error(body);
+                let (code, message) = error_details(body);
                 let error = body.get("error").unwrap_or(body);
-                if error["code"] == "audio_too_large" {
-                    bail!(
-                        "ChatGPT rejected the audio in context (64 MiB decoded, including earlier turns). Your session and recordings are preserved. Start a new chat with fewer or shorter clips. {message}"
-                    );
+                let (kind, message) = if error["code"] == "audio_too_large" {
+                    (
+                        FailureKind::Other,
+                        format!(
+                            "ChatGPT rejected the audio in context (64 MiB decoded, including earlier turns). Your session and recordings are preserved. Start a new chat with fewer or shorter clips. {message}"
+                        ),
+                    )
+                } else {
+                    let overloaded = matches!(
+                        error["code"].as_str(),
+                        Some("server_overloaded" | "overloaded")
+                    ) || error_message(body).is_some_and(|text| {
+                        text.trim().eq_ignore_ascii_case(
+                            "Our servers are currently overloaded. Please try again later.",
+                        )
+                    });
+                    let kind = if overloaded {
+                        FailureKind::Overload
+                    } else {
+                        FailureKind::Other
+                    };
+                    (
+                        kind,
+                        format!("ChatGPT response failed or incomplete: {message}"),
+                    )
+                };
+                return Err(ProviderError {
+                    kind,
+                    code,
+                    message,
                 }
-                if matches!(
-                    error["code"].as_str(),
-                    Some("server_overloaded" | "overloaded")
-                ) || message.trim().eq_ignore_ascii_case(
-                    "Our servers are currently overloaded. Please try again later.",
-                ) {
-                    return Err(Overload(message).into());
-                }
-                bail!("ChatGPT response failed or incomplete: {message}");
+                .into());
             }
             _ => {}
         }
@@ -696,7 +758,7 @@ mod tests {
                     if final_status == 200 {
                         completed(json!([]))
                     } else {
-                        "still unauthorized".into()
+                        json!({"error":{"code":"invalid_token"}}).to_string()
                     },
                 ),
             ])
@@ -712,8 +774,9 @@ mod tests {
             if final_status == 200 {
                 result.unwrap();
             } else {
-                let error = result.unwrap_err().to_string();
-                assert!(error.contains("401"), "{error}");
+                let error = result.unwrap_err();
+                assert_eq!(error_code(&error), Some("invalid_token"));
+                assert!(error.to_string().contains("401"), "{error}");
             }
             responses.await.unwrap();
             refresh_server.await.unwrap();
@@ -768,13 +831,13 @@ mod tests {
             .respond(&session, "fixture", &cancel, &|_| {})
             .await
             .unwrap_err();
-        assert!(error.is::<Overload>(), "{error:#}");
+        assert!(FailureKind::Overload.matches(&error), "{error:#}");
         requests.recv().await.unwrap();
         let error = provider
             .respond(&session, "fixture", &cancel, &|_| {})
             .await
             .unwrap_err();
-        assert!(error.is::<StreamInterrupted>(), "{error:#}");
+        assert!(FailureKind::Interrupted.matches(&error), "{error:#}");
         requests.recv().await.unwrap();
         assert!(matches!(
             requests.try_recv(),
@@ -855,7 +918,7 @@ mod tests {
             .compact(&session, "fixture", &CancellationToken::new(), &|_| {})
             .await
             .unwrap_err();
-        assert!(error.is::<ContextLimit>());
+        assert!(FailureKind::ContextLimit.matches(&error));
         server.await.unwrap();
         for first in ["old", "latest"] {
             let request = requests.recv().await.unwrap();

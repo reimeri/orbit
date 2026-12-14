@@ -405,6 +405,46 @@ fn result(session: &Session, id: &str) -> Option<String> {
 const HOLD: &str = "while (!load('release')) await new Promise(r => setTimeout(r, 1));";
 
 #[tokio::test]
+async fn provider_codes_survive_repeated_failures_without_entering_chat_or_replay() -> Result<()> {
+    let mut f = Fixture::new().await;
+    let summary = json!({"type":"response.reasoning_summary_text.delta",
+        "item_id":"rs_fixture","summary_index":0,"delta":"Reviewing results"});
+    let failure = json!({"type":"response.failed","response":{"error":{
+        "code":"server_overloaded","message":"Fixture failure (server_overloaded), request ID req_123"
+    }}});
+    f.request()
+        .await
+        .reply
+        .send(format!("{summary}\n{failure}"))?;
+    f.settled().await;
+    f.h.send(&f.c.id, "retry", "Continue".into(), Settings::default())?;
+    let retry = f.request().await;
+    assert!(!retry.body.to_string().contains("server_overloaded"));
+    retry
+        .reply
+        .send(json!({"type":"error","code":"fixture_code_only"}).to_string())?;
+    f.settled().await;
+
+    let saved = f.saved();
+    let errors: Vec<_> = saved
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            let EntryKind::ProviderError { code } = &entry.kind else {
+                return None;
+            };
+            assert!(!entry.text.contains(code));
+            Some((code.as_str(), &entry.text))
+        })
+        .collect();
+    assert_eq!(errors.len(), 2);
+    assert_eq!(errors[0].0, "server_overloaded");
+    assert!(errors[0].1.contains("req_123"));
+    assert_eq!(errors[1].0, "fixture_code_only");
+    Ok(())
+}
+
+#[tokio::test]
 async fn context_limit_recovery_keeps_the_request_and_later_steering_in_order() {
     let mut f = Fixture::new().await;
     f.finish().await;
@@ -1112,6 +1152,9 @@ async fn dropped_partial_output_retries_from_history_until_stopped_or_exhausted(
                 retries += 1;
                 assert_eq!(retry.body["input"], original);
                 assert!(retry.body.get("previous_response_id").is_none());
+                if retries == MAX_RECOVERIES {
+                    retry.reply.send(json!({"type":"error","error":{"code":"websocket_connection_limit_reached"}}).to_string()).unwrap();
+                }
                 drop(retry);
             }
         }
@@ -1120,6 +1163,12 @@ async fn dropped_partial_output_retries_from_history_until_stopped_or_exhausted(
         assert_eq!(retries, if stop { 0 } else { MAX_RECOVERIES });
         let saved = f.saved();
         assert_eq!(saved.needs_attention, !stop);
+        if !stop {
+            assert!(
+                saved.entries.iter().any(|entry| matches!(&entry.kind,
+                EntryKind::ProviderError { code } if code == "websocket_connection_limit_reached"))
+            );
+        }
         assert_eq!(
             f.c.status(),
             if stop {

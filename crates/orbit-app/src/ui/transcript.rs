@@ -763,7 +763,9 @@ impl App {
             EntryKind::Notice if activity::subagent_notice(entry).is_some() => {
                 self.subagent_notice_view(entry, index)
             }
-            EntryKind::Notice | EntryKind::ReasoningDrops { .. } => {
+            EntryKind::Notice
+            | EntryKind::ProviderError { .. }
+            | EntryKind::ReasoningDrops { .. } => {
                 let mut block = column![chat_selection::plain(
                     &entry.text,
                     12.,

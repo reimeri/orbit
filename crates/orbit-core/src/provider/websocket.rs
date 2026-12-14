@@ -12,14 +12,25 @@ use tokio_tungstenite::{
 
 type Socket = WebSocketStream<reqwest::Upgraded>;
 
-#[derive(Debug)]
-pub(crate) struct StreamInterrupted;
-impl std::fmt::Display for StreamInterrupted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ChatGPT connection interrupted without response.completed")
+fn interrupted(code: Option<String>) -> anyhow::Error {
+    ProviderError {
+        kind: FailureKind::Interrupted,
+        code,
+        message: "ChatGPT connection interrupted without response.completed".into(),
     }
+    .into()
 }
-impl std::error::Error for StreamInterrupted {}
+
+fn login_rejected(code: Option<String>) -> anyhow::Error {
+    ProviderError {
+        kind: FailureKind::Other,
+        code,
+        message: format!(
+            "ChatGPT rejected your login ({}). Stop running turns, then sign out and sign in again in Settings.",
+            StatusCode::UNAUTHORIZED
+        ),
+    }.into()
+}
 
 struct Checkpoint {
     socket: Socket,
@@ -89,12 +100,7 @@ impl Attempts {
         credentials: &mut crate::auth::Credentials,
         emit: &(dyn Fn(Delta) + Send + Sync),
     ) -> Result<bool> {
-        if status == StatusCode::UNAUTHORIZED {
-            if self.refreshed {
-                bail!(
-                    "ChatGPT rejected your login ({status}). Stop running turns, then sign out and sign in again in Settings."
-                );
-            }
+        if status == StatusCode::UNAUTHORIZED && !self.refreshed {
             *credentials = provider.auth.token(Some(&credentials.access_token)).await?;
             self.refreshed = true;
             return Ok(true);
@@ -192,13 +198,18 @@ impl Provider {
                     continue;
                 }
                 let bytes = response.bytes().await?;
-                let error = match serde_json::from_slice(&bytes) {
-                    Ok(v) => safe_error(&v),
-                    Err(_) => crate::output::preserve_bytes(&bytes, 500),
+                let (code, error) = match serde_json::from_slice(&bytes) {
+                    Ok(v) => error_details(&v),
+                    Err(_) => (None, crate::output::preserve_bytes(&bytes, 500)),
                 };
-                bail!(
-                    "ChatGPT WebSocket upgrade failed ({status}): {error}. Check your connection or proxy."
-                );
+                if status == StatusCode::UNAUTHORIZED {
+                    return Err(login_rejected(code));
+                }
+                return Err(ProviderError {
+                    kind: FailureKind::Other,
+                    code,
+                    message: format!("ChatGPT WebSocket upgrade failed ({status}): {error}. Check your connection or proxy."),
+                }.into());
             }
             let h = response.headers();
             if !header_token(h, "connection", "upgrade")
@@ -292,9 +303,13 @@ impl Provider {
             let sent_at = Instant::now();
             let sent = timeout(Duration::from_secs(90), send_create(&mut socket, frame))
                 .await
-                .map_err(|_| anyhow::Error::from(StreamInterrupted))
+                .map_err(|_| interrupted(None))
                 .and_then(|r| r.map_err(transport_error));
-            if reused && sent.as_ref().is_err_and(|e| e.is::<StreamInterrupted>()) {
+            if reused
+                && sent
+                    .as_ref()
+                    .is_err_and(|e| FailureKind::Interrupted.matches(e))
+            {
                 continue;
             }
             sent?;
@@ -314,13 +329,13 @@ impl Provider {
                     Ok(Some(Ok(msg))) if !msg.is_close() => msg,
                     Ok(Some(Err(error))) => {
                         let error = transport_error(error);
-                        if reused && before_output && error.is::<StreamInterrupted>() {
+                        if reused && before_output && FailureKind::Interrupted.matches(&error) {
                             continue 'attempt;
                         }
                         return Err(error);
                     }
                     _ if reused && before_output => continue 'attempt,
-                    _ => return Err(StreamInterrupted.into()),
+                    _ => return Err(interrupted(None)),
                 };
                 let event: Value = match msg {
                     Message::Text(text) => {
@@ -341,10 +356,12 @@ impl Provider {
                         if reused && before_output {
                             continue 'attempt;
                         }
-                        return Err(StreamInterrupted.into());
+                        return Err(interrupted(Some(
+                            "websocket_connection_limit_reached".into(),
+                        )));
                     }
                     if before_output
-                        && !is_context_limit(&event)
+                        && context_limit_code(&event).is_none()
                         && let Some(status) = event
                             .get("status")
                             .or_else(|| event.get("status_code"))
@@ -363,6 +380,9 @@ impl Provider {
                             .await?
                         {
                             continue 'attempt;
+                        }
+                        if status == StatusCode::UNAUTHORIZED {
+                            return Err(login_rejected(diagnostic_code(&event).map(str::to_owned)));
                         }
                     }
                 }
@@ -391,7 +411,7 @@ impl Provider {
                     }
                     Ok(None) => {}
                     Err(error)
-                        if error.is::<Overload>()
+                        if FailureKind::Overload.matches(&error)
                             && before_output
                             && attempts.transient < MAX_TRANSIENT_RETRIES =>
                     {
@@ -454,7 +474,7 @@ fn transport_error(error: Error) -> anyhow::Error {
         | Error::AlreadyClosed
         | Error::Protocol(
             tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
-        ) => StreamInterrupted.into(),
+        ) => interrupted(None),
         other => other.into(),
     }
 }

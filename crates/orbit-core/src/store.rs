@@ -394,6 +394,10 @@ pub enum EntryKind {
     },
     Reasoning,
     Notice,
+    /// Diagnostic metadata only. The visible notice is Entry::text.
+    ProviderError {
+        code: String,
+    },
     ReasoningDrops {
         items: Vec<ReasoningDrop>,
     },

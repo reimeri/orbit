@@ -425,19 +425,18 @@ fn parse_tokens(body: Value, old: Option<&Credentials>) -> Result<Credentials> {
         email,
     })
 }
-pub(crate) fn safe_error(body: &Value) -> String {
-    let text = body["error"]["message"]
+pub(crate) fn error_message(body: &Value) -> Option<&str> {
+    body["error"]["message"]
         .as_str()
         .or_else(|| body["error_description"].as_str())
-        .or_else(|| body["message"].as_str());
-    match text {
-        Some(text) => crate::output::preserve_text(text, 500),
-        None => crate::output::preserve_text(&body.to_string(), 500),
-    }
+        .or_else(|| body["message"].as_str())
 }
 pub(super) fn service_error(bytes: &[u8]) -> String {
     match serde_json::from_slice(bytes) {
-        Ok(body) => safe_error(&body),
+        Ok(body) => match error_message(&body) {
+            Some(text) => crate::output::preserve_text(text, 500),
+            None => crate::output::preserve_text(&body.to_string(), 500),
+        },
         Err(_) => crate::output::preserve_bytes(bytes, 500),
     }
 }

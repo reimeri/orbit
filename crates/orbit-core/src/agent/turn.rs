@@ -246,8 +246,8 @@ impl Harness {
                 {
                     let mut state = conversation.state.lock().expect("session lock");
                     state.needs_attention |= !cancel.is_cancelled();
-                    state.entries.push(Entry::new(
-                        EntryKind::Notice,
+                    state.entries.push(error_notice(
+                        &error,
                         format!("Could not finish manual compaction: {error:#}. The transcript is preserved."),
                     ));
                 }
@@ -412,7 +412,7 @@ impl Harness {
                     response
                 }
                 Err(error)
-                    if error.is::<crate::provider::StreamInterrupted>()
+                    if crate::provider::FailureKind::Interrupted.matches(&error)
                         && !cancel.is_cancelled() =>
                 {
                     {
@@ -420,11 +420,13 @@ impl Harness {
                         commit_progress(&mut session);
                         conversation.changed();
                     }
-                    recovery.retry(&self.provider, conversation, cancel).await?;
+                    recovery
+                        .retry(&self.provider, error, conversation, cancel)
+                        .await?;
                     continue;
                 }
                 Err(error)
-                    if error.is::<crate::provider::ContextLimit>()
+                    if crate::provider::FailureKind::ContextLimit.matches(&error)
                         && conversation
                             .state
                             .lock()

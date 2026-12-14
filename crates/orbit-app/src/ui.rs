@@ -3066,6 +3066,7 @@ impl App {
                                 }
                                 EntryKind::User { .. }
                                 | EntryKind::Notice
+                                | EntryKind::ProviderError { .. }
                                 | EntryKind::ReasoningDrops { .. } => {
                                     vec![chat_selection::Block {
                                         text: entry.text.clone(),

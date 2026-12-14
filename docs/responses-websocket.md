@@ -45,6 +45,13 @@ an authorized subscription, compare frame sizes for an image prompt, its tool
 result and a later user message without logging content. Only the first frame
 should upload the original image; a new image must still be uploaded when added.
 
+## Provider error diagnostics
+
+When a turn or compaction ends with a structured provider error code, Orbit
+stores it on that failure's transcript entry (`kind.ProviderError.code` in
+`sessions.sqlite3`). Chat and copy use only the entry's message. The code
+is not sent back to the model. Earlier notices without a code remain unchanged.
+
 ## Reasoning drop notices
 
 If OpenAI reports removing reasoning items from a normal request, Orbit adds a

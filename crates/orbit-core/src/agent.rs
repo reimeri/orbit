@@ -80,6 +80,16 @@ pub enum FilingOutcome {
     RunningCommands(FilingKind),
 }
 
+fn error_notice(error: &anyhow::Error, text: String) -> Entry {
+    let kind = match crate::provider::error_code(error) {
+        Some(code) => EntryKind::ProviderError {
+            code: code.to_owned(),
+        },
+        None => EntryKind::Notice,
+    };
+    Entry::new(kind, text)
+}
+
 pub struct Conversation {
     pub id: String,
     notifications: Arc<notifications::Notifications>,
@@ -302,7 +312,7 @@ impl Conversation {
                 } else {
                     format!("{error:#}")
                 };
-                state.entries.push(Entry::new(EntryKind::Notice, notice));
+                state.entries.push(error_notice(error, notice));
                 repair_calls(&mut state);
             }
             let submitted = self.submissions.load(Ordering::Acquire) != submission;
