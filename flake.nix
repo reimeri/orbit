@@ -34,14 +34,14 @@
       patchedIcedRuntime = import ./patches/iced-runtime { inherit pkgs; };
       patchedIcedWidget = import ./patches/iced-widget { inherit pkgs; };
       # Never copy target/ or session assets into Nix builds.
-      projectSrc = lib.fileset.toSource {
+      manifests = [
+        ./Cargo.toml ./Cargo.lock ./.cargo
+        ./crates/orbit-app/Cargo.toml ./crates/orbit-core/Cargo.toml
+      ];
+      cargoSource = files: withPatches (lib.fileset.toSource {
         root = ./.;
-        fileset = lib.fileset.unions [
-          ./Cargo.toml ./Cargo.lock ./.cargo ./crates
-          ./scripts/check-quickjs-memory.sh ./patches/quickjs/bytecode-lifetime.c
-          ./scripts/smoke-wayland.sh ./scripts/test-renderer.sh
-        ];
-      };
+        fileset = lib.fileset.unions (manifests ++ files);
+      });
       # The same generated Cargo path is used by package and formatting checks.
       # Upstream source stays in the Nix store, never in the tracked project.
       withPatches = source: pkgs.runCommand "orbit-source" { } ''
@@ -60,7 +60,7 @@
         ln -s ${patchedQuickjs.sys} "$out/.build-deps/rquickjs-sys"
         ln -s ${patchedQuickjs.core} "$out/.build-deps/rquickjs-core"
       '';
-      src = withPatches projectSrc;
+      src = cargoSource [ ./crates ];
       browser = import ./browser { inherit pkgs; };
       desktopItem = pkgs.makeDesktopItem {
         name = "orbit";
@@ -82,13 +82,7 @@
       # (notably tokio/test-util) that the shipped binary must not enable.
       rustDeps = pkgs.rustPlatform.buildRustPackage (rustArgs // {
         pname = "orbit-deps";
-        src = withPatches (lib.fileset.toSource {
-          root = ./.;
-          fileset = lib.fileset.unions [
-            ./Cargo.toml ./Cargo.lock ./.cargo
-            ./crates/orbit-app/Cargo.toml ./crates/orbit-core/Cargo.toml
-          ];
-        });
+        src = cargoSource [ ];
         preBuild = ''
           mkdir -p crates/{orbit-app,orbit-core}/src
           echo 'fn main() {}' > crates/orbit-app/src/main.rs
@@ -102,41 +96,97 @@
         '';
         dontFixup = true;
       });
+      # The vendor hook copies sources with fresh timestamps. Keep all cached
+      # artifacts equally fresh so build scripts stay up to date.
+      restore = layers: ''
+        mkdir target
+        for layer in ${lib.escapeShellArgs layers}; do
+          cp -R --reflink=auto "$layer/." target
+          chmod -R u+w target
+        done
+        find target -exec touch -r target {} +
+      '';
+      # Match cargoBuildHook even in test-only builds that skip the build phase.
+      cachedRustArgs = rustArgs // { CARGO_PROFILE_RELEASE_STRIP = "false"; };
+
+      # Resolve through the app manifest to preserve Cargo's feature unification.
+      # Test builds also cache core's test executables, but never the dummy app.
+      coreArtifacts = testFlags:
+        let testing = testFlags != null;
+        in pkgs.rustPlatform.buildRustPackage (cachedRustArgs // {
+          pname = "orbit-core-artifacts";
+          # The performance example imports app code; build examples with the real app.
+          src = cargoSource ([ ./crates/orbit-core/src ] ++ lib.optional testing ./crates/orbit-core/tests);
+          preConfigure = restore [ rustDeps ] + ''
+            mkdir -p crates/orbit-app/src
+            echo 'fn main() {}' > crates/orbit-app/src/main.rs
+          '';
+          dontBuild = testing;
+          doCheck = testing;
+          cargoTestFlags = lib.optionals testing (testFlags ++ [ "--no-run" ]);
+          installPhase = ''
+            cargo clean --offline -p orbit --release --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget}
+            # Store only the delta, not another copy of all compiled dependencies.
+            ${pkgs.rsync}/bin/rsync -rcE --compare-dest=${rustDeps} target/ "$out/"
+          '';
+          dontFixup = true;
+        });
+
+      quickjsCheck = pkgs.runCommandCC "orbit-quickjs-bytecode" {
+        nativeBuildInputs = [ pkgs.valgrind ];
+      } ''
+        mkdir -p .build-deps patches/quickjs scripts
+        ln -s ${patchedQuickjs.sys} .build-deps/rquickjs-sys
+        ln -s ${./patches/quickjs/bytecode-lifetime.c} patches/quickjs/bytecode-lifetime.c
+        ln -s ${./scripts/check-quickjs-memory.sh} scripts/check-quickjs-memory.sh
+        bash scripts/check-quickjs-memory.sh
+        touch "$out"
+      '';
+
+      workspaceTests = extraFlags:
+        let testFlags = [ "--workspace" ] ++ extraFlags;
+        in pkgs.rustPlatform.buildRustPackage (cachedRustArgs // {
+          pname = "orbit-tests";
+          inherit src;
+          dontBuild = true;
+          preConfigure = restore [ rustDeps (coreArtifacts testFlags) ];
+          # Rendered unit tests need fonts inside the build sandbox too, not only
+          # in the development shell and installed wrapper.
+          FONTCONFIG_FILE = fontConfig;
+          doCheck = true;
+          nativeCheckInputs = [ pkgs.git pkgs.valgrind pkgs.dbus pkgs.mesa ];
+          ORBIT_TEST_VULKAN_ICD = testVulkanIcd;
+          ORBIT_MEDIA_TOOLS = "${mediaTools}/bin";
+          ORBIT_PDF_TOOLS = "${pkgs.poppler-utils}/bin";
+          ORBIT_DICTIONARY_DIR = spellingData;
+          ORBIT_TEST_DICTIONARY_DIR = spellingData;
+          preCheck = ''
+            export VK_DRIVER_FILES="$ORBIT_TEST_VULKAN_ICD"
+            unset VK_ICD_FILENAMES
+            export WGPU_BACKEND=vulkan ICED_BACKEND=wgpu MESA_SHADER_CACHE_DISABLE=true
+            export LD_LIBRARY_PATH="${runtimePath}:''${LD_LIBRARY_PATH:-}"
+          '';
+          postCheck = ''
+            # Match cargoCheckHook's compiler environment so Cargo can reuse the test binary.
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="${pkgs.bash}/bin/bash ${./scripts/check-quickjs-memory.sh}" \
+              ${pkgs.rust.envVars.setEnv} cargo test --locked --offline --release \
+                --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget} \
+                ${lib.escapeShellArgs testFlags} --test quickjs_lifetime -- --test-threads=1
+          '';
+          cargoTestFlags = testFlags;
+          installPhase = "touch $out";
+          dontFixup = true;
+        });
+
       orbit = pkgs.rustPlatform.buildRustPackage (rustArgs // {
         pname = "orbit";
-        inherit src;
-        preBuild = ''
-          cp -R --reflink=auto ${rustDeps} target
-          chmod -R u+w target
-          # The vendor hook copies sources with fresh timestamps. Keep all
-          # cached artifacts equally fresh so build scripts stay up to date.
-          find target -exec touch -r target {} +
-        '';
-        # Rendered unit tests need fonts inside the build sandbox too, not only
-        # in the development shell and installed wrapper.
-        FONTCONFIG_FILE = fontConfig;
-        doCheck = true;
-        nativeCheckInputs = [ pkgs.git pkgs.valgrind pkgs.dbus pkgs.mesa ];
+        src = cargoSource [
+          ./crates/orbit-core/src ./crates/orbit-app/src
+          ./scripts/smoke-wayland.sh ./scripts/test-renderer.sh
+        ];
+        preBuild = restore [ rustDeps (coreArtifacts null) ];
+        doCheck = false;
         ORBIT_TEST_VULKAN_ICD = testVulkanIcd;
-        ORBIT_MEDIA_TOOLS = "${mediaTools}/bin";
-        ORBIT_PDF_TOOLS = "${pkgs.poppler-utils}/bin";
-        ORBIT_DICTIONARY_DIR = spellingData;
-        ORBIT_TEST_DICTIONARY_DIR = spellingData;
-        preCheck = ''
-          export VK_DRIVER_FILES="$ORBIT_TEST_VULKAN_ICD"
-          unset VK_ICD_FILENAMES
-          export WGPU_BACKEND=vulkan ICED_BACKEND=wgpu MESA_SHADER_CACHE_DISABLE=true
-          export LD_LIBRARY_PATH="${runtimePath}:''${LD_LIBRARY_PATH:-}"
-        '';
-        postCheck = ''
-          # Match cargoCheckHook's compiler environment so Cargo can reuse the test binary.
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="${pkgs.bash}/bin/bash $PWD/scripts/check-quickjs-memory.sh" \
-            ${pkgs.rust.envVars.setEnv} cargo test --locked --offline --release \
-              --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget} \
-              --workspace --test quickjs_lifetime -- --test-threads=1
-          bash scripts/check-quickjs-memory.sh
-        '';
-        cargoTestFlags = [ "--workspace" ];
         doInstallCheck = true;
         nativeInstallCheckInputs = [ pkgs.weston ];
         postInstall = ''
@@ -171,10 +221,29 @@
           platforms = [ system ];
         };
       });
+      formatting = pkgs.runCommand "orbit-formatting" {
+        nativeBuildInputs = with pkgs; [ cargo rustfmt ];
+      } ''
+        cargo fmt --manifest-path ${src}/Cargo.toml --all --check
+        touch "$out"
+      '';
     in {
       packages.${system} = {
         default = orbit;
         inherit orbit browser;
+        quickjs-check = quickjsCheck;
+        # Keep dependencies optimized; only lower optimization for our test code.
+        test-check = pkgs.runCommand "orbit-test-check" {
+          checks = [ quickjsCheck (workspaceTests [
+            "--config=profile.release.package.orbit.opt-level=0"
+            "--config=profile.release.package.orbit-core.opt-level=0"
+          ]) ];
+        } "touch $out";
+        release-check = pkgs.runCommand "orbit-release-check" {
+          checks = [ formatting quickjsCheck (workspaceTests [ ]) ];
+        } ''
+          ln -s ${orbit} "$out"
+        '';
         # Only inputs, not Nix-linked executables: the AppImage is linked on Ubuntu.
         appimage-inputs = pkgs.runCommand "orbit-appimage-inputs" { } ''
           mkdir -p "$out"
@@ -195,13 +264,8 @@
         program = "${orbit}/bin/orbit";
       };
       checks.${system} = {
-        package = orbit; # Includes unit tests and the headless Wayland window check.
-        formatting = pkgs.runCommand "orbit-formatting" {
-          nativeBuildInputs = with pkgs; [ cargo rustfmt ];
-        } ''
-          cargo fmt --manifest-path ${src}/Cargo.toml --all --check
-          touch "$out"
-        '';
+        package = orbit; # Includes the installed Wayland smoke test.
+        inherit formatting;
       };
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [

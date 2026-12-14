@@ -39,7 +39,9 @@ Run these from the repository root inside `nix develop`:
 | Need to see the UI              | `just run`                                         |
 | Renderer/Wayland changes        | `just smoke` and `just smoke-gpu`                  |
 | Before handing off a change     | `just verify`                                      |
-| Packaging/toolchain changes     | `nix flake check` and `nix run`                    |
+| Packaging or Nix changes        | `nix flake check`                                  |
+| Nix sandbox troubleshooting     | `nix build --no-link .#test-check`                 |
+| Release CI or release-only bugs | `nix build .#release-check`                        |
 | Actual performance measurements | `cargo run --locked --release`                     |
 
 `just test` selects the pinned Mesa Lavapipe CPU Vulkan driver. For a focused UI
@@ -48,10 +50,22 @@ test use `just test <test-name>` or
 `just verify` checks formatting, Clippy, workspace tests, QuickJS under
 Valgrind, and rendered frames on a private headless Weston compositor.
 Tests use temporary state and local fixtures; they do not verify login or live
-model access. The package smoke test captures and checks a real frame from the wrapped installed
-binary. The smoke and marketing recipes enable the `staged-capture` feature for
-the full fixture suite; those scenes and assets are not in the default binary.
-`just smoke-gpu` checks your desktop driver, which Lavapipe cannot validate.
+model access. The smoke and marketing recipes enable the `staged-capture`
+feature for the full fixture suite; those scenes and assets are not in the
+default binary. `just smoke-gpu` checks your desktop driver, which Lavapipe
+cannot validate.
+
+- `nix flake check` checks formatting, builds the release package and captures
+  a real frame from the wrapped installed binary. It does not run workspace
+  tests. Use `nix run` to try the package interactively.
+- `nix build --no-link .#test-check` runs the sandboxed workspace tests and
+  QuickJS memory checks. Only the two Orbit crates use optimization level 0;
+  dependencies retain release optimization.
+- `nix build .#release-check` requires the same package and formatting checks
+  as `nix flake check`, plus workspace tests at full release optimization and
+  both QuickJS memory checks. Leave it to release CI unless explicitly
+  requested or investigating a release-only failure. A local build makes
+  the checked package available at `result/bin/orbit`.
 
 Wait for events in tests, not elapsed time. Subscribe before checking a condition;
 use the notification for the state being asserted (for example, *commit* for
@@ -62,12 +76,11 @@ make successful assertions depend on a busy machine meeting a deadline.
 
 Keep `target/` and the same toolchain, linker (mold), profile and compiler flags
 between builds. Dev/test profiles are incremental and retain line tables, not
-full dependency debug info. `nix flake check` builds and tests the actual release
-package, not the local `target/` tree. Nix caches compiled dependencies for both
-the binary and workspace tests separately from Orbit's sources. After a Rust
-source edit only Orbit needs recompiling; changing Cargo manifests, the lockfile,
-Cargo configuration, patched dependencies or the toolchain can trigger a cold
-build. Use `nix flake check -L` to see which crates are compiling.
+full dependency debug info. Nix builds do not use the local `target/` tree.
+They cache compiled dependencies and then `orbit-core` separately for the app
+and tests. UI edits reuse the core build; core edits also rebuild the app.
+Changes to manifests, the lockfile, Cargo configuration, patched dependencies
+or the toolchain can trigger a cold build. Add `-L` to see what compiles.
 
 Use `just timings` for a Cargo timing report, a temporary `CARGO_TARGET_DIR`
 for cold measurements, or `CARGO_BUILD_JOBS=4` if memory is constrained.
@@ -89,11 +102,15 @@ If verification fails, the edits stay in the checkout; fix the failure and
 rerun the same command. If the push fails, retry the printed push command.
 
 The [release workflow](../.github/workflows/appimage.yml) only builds new
-version tags; the tag must be exactly `v` plus the Cargo version. It builds on
-x86_64 Ubuntu 26.04, then tests the resulting image on a fresh runner without
-Nix: it checks the embedded update feed, reconstructs the image from its zsync
-control file and a local seed, verifies the checksum, captures a window under
-Weston/Lavapipe, and tests the sandboxed CEF helper with a loopback site.
+version tags; the tag must be exactly `v` plus the Cargo version. It runs
+`nix build --no-link -L .#release-check` in parallel with the AppImage build.
+Publishing requires both the Nix check and the AppImage smoke test to pass.
+
+The workflow builds the AppImage on x86_64 Ubuntu 26.04, then tests the
+resulting image on a fresh runner without Nix. It checks the embedded update
+feed, reconstructs the image from its zsync control file and a local seed,
+verifies the checksum, captures a window under Weston/Lavapipe, and tests
+the sandboxed CEF helper with a loopback site.
 Only then does it attach the AppImage, SHA-256 file and `.AppImage.zsync` to
 the tag's GitHub Release. The embedded feed tracks GitHub's latest stable
 release in the publishing repository (`reimeri/orbit` for local builds);

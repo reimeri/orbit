@@ -11,6 +11,15 @@ permissions:
   contents: read
 
 jobs:
+  release-check:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - name: Verify the Nix package and optimized workspace tests
+        run: nix build --no-link -L .#release-check
+
   build:
     if: github.event.created && !github.event.deleted
     runs-on: ubuntu-26.04
@@ -96,7 +105,7 @@ jobs:
           grep -F "1 passed;" browser-smoke.log
 
   publish:
-    needs: [build, smoke]
+    needs: [build, smoke, release-check]
     runs-on: ubuntu-26.04
     permissions:
       contents: write

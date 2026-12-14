@@ -16,7 +16,7 @@ test *args:
 # Memory safety and leaked module references, not just successful process exit.
 test-quickjs-memory:
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="./scripts/check-quickjs-memory.sh" cargo test --locked --workspace --test quickjs_lifetime -- --test-threads=1
-    bash scripts/check-quickjs-memory.sh
+    nix build --no-link .#quickjs-check
 
 fmt:
     cargo fmt --all

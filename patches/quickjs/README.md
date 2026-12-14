@@ -61,7 +61,7 @@ The embedded fixture is compiled with the same patched engine.
 reads through the raw C API, including evaluation consuming the returned module
 value. This avoids violating the Rust loader's valid-bytecode precondition.
 The memory-check script builds this small probe against the patched engine in
-a private `/tmp` directory; it leaves artifacts for OS cleanup.
+a private temporary directory and runs it under Valgrind.
 
 Run these inside `nix develop`:
 
@@ -72,10 +72,12 @@ just verify
 nix flake check
 ```
 
-The memory check uses Cargo's executable runner (not different compiler flags)
-to run this integration target under Valgrind, followed by the C bytecode probe. Invalid reads/writes and definite
-or indirect leaks fail the command even if every Rust assertion passes. It runs
-in both `just verify` and the packaged build's checks. Possible/still-reachable
+The memory check uses Cargo's executable runner to run the Rust integration
+target under Valgrind. The C bytecode probe is a separate Nix check
+(`nix build --no-link .#quickjs-check`) cached independently of Orbit's Rust
+sources. Both checks are required by `just verify`, `nix build .#test-check`
+and `nix build .#release-check`. Invalid reads/writes and definite or indirect
+leaks fail the command even if every Rust assertion passes. Possible/still-reachable
 process-global Rust/Tokio allocations are not treated as module leaks.
 
 When revising either patch, re-enter the shell. If Cargo reuses artifacts after

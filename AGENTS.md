@@ -34,7 +34,9 @@ Otherwise do not maintain backward compatibility.
 - Prefer `cargo check --locked` for iteration and `cargo test --locked -p orbit-core` for core-only changes.
 - Preserve `target/`; do not routinely run `cargo clean`, release builds, or `nix build` in the edit loop.
 - Keep compiler flags, feature selection, and linker configuration stable. Toolchain/flag changes rebuild dependencies.
-- Run `just verify` before handoff; also run `nix flake check` when packaging changes and `just smoke-gpu` for graphics changes when a Wayland desktop is available.
+- Run `just verify` before handoff; also run `nix flake check` for packaging or Nix changes and `just smoke-gpu` for graphics changes when a Wayland desktop is available.
+- Use `nix build --no-link .#test-check` only as needed to investigate Nix sandbox failures.
+- Leave `nix build .#release-check` to release CI unless the user explicitly requests it or you are investigating a release-only failure.
 - Keep iced out of `orbit-core`. Target native Wayland only, with no X11/Xwayland backend.
 - Use `orbit` for configuration and state; do not read or migrate older directories on startup.
 
