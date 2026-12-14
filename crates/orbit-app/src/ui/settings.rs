@@ -708,9 +708,7 @@ impl App {
                     container(space().width(3).height(20))
                         .style(move |_| container::background(colors.warning)),
                     column![
-                        text("An API key is required before you can generate.")
-                            .size(13)
-                            .style(theme::muted),
+                        text("API key required.").size(13).style(theme::muted),
                         theme::button(
                             row![
                                 text("Add key in Account").size(13).color(colors.accent),

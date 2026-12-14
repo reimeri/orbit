@@ -31,17 +31,15 @@ impl Recovery {
         cancel: &CancellationToken,
     ) -> Result<()> {
         if self.attempts == MAX_RECOVERIES {
-            self.notice(
-                conversation,
-                "Automatic retries exhausted. Saved progress is retained.".into(),
-            );
+            self.notice(conversation, "Automatic retries exhausted.".into());
             self.notice = None;
-            return Err(error).context(
-                "ChatGPT couldn’t finish the response. Send a message to continue from saved progress."
-            );
+            return Err(error).context("Send a message to continue.");
         }
         self.attempts += 1;
-        self.notice(conversation, format!("Response interrupted. Retrying from saved progress (attempt {} of {MAX_RECOVERIES})…", self.attempts));
+        self.notice(
+            conversation,
+            format!("Retrying… ({}/{MAX_RECOVERIES})", self.attempts),
+        );
         conversation.set_status(ConversationStatus::Connecting);
         conversation.save_async().await?;
         tokio::select! {
@@ -67,7 +65,7 @@ impl Recovery {
         // A completed response proves the connection works; later drops get a fresh budget.
         self.attempts = 0;
         if self.notice.is_some() {
-            self.notice(conversation, "Continued from saved progress.".into());
+            self.notice(conversation, "Reconnected.".into());
             self.notice = None;
         }
     }
@@ -257,8 +255,7 @@ impl Harness {
                 if dropped && started {
                     recovery.notice(
                         conversation,
-                        "Response interrupted. Waiting for the running tool before retrying…"
-                            .into(),
+                        "Waiting for the current tool to finish…".into(),
                     );
                 }
                 if !dropped || started {

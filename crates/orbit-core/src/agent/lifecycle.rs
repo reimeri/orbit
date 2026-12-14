@@ -66,10 +66,13 @@ impl Harness {
         let parents: HashSet<String> = match target {
             Deletion::Session(session) => {
                 if !self.contains_session(session) {
-                    bail!("Session not found: {session}");
+                    return Err(anyhow::anyhow!("Session not found: {session}")
+                        .context(RecoveryHint("This session is no longer available.")));
                 }
                 if self.family_id(session) != session {
-                    bail!("Delete children together with their parent");
+                    bail!(RecoveryHint(
+                        "Delete subagent chats with their parent session."
+                    ));
                 }
                 [session.to_owned()].into()
             }
@@ -118,7 +121,9 @@ impl Harness {
                 })
             })
         {
-            bail!("Stop all running sessions and their subagents before deleting. Then retry.");
+            bail!(RecoveryHint(
+                "Stop running sessions and subagents before deleting."
+            ));
         }
         let mut order: Vec<_> = ids.iter().collect();
         order.sort_unstable();

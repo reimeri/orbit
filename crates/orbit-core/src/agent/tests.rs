@@ -609,6 +609,7 @@ fn restart_marks_only_live_command_tracking_interrupted() {
             web: None,
         },
     });
+    session.interrupted = true;
     store.save_session(&session).unwrap();
     let h = Harness::new(store.clone(), store.load().unwrap().1).unwrap();
     let conversation = h.load(&session.id).unwrap();
@@ -631,6 +632,16 @@ fn restart_marks_only_live_command_tracking_interrupted() {
         &saved.entries.by_id("web-abandoned").unwrap().kind,
         EntryKind::Tool { output, complete: true, failed: true, .. } if !output.is_empty()
     ));
+    assert!(!saved.interrupted);
+    assert_eq!(
+        saved
+            .entries
+            .iter()
+            .filter(|e| matches!(e.kind, EntryKind::Notice))
+            .count(),
+        1,
+        "the interrupted turn, tool and command share one restart notice"
+    );
     assert!(saved.needs_attention);
     assert!(
         !serde_json::to_string(&plaintext_context(&saved))

@@ -706,11 +706,8 @@ impl App {
                             .tool_stop_state(&entry.id)?;
                         Some((session.id.as_str(), state))
                     });
-                    details = details.push(tool_actions(
-                        &entry.id,
-                        self.details.raw_tool_inputs.contains(&entry.id),
-                        stop,
-                    ));
+                    let raw = self.details.raw_tool_inputs.contains(&entry.id);
+                    details = details.push(tool_actions(&entry.id, raw, stop));
                     if let Some(metadata) = web {
                         details = details.push(
                             text(format!("Web access · {}", age(metadata.searched_at)))
@@ -742,17 +739,19 @@ impl App {
                                 .style(theme::tool_code),
                         );
                     }
-                    details = details.push(chat_selection::plain(
-                        &tool_reference(&entry.id, parent.as_deref()),
-                        11.,
-                        Some(colors.muted),
-                        self.chat_selection.clone(),
-                        Position {
-                            entry: index,
-                            block: 1,
-                            byte: 0,
-                        },
-                    ));
+                    if raw {
+                        details = details.push(chat_selection::plain(
+                            &tool_reference(&entry.id, parent.as_deref()),
+                            11.,
+                            Some(colors.muted),
+                            self.chat_selection.clone(),
+                            Position {
+                                entry: index,
+                                block: 1,
+                                byte: 0,
+                            },
+                        ));
+                    }
                     block = block.push(
                         container(container(details).padding(12).width(Fill).style(card))
                             .padding(iced::Padding {

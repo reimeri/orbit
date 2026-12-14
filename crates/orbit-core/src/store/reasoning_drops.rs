@@ -1,7 +1,7 @@
 //! Diagnostics for reasoning that OpenAI removed from the request, not from local history.
 use super::{Entry, EntryKind, Session};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasoningDrop {
@@ -50,20 +50,10 @@ impl Session {
         }
 
         let n = items.len();
-        let mut text = format!(
-            "OpenAI dropped {n} reasoning item{}",
+        let text = format!(
+            "{n} reasoning item{} omitted.",
             if n == 1 { "" } else { "s" }
         );
-        let mut seen = HashSet::new();
-        let reasons: Vec<_> = items
-            .iter()
-            .filter_map(|item| item.reason.as_deref())
-            .filter(|reason| seen.insert(*reason))
-            .collect();
-        if !reasons.is_empty() {
-            text.push_str(": ");
-            text.push_str(&reasons.join(", "));
-        }
         self.entries
             .push(Entry::new(EntryKind::ReasoningDrops { items }, text));
     }

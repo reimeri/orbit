@@ -461,7 +461,7 @@ impl Completion {
                 row![
                     text(COMPACT).size(LABEL_SIZE),
                     ellipsized_text(
-                        "Compact the model’s context; keep the full chat.",
+                        "Compact conversation context.",
                         LABEL_SIZE - 1.,
                         Some(colors.muted)
                     )

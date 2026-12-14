@@ -67,6 +67,7 @@ async fn formatted_tool_copy_and_raw_disclosure_survive_viewport_eviction() {
                 "format changes invalidate old byte positions"
             );
         }
+        assert_eq!(entry_text(&app, 0).contains("outer-call"), raw);
         // Evict the rendered tool cache: Copy must reconstruct the same document.
         app.transcript.viewport = 1.;
         app.transcript.measure(ActivityRole::Entry.at(1), 2000.);
@@ -90,7 +91,7 @@ async fn formatted_tool_copy_and_raw_disclosure_survive_viewport_eviction() {
         assert!(copied.contains("printf 'λ\n'"));
         assert!(copied.contains("workdir") && copied.contains("/tmp/a b"));
         assert!(copied.contains(output));
-        assert!(copied.contains("outer-call"));
+        assert_eq!(copied.contains("outer-call"), raw);
         assert!(copied.contains(after));
         assert_eq!(copied.contains(input), raw);
     }
@@ -233,7 +234,7 @@ async fn reasoning_drop_details_are_visible_and_copyable_only_when_expanded() {
     let mut app = app();
     let path = app.smoke_dir.clone().unwrap();
     stored_session(&mut app, path).await;
-    let summary = "OpenAI dropped 1 reasoning item: prefix_mismatch";
+    let summary = "Fixture summary";
     let notice = Entry::new(
         EntryKind::ReasoningDrops {
             items: vec![orbit_core::store::ReasoningDrop {
@@ -263,6 +264,7 @@ async fn reasoning_drop_details_are_visible_and_copyable_only_when_expanded() {
         let visible = chat_text(&app);
         assert!(visible.contains(summary));
         assert_eq!(visible.contains("rs_detail"), expanded);
+        assert_eq!(visible.contains("prefix_mismatch"), expanded);
         assert!(app.details.groups.is_empty());
         {
             let mut selection = app.chat_selection.borrow_mut();
@@ -281,6 +283,7 @@ async fn reasoning_drop_details_are_visible_and_copyable_only_when_expanded() {
         assert!(copied.contains(summary));
         assert!(copied.contains("Done"));
         assert_eq!(copied.contains("rs_detail"), expanded);
+        assert_eq!(copied.contains("prefix_mismatch"), expanded);
         dispatch(&mut app, Message::ToggleEntry(id.clone())).await;
     }
 }

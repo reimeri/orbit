@@ -250,7 +250,14 @@ async fn reasoning_drop_notices_survive_clean_continuation_and_full_replay() -> 
             reason: Some("other_reason".into()),
         },
     ];
-    assert_eq!(drops(&f.saved()), std::slice::from_ref(&first));
+    let saved = f.saved();
+    assert_eq!(drops(&saved), std::slice::from_ref(&first));
+    assert!(
+        saved
+            .entries
+            .iter()
+            .all(|entry| !entry.text.contains("prefix_mismatch"))
+    );
     chained.reply.send(completed(json!([])))?;
     f.settled().await;
 

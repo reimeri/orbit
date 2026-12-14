@@ -309,7 +309,7 @@ impl App {
             )
             .style(theme::transparent_editor)
             .placeholder(if running {
-                "Steer the agent after its current tool batch…"
+                "Steer the agent…"
             } else {
                 "Message Orbit…"
             })

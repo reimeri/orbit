@@ -23,7 +23,7 @@ pub struct Open {
 #[derive(Clone, Debug)]
 pub enum Message {
     Open(Open),
-    Unavailable(String),
+    Unavailable,
 }
 
 #[derive(Clone)]
@@ -310,11 +310,10 @@ fn run(client: &Client) -> iced::futures::stream::BoxStream<'static, Message> {
                     Err(error) => {
                         if !warned {
                             warned = true;
-                            let message = format!(
-                                "Desktop notifications unavailable: {error}. Orbit will retry automatically. Check that your desktop notification service and session D-Bus are running; agent work is unaffected."
+                            eprintln!(
+                                "Desktop notifications unavailable: {error}. Check the desktop notification service and session D-Bus."
                             );
-                            eprintln!("{message}");
-                            if output.send(Message::Unavailable(message)).await.is_err() {
+                            if output.send(Message::Unavailable).await.is_err() {
                                 return;
                             }
                         }

@@ -92,10 +92,8 @@ impl Harness {
         let result = if skipped.is_empty() {
             Ok(())
         } else {
-            Err(anyhow::anyhow!(
-                "Readable assignments acknowledged. Skipped damaged subagent assignments ({}); rows preserved. Repair them or restore a backup and restart.",
-                skipped.join("; ")
-            ))
+            Err(anyhow::anyhow!("Skipped subagent assignments: {}", skipped.join("; "))
+                .context(RecoveryHint("Damaged subagent records were preserved. Repair them or restore a backup, then restart Orbit.")))
         };
         if let Some((c, generation, _pin)) = attention.conversation {
             let mut saved = c.persisted.background();
@@ -119,7 +117,9 @@ impl Harness {
             return match (c.save_locked(&mut saved, Priority::Background), result) {
                 (Ok(()), result) => result,
                 (Err(error), Ok(())) => Err(error),
-                (Err(error), Err(damaged)) => Err(anyhow::anyhow!("{damaged:#} Also: {error:#}")),
+                (Err(error), Err(damaged)) => {
+                    Err(damaged.context(format!("Could not save session: {error:#}")))
+                }
             };
         }
         result

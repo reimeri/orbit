@@ -146,7 +146,7 @@ impl App {
             None => {
                 // Snapshot the current selection even if an earlier import is still running.
                 if self.imports.queue.iter().filter(|p| p.clipboard).count() >= 2 {
-                    self.error = Some("Two clipboard pastes are pending. Wait for them to finish, then paste again.".into());
+                    self.error = Some("Paste in progress. Try again shortly.".into());
                     return;
                 }
                 let clipboard = match crate::attachments::Clipboard::capture(

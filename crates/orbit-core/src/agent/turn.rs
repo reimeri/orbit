@@ -293,7 +293,10 @@ impl Harness {
                 s.reported_drops = Default::default();
                 s.effort_baseline = None;
                 s.usage.input = 0;
-                s.entries.push(Entry::new(EntryKind::Notice, "ChatGPT account changed. Rebuilt context from the preserved transcript; encrypted provider context was not sent to the new account."));
+                s.entries.push(Entry::new(
+                    EntryKind::Notice,
+                    "Account changed. Context rebuilt from chat history.",
+                ));
             }
             s.context_account = account;
             conversation.changed();

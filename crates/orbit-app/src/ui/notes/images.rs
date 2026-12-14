@@ -310,7 +310,10 @@ impl App {
             }
             Action::Paste => {
                 if pending >= 2 {
-                    self.notice = Some(("Two clipboard pastes are pending. Wait for them to finish, then paste again.".into(), Instant::now()));
+                    self.notice = Some((
+                        "Paste in progress. Try again shortly.".into(),
+                        Instant::now(),
+                    ));
                     return Task::none();
                 }
                 let clipboard = match Clipboard::capture(None, true) {

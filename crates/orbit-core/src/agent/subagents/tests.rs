@@ -753,7 +753,11 @@ async fn project_deletion_is_atomic_includes_children_and_preserves_other_projec
         .spawn(Profile::Explore, None, "delete project fixture")
         .unwrap();
     let _request = f.request().await;
-    assert!(f.h.remove_project(&project, &catalog).is_err());
+    assert!(
+        f.h.remove_project(&project, &catalog)
+            .unwrap_err()
+            .is::<RecoveryHint>()
+    );
     for id in [&f.parent, &second_id, &child.session_id, &other_id] {
         assert!(f.h.store.load_session(id).is_ok());
     }

@@ -194,40 +194,38 @@ impl App {
             Modal::AddProject => return self.add_project_view(),
             Modal::RenameProject(_) => (
                 "Rename project",
-                "Change the display name in Orbit. The folder on disk is not renamed.",
+                Some("Only changes the name in Orbit."),
                 "Rename",
             ),
             Modal::DeleteProject(_) => (
                 "Delete project?",
-                "Permanently delete this project from Orbit, its note and pasted images, and all its saved conversations, including those in managed worktrees, subagents and results. Project and worktree files are not deleted. Stop all running sessions first.",
+                Some(
+                    "Permanently deletes all project chats, notes, and pasted images. Project and worktree files are unaffected.",
+                ),
                 "Delete project",
             ),
-            Modal::Rename(_) => (
-                "Rename session",
-                "Give this conversation a useful title.",
-                "Rename",
-            ),
+            Modal::Rename(_) => ("Rename session", None, "Rename"),
             Modal::Delete(_) => (
                 "Delete session?",
-                "This permanently deletes the saved conversation and all its subagent conversations and results. Project files are not deleted. Stop the parent and its children first.",
+                Some(
+                    "Permanently deletes this conversation and its subagent conversations. Project files are unaffected.",
+                ),
                 "Delete",
             ),
             Modal::UseReset(_) => (
                 "Use this reset?",
-                "This spends the selected reset to restore eligible usage limits. It cannot be undone.",
+                Some("Resets eligible usage limits. This cannot be undone."),
                 "Use reset",
             ),
-            Modal::Logout => (
-                "Sign out?",
-                "Remove saved ChatGPT credentials from this Orbit installation. Your sessions are kept.",
-                "Sign out",
-            ),
+            Modal::Logout => ("Sign out?", None, "Sign out"),
             Modal::StopCommandsAndFile(_, kind) => (
                 match kind {
                     FilingKind::Settled => "Stop running commands and settle?",
                     FilingKind::Deferred => "Stop running commands and defer?",
                 },
-                "Stop all running shell commands in this session and its subagents? Changes the commands already made won’t be undone.",
+                Some(
+                    "Stops commands in this session and its subagents. Existing changes won’t be undone.",
+                ),
                 match kind {
                     FilingKind::Settled => "Stop commands and settle",
                     FilingKind::Deferred => "Stop commands and defer",
@@ -235,25 +233,24 @@ impl App {
             ),
             Modal::Quit if self.notes.reading_clipboard() => (
                 "Quit before the paste finishes?",
-                "Quitting cancels unfinished clipboard transfers and running work. Notes already entered are saved.",
+                Some("Quitting cancels the paste and stops running work."),
                 "Cancel transfer and quit",
             ),
             Modal::Quit => (
                 "Stop work and quit?",
-                "Running turns and shell processes will be cancelled. Already completed commands are not undone. Sessions are saved.",
+                Some("Running agents and commands will be stopped."),
                 "Stop and quit",
             ),
             Modal::Link(_) => (
                 "Open link?",
-                "This link came from the conversation. Check its destination before opening it in the default application.",
+                Some("Check the destination before opening."),
                 "Open link",
             ),
         };
-        let mut content = column![
-            text(title).size(24),
-            text(body).size(14).style(theme::muted)
-        ]
-        .spacing(18);
+        let mut content = column![text(title).size(24)].spacing(18);
+        if let Some(description) = body {
+            content = content.push(text(description).size(14).style(theme::muted));
+        }
         match modal {
             Modal::Rename(_) | Modal::RenameProject(_) => {
                 content = content.push(

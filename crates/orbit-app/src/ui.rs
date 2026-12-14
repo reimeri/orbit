@@ -144,6 +144,15 @@ pub enum SettingsSave {
     PublishedButNotSynced(String),
 }
 
+fn storage_error(message: &str, error: orbit_core::Error) -> String {
+    if let Some(hint) = error.downcast_ref::<orbit_core::agent::RecoveryHint>() {
+        eprintln!("{error:#}");
+        return hint.to_string();
+    }
+    eprintln!("{message} {error:#}");
+    message.to_owned()
+}
+
 type PendingLogin = Arc<tokio::sync::Mutex<Option<Login>>>;
 
 const RAIL_WIDTH: f32 = 50.;
@@ -1301,12 +1310,8 @@ impl App {
                             None => None,
                         };
                         mark("model reconciliation");
-                        let notice = replaced.map(|m| {
-                            format!(
-                                "This session’s model settings were updated for {} ({}).",
-                                m.name, m.id
-                            )
-                        });
+                        let notice =
+                            replaced.map(|m| format!("Model settings updated for {}.", m.name));
                         Ok::<_, orbit_core::Error>((selection, notice))
                     })()
                     .map_err(|e| {
@@ -1360,7 +1365,7 @@ impl App {
             let h = h.clone();
             self.tasks.push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
                 let result = h.edit_background(&id, |s| s.unchecked_completion = false).map_err(|e| {
-                    format!("Could not save completion acknowledgement: {e:#}. Keep Orbit open, fix storage, then retry saving or revisit the session.")
+                    storage_error("Could not mark this session as read. Check disk space and reopen the session.", e)
                 });
                 Message::CompletionAcknowledged(id, result)
             }));
@@ -1395,7 +1400,7 @@ impl App {
             let h = h.clone();
             self.tasks.push(self.io.run_in([Lane::Family(h.family_id(id))], move || {
                 Message::Edited(h.acknowledge_attention(attention).map_err(|e| {
-                    format!("Could not save attention acknowledgement: {e:#}. Keep Orbit open, fix storage, then retry saving or revisit the session.")
+                    storage_error("Could not clear the session alert. Check disk space and reopen the session.", e)
                 }))
             }));
         }
@@ -1655,8 +1660,11 @@ impl App {
                     }
                 }
             }
-            Message::Notification(crate::notifications::Message::Unavailable(error)) => {
-                self.notice = Some((error, std::time::Instant::now()));
+            Message::Notification(crate::notifications::Message::Unavailable) => {
+                self.notice = Some((
+                    "Desktop notifications unavailable. Retrying automatically.".into(),
+                    std::time::Instant::now(),
+                ));
             }
             Message::Paste => self.import(None),
             Message::AttachmentPaths(paths) => self.import_paths(paths),
@@ -2332,7 +2340,10 @@ impl App {
                 self.refresh();
             }
             Message::FileCompletion(crate::file_completion::Message::PendingEnter) => {
-                self.notice = Some(("Not sent: file search is still running. Press Enter again when results are ready.".into(), std::time::Instant::now()));
+                self.notice = Some((
+                    "File search in progress. Press Enter again when ready.".into(),
+                    std::time::Instant::now(),
+                ));
             }
             Message::FileCompletion(message) => {
                 let result = matches!(
@@ -2530,8 +2541,8 @@ impl App {
                         Message::SettingsSaved(match writer.apply(&store, submitted) {
                             Ok(()) => SettingsSave::Saved,
                             Err(e) if e.is::<orbit_core::store::PublishedButNotSynced>() =>
-                                SettingsSave::PublishedButNotSynced(format!("Settings are active, but crash durability is unconfirmed: {e:#}. Check storage and select Save to retry.")),
-                            Err(e) => SettingsSave::NotSaved(format!("Could not save settings: {e:#}. Check disk space and permissions, then select Save to retry.")),
+                                SettingsSave::PublishedButNotSynced(storage_error("Settings applied but may not survive a crash. Check disk space and save again.", e)),
+                            Err(e) => SettingsSave::NotSaved(storage_error("Could not save settings. Check disk space and permissions, then save again.", e)),
                         })
                     }));
                 }
@@ -3027,21 +3038,18 @@ impl App {
                                     parent,
                                     ..
                                 } if self.details.expanded.contains(&entry.id) => {
-                                    vec![
-                                        chat_selection::Block {
-                                            text: tool_output::display(
-                                                name,
-                                                input,
-                                                output,
-                                                self.details.raw_tool_inputs.contains(&entry.id),
-                                            ),
-                                            separator: "\n\n",
-                                        },
-                                        chat_selection::Block {
+                                    let raw = self.details.raw_tool_inputs.contains(&entry.id);
+                                    let mut blocks = vec![chat_selection::Block {
+                                        text: tool_output::display(name, input, output, raw),
+                                        separator: "\n\n",
+                                    }];
+                                    if raw {
+                                        blocks.push(chat_selection::Block {
                                             text: tool_reference(&entry.id, parent.as_deref()),
                                             separator: "\n\n",
-                                        },
-                                    ]
+                                        });
+                                    }
+                                    blocks
                                 }
                                 EntryKind::Tool { .. } => vec![],
                                 EntryKind::Notice
@@ -3233,11 +3241,9 @@ impl App {
                 {
                     let store = h.store.clone();
                     return self.io.run_in([Lane::Maintenance], move || {
-                        Message::External(
-                            store.prune_activity().map_err(|e| {
-                                format!("Could not expire activity measurements: {e:#}")
-                            }),
-                        )
+                        Message::External(store.prune_activity().map_err(|e| {
+                            storage_error("Could not clear old usage data. Orbit will retry.", e)
+                        }))
                     });
                 }
             }
@@ -3250,7 +3256,7 @@ impl App {
                     let store = h.store.clone();
                     return self.io.run_in([Lane::Maintenance], move || {
                         Message::WalCheckpointed(store.checkpoint_wal().map_err(|e| {
-                            format!("Could not checkpoint the session database: {e:#}")
+                            storage_error("Session storage needs attention. Check disk space and permissions. Orbit will retry.", e)
                         }))
                     });
                 }
@@ -3378,17 +3384,40 @@ impl App {
                     self.catalog_save_after_delete = Some(false);
                     self.tasks.push(self.io.barrier_catalog(move |writer| {
                         let deleted = h.remove_project(&path, &catalog);
-                        let library_deleted = deleted.is_ok() || deleted.as_ref().is_err_and(|e| e.is::<orbit_core::agent::DeletionCommitted>());
+                        let library_deleted = deleted.is_ok()
+                            || deleted
+                                .as_ref()
+                                .is_err_and(|e| e.is::<orbit_core::agent::DeletionCommitted>());
                         let result = (|| {
-                            if library_deleted { h.store.save_new_draft(&draft)?; }
+                            if library_deleted {
+                                h.store.save_new_draft(&draft)?;
+                            }
                             deleted?;
                             catalog.projects.retain(|p| p.path != path);
-                            if catalog.selected.as_ref().is_some_and(|id| h.get(id).is_none()) {
+                            if catalog
+                                .selected
+                                .as_ref()
+                                .is_some_and(|id| h.get(id).is_none())
+                            {
                                 catalog.selected = None;
                             }
                             writer.save_state(&h.store, catalog)
-                        })().map_err(|e| format!("Could not finish deleting this project: {e:#}. Fix the problem and retry."));
-                        Message::ProjectDeleted { path, library_deleted, result }
+                        })()
+                        .map_err(|e| {
+                            let message = if e.is::<orbit_core::agent::DeletionCommitted>() {
+                                "Project chats and notes deleted, but some media remains. Check the log for affected files, then retry deletion."
+                            } else if library_deleted {
+                                "Project chats and notes deleted. Check disk space and retry to finish removing the project."
+                            } else {
+                                "Could not delete the project. Check disk space and permissions, then retry."
+                            };
+                            storage_error(message, e)
+                        });
+                        Message::ProjectDeleted {
+                            path,
+                            library_deleted,
+                            result,
+                        }
                     }));
                 }
             }
@@ -3415,7 +3444,14 @@ impl App {
                     self.pending_selection = None;
                     self.tasks
                         .push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
-                            let result = h.remove(&id).map_err(|e| format!("{e:#}"));
+                            let result = h.remove(&id).map_err(|e| {
+                                let message = if e.is::<orbit_core::agent::DeletionCommitted>() {
+                                    "Session deleted, but some media remains. Check the log for files to remove."
+                                } else {
+                                    "Could not delete the session. Check disk space and permissions, then retry."
+                                };
+                                storage_error(message, e)
+                            });
                             Message::Deleted(id, result)
                         }));
                 }

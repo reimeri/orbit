@@ -28,6 +28,16 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Actionable error context that the UI can show without the diagnostic chain.
+#[derive(Debug)]
+pub struct RecoveryHint(&'static str);
+
+impl std::fmt::Display for RecoveryHint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 /// Runtime activity for presentation and attention decisions. Not a persistence
 /// or execution guard: terminal persistence can still be in progress.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1415,7 +1425,17 @@ fn recover_after_restart(before: &Session) -> Option<Session> {
     let mut repaired = before.clone();
     let mut commands = false;
     let mut abandoned = false;
+    let mut turn_had_commands = false;
     for (index, entry) in before.entries.iter().enumerate() {
+        if matches!(
+            entry.kind,
+            EntryKind::User {
+                steering: false,
+                ..
+            }
+        ) {
+            turn_had_commands = false;
+        }
         let EntryKind::Tool {
             name,
             complete,
@@ -1425,6 +1445,7 @@ fn recover_after_restart(before: &Session) -> Option<Session> {
         else {
             continue;
         };
+        turn_had_commands |= command_status.is_some();
         let running = *command_status == Some(CommandStatus::Running);
         let unfinished = !complete;
         if !running && !unfinished {
@@ -1455,22 +1476,29 @@ fn recover_after_restart(before: &Session) -> Option<Session> {
             abandoned = true;
         }
     }
-    if commands {
-        repaired.entries.push(Entry::new(EntryKind::Notice,
-            "Execution tracking was interrupted by the restart. Inspect the workspace before retrying; tools may have performed side effects."));
-    }
-    if abandoned {
-        repaired.needs_attention = true;
-        repaired.entries.push(Entry::new(EntryKind::Notice, "Unfinished tools were interrupted by the restart. See tool details; no requests were automatically replayed."));
-    }
     let turn = before.interrupted || before.in_progress_response.is_some();
+    if !commands && !abandoned && !turn {
+        return None;
+    }
     if turn {
         repair_calls(&mut repaired);
         repaired.interrupted = false;
-        repaired.needs_attention = true;
-        repaired.entries.push(Entry::new(EntryKind::Notice,"Previous turn was interrupted. Send a new message to continue; commands already executed are not undone."));
     }
-    (commands || abandoned || turn).then_some(repaired)
+    repaired.needs_attention |= abandoned || turn;
+    let mut notice = if commands || abandoned {
+        String::from(
+            "Running tools were interrupted by the restart. Review tool details and check for changes before retrying.",
+        )
+    } else if turn_had_commands {
+        String::from("Previous response interrupted. Check for changes before retrying.")
+    } else {
+        String::from("Previous response interrupted.")
+    };
+    if turn {
+        notice.push_str(" Send a message to continue.");
+    }
+    repaired.entries.push(Entry::new(EntryKind::Notice, notice));
+    Some(repaired)
 }
 
 fn commit_progress(session: &mut Session) {
