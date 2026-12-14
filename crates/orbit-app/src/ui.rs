@@ -2434,7 +2434,10 @@ impl App {
                     }
                     _ => unreachable!("editor message"),
                 };
-                self.file_completion.edited(&self.editor);
+                if before.is_some() {
+                    self.file_completion.scan_skills(&self.editor);
+                }
+                self.file_completion.cursor_moved(&self.editor);
                 if let Some(before) = before {
                     self.composer_edited(before, typing);
                 } else if self.spellcheck.typing_at.is_some_and(|at| {

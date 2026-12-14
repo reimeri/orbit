@@ -383,7 +383,7 @@ pub struct Prompt {
 pub struct PromptView {
     pub entry: usize,
     pub size: f32,
-    pub muted: iced::Color,
+    pub colors: &'static theme::Colors,
     pub selection: chat_selection::Shared,
     pub find: Paint,
     pub expanded: bool,
@@ -560,7 +560,7 @@ impl Prompt {
         // Find must still reveal and highlight matches in the hidden suffix.
         let label = if paint.active.is_some_and(|hit| bytes.contains(&hit.start)) {
             self.text
-                .chunk(bytes, entry, size, Length::Fill, selection, paint)
+                .chunk(bytes, entry, (size, muted), Length::Fill, selection, paint)
         } else {
             responsive(move |available| {
                 let width = available.width;
@@ -584,7 +584,7 @@ impl Prompt {
                 let preview = self.text.chunk(
                     start..start + fit.len,
                     entry,
-                    size,
+                    (size, muted),
                     Length::Shrink,
                     selection.clone(),
                     paint.clone(),
@@ -628,11 +628,12 @@ impl Prompt {
         let PromptView {
             entry,
             size,
-            muted,
+            colors,
             ref selection,
             ref find,
             expanded,
         } = *view;
+        let muted = colors.muted;
         if let Some(index) = self.attachment_rows.get(&i) {
             let row = container(attachment_view(*index))
                 .padding(Padding::ZERO.top(8.).left(size + ICON_GAP))
@@ -672,7 +673,7 @@ impl Prompt {
                 self.text.chunk(
                     start + run.start..start + run.end,
                     entry,
-                    size,
+                    (size, colors.accent),
                     Length::Shrink,
                     selection.clone(),
                     paint.clone(),
@@ -680,8 +681,14 @@ impl Prompt {
             }))
             .into()
         } else {
-            self.text
-                .chunk(bytes, entry, size, Length::Fill, selection.clone(), paint)
+            self.text.chunk(
+                bytes,
+                entry,
+                (size, colors.accent),
+                Length::Fill,
+                selection.clone(),
+                paint,
+            )
         };
         let Some((&first, &(role, _))) = cell else {
             return text;
@@ -730,7 +737,8 @@ impl Prompt {
                 }
             } else if self.plain {
                 chat_selection::prompt_find(
-                    &self.text.entry().text,
+                    self.text.entry(),
+                    view.colors.accent,
                     view.size,
                     view.selection.clone(),
                     view.entry,

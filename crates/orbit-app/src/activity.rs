@@ -575,6 +575,7 @@ mod tests {
                 "user",
                 EntryKind::User {
                     questionnaire: None,
+                    skill_links: vec![],
                     skills: vec![],
                     tagged_files: vec![],
                     attachments: vec![],

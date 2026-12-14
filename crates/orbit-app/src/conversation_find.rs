@@ -416,6 +416,7 @@ mod tests {
                     questionnaire: None,
                     attachments: vec![],
                     tagged_files: vec![],
+                    skill_links: vec![],
                     skills: vec![],
                     sent_at: 1_750_000_123,
                     steering: false,

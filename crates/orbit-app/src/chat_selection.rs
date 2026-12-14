@@ -624,15 +624,48 @@ pub fn plain(
     )
 }
 
+fn prompt_spans(
+    entry: &orbit_core::store::Entry,
+    bytes: Range<usize>,
+    accent: Color,
+) -> Arc<[Span<'static, String>]> {
+    let literal = || Arc::from([Span::new(entry.text[bytes.clone()].to_owned())]);
+    let orbit_core::store::EntryKind::User { skill_links, .. } = &entry.kind else {
+        return literal();
+    };
+    if skill_links.is_empty() {
+        return literal();
+    }
+    let mut spans = Vec::new();
+    let mut start = bytes.start;
+    let first = skill_links.partition_point(|link| link.range.end <= start);
+    for link in &skill_links[first..] {
+        if link.range.start >= bytes.end {
+            break;
+        }
+        let at = link.range.start.max(start);
+        if start < at {
+            spans.push(Span::new(entry.text[start..at].to_owned()));
+        }
+        start = link.range.end.min(bytes.end);
+        spans.push(Span::new(entry.text[at..start].to_owned()).color(accent));
+    }
+    if start < bytes.end || spans.is_empty() {
+        spans.push(Span::new(entry.text[start..bytes.end].to_owned()));
+    }
+    spans.into()
+}
+
 pub fn prompt_find(
-    text: &str,
+    source: &orbit_core::store::Entry,
+    accent: Color,
     size: f32,
     selection: Shared,
     entry: usize,
     find: Paint,
 ) -> Element<'static, Message> {
     selectable(
-        Arc::from([Span::new(text.to_owned())]),
+        prompt_spans(source, 0..source.text.len(), accent),
         size.into(),
         Font::DEFAULT,
         selection,
@@ -667,7 +700,7 @@ impl PromptText {
         self: &Rc<Self>,
         bytes: Range<usize>,
         entry: usize,
-        size: f32,
+        (size, accent): (f32, Color),
         width: Length,
         selection: Shared,
         find: Paint,
@@ -677,9 +710,9 @@ impl PromptText {
             block: 0,
             byte: bytes.start,
         };
-        let line = self.source.text[bytes].trim_end_matches(hard_break);
+        let line = self.source.text[bytes.clone()].trim_end_matches(hard_break);
         selectable(
-            Arc::from([Span::new(line.to_owned())]),
+            prompt_spans(&self.source, bytes.start..bytes.start + line.len(), accent),
             size.into(),
             Font::DEFAULT,
             selection,

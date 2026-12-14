@@ -1,11 +1,13 @@
-//! Local skill metadata is advertised to the agent. Only explicit selections
-//! snapshot instructions at submission; implicit use reads the file on demand.
+//! Discovery builds the same identifier index used by completion, highlighting
+//! and submission. Only accepted messages capture skill paths and instructions.
+use crate::file_tags;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, ErrorKind, Read},
+    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -15,13 +17,16 @@ pub struct Skill {
     pub description: String,
     pub path: PathBuf,
     pub personal: bool,
+    identifiers: Vec<String>,
     implicit: bool,
 }
 
 impl Skill {
-    /// A path-qualified mention survives draft persistence and disambiguates
-    /// identical names. File URLs encode whitespace and markup in Unix paths.
-    pub fn mention(&self) -> String {
+    pub fn matches(&self, query: &str) -> bool {
+        self.name.contains(query) || self.identifiers.iter().any(|id| id.starts_with(query))
+    }
+
+    fn mention(&self) -> String {
         let url = reqwest::Url::from_file_path(&self.path).expect("absolute skill path");
         format!("[${}](<skill://{}>)", self.name, url.path())
     }
@@ -31,9 +36,58 @@ impl Skill {
 pub struct Catalog {
     pub skills: Vec<Skill>,
     pub warnings: Vec<String>,
+    // None marks an ambiguous shorthand, not a match for the first skill.
+    identifiers: HashMap<String, Option<usize>>,
 }
 
 impl Catalog {
+    pub fn resolve(&self, id: &str) -> Option<&Skill> {
+        self.identifiers.get(id)?.map(|i| &self.skills[i])
+    }
+
+    pub fn suggestion(&self, skill: &Skill) -> String {
+        let id = skill
+            .identifiers
+            .iter()
+            .find(|id| self.resolve(id).is_some())
+            .expect("fully qualified skill is unique");
+        file_tags::encode_tag('$', id.as_bytes())
+    }
+
+    /// Include unfinished tokens for completion, but not code samples or Markdown
+    /// links. A quoted identifier can span several Markdown escape events.
+    pub fn tokens<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> impl Iterator<Item = (Range<usize>, Option<&'a Skill>)> {
+        use pulldown_cmark::{Event, Parser, Tag};
+        let mut skip_until = 0;
+        let mut prose = Parser::new(text)
+            .into_offset_iter()
+            .filter_map(move |(event, range)| match event {
+                Event::Start(Tag::CodeBlock(_) | Tag::Image { .. } | Tag::Link { .. }) => {
+                    skip_until = skip_until.max(range.end);
+                    None
+                }
+                Event::Text(_) if range.start >= skip_until => Some(range),
+                _ => None,
+            })
+            .peekable();
+        file_tags::mention_ranges(text, |_| true).filter_map(move |range| {
+            if text.as_bytes()[range.start] != b'$' {
+                return None;
+            }
+            while prose.next_if(|r| r.end <= range.start).is_some() {}
+            if !prose.peek()?.contains(&range.start) {
+                return None;
+            }
+            let id = file_tags::decode(&text[range.start + 1..range.end], false)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            Some((range, id.and_then(|id| self.resolve(&id))))
+        })
+    }
+
     pub(crate) fn developer_text(&self) -> Option<String> {
         let entries: Vec<_> = self
             .skills
@@ -90,7 +144,10 @@ pub(crate) fn discover_with_home(cwd: &Path, home: Option<&Path>) -> Result<Cata
     if let Some(home) = home {
         roots.push((home.join(".agents/skills"), true));
     }
-    let mut seen = HashSet::new();
+    // Roots are visited nearest first. A parent cannot replace an identical
+    // project identifier, but the global scope remains separately addressable.
+    let mut qualified = HashSet::new();
+    let mut by_path = HashMap::new();
     for (root, personal) in roots {
         let dirs = match fs::read_dir(&root) {
             Ok(dirs) => dirs,
@@ -114,8 +171,21 @@ pub(crate) fn discover_with_home(cwd: &Path, home: Option<&Path>) -> Result<Cata
                 };
                 let skill =
                     load(&path, file, personal).with_context(|| path.display().to_string())?;
-                if seen.insert(skill.path.clone()) {
-                    catalog.skills.push(skill);
+                // Keep the visible folder, even when it is a symlink.
+                let folder = path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|s| s.to_str())
+                    .context("Skill folder is not UTF-8")?;
+                let scope = if personal { "global" } else { "project" };
+                let short = format!("{folder}/{}", skill.name);
+                let full = format!("{scope}/{short}");
+                if qualified.insert(full.clone()) {
+                    by_path
+                        .entry(skill.path.clone())
+                        .or_insert(skill)
+                        .identifiers
+                        .extend([short, full]);
                 }
                 Ok(())
             })();
@@ -124,9 +194,25 @@ pub(crate) fn discover_with_home(cwd: &Path, home: Option<&Path>) -> Result<Cata
             }
         }
     }
+    // One row per file. Include every symlink alias in both lookup and
+    // completion, preferring fewer qualifiers, then shorter spellings.
+    catalog.skills = by_path.into_values().collect();
     catalog
         .skills
         .sort_by(|a, b| (&a.name, a.personal, &a.path).cmp(&(&b.name, b.personal, &b.path)));
+    for (index, skill) in catalog.skills.iter_mut().enumerate() {
+        skill.identifiers.sort_by(|a, b| {
+            (a.matches('/').count(), a.len(), a).cmp(&(b.matches('/').count(), b.len(), b))
+        });
+        skill.identifiers.dedup();
+        for id in &skill.identifiers {
+            catalog
+                .identifiers
+                .entry(id.clone())
+                .and_modify(|i| *i = None)
+                .or_insert(Some(index));
+        }
+    }
     catalog.warnings.sort();
     Ok(catalog)
 }
@@ -170,10 +256,7 @@ fn load(path: &Path, file: fs::File, personal: bool) -> Result<Skill> {
     }
     let Header { name, description } = serde_yaml_ng::from_str(&yaml)?;
     ensure!(
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        valid_name(&name),
         "Expected a lowercase skill name using letters, digits and hyphens"
     );
     ensure!(!description.trim().is_empty(), "Missing skill description");
@@ -192,6 +275,7 @@ fn load(path: &Path, file: fs::File, personal: bool) -> Result<Skill> {
     let path = path.canonicalize()?;
     ensure!(path.to_str().is_some(), "Skill path is not UTF-8: {path:?}");
     Ok(Skill {
+        identifiers: vec![name.clone()],
         name,
         description,
         path,
@@ -200,75 +284,65 @@ fn load(path: &Path, file: fs::File, personal: bool) -> Result<Skill> {
     })
 }
 
-/// Never open a path supplied by the message. Match the complete selected
-/// mention to a current catalog entry first, including its displayed name.
-pub(crate) fn capture(cwd: &Path, home: Option<&Path>, text: &str) -> Result<Vec<String>> {
-    if !text.contains("[$") {
-        return Ok(vec![]);
+/// Byte range in the editable/display text and the corresponding provider link.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
+pub struct Link {
+    pub range: Range<usize>,
+    pub markdown: String,
+}
+
+pub fn expand(text: &str, links: &[Link]) -> String {
+    let mut out = String::new();
+    let mut start = 0;
+    for link in links {
+        out.push_str(&text[start..link.range.start]);
+        out.push_str(&link.markdown);
+        start = link.range.end;
     }
-    // Recognize actual Markdown links, not examples inside code spans/blocks.
-    let mut mentions = Vec::new();
-    let mut active_link: Option<(String, String, String)> = None;
-    for (event, range) in pulldown_cmark::Parser::new(text).into_offset_iter() {
-        match event {
-            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. })
-                if dest_url.starts_with("skill:///") =>
-            {
-                active_link = Some((
-                    dest_url.into_string(),
-                    String::new(),
-                    text[range].to_owned(),
+    out.push_str(&text[start..]);
+    out
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub(crate) fn capture(
+    cwd: &Path,
+    home: Option<&Path>,
+    text: &str,
+) -> Result<(Vec<String>, Vec<Link>)> {
+    let mut bodies = Vec::new();
+    let mut links = Vec::new();
+    if text.contains('$') {
+        let catalog = discover_with_home(cwd, home)?;
+        let mut selected = HashSet::new();
+        for (range, skill) in catalog.tokens(text) {
+            let Some(skill) = skill else {
+                continue;
+            };
+            links.push(Link {
+                range,
+                markdown: skill.mention(),
+            });
+            if selected.insert(&skill.path) {
+                let mut contents = String::new();
+                crate::open_regular(&skill.path)
+                    .and_then(|mut file| file.read_to_string(&mut contents))
+                    .with_context(|| format!("Read selected skill {}", skill.path.display()))?;
+                bodies.push(format!(
+                    "<skill>\nName: {}\nPath: {}\n{}\n</skill>",
+                    skill.name,
+                    skill.path.display(),
+                    contents
                 ));
             }
-            pulldown_cmark::Event::Text(chunk) | pulldown_cmark::Event::Code(chunk) => {
-                if let Some((_, label, _)) = &mut active_link {
-                    label.push_str(&chunk);
-                }
-            }
-            pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Link) => {
-                if let Some((url, label, raw)) = active_link.take()
-                    && label.starts_with('$')
-                {
-                    mentions.push((url, label, raw));
-                }
-            }
-            _ => {}
         }
     }
-    if mentions.is_empty() {
-        return Ok(vec![]);
-    }
-    let catalog = discover_with_home(cwd, home)?;
-    let mut selected = HashSet::new();
-    let mut result = vec![];
-    for (dest_url, label, raw) in mentions {
-        let key = (dest_url.clone(), label.clone());
-        if !selected.insert(key) {
-            continue;
-        }
-        let skill = catalog
-            .skills
-            .iter()
-            .find(|s| {
-                s.mention() == raw
-                    || (label.strip_prefix('$') == Some(s.name.as_str())
-                        && reqwest::Url::from_file_path(&s.path)
-                            .ok()
-                            .is_some_and(|u| format!("skill://{}", u.path()) == dest_url))
-            })
-            .with_context(|| format!("Skill {raw} is no longer available. Refresh the picker and reselect it, or remove the mention."))?;
-        let mut contents = String::new();
-        crate::open_regular(&skill.path)
-            .and_then(|mut file| file.read_to_string(&mut contents))
-            .with_context(|| format!("Read selected skill {}", skill.path.display()))?;
-        result.push(format!(
-            "<skill>\nName: {}\nPath: {}\n{}\n</skill>",
-            skill.name,
-            skill.path.display(),
-            contents
-        ));
-    }
-    Ok(result)
+    Ok((bodies, links))
 }
 
 #[cfg(test)]
@@ -297,7 +371,7 @@ mod tests {
         write(&repo.join("other"), "sibling", "sibling", "");
         write(&repo, "root", "shared", "BODY");
         let local = write(&pkg, "local", "shared", "BODY");
-        write(&home, "personal", "shared", "BODY");
+        write(&home, "alias", "shared", "BODY");
         fs::write(repo.join(".git"), "gitdir: elsewhere")?;
         std::os::unix::fs::symlink(local.parent().unwrap(), repo.join(".agents/skills/alias"))?;
         let explicit = write(&home, "manual", "manual", "private workflow");
@@ -317,6 +391,12 @@ mod tests {
             3
         );
         assert_eq!(catalog.skills.len(), 4);
+        let aliased = catalog.resolve("project/alias/shared").unwrap();
+        assert!(aliased.matches("local/sh"));
+        assert_eq!(catalog.suggestion(aliased), "$local/shared");
+        for id in ["project/alias/shared", "local/shared"] {
+            assert_eq!(catalog.resolve(id).unwrap().path, local);
+        }
         assert!(
             catalog
                 .warnings
@@ -330,35 +410,89 @@ mod tests {
         }
         let manual = catalog.skills.iter().find(|s| s.name == "manual").unwrap();
         assert!(manual.personal);
-        assert!(capture(&pkg, Some(&home), &manual.mention())?[0].contains("private workflow"));
+        assert!(capture(&pkg, Some(&home), "$manual")?.0[0].contains("private workflow"));
         Ok(())
     }
 
     #[test]
-    fn selected_link_matches_exact_skill_not_code_or_arbitrary_files() -> Result<()> {
+    fn shortest_identifiers_respect_scope_case_and_nearest_project() -> Result<()> {
         let tmp = tempdir()?;
-        write(tmp.path(), "a > % (λ)", "checks", "chosen body");
-        write(tmp.path(), "b", "checks", "other body");
-        let catalog = discover_with_home(tmp.path(), None)?;
-        let marker = catalog.skills[0].mention();
-        let other = catalog.skills[1].mention();
-        let captured = capture(
-            tmp.path(),
-            None,
-            &format!("Use `{other}` as an example, but apply {marker} twice: {marker}."),
-        )?;
-        assert_eq!(captured.len(), 1);
-        assert!(captured[0].contains("chosen body"));
-        assert!(!captured[0].contains("other body"));
-        assert!(capture(tmp.path(), None, "[$HOME](<file:///home/me>)")?.is_empty());
-        fs::remove_file(&catalog.skills[0].path)?;
-        assert!(capture(tmp.path(), None, &marker).is_err());
+        let repo = tmp.path().join("repo");
+        let pkg = repo.join("nested");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(repo.join(".git"))?;
+        write(&repo, "Tools", "check", "parent");
+        let nearest = write(&pkg, "Tools", "check", "nearest");
+        let global = write(&home, "Tools", "check", "global");
+        let lower = write(&pkg, "tools", "check", "lower");
+
+        let catalog = discover_with_home(&pkg, Some(&home))?;
+        assert_eq!(catalog.skills.len(), 3);
+        for id in ["check", "Tools/check", "TOOLS/check"] {
+            assert!(catalog.resolve(id).is_none());
+        }
+        for (id, path) in [
+            ("project/Tools/check", &nearest),
+            ("global/Tools/check", &global),
+            ("tools/check", &lower),
+        ] {
+            let skill = catalog.resolve(id).unwrap();
+            assert_eq!(skill.path, *path);
+            assert_eq!(catalog.suggestion(skill), format!("${id}"));
+        }
+        let text = "$check $Tools/check $project/Tools/check $global/Tools/check";
+        let (bodies, links) = capture(&pkg, Some(&home), text)?;
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("nearest"));
+        assert!(bodies[1].contains("global"));
+        assert_eq!(
+            links
+                .iter()
+                .map(|l| &text[l.range.clone()])
+                .collect::<Vec<_>>(),
+            ["$project/Tools/check", "$global/Tools/check"]
+        );
+
+        fs::remove_file(global)?;
+        fs::remove_file(lower)?;
+        let catalog = discover_with_home(&pkg, Some(&home))?;
+        assert_eq!(catalog.suggestion(&catalog.skills[0]), "$check");
+        for id in ["check", "Tools/check", "project/Tools/check"] {
+            assert_eq!(catalog.resolve(id).unwrap().path, nearest);
+        }
         Ok(())
     }
 
     #[test]
-    fn home_workspace_classifies_personal_skills_once_and_accepts_bom_and_unbracketed_links()
-    -> Result<()> {
+    fn quoted_identifiers_and_prose_boundaries_preserve_the_authored_text() -> Result<()> {
+        let tmp = tempdir()?;
+        write(tmp.path(), "a λ \"b\\c", "review", "workflow");
+        write(tmp.path(), "other", "review", "other body");
+        let catalog = discover_with_home(tmp.path(), None)?;
+        let quoted = r#"$"a λ \"b\\c/review""#;
+        let skill = catalog.resolve("a λ \"b\\c/review").unwrap();
+        assert_eq!(catalog.suggestion(skill), quoted);
+        let examples = r#"λ $unknown $review $other/review-next $other/review_env $other/reviewλ x$other/review \$other/review @"folder $other/review file"
+`use $other/review` [see $other/review](https://example.org)
+[![icon](icon.png) $other/review ](https://example.org)
+```sh
+$other/review
+```"#;
+        let text = format!("{examples}\nUse {quoted}, then {quoted}.");
+        let (bodies, links) = capture(tmp.path(), None, &text)?;
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains("workflow"));
+        assert_eq!(links.len(), 2);
+        let link = skill.mention();
+        assert_eq!(
+            expand(&text, &links),
+            format!("{examples}\nUse {link}, then {link}.")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn home_workspace_classifies_personal_skills_once_and_accepts_bom() -> Result<()> {
         let home = tempdir()?;
         let dir = home.path().join(".agents/skills/my-skill");
         fs::create_dir_all(&dir)?;
@@ -368,12 +502,12 @@ mod tests {
         )?;
         let catalog = discover_with_home(home.path(), Some(home.path()))?;
         assert_eq!(catalog.skills.len(), 1);
-        assert!(catalog.skills[0].personal);
-        let url = reqwest::Url::from_file_path(&catalog.skills[0].path).unwrap();
-        let unbracketed = format!("[$my-skill](skill://{})", url.path());
-        let captured = capture(home.path(), Some(home.path()), &unbracketed)?;
-        assert_eq!(captured.len(), 1);
-        assert!(captured[0].contains("body text"));
+        assert!(
+            catalog
+                .resolve("global/my-skill/my-skill")
+                .unwrap()
+                .personal
+        );
         Ok(())
     }
 }

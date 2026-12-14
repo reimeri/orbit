@@ -187,6 +187,7 @@ async fn fitting_chat_expansions_keep_prose_mounted_with_real_viewport_feedback(
     session.entries.push(Entry::new(
         EntryKind::User {
             questionnaire: None,
+            skill_links: vec![],
             skills: vec![],
             tagged_files: vec![],
             attachments: vec![],

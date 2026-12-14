@@ -106,6 +106,7 @@ impl App {
         let owner = self.draft_key();
         self.histories.switch(&self.editor, owner, &mut editor);
         self.editor = editor;
+        self.file_completion.scan_skills(&self.editor);
         self.attachment_epoch += 1;
         self.attachments = if self.draft_session.is_some() {
             self.new_draft.attachments.clone()
@@ -150,10 +151,9 @@ impl App {
     }
     pub(super) fn composer_message(&self) -> UserMessage {
         UserMessage {
-            skills: vec![],
-            tagged_files: vec![],
             text: self.editor.text(),
             attachments: self.attachments.clone(),
+            ..Default::default()
         }
     }
     pub(super) fn attachment_changed(&mut self) {
@@ -300,6 +300,13 @@ impl App {
         let line_height = self.catalog.settings.font_size * COMPOSER_LINE_HEIGHT_FACTOR;
         let editor = text_editor(&self.editor)
             .id("composer")
+            .highlight_with::<crate::file_completion::SkillHighlight>(
+                self.file_completion.skill_spans.clone(),
+                |matched, theme| iced::advanced::text::highlighter::Format {
+                    color: matched.then(|| theme::colors(theme).accent),
+                    font: None,
+                },
+            )
             .style(theme::transparent_editor)
             .placeholder(if running {
                 "Steer the agent after its current tool batch…"

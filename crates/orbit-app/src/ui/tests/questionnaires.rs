@@ -556,7 +556,7 @@ async fn questionnaire_large_gallery_bounds_previews_and_reveals_following_text(
                     expanded,
                     entry: index,
                     size: 16.,
-                    muted: theme::default_colors().muted,
+                    colors: theme::default_colors(),
                     selection: app.chat_selection.clone(),
                     find: paint,
                 },

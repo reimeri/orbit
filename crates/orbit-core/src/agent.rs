@@ -1186,7 +1186,7 @@ impl Harness {
                 .join("files"),
             &message.text,
         )?;
-        message.skills =
+        (message.skills, message.skill_links) =
             crate::skills::capture(&session.project, self.home.as_deref(), &message.text)?;
         let naming_message = session.needs_title().then(|| message.clone());
         session.checkpoint()?;
@@ -1283,7 +1283,7 @@ impl Harness {
         };
         let is_answer = answered_question.is_some();
         if !is_answer && snapshot.entries.by_id(submission).is_none() {
-            message.skills =
+            (message.skills, message.skill_links) =
                 crate::skills::capture(&snapshot.project, self.home.as_deref(), &message.text)?;
             message.tagged_files = crate::file_tags::capture_reusing(
                 &snapshot.draft_tagged_files,

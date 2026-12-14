@@ -34,7 +34,10 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
         &skill_file,
         "---\nname: release\ndescription: Prepare a release\n---\nFirst workflow revision",
     )?;
-    let mention = crate::skills::discover_with_home(tmp.path(), None)?.skills[0].mention();
+    let mention = format!(
+        "[$release](<skill://{}>)",
+        reqwest::Url::from_file_path(&skill_file).unwrap().path()
+    );
     let store = authenticated_store(tmp.path().join("state"));
     let (url, mut requests, server) = streaming_server().await;
     let h = Harness::with_provider(store.clone(), vec![], Provider::fixture(store, url))?;
@@ -45,7 +48,7 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
     h.send_new(
         session,
         "first",
-        format!("Use {mention}").into(),
+        "Use $project/release/release".into(),
         settings.clone(),
     )?;
     let req = requests.recv().await.unwrap();
@@ -61,6 +64,7 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
     );
     assert!(!prefix[1].to_string().contains("First workflow revision"));
     assert_eq!(prefix[2]["role"], "user");
+    assert_eq!(prefix[2]["content"][0]["text"], format!("Use {mention}"));
     assert!(
         prefix[2]["content"][1]["text"]
             .as_str()
@@ -70,6 +74,12 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
     req.reply.send(completed(json!([]))).unwrap();
     until(h.subscribe(), || !h.get(&id).unwrap().is_turn_active()).await;
     h.evict_inactive(None)?;
+    let saved = h.store.load_session(&id)?;
+    assert_eq!(saved.entries[0].text, "Use $project/release/release");
+    assert_eq!(
+        saved.fork("first", &settings)?.draft,
+        "Use $project/release/release"
+    );
     std::fs::write(
         &skill_file,
         "---\nname: release\ndescription: Updated release checklist\n---\nNew workflow body",
@@ -91,12 +101,7 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
     req.reply.send(completed(json!([]))).unwrap();
     until(h.subscribe(), || !h.get(&id).unwrap().is_turn_active()).await;
     h.edit(&id, |s| s.usage.input = Settings::default().context_limit)?;
-    h.send(
-        &id,
-        "third",
-        format!("Now use {mention}").into(),
-        Settings::default(),
-    )?;
+    h.send(&id, "third", "Now use $release".into(), Settings::default())?;
     let req = requests.recv().await.unwrap();
     assert_eq!(
         req.body["input"].as_array().unwrap().last().unwrap()["type"],
@@ -113,6 +118,7 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
         && item.to_string().contains("Updated release checklist")));
     let latest = fresh.last().unwrap();
     assert_eq!(latest["role"], "user");
+    assert_eq!(latest["content"][0]["text"], format!("Now use {mention}"));
     assert_eq!(latest["content"][1]["type"], "input_text");
     assert!(
         latest["content"][1]["text"]
@@ -915,6 +921,7 @@ fn evicting_transcript_keeps_completed_cell_results_and_shared_store() {
     session.entries.push(Entry::new(
         EntryKind::User {
             questionnaire: None,
+            skill_links: vec![],
             skills: vec![],
             tagged_files: vec![],
             attachments: vec![],

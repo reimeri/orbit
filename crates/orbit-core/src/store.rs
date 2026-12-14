@@ -292,6 +292,8 @@ pub struct UserMessage {
     /// Explicit skill bodies captured at submission, never developer instructions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_links: Vec<crate::skills::Link>,
 }
 impl UserMessage {
     pub fn is_empty(&self) -> bool {
@@ -354,9 +356,7 @@ impl From<String> for UserMessage {
     fn from(text: String) -> Self {
         Self {
             text,
-            attachments: vec![],
-            skills: vec![],
-            tagged_files: vec![],
+            ..Default::default()
         }
     }
 }
@@ -383,6 +383,8 @@ pub enum EntryKind {
         tagged_files: Vec<crate::file_tags::Attachment>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skills: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skill_links: Vec<crate::skills::Link>,
         /// Submitted during an active turn and not yet consumed at a model boundary.
         steering: bool,
     },
@@ -428,6 +430,7 @@ impl Entry {
             attachments,
             tagged_files,
             skills,
+            skill_links,
             questionnaire,
             ..
         } = &self.kind
@@ -437,10 +440,11 @@ impl Entry {
         let content = match questionnaire {
             Some(reply) => reply.content(&self.text, attachments),
             None => UserMessage {
-                text: self.text.clone(),
+                text: crate::skills::expand(&self.text, skill_links),
                 attachments: attachments.clone(),
                 tagged_files: tagged_files.clone(),
                 skills: skills.clone(),
+                skill_links: vec![],
             }
             .content(),
         };
@@ -753,6 +757,7 @@ impl Session {
                 attachments: message.attachments,
                 tagged_files: message.tagged_files,
                 skills: message.skills,
+                skill_links: message.skill_links,
                 sent_at: accepted_at,
                 steering,
             },
@@ -1629,6 +1634,7 @@ mod tests {
             .image(&crate::media::tests::png())
             .unwrap();
         let message = UserMessage {
+            skill_links: vec![],
             skills: vec![],
             tagged_files: vec![],
             text: String::new(),
@@ -1648,6 +1654,7 @@ mod tests {
         session.accept_submission(
             "steering".into(),
             UserMessage {
+                skill_links: vec![],
                 skills: vec![],
                 tagged_files: vec![],
                 text: "Compare this image".into(),

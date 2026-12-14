@@ -43,6 +43,7 @@ fn main() -> Result<()> {
             if i % 3 == 0 {
                 EntryKind::User {
                     questionnaire: None,
+                    skill_links: vec![],
                     skills: vec![],
                     tagged_files: vec![],
                     attachments: vec![],

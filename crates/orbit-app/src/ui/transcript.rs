@@ -903,14 +903,15 @@ impl App {
                             expanded: self.details.prompts.contains(&entry.id),
                             entry: index,
                             size: self.catalog.settings.font_size,
-                            muted: colors.muted,
+                            colors,
                             selection: self.chat_selection.clone(),
                             find: paint,
                         },
                     ));
                 } else {
                     content = content.push(chat_selection::prompt_find(
-                        &entry.text,
+                        entry,
+                        colors.accent,
                         self.catalog.settings.font_size,
                         self.chat_selection.clone(),
                         index,

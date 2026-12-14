@@ -507,9 +507,10 @@ fn check_words(text: &str, latest: impl Fn() -> bool, correct: impl Fn(&str) -> 
     for (line, (bytes, _)) in LineIter::new(prose).enumerate() {
         let content = &prose[bytes.clone()];
         let mut start = 0;
-        for tag in
-            orbit_core::file_tags::mention_ranges(&text[bytes], |at| content.as_bytes()[at] == b'@')
-                .chain(std::iter::once(content.len()..content.len()))
+        for tag in orbit_core::file_tags::mention_ranges(&text[bytes], |at| {
+            matches!(content.as_bytes()[at], b'@' | b'$')
+        })
+        .chain(std::iter::once(content.len()..content.len()))
         {
             let mut offset = start;
             for piece in content[start..tag.start].split_inclusive(char::is_whitespace) {
@@ -597,7 +598,7 @@ pub(crate) mod tests {
         let text = "A misspëll café don't rock’n’roll. camelCase XML2 snake_case src/main.rs `fuzzz`\r\n\
                     ~~~rust\nmisst in fence\n~~~\r\
                     $$\n\\alpha + \\beta_{wrng}\n$$\n\
-                    See https://example.test no@host.test @\"quoted file.rs\" @plain `x` finall.\n\
+                    See https://example.test no@host.test @\"quoted file.rs\" @plain $review $\"My Workflow/check\" `x` finall.\n\
                     More misst @\"unfinished file";
         let marks = check_words(text, || true, |word| matches!(word, "A" | "See" | "More"));
         let lines: Vec<_> = LineIter::new(text).map(|(line, _)| &text[line]).collect();

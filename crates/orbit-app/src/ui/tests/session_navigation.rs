@@ -14,6 +14,7 @@ async fn deleting_populated_session_then_opening_draft_clears_transcript() {
             s.entries.push(Entry::new(
                 EntryKind::User {
                     questionnaire: None,
+                    skill_links: vec![],
                     skills: vec![],
                     tagged_files: vec![],
                     attachments: vec![],
@@ -81,6 +82,7 @@ async fn child_navigation_preserves_parent_draft_scroll_and_disables_child_edits
     child.entries.push(Entry::new(
         EntryKind::User {
             questionnaire: None,
+            skill_links: vec![],
             skills: vec![],
             tagged_files: vec![],
             attachments: vec![],

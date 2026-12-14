@@ -140,16 +140,19 @@ impl Attachment {
 }
 
 pub fn encode(path: &Path) -> String {
-    let bytes = path.as_os_str().as_bytes();
+    encode_tag('@', path.as_os_str().as_bytes())
+}
+
+pub(crate) fn encode_tag(marker: char, bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes)
         && !text.is_empty()
         && !text
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\'))
     {
-        return format!("@{text}");
+        return format!("{marker}{text}");
     }
-    format!("@\"{}\"", escaped_path_bytes(bytes))
+    format!("{marker}\"{}\"", escaped_path_bytes(bytes))
 }
 
 /// Lossless filename text, without file-tag syntax or quote delimiters.
@@ -203,7 +206,7 @@ fn boundary(text: &str, at: usize) -> bool {
             .next_back()
             .is_some_and(char::is_whitespace)
 }
-fn decode(text: &str, unfinished: bool) -> Result<Vec<u8>> {
+pub(crate) fn decode(text: &str, unfinished: bool) -> Result<Vec<u8>> {
     if !text.starts_with('"') {
         return Ok(text.as_bytes().to_vec());
     }
@@ -257,16 +260,29 @@ fn decode(text: &str, unfinished: bool) -> Result<Vec<u8>> {
 fn end(text: &str, start: usize) -> usize {
     if text.as_bytes().get(start + 1) == Some(&b'"') {
         let mut escaped = false;
+        // An unfinished skill quote must not swallow a later attachment.
+        let skill = text.as_bytes()[start] == b'$';
+        let mut next_tag = None;
         for (i, ch) in text[start + 2..].char_indices() {
+            let at = start + 2 + i;
+            if skill && matches!(ch, '\n' | '\r') {
+                return next_tag.unwrap_or(at);
+            }
+            if skill && matches!(ch, '@' | '$') && boundary(text, at) {
+                next_tag.get_or_insert(at);
+                if text.as_bytes().get(at + 1) == Some(&b'"') {
+                    return at;
+                }
+            }
             if !escaped && ch == '"' {
-                let quote_end = start + 2 + i + 1;
+                let quote_end = at + 1;
                 return text[quote_end..]
                     .find(char::is_whitespace)
                     .map_or(text.len(), |suffix| quote_end + suffix);
             }
             escaped = !escaped && ch == '\\';
         }
-        text.len()
+        next_tag.unwrap_or(text.len())
     } else {
         text[start + 1..]
             .find(char::is_whitespace)
@@ -278,41 +294,42 @@ pub fn active(text: &str, cursor: usize) -> Option<Token> {
     if !text.is_char_boundary(cursor) {
         return None;
     }
-    let mut i = 0;
-    while i < cursor {
-        if text.as_bytes()[i] == b'@' && boundary(text, i) {
-            let stop = end(text, i);
-            if cursor <= stop {
-                return decode(&text[i + 1..cursor], true).ok().map(|query| Token {
-                    range: i..stop,
-                    full_path: decode(&text[i + 1..stop], false)
-                        .ok()
-                        .filter(|p| !p.is_empty()),
-                    query,
-                });
-            }
-            i = stop;
-        } else {
-            i += text[i..].chars().next().expect("character").len_utf8();
-        }
-    }
-    None
+    let range = mention_ranges(text, |at| at < cursor).find(|r| cursor <= r.end)?;
+    Some(Token {
+        query: decode(&text[range.start + 1..cursor], true).ok()?,
+        full_path: decode(&text[range.start + 1..range.end], false)
+            .ok()
+            .filter(|p| !p.is_empty()),
+        range,
+    })
 }
-/// Lexical spans of file references, including unfinished ones. A caller
-/// masking prose doesn't need to decode or validate the referenced path.
+/// File and skill tags share quoting so a marker inside either quoted tag
+/// never starts another one. Include unfinished spans for the composer.
 pub fn mention_ranges(
     text: &str,
     include: impl Fn(usize) -> bool,
 ) -> impl Iterator<Item = Range<usize>> {
     let mut i = 0;
     std::iter::from_fn(move || {
-        while i < text.len() {
-            if text.as_bytes()[i] == b'@' && boundary(text, i) && include(i) {
+        while let Some(next) = text[i..].find(['@', '$']) {
+            i += next;
+            let byte = text.as_bytes()[i];
+            if boundary(text, i) && include(i) {
                 let start = i;
                 i = end(text, start);
-                return Some(start..i);
+                // Skills end in a restricted name (or closing quote), unlike
+                // filenames, so trailing prose punctuation isn't part of a skill.
+                let stop = if byte == b'$' {
+                    start
+                        + text[start..i]
+                            .trim_end_matches(['.', ',', ':', ';', '!', '?', ')', ']', '}'])
+                            .len()
+                } else {
+                    i
+                };
+                return Some(start..stop);
             }
-            i += text[i..].chars().next().expect("character").len_utf8();
+            i += 1;
         }
         None
     })
@@ -320,6 +337,7 @@ pub fn mention_ranges(
 
 pub fn mentions(text: &str) -> Vec<PathBuf> {
     mention_ranges(text, |_| true)
+        .filter(|range| text.as_bytes()[range.start] == b'@')
         .filter_map(|range| decode(&text[range.start + 1..range.end], false).ok())
         .filter(|bytes| !bytes.is_empty() && !bytes.contains(&0))
         .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)))
@@ -537,6 +555,18 @@ mod tests {
             let path = PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()));
             assert_eq!(mentions(&encode(&path)), vec![path]);
         }
+        let mixed = r#"$"My @docs/review" @first
+$"unfinished
+@second
+`use $"` then @third"#;
+        assert_eq!(
+            mentions(mixed),
+            [
+                PathBuf::from("first"),
+                PathBuf::from("second"),
+                PathBuf::from("third")
+            ]
+        );
         assert!(mentions(r"mail@host \@literal @").is_empty());
         assert!(mentions("@\"missing").is_empty());
         let token = active("see @\"some path\" next", 10).unwrap();

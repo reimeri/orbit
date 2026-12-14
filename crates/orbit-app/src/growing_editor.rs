@@ -10,7 +10,7 @@ use iced::{
             text::{cosmic_text::LayoutRun, editor::cluster_x},
         },
         layout, renderer,
-        text::highlighter::PlainText,
+        text::Highlighter,
         widget::{Operation, Tree, tree},
     },
     mouse,
@@ -25,8 +25,8 @@ pub struct Spelling<'a, Message> {
     pub on_press: Box<dyn Fn(Mark) -> Message + 'a>,
 }
 
-pub fn growing_editor<'a, Message: Clone + 'a>(
-    editor: TextEditor<'a, PlainText, Message>,
+pub fn growing_editor<'a, Message: Clone + 'a, H: Highlighter>(
+    editor: TextEditor<'a, H, Message>,
     content: &'a text_editor::Content,
     spelling: Option<Spelling<'a, Message>>,
     max_height: f32,
@@ -45,8 +45,8 @@ pub fn growing_editor<'a, Message: Clone + 'a>(
     })
 }
 
-struct GrowingEditor<'a, Message> {
-    editor: TextEditor<'a, PlainText, Message>,
+struct GrowingEditor<'a, Message, H: Highlighter> {
+    editor: TextEditor<'a, H, Message>,
     content: &'a text_editor::Content,
     spelling: Option<Spelling<'a, Message>>,
     on_scroll: Box<dyn Fn(ScrollTo) -> Message + 'a>,
@@ -245,7 +245,9 @@ impl State {
     }
 }
 
-impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for GrowingEditor<'_, Message> {
+impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
+    for GrowingEditor<'_, Message, H>
+{
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
@@ -559,6 +561,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for GrowingEditor<'_
 mod tests {
     use super::*;
     use iced::advanced::graphics::text as graphics_text;
+    use iced::advanced::text::highlighter::PlainText;
     use iced::{Point, advanced::clipboard, keyboard};
     use text_editor::{Action, Content, Edit, Motion};
 

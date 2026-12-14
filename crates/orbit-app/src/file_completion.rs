@@ -6,15 +6,20 @@ use crate::{
 };
 use iced::futures::SinkExt;
 use iced::{
-    Element, Fill, Subscription, keyboard,
+    Element, Fill, Subscription,
+    advanced::graphics::text::cosmic_text::LineIter,
+    keyboard,
     widget::{column, container, row, text, text_editor},
 };
 use orbit_core::{
     file_index::{Response, SearchPhase, Service},
     file_tags::{self, Token},
+    skills::{self, Catalog},
 };
 use std::{
+    collections::HashMap,
     hash::{Hash, Hasher},
+    ops::Range,
     path::PathBuf,
     sync::Arc,
 };
@@ -22,7 +27,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub enum Message {
     Results(Response),
-    Skills(u64, Option<Result<orbit_core::skills::Catalog, String>>),
+    Skills(u64, Result<Catalog, String>),
     Move(bool),
     PendingEnter,
     Dismiss,
@@ -39,12 +44,12 @@ pub struct Completion {
     session: Option<String>,
     token: Option<(usize, Trigger, Token)>,
     dismissed: Option<(usize, Trigger, Token)>,
-    in_code: bool,
-    skill_context: Option<Arc<(String, usize)>>,
     awaiting_path_check: bool,
     skill_epoch: u64,
-    catalog: Option<Result<orbit_core::skills::Catalog, String>>,
+    catalog: Catalog,
+    loading_skills: bool,
     skill_rows: Vec<usize>,
+    pub skill_spans: Arc<SkillSpans>,
     request: u64,
     response: Response,
     selected: usize,
@@ -58,29 +63,6 @@ enum Trigger {
 
 pub const COMPACT: &str = "/compact";
 
-fn active(text: &str, cursor: usize) -> Option<(Trigger, Token)> {
-    if let Some(token) = file_tags::active(text, cursor) {
-        return Some((Trigger::File, token));
-    }
-    let start = text[..cursor].rfind('$')?;
-    if start > 0 && !text[..start].ends_with(char::is_whitespace) {
-        return None;
-    }
-    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '-';
-    let end = text[start + 1..]
-        .find(|c| !is_name(c))
-        .map_or(text.len(), |n| n + start + 1);
-    (cursor <= end).then(|| {
-        (
-            Trigger::Skill,
-            Token {
-                range: start..end,
-                full_path: None,
-                query: text.as_bytes()[start + 1..cursor].to_vec(),
-            },
-        )
-    })
-}
 impl Completion {
     pub fn workspace(
         &mut self,
@@ -94,7 +76,6 @@ impl Completion {
         }
         self.session = id;
         self.token = None;
-        self.skill_context = None;
         self.dismissed = None;
         self.response = Response::default();
         self.request += 1;
@@ -102,6 +83,9 @@ impl Completion {
             service.cancel_query();
         }
         if !same_root {
+            self.skill_epoch += 1;
+            self.catalog = Catalog::default();
+            self.loading_skills = root.is_some();
             // Dropping the old service stops discovery and its filesystem watches.
             self.service = None;
             if let Some(root) = root {
@@ -110,7 +94,34 @@ impl Completion {
         }
         Ok(())
     }
+    // Parse the document once per edit, not once per line or cursor move.
+    // Markdown context (e.g. fences) may start on a different line.
+    pub fn scan_skills(&mut self, editor: &text_editor::Content) {
+        let text = editor.text();
+        let mut spans = SkillSpans::new();
+        if text.contains('$') {
+            let mut tokens = self.catalog.tokens(&text).peekable();
+            for (index, (bytes, _)) in LineIter::new(&text).enumerate() {
+                while let Some((range, skill)) =
+                    tokens.next_if(|(range, _)| range.start < bytes.end)
+                {
+                    spans.entry(index).or_default().push((
+                        range.start - bytes.start..range.end - bytes.start,
+                        skill.is_some(),
+                    ));
+                }
+                if tokens.peek().is_none() {
+                    break;
+                }
+            }
+        }
+        self.skill_spans = Arc::new(spans);
+    }
     pub fn edited(&mut self, editor: &text_editor::Content) {
+        self.scan_skills(editor);
+        self.cursor_moved(editor);
+    }
+    pub fn cursor_moved(&mut self, editor: &text_editor::Content) {
         let cursor = editor.cursor();
         let next = if cursor.selection.is_none() {
             editor.line(cursor.position.line).and_then(|line| {
@@ -132,8 +143,21 @@ impl Completion {
                     ));
                 }
                 self.service.as_ref()?;
-                active(text, cursor.position.column)
-                    .map(|(kind, token)| (cursor.position.line, kind, token))
+                let token = file_tags::active(text, cursor.position.column)?;
+                let kind = if text.as_bytes()[token.range.start] == b'$' {
+                    if !self
+                        .skill_spans
+                        .get(&cursor.position.line)?
+                        .iter()
+                        .any(|(r, _)| r == &token.range)
+                    {
+                        return None;
+                    }
+                    Trigger::Skill
+                } else {
+                    Trigger::File
+                };
+                Some((cursor.position.line, kind, token))
             })
         } else {
             None
@@ -154,25 +178,13 @@ impl Completion {
         // navigation bindings) while the background index checks the whole tag.
         self.awaiting_path_check = next
             .as_ref()
-            .is_some_and(|(_, _, token)| token.full_path.is_some())
+            .is_some_and(|(_, kind, token)| *kind == Trigger::File && token.full_path.is_some())
             && !(same_token && was_open);
         if !same_token {
-            // A borrowed editor cannot leave the UI. Snapshot once on token
-            // entry; the discovery worker parses the Markdown, not the key handler.
-            self.in_code = false;
-            self.skill_context = next.as_ref().and_then(|(line, kind, token)| {
-                if *kind != Trigger::Skill {
-                    return None;
-                }
-                let prefix: usize = editor
-                    .lines()
-                    .take(*line)
-                    .map(|l| l.text.len() + l.ending.as_str().len().max(1))
-                    .sum();
-                Some(Arc::new((editor.text(), prefix + token.range.start)))
-            });
-            self.skill_epoch += 1;
-            self.catalog = None;
+            if matches!(next, Some((_, Trigger::Skill, _))) {
+                self.skill_epoch += 1;
+                self.loading_skills = true;
+            }
             self.skill_rows.clear();
             self.response = Response::default();
             self.selected = 0;
@@ -211,27 +223,32 @@ impl Completion {
                     phase: SearchPhase::Pending,
                     ..Default::default()
                 };
-                if let Some(result) = &self.catalog {
+                if !self.loading_skills {
+                    let catalog = &self.catalog;
                     self.response.phase = SearchPhase::Complete;
-                    match result {
-                        Ok(catalog) => {
-                            let query = String::from_utf8_lossy(&token.query).to_ascii_lowercase();
-                            self.skill_rows = catalog
-                                .skills
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, skill)| skill.name.contains(&query))
-                                .map(|(i, _)| i)
-                                .collect();
-                            self.response.paths = self
-                                .skill_rows
-                                .iter()
-                                .map(|&i| catalog.skills[i].mention())
-                                .collect();
-                            self.response.status = catalog.warnings.join("\n");
-                        }
-                        Err(error) => self.response.status.clone_from(error),
+                    let query = String::from_utf8_lossy(&token.query);
+                    if token
+                        .full_path
+                        .as_deref()
+                        .and_then(|id| std::str::from_utf8(id).ok())
+                        .is_some_and(|id| catalog.resolve(id).is_some())
+                    {
+                        self.dismissed = self.token.clone();
+                        return;
                     }
+                    self.skill_rows = catalog
+                        .skills
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, skill)| skill.matches(&query))
+                        .map(|(i, _)| i)
+                        .collect();
+                    self.response.paths = self
+                        .skill_rows
+                        .iter()
+                        .map(|&i| catalog.suggestion(&catalog.skills[i]))
+                        .collect();
+                    self.response.status = catalog.warnings.join("\n");
                 }
                 self.selected = 0;
             } else {
@@ -240,14 +257,15 @@ impl Completion {
         }
     }
     fn active_query(&self) -> bool {
-        !self.in_code && self.token.is_some() && self.token != self.dismissed
+        self.token.is_some() && self.token != self.dismissed
     }
     pub fn is_open(&self) -> bool {
-        self.active_query() && !self.awaiting_path_check && self.skill_context.is_none()
+        self.active_query()
+            && !self.awaiting_path_check
+            && !(self.picking_skill() && self.loading_skills)
     }
     pub fn dismiss(&mut self) {
         self.dismissed = self.token.clone();
-        self.skill_context = None;
         if let Some(service) = &self.service {
             service.cancel_query();
         }
@@ -258,13 +276,18 @@ impl Completion {
         match message {
             Message::Dismiss => self.dismiss(),
             Message::Skills(epoch, result) => {
-                if self.active_query() && self.picking_skill() && epoch == self.skill_epoch {
-                    self.skill_context = None;
-                    self.in_code = result.is_none();
-                    self.catalog = result;
-                    if !self.in_code {
-                        self.query();
-                    }
+                if epoch != self.skill_epoch {
+                    return false;
+                }
+                self.loading_skills = false;
+                self.catalog = result.unwrap_or_else(|error| {
+                    let mut catalog = Catalog::default();
+                    catalog.warnings.push(error);
+                    catalog
+                });
+                self.scan_skills(editor);
+                if self.active_query() && self.picking_skill() {
+                    self.query();
                 }
             }
             Message::Results(response) => {
@@ -333,7 +356,7 @@ impl Completion {
             Message::Refresh => {
                 if self.picking_skill() {
                     self.skill_epoch += 1;
-                    self.catalog = None;
+                    self.loading_skills = true;
                 } else if let Some(service) = &self.service {
                     service.refresh();
                 }
@@ -397,14 +420,13 @@ impl Completion {
             .as_ref()
             .map_or_else(Subscription::none, |service| {
                 let files = Subscription::run_with(Events(service.clone()), events);
-                if self.active_query() && self.picking_skill() && self.catalog.is_none() {
+                if self.loading_skills {
                     Subscription::batch([
                         files,
                         Subscription::run_with(
                             SkillLoad {
                                 epoch: self.skill_epoch,
                                 root: service.root.clone(),
-                                context: self.skill_context.clone(),
                             },
                             skill_events,
                         ),
@@ -448,13 +470,7 @@ impl Completion {
                 .spacing(8)
                 .into()
             } else if self.picking_skill() {
-                let skill = &self
-                    .catalog
-                    .as_ref()
-                    .expect("loaded skills")
-                    .as_ref()
-                    .expect("skill rows")
-                    .skills[self.skill_rows[index]];
+                let skill = &self.catalog.skills[self.skill_rows[index]];
                 let (icon, scope) = if skill.personal {
                     (Icon::User, "Personal skill")
                 } else {
@@ -462,7 +478,7 @@ impl Completion {
                 };
                 row![
                     icons::tip(icon.view(14.), scope),
-                    shrinking_ellipsized_text(&skill.name, LABEL_SIZE, None),
+                    shrinking_ellipsized_text(path, LABEL_SIZE, None),
                     ellipsized_text(&skill.description, LABEL_SIZE - 1., Some(colors.muted)),
                 ]
                 .align_y(iced::Center)
@@ -522,48 +538,18 @@ impl Completion {
             .into()
     }
 }
-#[derive(Clone)]
+#[derive(Clone, Hash)]
 struct SkillLoad {
     epoch: u64,
     root: PathBuf,
-    context: Option<Arc<(String, usize)>>,
-}
-impl Hash for SkillLoad {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        // The epoch changes with each context. Do not hash the draft on redraw.
-        self.epoch.hash(state);
-        self.root.hash(state);
-    }
 }
 fn skill_events(load: &SkillLoad) -> impl iced::futures::Stream<Item = Message> + use<> {
     let load = load.clone();
     iced::futures::stream::once(async move {
-        let result = tokio::task::spawn_blocking(move || {
-            if let Some(context) = load.context {
-                let (source, pos) = context.as_ref();
-                if pulldown_cmark::Parser::new(source)
-                    .into_offset_iter()
-                    .any(|(e, r)| {
-                        r.contains(pos)
-                            && matches!(
-                                e,
-                                pulldown_cmark::Event::Code(_)
-                                    | pulldown_cmark::Event::Start(pulldown_cmark::Tag::CodeBlock(
-                                        _
-                                    ))
-                            )
-                    })
-                {
-                    return None;
-                }
-            }
-            Some(
-                orbit_core::skills::discover(&load.root)
-                    .map_err(|e| format!("Could not discover skills: {e:#}")),
-            )
-        })
-        .await
-        .expect("skill discovery worker");
+        let result = tokio::task::spawn_blocking(move || skills::discover(&load.root))
+            .await
+            .expect("skill discovery worker")
+            .map_err(|e| format!("Could not discover skills: {e:#}"));
         Message::Skills(load.epoch, result)
     })
 }
@@ -595,54 +581,135 @@ fn events(events: &Events) -> impl iced::futures::Stream<Item = Message> + use<>
     })
 }
 
+/// Line-relative byte ranges for the picker; only resolved tokens get color.
+pub type SkillSpans = HashMap<usize, Vec<(Range<usize>, bool)>>;
+
+pub struct SkillHighlight {
+    spans: Arc<SkillSpans>,
+    line: usize,
+}
+
+impl iced::advanced::text::Highlighter for SkillHighlight {
+    type Settings = Arc<SkillSpans>;
+    type Highlight = bool;
+    type Iterator<'a> = std::iter::Cloned<std::slice::Iter<'a, (Range<usize>, bool)>>;
+
+    fn new(spans: &Self::Settings) -> Self {
+        Self {
+            spans: spans.clone(),
+            line: 0,
+        }
+    }
+    fn update(&mut self, settings: &Self::Settings) {
+        *self = Self::new(settings);
+    }
+    fn change_line(&mut self, line: usize) {
+        self.line = self.line.min(line);
+    }
+    fn current_line(&self) -> usize {
+        self.line
+    }
+    fn highlight_line(&mut self, _: &str) -> Self::Iterator<'_> {
+        let spans = self.spans.get(&self.line);
+        self.line += 1;
+        spans.map_or(&[][..], Vec::as_slice).iter().cloned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn skill_picker_filters_and_inserts_a_path_qualified_selection() {
-        use iced::futures::StreamExt;
+    async fn skill_completion_and_highlighting_use_the_visible_identifier() {
+        use iced::{advanced::text::Highlighter, futures::StreamExt};
+        use text_editor::{Action, Edit, Motion};
         async fn probe(picker: &mut Completion, editor: &mut text_editor::Content) {
             let load = SkillLoad {
                 epoch: picker.skill_epoch,
                 root: picker.service.as_ref().unwrap().root.clone(),
-                context: picker.skill_context.clone(),
             };
             let message = Box::pin(skill_events(&load)).next().await.unwrap();
             picker.update(message, editor);
         }
         let root = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
-        let dir = root.path().join(".agents/skills/work flow");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("SKILL.md"),
-            "---\nname: fixture-lookup\ndescription: Look it up\n---\nSteps",
-        )
-        .unwrap();
+        for (dir, name) in [
+            ("Work Flow", "fixture-shared"),
+            ("other", "fixture-shared"),
+            ("third", "fixture-unique"),
+        ] {
+            let folder = root.path().join(".agents/skills").join(dir);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Test\n---\n{dir}"),
+            )
+            .unwrap();
+        }
         let mut picker = Completion::default();
         picker
             .workspace(Some(("s".into(), root.path().into())), cache.path().into())
             .unwrap();
-        let mut editor = text_editor::Content::with_text("λ $fixture-look later");
-        let mut cursor = editor.cursor();
-        cursor.position.column = "λ $fixture".len();
-        editor.move_to(cursor);
+        let highlights = |picker: &Completion, editor: &text_editor::Content| {
+            let mut highlighter = SkillHighlight::new(&picker.skill_spans);
+            let mut highlights = Vec::new();
+            for line in editor.lines() {
+                highlights.extend(
+                    highlighter
+                        .highlight_line(&line.text)
+                        .filter(|(_, matched)| *matched)
+                        .map(|(range, _)| line.text[range].to_owned()),
+                );
+            }
+            highlights
+        };
+        let mut editor = text_editor::Content::with_text("$fixture-uniqu");
+        editor.perform(Action::Move(Motion::DocumentEnd));
+        picker.edited(&editor);
+        probe(&mut picker, &mut editor).await;
+        assert!(highlights(&picker, &editor).is_empty());
+        editor.perform(Action::Edit(Edit::Insert('e')));
+        picker.edited(&editor);
+        assert_eq!(highlights(&picker, &editor), ["$fixture-unique"]);
+        assert!(picker.enter().is_none());
+        editor.perform(Action::Edit(Edit::Insert('x')));
+        picker.edited(&editor);
+        assert!(highlights(&picker, &editor).is_empty());
+
+        let mut editor = text_editor::Content::with_text("λ $fixture-shared");
+        editor.perform(Action::Move(Motion::DocumentEnd));
         picker.edited(&editor);
         probe(&mut picker, &mut editor).await;
         assert!(picker.is_open());
-        assert!(picker.update(picker.accept_selected(), &mut editor));
-        let authored = editor.text();
-        assert!(authored.starts_with("λ [$fixture-lookup](<skill:///"));
-        assert!(authored.ends_with("work%20flow/SKILL.md>) later"));
+        editor.perform(Action::Edit(Edit::Insert(' ')));
+        picker.edited(&editor);
         assert!(!picker.is_open());
-        let mut example = text_editor::Content::with_text("```sh\n$fixture\n```");
+        assert!(highlights(&picker, &editor).is_empty());
+
+        editor.perform(Action::Edit(Edit::Paste(Arc::new(r#"$"Work Fl"#.into()))));
+        picker.edited(&editor);
+        probe(&mut picker, &mut editor).await;
+        assert!(picker.update(picker.accept_selected(), &mut editor));
+        assert_eq!(
+            editor.text(),
+            r#"λ $fixture-shared $"Work Flow/fixture-shared""#
+        );
+        assert_eq!(
+            highlights(&picker, &editor),
+            [r#"$"Work Flow/fixture-shared""#]
+        );
+        assert!(!picker.is_open());
+
+        let mut example = text_editor::Content::with_text(
+            "```sh\n$fixture-unique\n```\n[see $fixture-unique](url)\nλ $fixture-unique",
+        );
         let mut cursor = example.cursor();
         cursor.position.line = 1;
         cursor.position.column = 1;
         example.move_to(cursor);
         picker.edited(&example);
-        probe(&mut picker, &mut example).await;
         assert!(!picker.is_open());
+        assert_eq!(highlights(&picker, &example), ["$fixture-unique"]);
     }
     #[test]
     fn loading_does_not_add_a_row_to_retained_matches() {

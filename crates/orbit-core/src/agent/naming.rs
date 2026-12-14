@@ -10,6 +10,7 @@ impl Harness {
     ) {
         message.tagged_files.clear();
         message.skills.clear();
+        message.skill_links.clear();
         // Set before spawning so an idle session cannot be evicted underneath the result.
         conversation.naming.store(true, Ordering::Release);
         let harness = self.clone();
