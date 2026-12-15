@@ -4,7 +4,7 @@ use iced::{
     Element, Event, Length, Rectangle, Size, Vector,
     advanced::{
         Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
-        widget::{Operation, Tree, tree},
+        widget::{Id, Operation, Tree, operation::Scrollable, tree},
     },
     keyboard, mouse, touch,
 };
@@ -75,7 +75,60 @@ pub enum Press {
     Resize(bool),
     SessionMenu(String),
     ProjectMenu(std::path::PathBuf),
+    PickProject(std::path::PathBuf, Id, Id),
     SpellingMenu(crate::spellcheck::Target),
+}
+
+pub const PROJECT_PICKER: Id = Id::new("project-picker");
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProjectSource {
+    pub badge: Option<Rectangle>,
+    pub name: Option<Rectangle>,
+}
+
+// Resolve the two anchors in the very layout that produced the click, before
+// async draft selection can replace the picker or change its scroll offset.
+struct ProjectBounds {
+    badge: Id,
+    name: Id,
+    scroll: Vector,
+    viewport: Rectangle,
+    source: ProjectSource,
+}
+
+impl Operation for ProjectBounds {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+        visit(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        viewport: Rectangle,
+        _: Rectangle,
+        offset: Vector,
+        _: &mut dyn Scrollable,
+    ) {
+        if id == Some(&PROJECT_PICKER) {
+            self.viewport = viewport;
+            self.scroll = offset;
+        }
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        // Leave clipped items in the fading picker: lifting them into the
+        // overlay would abruptly reveal the part outside the scroll viewport.
+        let visible = || {
+            let rect = bounds - self.scroll;
+            rect.is_within(&self.viewport).then_some(rect)
+        };
+        if id == Some(&self.badge) {
+            self.source.badge = visible();
+        } else if id == Some(&self.name) {
+            self.source.name = visible();
+        }
+    }
 }
 
 pub fn pointer_input(
@@ -250,6 +303,8 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerInput<'_> {
             &mut child_shell,
             viewport,
         );
+        // Shell::merge takes an Fn, but a layout query needs mutable widget access.
+        let root = std::cell::RefCell::new((&mut self.content, &mut tree.children[0]));
         shell.merge(child_shell, |message| match message {
             Message::OpenImage(target, Some(mut source)) => {
                 let position = cursor.position().expect("image activation has a cursor");
@@ -264,6 +319,20 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerInput<'_> {
                     _ => cursor.position().expect("press has a cursor position"),
                 };
                 match press {
+                    Press::PickProject(path, badge, name) => {
+                        let mut bounds = ProjectBounds {
+                            badge,
+                            name,
+                            scroll: Vector::ZERO,
+                            viewport: Rectangle::default(),
+                            source: ProjectSource::default(),
+                        };
+                        let (content, tree) = &mut *root.borrow_mut();
+                        content
+                            .as_widget_mut()
+                            .operate(tree, layout, renderer, &mut bounds);
+                        Message::PickedProject(path, bounds.source)
+                    }
                     Press::Resize(right) => {
                         let drag = match event {
                             Event::Touch(touch::Event::FingerPressed { id, .. }) => {

@@ -91,7 +91,7 @@ async fn unfocused_checkout_still_polls_at_a_reduced_rate() {
     let mut app = app();
     let path = app.smoke_dir.clone().unwrap();
     let _ = app.update(Message::Selected(Ok((
-        Selection::Draft(path.clone()),
+        Selection::Draft(path.clone(), None),
         None,
     ))));
     let _ = app.update(Message::Event(iced::Event::Window(window::Event::Focused)));
@@ -163,13 +163,19 @@ async fn git_cache_follows_projects_and_retains_background_results() {
 
     // Drop capture tasks and deliver their results explicitly to model
     // switching projects while Git is still running, without timing races.
-    let _ = app.update(Message::Selected(Ok((Selection::Draft(a.clone()), None))));
+    let _ = app.update(Message::Selected(Ok((
+        Selection::Draft(a.clone(), None),
+        None,
+    ))));
     assert!(app.git_info().is_none());
     let _ = app.update(Message::Git(a.clone(), changes(2)));
     assert_added(&app, 2);
     let _ = app.update(Message::GitTick);
 
-    let _ = app.update(Message::Selected(Ok((Selection::Draft(b.clone()), None))));
+    let _ = app.update(Message::Selected(Ok((
+        Selection::Draft(b.clone(), None),
+        None,
+    ))));
     assert!(
         app.git_info().is_none(),
         "never display another project's counts"
@@ -178,14 +184,17 @@ async fn git_cache_follows_projects_and_retains_background_results() {
     let _ = app.update(Message::Git(a.clone(), changes(3)));
     assert_added(&app, 7);
 
-    let _ = app.update(Message::Selected(Ok((Selection::Draft(a.clone()), None))));
+    let _ = app.update(Message::Selected(Ok((
+        Selection::Draft(a.clone(), None),
+        None,
+    ))));
     assert_added(&app, 3);
     let _ = app.update(Message::Git(a, None));
     assert!(
         app.git_info().is_none(),
         "a non-repository result clears the cache"
     );
-    let _ = app.update(Message::Selected(Ok((Selection::Draft(b), None))));
+    let _ = app.update(Message::Selected(Ok((Selection::Draft(b, None), None))));
     assert_added(&app, 7);
 }
 
@@ -207,7 +216,7 @@ async fn footer_hides_whole_items_in_priority_order_without_wrapping() {
     let mut label_counts = Vec::new();
     for width in [20., 180., 380., 700.] {
         let mut ui = iced_runtime::UserInterface::build(
-            app.footer_content(width),
+            app.footer_content(app.current().unwrap(), width),
             iced::Size::new(width, 100.),
             Default::default(),
             &mut renderer,
@@ -456,7 +465,7 @@ async fn changes_counts_toggle_panel_and_refresh_expanded_file_after_same_size_e
     let click_count = |app: &App| {
         let mut renderer = header_renderer();
         let mut ui = iced_runtime::UserInterface::build(
-            app.footer_content(900.),
+            app.footer_content(app.current().unwrap(), 900.),
             Size::new(900., 100.),
             Default::default(),
             &mut renderer,

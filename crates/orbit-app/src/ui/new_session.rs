@@ -1,6 +1,16 @@
 //! New-session project picker and signed-out welcome card.
 use super::*;
-use iced::widget::column;
+use iced::{
+    Rectangle, Vector,
+    advanced::{Layout, Widget, layout, renderer, widget::Tree},
+    widget::column,
+};
+use std::time::Instant;
+
+const PICKER_BADGE: f32 = 26.;
+const PICKER_NAME: f32 = 14.;
+const TITLE_BADGE: f32 = 32.;
+const TITLE_NAME: f32 = 24.;
 
 const PICKER_ICON_MIN_WIDTH: f32 = 224.;
 const PICKER_INSET: u16 = 4;
@@ -16,10 +26,13 @@ impl App {
             let gutter = crate::scrollbar::GUTTER;
             let picker_width =
                 (size.width - 2. * usage_panel::INSET - gutter).clamp(0., MAX_PICKER);
-            let picker =
-                container(scroll(self.project_picker(picker_width)).width(picker_width + gutter))
-                    .center_y(Fill)
-                    .padding([24, 0]);
+            let picker = container(
+                scroll(self.project_picker(picker_width))
+                    .id(crate::pointer_input::PROJECT_PICKER)
+                    .width(picker_width + gutter),
+            )
+            .center_y(Fill)
+            .padding([24, 0]);
             let activity = (usage_panel::fits(size.width) && !self.usage_collapsed()).then(|| {
                 container(
                     scroll(usage_panel::view(self.usage_summary.as_ref()))
@@ -176,7 +189,21 @@ impl App {
         let colors = &self.preset().colors;
         let tight = width < PICKER_ICON_MIN_WIDTH;
         let name = project.name();
-        let label = ellipsized_text(&name, 14., Some(colors.text));
+        let moving = self
+            .project_motion
+            .as_ref()
+            .filter(|_| self.new_draft.project.as_ref() == Some(&project.path));
+        let badge_id = widget::Id::unique();
+        let name_id = widget::Id::unique();
+        let color = if moving.is_some_and(|m| m.source.name.is_some()) {
+            Color::TRANSPARENT
+        } else {
+            colors.text
+        };
+        let label: Element<'_, Message> =
+            container(ellipsized_text(&name, PICKER_NAME, Some(color)))
+                .id(name_id.clone())
+                .into();
         let labels: Element<'_, Message> = if let Some(parent) = project.path.parent() {
             let path = match home.and_then(|home| parent.strip_prefix(home).ok()) {
                 Some(relative) => Path::new("~").join(relative),
@@ -197,7 +224,14 @@ impl App {
         } else {
             label
         };
-        let badge = (!tight).then(|| project_badge_sized(&project.path, &name, 26.));
+        let badge = (!tight).then(|| {
+            let badge = if moving.is_some_and(|m| m.source.badge.is_some()) {
+                space().width(PICKER_BADGE).height(PICKER_BADGE).into()
+            } else {
+                project_badge_sized(&project.path, &name, PICKER_BADGE)
+            };
+            container(badge).id(badge_id.clone())
+        });
         let content = row![badge, labels].spacing(12).align_y(iced::Center);
         let content = container(content)
             .padding([0, if tight { 4 } else { 12 }])
@@ -222,12 +256,182 @@ impl App {
                 style
             });
         let open = theme::button(row![content, favorite].align_y(iced::Center))
-            .on_press(Message::Create(project.path.clone()))
+            .on_press(Message::Press(Press::PickProject(
+                project.path.clone(),
+                badge_id,
+                name_id,
+            )))
             .padding(0)
             .width(Fill)
             .style(|t, s| theme::menu_button(t, s, false));
         mouse_area(open)
             .on_right_press(Message::Press(Press::ProjectMenu(project.path.clone())))
             .into()
+    }
+}
+
+pub(super) struct Motion {
+    source: ProjectSource,
+    started: Instant,
+    progress: f32,
+}
+
+impl Motion {
+    pub(super) fn new(source: ProjectSource) -> Self {
+        Self {
+            source,
+            started: Instant::now(),
+            progress: 0.,
+        }
+    }
+
+    pub(super) fn advance(&mut self, now: Instant) -> bool {
+        const DURATION: Duration = Duration::from_millis(270);
+        self.progress =
+            now.saturating_duration_since(self.started).as_secs_f32() / DURATION.as_secs_f32();
+        self.progress >= 1.
+    }
+}
+
+impl App {
+    pub(super) fn project_title(&self, path: &Path) -> Element<'_, Message> {
+        let colors = &self.preset().colors;
+        let (name, badge) = self.session_project_label(path, TITLE_BADGE);
+        let label = |color| {
+            crate::ellipsized_text::shrinking_ellipsized_text(&name, TITLE_NAME, Some(color))
+        };
+        let (badge, name) = if let Some(motion) = &self.project_motion {
+            let remaining = (1. - motion.progress).powi(3);
+            // Float the actual title widgets over both views. Keep their final layout
+            // in place, so resizing and changes to composer height move the target.
+            let fly = |element: Element<'static, Message>, from: Rectangle, ratio: f32| {
+                let scale = 1. - (1. - ratio) * remaining;
+                widget::float(element)
+                    .scale(scale)
+                    .translate(move |to, _| {
+                        // Float scales around the center. Anchor the left edge instead,
+                        // since the name in the picker fills its entire column.
+                        Vector::new(
+                            (from.x - to.x) * remaining - to.width * (1. - scale) / 2.,
+                            (from.center_y() - to.center_y()) * remaining,
+                        )
+                    })
+                    .into()
+            };
+            let badge = match motion.source.badge {
+                Some(from) => fly(badge, from, PICKER_BADGE / TITLE_BADGE),
+                None => badge,
+            };
+            let name = match motion.source.name {
+                Some(from) => {
+                    let color = iced::theme::palette::mix(colors.muted, colors.text, remaining);
+                    let name_limit = from.width * TITLE_NAME / PICKER_NAME;
+                    let width =
+                        name_limit + (self.center_dimensions().1 - name_limit) * (1. - remaining);
+                    fly(
+                        container(label(color)).max_width(width).into(),
+                        from,
+                        PICKER_NAME / TITLE_NAME,
+                    )
+                }
+                None => label(colors.muted),
+            };
+            (badge, name)
+        } else {
+            (badge, label(colors.muted))
+        };
+        row![badge, name].spacing(12).align_y(iced::Center).into()
+    }
+
+    pub(super) fn center(&self) -> Element<'_, Message> {
+        // Keep each footer with its view so both fade together. The session
+        // stays in the first layer to preserve focus as the picker disappears.
+        let picker = || column![self.new_session(), self.picker_footer()];
+        let Some(session) = self.current() else {
+            return stack![space().width(Fill).height(Fill), picker()].into();
+        };
+        let mut layers = stack![column![
+            self.session_view(session),
+            self.session_footer(session)
+        ]];
+        if let Some(motion) = &self.project_motion {
+            let background = self.preset().colors.background;
+            // Fade through the background, with the floating title above both views.
+            const CROSSOVER: f32 = 1. / 3.;
+            let opacity = if motion.progress < CROSSOVER {
+                layers = layers.push(
+                    container(Element::new(Outgoing(picker().into())))
+                        .style(move |_| container::background(background)),
+                );
+                1. - (1. - motion.progress / CROSSOVER).powi(2)
+            } else {
+                ((1. - motion.progress) / (1. - CROSSOVER)).powi(2)
+            };
+            layers = layers.push(
+                container(space().width(Fill).height(Fill))
+                    .style(move |_| container::background(background.scale_alpha(opacity))),
+            );
+        }
+        layers.into()
+    }
+}
+
+// Paint the outgoing picker with its existing scroll state, without letting
+// it receive input or participate in focus operations over the live composer.
+struct Outgoing<'a>(Element<'a, Message>);
+
+impl Widget<Message, Theme, iced::Renderer> for Outgoing<'_> {
+    fn size(&self) -> Size<iced::Length> {
+        self.0.as_widget().size()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.0.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.0.as_widget().diff(tree);
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.0.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn update(
+        &mut self,
+        _: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _: &iced::Renderer,
+        _: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        _: &Rectangle,
+    ) {
+        if cursor.is_over(layout.bounds())
+            && matches!(event, iced::Event::Mouse(_) | iced::Event::Touch(_))
+        {
+            shell.capture_event();
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.0
+            .as_widget()
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
     }
 }

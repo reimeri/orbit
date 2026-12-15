@@ -53,7 +53,9 @@ pub(super) async fn dispatch(app: &mut App, message: Message) {
 
 fn settle_panel(app: &mut App) {
     if let Some(motion) = &app.panel_motion {
-        let _ = app.update(Message::PanelFrame(motion.last + Duration::from_secs(2)));
+        let _ = app.update(Message::AnimationFrame(
+            motion.last + Duration::from_secs(2),
+        ));
     }
 }
 pub(super) async fn drain(app: &mut App, task: Task<Message>) {

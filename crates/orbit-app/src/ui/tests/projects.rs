@@ -173,7 +173,7 @@ async fn new_session_shows_projects_and_activity_only_while_connected() {
 
             // The footer toggle must be reachable in both the stacked and side-by-side layouts.
             let mut ui = iced_runtime::UserInterface::build(
-                app.footer(),
+                app.picker_footer(),
                 Size::new(width, FOOTER_HEIGHT),
                 Default::default(),
                 &mut renderer,
@@ -215,7 +215,7 @@ async fn narrow_picker_keeps_add_and_project_names_clickable() {
             });
         }
         let mut ui = iced_runtime::UserInterface::build(
-            app.new_session(),
+            pointer_input(app.new_session(), false, app.chat_selection.clone()),
             size,
             Default::default(),
             &mut renderer,
@@ -227,7 +227,7 @@ async fn narrow_picker_keeps_add_and_project_names_clickable() {
             assert!(name.width > 0. && name.x + name.width <= size.width);
             assert!(
                 matches!(click_at(&mut ui, &mut renderer, name.center()).as_slice(),
-                [Message::Create(project)] if project == &path)
+                [Message::PickedProject(project, source)] if project == &path && source.name.is_some_and(|r| r.contains(name.center())))
             );
         }
         assert!(bounds.labels.iter().any(|(_, label)| {
@@ -261,7 +261,7 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
     })
     .collect();
     let mut renderer = header_renderer();
-    let (width, height) = (600., 700.);
+    let (width, height) = (600., 204.);
     let mut ui = UserInterface::build(
         pointer_input(app.new_session(), false, app.chat_selection.clone()),
         iced::Size::new(width, height),
@@ -285,14 +285,7 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
     );
     assert!(
         matches!(click_at(&mut ui, &mut renderer, beta.center()).as_slice(),
-        [Message::Create(path)] if path == Path::new("/workspace-1/client"))
-    );
-    // The parent path is part of the same target, even after sorting favorites.
-    let folder = bounds.label("/workspace-0");
-    assert!(folder.x >= alpha.x + alpha.width);
-    assert!(
-        matches!(click_at(&mut ui, &mut renderer, folder.center()).as_slice(),
-        [Message::Create(path)] if path == Path::new("/workspace-0/client"))
+        [Message::PickedProject(path, _)] if path == Path::new("/workspace-1/client"))
     );
     let star = bounds.rightmost_control_at(beta.center_y());
     assert!(
@@ -311,6 +304,35 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
     );
     assert!(matches!(messages.as_slice(),
         [Message::ProjectMenu(path, position)] if path == Path::new("/workspace-0/client") && *position == alpha.center()));
+    // Clicking the parent folder should anchor the transition to the scrolled
+    // badge and name, not the pointer or their unscrolled positions.
+    let folder = bounds.label("/workspace-0");
+    assert!(folder.x >= alpha.x + alpha.width);
+    let offset = iced::Vector::new(0., 37.);
+    ui.update(
+        &[iced::Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels {
+                x: 0.,
+                y: -offset.y,
+            },
+        })],
+        mouse::Cursor::Available(alpha.center()),
+        &mut renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Vec::new(),
+    );
+    let picked = click_at(&mut ui, &mut renderer, folder.center() - offset);
+    let [Message::PickedProject(path, source)] = picked.as_slice() else {
+        panic!("unexpected picker action: {picked:?}");
+    };
+    assert_eq!(path, Path::new("/workspace-0/client"));
+    assert!(source.name.unwrap().contains(alpha.center() - offset));
+    assert!(
+        source
+            .badge
+            .unwrap()
+            .contains(bounds.label(&project_initials("Alpha project")).center() - offset)
+    );
     drop(ui);
 
     dispatch(&mut app, Message::ToggleStashed).await;

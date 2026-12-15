@@ -35,7 +35,7 @@ async fn outside_mouse_presses_blur_browser_controls() {
     assert!(
         messages
             .iter()
-            .any(|m| matches!(m, Message::Create(p) if p == &project)),
+            .any(|m| matches!(m, Message::PickedProject(p, _) if p == &project)),
         "{messages:?}"
     );
     assert!(!app.browser.page_focused());

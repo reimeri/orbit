@@ -136,7 +136,7 @@ impl App {
                         self.current().expect("originating session").project.clone(),
                         path.clone(),
                     ));
-                    self.select(Selection::Draft(path));
+                    self.select(Selection::Draft(path, None));
                 } else {
                     return self.load_worktrees();
                 }

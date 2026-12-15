@@ -43,7 +43,7 @@ use crate::{
     chevron_icon::chevron_icon,
     ellipsized_text::ellipsized_text,
     icons::{Icon, tip as icon_tip},
-    pointer_input::{Press, dismiss_layer, pointer_input},
+    pointer_input::{Press, ProjectSource, dismiss_layer, pointer_input},
     spellcheck, tool_output,
 };
 use anyhow::Context as _;
@@ -312,6 +312,7 @@ pub struct App {
     preview_request: u64,
     panel_mount: u64,
     panel_motion: Option<panels::Motion>,
+    project_motion: Option<new_session::Motion>,
     notes: notes::State,
     jump_after_select: Option<(String, String)>,
     context_menu: Option<ContextMenu>,
@@ -428,7 +429,7 @@ enum Modal {
 pub enum Selection {
     Picker,
     Session(String),
-    Draft(PathBuf),
+    Draft(PathBuf, Option<ProjectSource>),
 }
 #[derive(Clone, Debug)]
 pub enum ImageTarget {
@@ -520,6 +521,7 @@ pub enum Message {
     ToggleCollapsed(CollapsedSection),
     CollapsedScroll(CollapsedSection, u64, f32, f32),
     Create(PathBuf),
+    PickedProject(PathBuf, ProjectSource),
     Search(String),
     ToggleSearch,
     Favorite(PathBuf),
@@ -536,7 +538,7 @@ pub enum Message {
     ShowPanelMenu,
     TogglePanelPin(PanelShortcut),
     CloseRightPanel,
-    PanelFrame(std::time::Instant),
+    AnimationFrame(std::time::Instant),
     ToggleAgents,
     Notes(notes::Action),
     Changes(changes::Action),
@@ -741,6 +743,7 @@ impl App {
             preview_request: 0,
             panel_mount: 0,
             panel_motion: None,
+            project_motion: None,
             notes: notes::State::default(),
             jump_after_select: None,
             context_menu: None,
@@ -828,7 +831,7 @@ impl App {
         } else if app.catalog.settings.resume_last
             && let Some(path) = app.new_draft.project.clone()
         {
-            app.select(Selection::Draft(path));
+            app.select(Selection::Draft(path, None));
         }
         let task = if let Some(h) = &app.harness {
             let auth = h.auth.clone();
@@ -1233,7 +1236,7 @@ impl App {
             .map(|id| (id.clone(), self.composer_message()));
         let project = match &selection {
             Selection::Picker => None,
-            Selection::Draft(path) => Some(path),
+            Selection::Draft(path, _) => Some(path),
             Selection::Session(_) => self.new_draft.project.as_ref(),
         };
         let new_draft = (self.new_draft_dirty
@@ -1415,7 +1418,7 @@ impl App {
         if matches!(
             message,
             Message::Tick
-                | Message::PanelFrame(_)
+                | Message::AnimationFrame(_)
                 | Message::Image(
                     crate::image_view::Message::Tick(_) | crate::image_view::Message::Frame(..)
                 )
@@ -1572,6 +1575,7 @@ impl App {
                     | Message::Select(_)
                     | Message::New
                     | Message::Create(_)
+                    | Message::PickedProject(..)
                     | Message::Confirm
                     | Message::SaveDraft
                     | Message::SessionModel(_)
@@ -1852,7 +1856,7 @@ impl App {
                 self.io_busy = false;
                 match result {
                     Ok((selection, notice)) => {
-                        if self.worktrees.retry.as_ref().is_some_and(|(_, target)| matches!(&selection, Selection::Draft(path) if path == target)) {
+                        if self.worktrees.retry.as_ref().is_some_and(|(_, target)| matches!(&selection, Selection::Draft(path, _) if path == target)) {
                             self.worktrees.retry = None;
                             if self.right_panel == Some(RightPanel::Worktrees) {
                                 self.set_right_panel(None);
@@ -1864,12 +1868,18 @@ impl App {
                             self.notice = Some((notice, std::time::Instant::now()));
                         }
                         self.imports.left_composer();
+                        self.project_motion = match &selection {
+                            Selection::Draft(_, Some(source)) if self.current().is_none() => {
+                                Some(new_session::Motion::new(*source))
+                            }
+                            _ => None,
+                        };
                         self.draft_session = None;
                         self.selected = None;
                         match selection {
                             Selection::Session(id) => self.selected = Some(id),
                             Selection::Picker => self.new_draft.project = None,
-                            Selection::Draft(path) => {
+                            Selection::Draft(path, _) => {
                                 self.new_draft.project = Some(path.clone());
                                 self.draft_session =
                                     Some(Session::new(path, &self.catalog.settings));
@@ -2012,6 +2022,7 @@ impl App {
                         self.error = None;
                         if self.draft_session.as_ref().is_some_and(|s| s.id == id) {
                             self.draft_session = None;
+                            self.project_motion = None;
                             self.new_draft = NewSessionDraft::default();
                             self.new_draft_dirty = false;
                             self.selected = Some(id.clone());
@@ -2172,6 +2183,7 @@ impl App {
                     if detach {
                         self.new_draft.project = None;
                         self.draft_session = None;
+                        self.project_motion = None;
                     }
                 }
                 if result.is_err() {
@@ -2237,7 +2249,10 @@ impl App {
                     list.viewport = height;
                 }
             }
-            Message::Create(path) => self.select(Selection::Draft(path)),
+            Message::PickedProject(path, source) => {
+                self.select(Selection::Draft(path, Some(source)))
+            }
+            Message::Create(path) => self.select(Selection::Draft(path, None)),
             Message::Search(search) => {
                 self.search = search;
                 for section in &mut self.collapsed {
@@ -2501,7 +2516,14 @@ impl App {
                 self.save_catalog();
             }
             Message::Tick => self.tick = self.tick.wrapping_add(1),
-            Message::PanelFrame(now) => self.advance_panel(now),
+            Message::AnimationFrame(now) => {
+                self.advance_panel(now);
+                if let Some(motion) = &mut self.project_motion
+                    && motion.advance(now)
+                {
+                    self.project_motion = None;
+                }
+            }
             Message::CloseRightPanel => self.set_right_panel(None),
             Message::Notes(action) => return self.note_action(action),
             Message::ToggleAgents => self.toggle_right_panel(RightPanel::Agents),
@@ -3588,8 +3610,8 @@ impl App {
             window::open_events().map(Message::WindowOpened),
             self.usage_subscription(),
         ];
-        if self.panel_motion.is_some() {
-            subscriptions.push(window::frames().map(Message::PanelFrame));
+        if self.panel_motion.is_some() || self.project_motion.is_some() {
+            subscriptions.push(window::frames().map(Message::AnimationFrame));
         }
         let mounted_rows = &self.sidebar_rows[self.sidebar_list.visible()];
         let running = self.running();
@@ -3775,11 +3797,7 @@ impl App {
             .chat_scroll
             .filter(|(epoch, _)| *epoch == self.view_epoch)
             .map(|(_, view)| view);
-        let mut center = stack![
-            column![notices, self.center(), self.footer()]
-                .width(Fill)
-                .height(Fill)
-        ];
+        let mut center = stack![column![notices, self.center()].width(Fill).height(Fill)];
         if let Some(session) = self.current()
             && !self.activity.prompts.is_empty()
         {
@@ -4048,11 +4066,8 @@ impl App {
         }
     }
 
-    fn center(&self) -> Element<'_, Message> {
+    fn session_view<'a>(&'a self, session: &'a Session) -> Element<'a, Message> {
         let colors = &self.preset().colors;
-        let Some(session) = self.current() else {
-            return self.new_session();
-        };
         let compacting = matches!(
             self.current_status,
             ConversationStatus::CompactingContext | ConversationStatus::RecoveringContext
@@ -4105,20 +4120,10 @@ impl App {
             && session.child.is_none()
             && session.origin.is_none()
         {
-            let (name, badge) = self.session_project_label(&session.project, 32.);
             container(
                 column![
                     text("What are we building?").size(36).align_x(iced::Center),
-                    row![
-                        badge,
-                        crate::ellipsized_text::shrinking_ellipsized_text(
-                            &name,
-                            24.,
-                            Some(colors.muted)
-                        ),
-                    ]
-                    .spacing(12)
-                    .align_y(iced::Center),
+                    self.project_title(&session.project),
                 ]
                 .spacing(18)
                 .align_x(iced::Center),

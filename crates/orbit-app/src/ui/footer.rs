@@ -120,21 +120,10 @@ impl App {
         (name, badge)
     }
 
-    pub(super) fn footer(&self) -> Element<'_, Message> {
-        let footer =
-            widget::responsive(|size| self.footer_content(size.width)).height(FOOTER_HEIGHT);
-        if self.current().is_some() {
-            self.chat_lane(footer, 0.)
-        } else {
-            footer.into()
-        }
-    }
-
-    pub(super) fn footer_content(&self, width: f32) -> Element<'_, Message> {
-        let colors = &self.preset().colors;
-        let Some(session) = self.current() else {
+    pub(super) fn picker_footer(&self) -> Element<'_, Message> {
+        widget::responsive(|size| {
             let connected = self.account.is_some();
-            let activity = (connected && usage_panel::fits(width))
+            let activity = (connected && usage_panel::fits(size.width))
                 .then(|| usage_panel::toggle(self.usage_collapsed()));
             let status = if connected {
                 "ChatGPT connected"
@@ -150,7 +139,7 @@ impl App {
                     .wrapping(text::Wrapping::None),
             ]
             .align_y(iced::Center);
-            return container(footer)
+            container(footer)
                 .padding(
                     iced::Padding::ZERO
                         .left(usage_panel::INSET - 8.)
@@ -158,8 +147,24 @@ impl App {
                         .bottom(4),
                 )
                 .center_y(FOOTER_HEIGHT)
-                .into();
-        };
+                .into()
+        })
+        .height(FOOTER_HEIGHT)
+        .into()
+    }
+
+    pub(super) fn session_footer<'a>(&'a self, session: &'a Session) -> Element<'a, Message> {
+        let footer = widget::responsive(move |size| self.footer_content(session, size.width))
+            .height(FOOTER_HEIGHT);
+        self.chat_lane(footer, 0.)
+    }
+
+    pub(super) fn footer_content<'a>(
+        &'a self,
+        session: &'a Session,
+        width: f32,
+    ) -> Element<'a, Message> {
+        let colors = &self.preset().colors;
         let conversation = self.harness.as_ref().and_then(|h| h.get(&session.id));
         let turn_usage = conversation
             .as_ref()
