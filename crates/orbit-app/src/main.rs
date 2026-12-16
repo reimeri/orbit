@@ -31,6 +31,7 @@ mod session_list_focus;
 mod session_wave;
 mod spellcheck;
 mod status_circle;
+mod svg;
 #[cfg(test)]
 mod test_renderer;
 mod theme;

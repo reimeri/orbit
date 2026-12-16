@@ -305,7 +305,7 @@ async fn load(
     url: String,
     link: LinkPosition,
     source: Result<orbit_core::markdown_image::Source, String>,
-    dimensions: impl Fn((u32, u32)) + Send + Sync + 'static,
+    dimensions: impl Fn((u32, u32)) + Clone + Send + Sync + 'static,
 ) -> Result<Arc<Loaded>, String> {
     let source = source?;
     // Slow HTTP requests must not occupy the modal/tool decoder workers.
@@ -315,7 +315,7 @@ async fn load(
         .await
         .expect("image loader semaphore");
     let bytes = source
-        .read_with_dimensions(dimensions)
+        .read_with_dimensions(dimensions.clone())
         .await
         .map_err(|e| format!("{e:#}"))?;
     // Bound resident encoded bytes waiting to decode before releasing the loader slot.
@@ -331,12 +331,20 @@ async fn load(
         .acquire_owned()
         .await
         .expect("decoder semaphore");
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let _permit = permit;
         let _queued = queued;
-        let (decoded, _) = orbit_core::media::decode_image(&bytes).map_err(|e| format!("{e:#}"))?;
-        let (width, height) = (decoded.width(), decoded.height());
-        let preview = decoded.thumbnail(640, 440).into_rgba8();
+        let ((width, height), preview) = if crate::svg::looks_like_xml(&bytes) {
+            let tree = crate::svg::parse(&bytes)?;
+            let size = crate::svg::viewer_dimensions(&tree);
+            dimensions(size);
+            let bounds = Size::new(MAX_PREVIEW_WIDTH, MAX_PREVIEW_HEIGHT);
+            (size, crate::svg::render(&tree, bounds, 1.)?)
+        } else {
+            let (decoded, _) = orbit_core::media::decode_image(&bytes)?;
+            let preview = decoded.thumbnail(MAX_PREVIEW_WIDTH as u32, MAX_PREVIEW_HEIGHT as u32);
+            ((decoded.width(), decoded.height()), preview.into_rgba8())
+        };
         Ok(Arc::new(Loaded {
             link,
             url,
@@ -353,6 +361,7 @@ async fn load(
     })
     .await
     .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))
 }
 
 /// Traverse the rendered items, not Content::images (which retains stale streaming URLs).

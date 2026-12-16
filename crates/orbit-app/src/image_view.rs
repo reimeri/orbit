@@ -403,7 +403,22 @@ impl Viewer {
         self.open_source(move |cancel| orbit_core::media::frames_cancellable(&path, cancel))
     }
     pub fn open_bytes(&mut self, bytes: Arc<Vec<u8>>) -> Task<Message> {
-        self.open_source(move |cancel| orbit_core::media::frames_from_bytes(&bytes, cancel))
+        self.open_source(move |cancel| {
+            if !crate::svg::looks_like_xml(&bytes) {
+                return orbit_core::media::frames_from_bytes(&bytes, cancel);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("Image decoding cancelled");
+            }
+            let tree = crate::svg::parse(&bytes)?;
+            let image = crate::svg::render(&tree, crate::svg::VIEWER_BOUNDS, 1.)?;
+            Ok(vec![Frame {
+                width: image.width(),
+                height: image.height(),
+                rgba: image.into_raw(),
+                delay: Duration::ZERO,
+            }])
+        })
     }
     fn open_source(
         &mut self,

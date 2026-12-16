@@ -297,6 +297,7 @@ Chat renders standard Markdown images such as:
 
 ```md
 ![Screenshot](assets/screenshot.png "Click to inspect")
+![Diagram](assets/diagram.svg)
 ![Local image](file:///home/me/Pictures/example.png)
 ![Remote image](https://example.com/image.webp)
 ```
@@ -305,8 +306,10 @@ Relative paths resolve against the **displayed conversation's workspace**, inclu
 child conversations, not the process working directory or another selected project.
 Absolute paths and local `file://` URLs are also supported. URL-encode spaces and
 special characters in destinations, or use Markdown angle-bracket destinations for
-paths with spaces. PNG, JPEG, WebP and GIF share the existing image validation limits;
-SVG, data URLs and other source schemes are not supported.
+paths with spaces. PNG, JPEG, WebP and GIF share the existing image validation limits.
+Self-contained UTF-8 SVGs render as static images, both inline and in the viewer.
+Orbit does not run SVG scripts or load external images referenced by the SVG.
+Data URLs and other source schemes are not supported.
 
 HTTP(S) images load **automatically** when their message is mounted in the chat.
 This contacts the image host (including any tracking URL in the Markdown); Orbit

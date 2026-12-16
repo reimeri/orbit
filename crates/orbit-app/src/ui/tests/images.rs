@@ -1,9 +1,13 @@
 use super::*;
 
 // GIF playback schedules another frame indefinitely, so drive only the first upload.
-async fn open_gif(app: &mut App, open: Message) {
+async fn open_image(app: &mut App, open: Message) {
     let ready =
         crate::test_renderer::upload(&crate::test_renderer::new(16.), app.update(open)).await;
+    assert!(matches!(
+        ready,
+        Message::Image(crate::image_view::Message::Frame(_, Ok(_)))
+    ));
     let _next = app.update(ready);
 }
 
@@ -95,7 +99,7 @@ async fn image_settings_credentials_and_modal_survive_real_ui_updates() {
         app.image_view.thumbnail(&media),
         iced::Point::new(media.width as f32 / 2., media.height as f32 / 2.),
     );
-    open_gif(&mut app, open).await;
+    open_image(&mut app, open).await;
     assert!(matches!(&app.modal,Some(Modal::Image(m)) if m==&media));
     let settle = || {
         Message::Image(crate::image_view::Message::Tick(
@@ -119,13 +123,19 @@ async fn markdown_images_load_in_chat_open_modal_and_retry_after_source_disappea
         include_bytes!("../../fixtures/media.gif"),
     )
     .unwrap();
+    let svg = br#"<?xml version="1.0"?>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 237 912">
+            <circle cx="23" cy="40" r="13"/>
+        </svg>"#;
+    std::fs::write(root.join("diagram.svg"), svg).unwrap();
     stored_session(&mut app, root.clone()).await;
     let id = app.selected.clone().unwrap();
     let h = app.harness.as_ref().unwrap().clone();
+    let reply = "Before\n\n![Caption](chat.gif)\n\n![Diagram](diagram.svg)\n\nAfter";
     h.edit(&id, |s| {
         s.entries.push(Entry {
             id: "markdown-image".into(),
-            text: "Before\n\n![Caption](chat.gif)\n\nAfter".into(),
+            text: reply.into(),
             kind: EntryKind::Reply { final_at: None },
         })
     })
@@ -136,7 +146,7 @@ async fn markdown_images_load_in_chat_open_modal_and_retry_after_source_disappea
         .loaded("chat.gif")
         .expect("visible image decoded");
     assert_eq!((loaded.width, loaded.height), (96, 64));
-    open_gif(
+    open_image(
         &mut app,
         Message::OpenImage(ImageTarget::Markdown("chat.gif".into()), None),
     )
@@ -148,6 +158,17 @@ async fn markdown_images_load_in_chat_open_modal_and_retry_after_source_disappea
     assert_eq!(image.bytes, loaded.bytes);
     dispatch(&mut app, Message::Dismiss).await;
     assert!(app.modal.is_none());
+    let diagram = app.markdown_images.loaded("diagram.svg").unwrap();
+    assert_eq!((diagram.width, diagram.height), (237, 912));
+    assert_eq!(diagram.bytes.as_slice(), svg);
+    // Opening the viewer must render from the cached SVG, not reread the file.
+    std::fs::remove_file(root.join("diagram.svg")).unwrap();
+    open_image(
+        &mut app,
+        Message::OpenImage(ImageTarget::Markdown("diagram.svg".into()), None),
+    )
+    .await;
+    dispatch(&mut app, Message::Dismiss).await;
     std::fs::remove_file(root.join("chat.gif")).unwrap();
     stored_session(&mut app, root.clone()).await;
     assert!(app.markdown_images.loaded("chat.gif").is_none());
@@ -164,10 +185,7 @@ async fn markdown_images_load_in_chat_open_modal_and_retry_after_source_disappea
     dispatch(&mut app, Message::RetryMarkdownImage("chat.gif".into())).await;
     assert!(app.markdown_images.loaded("chat.gif").is_some());
     let saved = h.store.load_session(&id).unwrap();
-    assert_eq!(
-        saved.entries[0].text,
-        "Before\n\n![Caption](chat.gif)\n\nAfter"
-    );
+    assert_eq!(saved.entries[0].text, reply);
     assert!(matches!(saved.entries[0].kind, EntryKind::Reply { .. }));
 }
 

@@ -3,13 +3,12 @@ use crate::gif;
 use anyhow::{Context, Result, bail};
 use iced::{Size, widget::image::Handle};
 use orbit_core::media;
-use resvg::{tiny_skia, usvg};
 use std::{
     ffi::{OsStr, OsString},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -172,11 +171,7 @@ fn svg_document(mut reader: impl Read, bytes: u64) -> Result<Content> {
     let image = image_bytes(prefix.as_slice().chain(reader), bytes)
         .and_then(|data| {
             // Allow HiDPI rendering at natural size without rasterizing tiny icons to panel size.
-            svg(
-                std::str::from_utf8(&data).context("Not a UTF-8 SVG")?,
-                IMAGE_SIDE,
-                2.,
-            )
+            svg(&data, IMAGE_SIDE, 2.)
         })
         .map_err(|e| format!("{e:#}"));
     Ok(Content::Document {
@@ -210,7 +205,7 @@ pub async fn thumbnail(path: PathBuf) -> Result<Handle> {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
         {
-            svg(std::str::from_utf8(&data)?, SIDE, 1.).map(|(image, _)| image)
+            svg(&data, SIDE, 1.).map(|(image, _)| image)
         } else {
             raster_image(&data, SIDE)
         }
@@ -337,46 +332,12 @@ fn document(data: &[u8], ext: &str, limit: usize) -> Result<Content> {
     })
 }
 
-fn svg(source: &str, side: u32, max_scale: f32) -> Result<(Handle, Size)> {
-    static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
-        let mut fonts = usvg::fontdb::Database::new();
-        fonts.load_system_fonts();
-        Arc::new(fonts)
-    });
-    let options = usvg::Options {
-        fontdb: FONTS.clone(),
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_string: Box::new(|_, _| None), // self-contained SVGs only
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let tree = usvg::Tree::from_str(source, &options)?;
+fn svg(data: &[u8], side: u32, max_scale: f32) -> Result<(Handle, Size)> {
+    let tree = crate::svg::parse(data)?;
     let size = tree.size();
-    let scale = (side as f32 / size.width().max(size.height())).min(max_scale);
-    let mut pixmap = tiny_skia::Pixmap::new(
-        (size.width() * scale).round().max(1.) as u32,
-        (size.height() * scale).round().max(1.) as u32,
-    )
-    .context("Unable to allocate SVG preview")?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
-    let (width, height) = (pixmap.width(), pixmap.height());
-    // tiny-skia is premultiplied; iced accepts straight RGBA.
-    let mut rgba = pixmap.take();
-    for p in rgba.as_chunks_mut::<4>().0 {
-        let a = p[3];
-        if a != 0 && a != 255 {
-            for c in &mut p[..3] {
-                *c = (u16::from(*c) * 255 / u16::from(a)) as u8;
-            }
-        }
-    }
+    let image = crate::svg::render(&tree, Size::UNIT * side as f32, max_scale)?;
     Ok((
-        Handle::from_rgba(width, height, rgba),
+        Handle::from_rgba(image.width(), image.height(), image.into_raw()),
         Size::new(size.width(), size.height()),
     ))
 }
