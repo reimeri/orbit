@@ -78,7 +78,10 @@ with pending questions appear under **Needs attention**, ahead of Working.
   away with the questionnaire; undo cannot retract a submission.
 - Switching sessions preserves questionnaire drafts and the ordinary composer draft.
 - Long prompts/options scroll in a bounded body. Hover **Question** for keyboard hints.
-  The editor grows with multiline text, then scrolls without moving the selection.
+  The editor grows with multiline text, then follows the caret as you type.
+- Text and custom answers use the composer’s [spell check](spellcheck.md).
+  Right-click an underlined word for suggestions. Choosing a suggestion edits
+  only that answer and can be undone with Ctrl+Z.
 
 While the expanded panel is focused:
 

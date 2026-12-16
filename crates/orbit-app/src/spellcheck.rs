@@ -1,10 +1,10 @@
-//! Local composer spelling. Dictionary discovery, parsing and checking never
+//! Local draft spelling. Dictionary discovery, parsing and checking never
 //! run on the iced thread, and only the current draft revision can paint.
 use iced::{
     Task,
     advanced::graphics::text::cosmic_text::LineIter,
     task,
-    widget::text_editor::{Content, Cursor, Edit, Position},
+    widget::text_editor::{Action, Content, Cursor, Edit, Position},
 };
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 use std::{
@@ -38,7 +38,7 @@ impl Mark {
             selection: Some(at(self.bytes.start)),
         });
         let before = BeforeEdit::replacement(editor, word.len());
-        editor.perform(iced::widget::text_editor::Action::Edit(Edit::Paste(word)));
+        editor.perform(Action::Edit(Edit::Paste(word)));
         before
     }
 }
@@ -163,6 +163,24 @@ impl State {
         .and_then(Task::done)
     }
 
+    pub fn edited(&mut self, editor: &Content, change: Recheck) {
+        if let Some(before) = change.local {
+            before.retain_untouched(&mut self.marks, editor);
+        } else {
+            self.marks.clear();
+        }
+        self.typing_at = change.typing.then(|| editor.cursor().position);
+    }
+
+    pub fn cursor_moved(&mut self, editor: &Content) {
+        if self.typing_at.is_some_and(|at| {
+            let cursor = editor.cursor();
+            cursor.position != at || cursor.selection.is_some()
+        }) {
+            self.typing_at = None;
+        }
+    }
+
     pub fn clear(&mut self) {
         self.cancel();
         self.typing_at = None;
@@ -256,6 +274,33 @@ fn snapshot(editor: &Content) -> String {
         }
         text
     })
+}
+
+/// A full recheck unless one local edit can preserve untouched underlines.
+#[derive(Default)]
+pub struct Recheck {
+    pub local: Option<BeforeEdit>,
+    pub typing: bool,
+}
+
+impl Recheck {
+    pub fn local(before: BeforeEdit) -> Self {
+        Self {
+            local: Some(before),
+            typing: false,
+        }
+    }
+
+    pub fn for_action(editor: &Content, action: &Action) -> Option<Self> {
+        let Action::Edit(edit) = action else {
+            return None;
+        };
+        Some(Self {
+            local: Some(BeforeEdit::for_edit(editor, edit)),
+            typing: matches!(edit, Edit::Insert(c)
+                if matches!(c, '\'' | '’') || (!c.is_whitespace() && !c.is_ascii_punctuation())),
+        })
+    }
 }
 
 /// Ends of the selection (or caret) and size of the document before a local edit.

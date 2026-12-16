@@ -116,16 +116,30 @@ impl App {
                 .map_or_else(Vec::new, |s| s.draft_attachments.clone())
         };
         self.draft_dirty = false;
-        self.spellcheck.clear();
-        self.check_draft(false);
+        if self.active_questionnaire.is_none() {
+            self.spellcheck.clear();
+            self.check_draft(false);
+        }
         self.prepare_visible();
     }
     pub(super) fn queue_spellcheck(&mut self, debounce: bool) {
         self.tasks
             .push(self.spellcheck.schedule(debounce).map(Message::Spellcheck));
     }
+    pub(super) fn spelling_editor(&self) -> &text_editor::Content {
+        self.active_questionnaire
+            .as_ref()
+            .map_or(&self.editor, |id| self.questionnaires[id].editor())
+    }
+    pub(super) fn can_correct_spelling(&self) -> bool {
+        if let Some(id) = &self.active_questionnaire {
+            self.editor_available() && self.questionnaires[id].can_correct()
+        } else {
+            self.composer_available() && !self.imports.text_paste_pending()
+        }
+    }
     pub(super) fn check_draft(&mut self, debounce: bool) {
-        if self.catalog.settings.spellcheck.enabled && !self.editor.is_empty() {
+        if self.catalog.settings.spellcheck.enabled && !self.spelling_editor().is_empty() {
             self.queue_spellcheck(debounce);
         } else {
             self.spellcheck.clear();
@@ -136,11 +150,13 @@ impl App {
             self.queue_spellcheck(false);
         }
     }
-    pub(super) fn composer_edited(&mut self, before: spellcheck::BeforeEdit, typing: bool) {
+    pub(super) fn composer_edited(&mut self, change: spellcheck::Recheck) {
         self.imports.selection_epoch += 1;
-        before.retain_untouched(&mut self.spellcheck.marks, &self.editor);
-        self.spellcheck.typing_at = typing.then(|| self.editor.cursor().position);
-        self.check_draft(true);
+        // A pending clipboard import can complete behind a questionnaire.
+        if self.active_questionnaire.is_none() {
+            self.spellcheck.edited(&self.editor, change);
+            self.check_draft(true);
+        }
         if self.draft_session.is_some() {
             self.new_draft.message = self.editor.text();
             self.new_draft_dirty = true;
@@ -167,16 +183,19 @@ impl App {
         self.draft_retry_secs = 1;
         self.prepare_visible();
     }
-    pub(super) fn composer_available(&self) -> bool {
-        self.current().is_some_and(|s| s.child.is_none())
-            && !self.closing
+    pub(super) fn editor_available(&self) -> bool {
+        !self.closing
             && !self.close_requested
             && !self.io_busy
             && self.modal.is_none()
-            && self.active_questionnaire.is_none()
             && self.context_menu.is_none()
             && !self.footer_menu_open
             && self.worktrees.popup.is_none()
+    }
+    pub(super) fn composer_available(&self) -> bool {
+        self.editor_available()
+            && self.current().is_some_and(|s| s.child.is_none())
+            && self.active_questionnaire.is_none()
     }
     pub(super) fn send(&mut self, owner: String) {
         if self.current().is_none_or(|s| s.id != owner) {
@@ -282,15 +301,9 @@ impl App {
         }));
     }
     pub(super) fn file_completion_enabled(&self) -> bool {
-        !self.imports.text_paste_pending()
-            && !self.io_busy
-            && !self.closing
-            && !self.close_requested
-            && self.modal.is_none()
-            && self.context_menu.is_none()
+        self.editor_available()
             && self.active_questionnaire.is_none()
-            && !self.footer_menu_open
-            && self.worktrees.popup.is_none()
+            && !self.imports.text_paste_pending()
     }
     pub(super) fn composer_editor<'a>(
         &'a self,
@@ -332,17 +345,13 @@ impl App {
             .line_height(iced::widget::text::LineHeight::Absolute(line_height.into()))
             .min_height(COMPOSER_MIN_LINES as f32 * line_height)
             .size(self.catalog.settings.font_size);
-        let revision = self.spellcheck.revision();
         let editor = crate::growing_editor::growing_editor(
             editor,
             &self.editor,
-            Some(crate::growing_editor::Spelling {
-                marks: &self.spellcheck.marks,
-                typing_at: self.spellcheck.typing_at,
-                on_press: Box::new(move |mark| {
-                    Message::Press(Press::SpellingMenu(spellcheck::Target { revision, mark }))
-                }),
-            }),
+            Some(crate::growing_editor::Spelling::new(
+                &self.spellcheck,
+                |target| Message::Press(Press::SpellingMenu(target)),
+            )),
             COMPOSER_MAX_LINES as f32 * line_height + 2. * crate::growing_editor::PADDING,
             Message::EditorScroll,
             |message| match message {

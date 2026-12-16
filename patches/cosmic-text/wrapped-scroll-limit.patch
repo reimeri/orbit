@@ -32,3 +32,30 @@
          }
  
          if old_scroll != self.scroll {
+@@ -514,9 +518,24 @@
+             }
+         }
+ 
+-        // Fall back to start of line
+-        //TODO: should this be the end of the line?
++        // After replacing a selection the cursor may retain After affinity
++        // at the end of the paragraph, where there is no following glyph.
++        // Omitted wrap spaces and positions inside a ligature also have no
++        // exact edge. Prefer a glyph starting here, then the preceding text.
++        for (layout_i, row) in layout.iter().enumerate().rev() {
++            if let Some((glyph_i, glyph)) = row
++                .glyphs
++                .iter()
++                .enumerate()
++                .filter(|(_, glyph)| glyph.start <= cursor.index)
++                .max_by_key(|(_, glyph)| glyph.start)
++            {
++                let at_start = glyph.start == cursor.index;
++                let edge = glyph_i + usize::from(at_start == glyph.level.is_rtl());
++                return Some(LayoutCursor::new(cursor.line, layout_i, edge));
++            }
++        }
+         Some(LayoutCursor::new(cursor.line, 0, 0))
+     }
+ 
+     /// Shape the provided line index and return the result

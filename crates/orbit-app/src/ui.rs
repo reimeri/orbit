@@ -959,6 +959,9 @@ impl App {
                 );
             }
             self.active_questionnaire = active;
+            // Only the visible editor owns the checker and its pending results.
+            self.spellcheck.clear();
+            self.check_draft(false);
         }
     }
     fn sync_notifications(&self) {
@@ -1001,11 +1004,12 @@ impl App {
     fn refresh(&mut self) -> bool {
         // Harness changes and committed session switches both pass through here.
         self.sync_notifications();
-        self.sync_questionnaires();
         let Some(h) = self.harness.clone() else {
             return false;
         };
         self.refresh_catalog(&h);
+        // Resolve the active editor after catalog refresh prunes closed requests.
+        self.sync_questionnaires();
         // Keep the outgoing view mounted until Selected commits the destination.
         if self.switching_session {
             return false;
@@ -1449,6 +1453,15 @@ impl App {
             self.set_right_panel(None);
         }
         self.advance_imports();
+        if let Some(id) = &self.active_questionnaire
+            && self
+                .questionnaires
+                .get_mut(id)
+                .expect("active questionnaire")
+                .sync_spelling(&mut self.spellcheck)
+        {
+            self.check_draft(true);
+        }
         if let Some(RightPanel::Forks(panel)) = &self.right_panel
             && self.fork_family() != Some(panel.family.as_str())
         {
@@ -1483,10 +1496,7 @@ impl App {
             self.image_view.close();
         }
         if let Some(ContextMenu::At(MenuTarget::Spelling(target, _), _)) = &self.context_menu
-            && (!self.spellcheck.still_marked(target)
-                || self.io_busy
-                || self.modal.is_some()
-                || self.active_questionnaire.is_some())
+            && (!self.spellcheck.still_marked(target) || self.io_busy || self.modal.is_some())
         {
             self.context_menu = None;
         }
@@ -1743,11 +1753,10 @@ impl App {
                 return task.map(Message::Image);
             }
             Message::SpellingMenu(target, position) => {
-                if self.composer_available()
-                    && !self.imports.text_paste_pending()
-                    && self.spellcheck.still_marked(&target)
-                {
-                    let task = self.spellcheck.suggest(target.clone(), &self.editor);
+                if self.can_correct_spelling() && self.spellcheck.still_marked(&target) {
+                    let task = self
+                        .spellcheck
+                        .suggest(target.clone(), self.spelling_editor());
                     self.context_menu = Some(ContextMenu::At(
                         MenuTarget::Spelling(target, None),
                         position,
@@ -1776,7 +1785,17 @@ impl App {
                 {
                     let replacement = Arc::new(choices[index].clone());
                     self.context_menu = None;
-                    if self.composer_available() && !self.imports.text_paste_pending() {
+                    if self.can_correct_spelling() {
+                        if let Some(id) = self.active_questionnaire.clone() {
+                            let draft = self
+                                .questionnaires
+                                .get_mut(&id)
+                                .expect("active questionnaire");
+                            draft.correct(&target.mark, replacement);
+                            return draft
+                                .focus()
+                                .map(move |m| Message::Questionnaire(id.clone(), m));
+                        }
                         let before = self
                             .histories
                             .active
@@ -1784,7 +1803,7 @@ impl App {
                                 target.mark.replace(editor, replacement)
                             });
                         self.file_completion.edited(&self.editor);
-                        self.composer_edited(before, false);
+                        self.composer_edited(spellcheck::Recheck::local(before));
                         return widget::operation::focus("composer");
                     }
                 }
@@ -1793,11 +1812,15 @@ impl App {
             Message::SpellcheckLanguage(language) => self.settings.spellcheck.language = language,
             Message::Spellcheck(spellcheck::Message::Due(revision)) => {
                 let config = &self.catalog.settings.spellcheck;
+                let editor = self
+                    .active_questionnaire
+                    .as_ref()
+                    .map_or(&self.editor, |id| self.questionnaires[id].editor());
                 return self
                     .spellcheck
                     .check(
                         revision,
-                        &self.editor,
+                        editor,
                         config.enabled.then(|| config.language.clone()),
                     )
                     .map(Message::Spellcheck);
@@ -2032,7 +2055,9 @@ impl App {
                         if self.selected.as_ref() == Some(&id) && self.composer_message() == text {
                             self.histories.reset(Some(DraftKey::Session(id.clone())));
                             self.editor = text_editor::Content::new();
-                            self.spellcheck.clear();
+                            if self.active_questionnaire.is_none() {
+                                self.spellcheck.clear();
+                            }
                             self.file_completion.edited(&self.editor);
                             self.attachments.clear();
                             // A local action did not pass through submission acceptance,
@@ -2387,7 +2412,7 @@ impl App {
                 };
                 if edited {
                     self.cancel_import_send("Pending send cancelled because the draft changed.");
-                    self.composer_edited(before, false);
+                    self.composer_edited(spellcheck::Recheck::local(before));
                 } else if accepting {
                     self.notice = Some((
                         "Suggestion changed. Review the draft and try again.".into(),
@@ -2418,59 +2443,45 @@ impl App {
                 {
                     return Task::none();
                 }
-                let (before, typing) = match message {
+                let recheck = match message {
                     Message::Editor(action) => {
-                        let before = match &action {
-                            text_editor::Action::Edit(edit) => {
-                                Some(spellcheck::BeforeEdit::for_edit(&self.editor, edit))
-                            }
-                            _ => None,
-                        };
-                        let typing = matches!(&action,
-                            text_editor::Action::Edit(text_editor::Edit::Insert(c))
-                            if matches!(c, '\'' | '’') || (!c.is_whitespace() && !c.is_ascii_punctuation())
-                        );
+                        let recheck = spellcheck::Recheck::for_action(&self.editor, &action);
                         let cursor = self.editor.cursor();
                         self.histories.active.perform(&mut self.editor, action);
-                        if before.is_none() && self.editor.cursor() != cursor {
+                        if recheck.is_none() && self.editor.cursor() != cursor {
                             self.imports.selection_epoch += 1;
                         }
-                        (before, typing)
+                        recheck
                     }
                     Message::EditorScroll(scroll) => {
                         scroll.apply(&mut self.editor);
-                        (None, false)
+                        None
                     }
                     Message::DeletePreviousWord => {
                         let before = spellcheck::BeforeEdit::replacement(&self.editor, 0);
                         self.histories
                             .active
                             .transaction(&mut self.editor, questionnaire::delete_previous_word);
-                        (Some(before), false)
+                        Some(spellcheck::Recheck::local(before))
                     }
                     Message::ComposerHistory(direction) => {
-                        let before = spellcheck::BeforeEdit::capture(&self.editor);
                         if !self.histories.active.replay(&mut self.editor, direction) {
                             return Task::none();
                         }
                         // The edit may be far from the current caret, and may span
                         // multiple ranges (e.g. indent). Recheck the restored text.
-                        self.spellcheck.marks.clear();
-                        (Some(before), false)
+                        Some(spellcheck::Recheck::default())
                     }
                     _ => unreachable!("editor message"),
                 };
-                if before.is_some() {
+                if recheck.is_some() {
                     self.file_completion.scan_skills(&self.editor);
                 }
                 self.file_completion.cursor_moved(&self.editor);
-                if let Some(before) = before {
-                    self.composer_edited(before, typing);
-                } else if self.spellcheck.typing_at.is_some_and(|at| {
-                    let cursor = self.editor.cursor();
-                    cursor.position != at || cursor.selection.is_some()
-                }) {
-                    self.spellcheck.typing_at = None;
+                if let Some(change) = recheck {
+                    self.composer_edited(change);
+                } else {
+                    self.spellcheck.cursor_moved(&self.editor);
                 }
             }
             Message::ComposerEnter(owner) => {
@@ -4343,14 +4354,10 @@ impl App {
             let id = id.clone();
             let panel = draft
                 .view(
+                    Some(&self.spellcheck),
                     self.catalog.settings.font_size,
                     self.window_height * 0.65,
-                    !self.io_busy
-                        && !self.closing
-                        && self.modal.is_none()
-                        && self.context_menu.is_none()
-                        && !self.footer_menu_open
-                        && self.worktrees.popup.is_none(),
+                    self.editor_available(),
                     !matches!(
                         self.right_panel,
                         Some(RightPanel::Settings | RightPanel::Notes)
@@ -4361,7 +4368,12 @@ impl App {
                         && self.worktrees.popup.is_none()
                         && self.context_menu.is_none(),
                 )
-                .map(move |message| Message::Questionnaire(id.clone(), message));
+                .map(move |message| match message.action {
+                    questionnaire::Action::SpellingMenu(target) => {
+                        Message::Press(Press::SpellingMenu(target))
+                    }
+                    _ => Message::Questionnaire(id.clone(), message),
+                });
             return column![
                 chat,
                 container(

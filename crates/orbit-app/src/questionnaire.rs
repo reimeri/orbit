@@ -2,7 +2,10 @@
 use crate::editor_history::{Direction, History};
 use crate::icons::{Icon, tip};
 use crate::scrollbar::scroll;
-use crate::theme;
+use crate::{
+    spellcheck::{self, Recheck},
+    theme,
+};
 use iced::{
     Element, Event, Fill, Length, Rectangle, Size, Task, Theme, Vector,
     advanced::{
@@ -37,6 +40,7 @@ pub enum Action {
     Back,
     Editor(text_editor::Action),
     Scroll(crate::growing_editor::ScrollTo),
+    SpellingMenu(spellcheck::Target),
     DeleteWord,
     History(Direction),
 }
@@ -53,6 +57,7 @@ enum EditorChange {
 }
 
 struct Answer {
+    recheck: Option<Recheck>,
     // Edits following each unresolved text paste, in keyboard order.
     after_paste: std::collections::VecDeque<Vec<EditorChange>>,
     attachment_epoch: u64,
@@ -74,16 +79,34 @@ impl Answer {
     fn apply(&mut self, change: EditorChange) {
         match change {
             EditorChange::Separate => self.history.separate(),
-            EditorChange::Native(action) => self.history.perform(&mut self.editor, action),
-            EditorChange::DeleteWord => self
-                .history
-                .transaction(&mut self.editor, delete_previous_word),
+            EditorChange::Native(action) => {
+                let recheck = Recheck::for_action(&self.editor, &action);
+                let cursor = self.editor.cursor();
+                self.history.perform(&mut self.editor, action);
+                if recheck.is_some() {
+                    self.recheck = recheck;
+                } else if let Some(pending) = &mut self.recheck {
+                    // A cursor move replayed after queued typing finishes the word.
+                    pending.typing &= cursor == self.editor.cursor();
+                }
+            }
+            EditorChange::DeleteWord => {
+                self.recheck = Some(Recheck::local(spellcheck::BeforeEdit::replacement(
+                    &self.editor,
+                    0,
+                )));
+                self.history
+                    .transaction(&mut self.editor, delete_previous_word);
+            }
             EditorChange::History(direction) => {
-                self.history.replay(&mut self.editor, direction);
+                if self.history.replay(&mut self.editor, direction) {
+                    self.recheck = Some(Recheck::default());
+                }
             }
         }
     }
     fn replace_text(&mut self, text: String) {
+        self.recheck = Some(Recheck::default());
         self.history.transaction(&mut self.editor, |editor| {
             editor.perform(text_editor::Action::SelectAll);
             editor.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
@@ -119,6 +142,7 @@ impl Draft {
             .questions()
             .iter()
             .map(|_| Answer {
+                recheck: None,
                 after_paste: Default::default(),
                 attachment_epoch: 0,
                 attachments: vec![],
@@ -156,6 +180,11 @@ impl Draft {
         for change in answer.after_paste.pop_front().expect("pending text paste") {
             answer.apply(change);
         }
+        // Replay can touch unrelated ranges. Discard old marks, but keep the
+        // typing exemption if the user started a word while awaiting the paste.
+        if let Some(recheck) = &mut answer.recheck {
+            recheck.local = None;
+        }
     }
 
     pub fn imported(&mut self, question: usize, input: crate::attachments::Input) {
@@ -166,6 +195,7 @@ impl Draft {
                 answer.attachment_epoch += 1;
             }
             crate::attachments::Input::Text(text) => {
+                answer.recheck = Some(Recheck::default());
                 answer.history.perform(
                     &mut answer.editor,
                     text_editor::Action::Edit(text_editor::Edit::Paste(text.into())),
@@ -173,6 +203,35 @@ impl Draft {
             }
             crate::attachments::Input::Empty => {}
         }
+    }
+
+    pub fn editor(&self) -> &text_editor::Content {
+        &self.answers[self.current].editor
+    }
+
+    pub fn can_correct(&self) -> bool {
+        let answer = &self.answers[self.current];
+        !self.collapsed && answer.replace.is_none() && answer.after_paste.is_empty()
+    }
+
+    pub fn correct(&mut self, mark: &spellcheck::Mark, word: std::sync::Arc<String>) {
+        let count = self.options().len();
+        let answer = &mut self.answers[self.current];
+        answer.selected = Some(count);
+        let before = answer
+            .history
+            .transaction(&mut answer.editor, |editor| mark.replace(editor, word));
+        answer.recheck = Some(Recheck::local(before));
+    }
+
+    pub fn sync_spelling(&mut self, state: &mut spellcheck::State) -> bool {
+        let answer = &mut self.answers[self.current];
+        let Some(recheck) = answer.recheck.take() else {
+            state.cursor_moved(&answer.editor);
+            return false;
+        };
+        state.edited(&answer.editor, recheck);
+        true
     }
 
     pub fn separate_edits(&mut self) {
@@ -406,6 +465,7 @@ impl Draft {
             self.answers[old_current].edit(EditorChange::Separate);
         }
         let scroll = if old_current != self.current {
+            self.answers[self.current].recheck = Some(Recheck::default());
             widget::operation::snap_to(self.scroll_id(), scrollable::RelativeOffset::START)
         } else if reveal && !self.uses_editor() {
             iced::advanced::widget::operate(Reveal {
@@ -427,13 +487,14 @@ impl Draft {
         result.task = Task::batch([scroll, if focus { self.focus() } else { Task::none() }]);
         result
     }
-    pub fn view(
-        &self,
+    pub fn view<'a>(
+        &'a self,
+        spelling: Option<&'a spellcheck::State>,
         font_size: f32,
         max_height: f32,
         enabled: bool,
         take_focus: bool,
-    ) -> Element<'_, Message> {
+    ) -> Element<'a, Message> {
         let message = |action| Message {
             question: self.current,
             action,
@@ -619,7 +680,11 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                 let editor = crate::growing_editor::growing_editor(
                     editor,
                     &a.editor,
-                    None,
+                    spelling.map(|state| {
+                        crate::growing_editor::Spelling::new(state, move |target| {
+                            message(Action::SpellingMenu(target))
+                        })
+                    }),
                     editor_height,
                     move |scroll| message(Action::Scroll(scroll)),
                     |message| match &message.action {
@@ -1090,7 +1155,7 @@ mod tests {
         let mut renderer = crate::test_renderer::new(14.);
         let messages = {
             let mut ui = UserInterface::build(
-                draft.view(14., 360., enabled, true),
+                draft.view(None, 14., 360., enabled, true),
                 Size::new(600., 500.),
                 user_interface::Cache::new(),
                 &mut renderer,
@@ -1126,6 +1191,40 @@ mod tests {
     }
 
     #[test]
+    fn questionnaire_keeps_the_caret_visible_while_typing() {
+        use iced::advanced::text::{Editor as _, editor::Selection};
+        use text_editor::{Action as Native, Edit, Motion};
+
+        let mut draft = draft();
+        let mut renderer = crate::test_renderer::new(14.);
+        let mut cache = user_interface::Cache::new();
+        // Replacing a backwards selection can leave the caret associated with
+        // the following glyph, even when there is none at the end of the line.
+        paste(
+            &mut draft,
+            &"The answer should wrap in a narrow panel. ".repeat(6),
+        );
+        apply(&mut draft, Action::Editor(Native::Select(Motion::Left)));
+        for edit in [Edit::Insert('!'), Edit::Enter, Edit::Insert('A')] {
+            apply(&mut draft, Action::Editor(Native::Edit(edit)));
+            cache = UserInterface::build(
+                draft.view(None, 14., 360., true, true),
+                Size::new(350., 500.),
+                cache,
+                &mut renderer,
+            )
+            .into_cache();
+            draft.editor().with_editor(|editor| {
+                let Selection::Caret(caret) = editor.selection() else {
+                    panic!("missing caret")
+                };
+                let middle = caret.y + editor.buffer().metrics().line_height / 2.;
+                assert!((0.0..editor.bounds().height).contains(&middle));
+            });
+        }
+    }
+
+    #[test]
     fn questionnaire_option_hover_and_edit_share_surface_but_not_clicks() {
         struct OptionBounds(Option<Rectangle>);
         impl Operation for OptionBounds {
@@ -1142,7 +1241,7 @@ mod tests {
         let draft = draft();
         let mut renderer = crate::test_renderer::new(14.);
         let mut ui = UserInterface::build(
-            draft.view(14., 360., true, true),
+            draft.view(None, 14., 360., true, true),
             Size::new(600., 500.),
             user_interface::Cache::new(),
             &mut renderer,
@@ -1206,7 +1305,7 @@ mod tests {
         // outside it. Keep the actual native widget tree between these stages.
         for stage in 0..3 {
             let mut ui = UserInterface::build(
-                draft.view(14., 360., true, true),
+                draft.view(None, 14., 360., true, true),
                 Size::new(340., 500.),
                 cache,
                 &mut renderer,
@@ -1420,7 +1519,7 @@ mod tests {
         let d = draft();
         let mut renderer = crate::test_renderer::new(14.);
         let mut ui = UserInterface::build(
-            d.view(14., 360., true, false),
+            d.view(None, 14., 360., true, false),
             Size::new(600., 500.),
             user_interface::Cache::new(),
             &mut renderer,

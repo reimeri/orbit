@@ -1,5 +1,9 @@
 //! A growing editor with native viewport measurements and estimated offscreen heights.
-use crate::{scrollbar, spellcheck::Mark, theme};
+use crate::{
+    scrollbar,
+    spellcheck::{self, Mark},
+    theme,
+};
 use iced::{
     Element, Event, Length, Rectangle, Size, Theme,
     advanced::{
@@ -23,6 +27,20 @@ pub struct Spelling<'a, Message> {
     pub marks: &'a [Mark],
     pub typing_at: Option<text_editor::Position>,
     pub on_press: Box<dyn Fn(Mark) -> Message + 'a>,
+}
+
+impl<'a, Message> Spelling<'a, Message> {
+    pub fn new(
+        state: &'a spellcheck::State,
+        on_press: impl Fn(spellcheck::Target) -> Message + 'a,
+    ) -> Self {
+        let revision = state.revision();
+        Self {
+            marks: &state.marks,
+            typing_at: state.typing_at,
+            on_press: Box::new(move |mark| on_press(spellcheck::Target { revision, mark })),
+        }
+    }
 }
 
 pub fn growing_editor<'a, Message: Clone + 'a, H: Highlighter>(
@@ -1001,6 +1019,10 @@ mod tests {
         editor.perform(Action::Move(Motion::Right));
         let row_start = caret(&editor);
         assert!(row_start.y > row_end.y && row_start.x < row_end.x);
+        // With only one row visible, reveal must agree with the drawn caret.
+        layout_shaped_editor(&mut editor, fi_space_w + 0.5, LINE_HEIGHT);
+        assert!((0.0..LINE_HEIGHT).contains(&caret(&editor).y));
+        layout_shaped_editor(&mut editor, fi_space_w + 0.5, 100.);
         for column in (first_row_end..second_row_start).rev() {
             editor.perform(Action::Move(Motion::Left));
             assert_eq!(editor.cursor().position.column, column);

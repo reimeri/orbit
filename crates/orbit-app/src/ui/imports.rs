@@ -125,15 +125,7 @@ impl App {
             return;
         };
         let draft = &self.questionnaires[id];
-        if self.io_busy
-            || self.closing
-            || self.close_requested
-            || self.modal.is_some()
-            || self.context_menu.is_some()
-            || self.worktrees.popup.is_some()
-            || self.footer_menu_open
-            || draft.collapsed
-        {
+        if !self.editor_available() || draft.collapsed {
             return;
         }
         self.queue_import(path, Owner::Answer(id.clone(), draft.current), editor);
@@ -417,7 +409,7 @@ impl App {
                     text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text))),
                 );
                 self.file_completion.edited(&self.editor);
-                self.composer_edited(before, false);
+                self.composer_edited(spellcheck::Recheck::local(before));
             }
             Input::Empty => {}
         }

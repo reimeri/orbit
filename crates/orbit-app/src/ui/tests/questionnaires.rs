@@ -448,6 +448,77 @@ async fn questionnaire_drops_follow_the_answer_and_never_replace_required_text()
 }
 
 #[tokio::test]
+async fn questionnaire_spelling_follows_the_answer_and_preserves_the_composer() {
+    use questionnaire::Action;
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    app.spellcheck = spellcheck::tests::pair(&root, "fixture", "2\nreceive\nreply\n");
+    stored_session(&mut app, root).await;
+    app.catalog.settings.spellcheck.enabled = true;
+    app.catalog.settings.spellcheck.language = "fixture".into();
+    type_message(&mut app, "reply recieve").await;
+    app.stage_smoke_questionnaire(
+        orbit_core::questionnaire::Request::parse(
+            r#"{"questions":[{"id":"a","question":"Which?","kind":"select","options":["reply"]},{"id":"b","question":"Why?","kind":"text"}]}"#,
+        ).unwrap(),
+    );
+    let id = app.active_questionnaire.clone().unwrap();
+    let answer = |question, action| {
+        Message::Questionnaire(id.clone(), questionnaire::Message { question, action })
+    };
+    let paste = |text: &str| {
+        Action::Editor(text_editor::Action::Edit(text_editor::Edit::Paste(
+            Arc::new(text.into()),
+        )))
+    };
+    dispatch(&mut app, answer(0, paste("recieve!"))).await;
+    let mark = spellcheck::Mark {
+        line: 0,
+        bytes: 0..7,
+    };
+    assert_eq!(app.spellcheck.marks, std::slice::from_ref(&mark));
+    let menu = |app: &App| {
+        Message::SpellingMenu(
+            spellcheck::Target {
+                revision: app.spellcheck.revision(),
+                mark: mark.clone(),
+            },
+            iced::Point::ORIGIN,
+        )
+    };
+    let stale = menu(&app);
+    dispatch(&mut app, answer(0, Action::Next)).await;
+    assert!(app.spellcheck.marks.is_empty());
+    dispatch(&mut app, answer(1, paste("recieve reply"))).await;
+    assert_eq!(app.spellcheck.marks, std::slice::from_ref(&mark));
+    dispatch(&mut app, stale).await;
+    assert!(app.context_menu.is_none());
+
+    let open = menu(&app);
+    dispatch(&mut app, open).await;
+    let Some(ContextMenu::At(MenuTarget::Spelling(target, Some(choices)), _)) = &app.context_menu
+    else {
+        panic!("missing suggestions");
+    };
+    let choice = choices.iter().position(|word| word == "receive").unwrap();
+    let correct = Message::CorrectSpelling(target.clone(), choice);
+    dispatch(&mut app, correct).await;
+    assert_eq!(app.questionnaires[&id].editor().text(), "receive reply");
+    assert!(app.spellcheck.marks.is_empty());
+    dispatch(&mut app, answer(1, Action::History(Direction::Undo))).await;
+    assert_eq!(app.questionnaires[&id].editor().text(), "recieve reply");
+    dispatch(&mut app, answer(1, Action::Dismiss)).await;
+    assert_eq!(app.editor.text(), "reply recieve");
+    assert_eq!(
+        app.spellcheck.marks,
+        [spellcheck::Mark {
+            line: 0,
+            bytes: 6..13
+        }]
+    );
+}
+
+#[tokio::test]
 async fn questionnaire_delayed_text_pastes_keep_edits_in_order_even_on_failure() {
     use crate::attachments::Input;
     use questionnaire::Action;

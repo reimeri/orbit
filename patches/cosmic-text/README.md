@@ -84,6 +84,12 @@ rows. The clamp uses the row heights already measured for scrolling; it does not
 shape offscreen text. The growing-editor wheel regression covers both an
 overflowing draft and the same text reflowed to fit.
 
+The patch also resolves a caret with no exact glyph edge to a glyph starting
+there or to the preceding text instead of the first wrapped row. For example, replacing a backwards
+selection can leave the caret associated with a following glyph even at
+the end of the paragraph. This keeps scroll reveal on the same row as the
+drawn caret. The questionnaire typing regression covers this case.
+
 ## Cold monospace fallback
 
 Orbit builds cosmic-text without the optional monospace coverage index. In this

@@ -116,7 +116,7 @@ impl App {
             ),
         );
         self.staged_questionnaire = Some(id.clone());
-        self.active_questionnaire = Some(id);
+        self.sync_questionnaires();
     }
 
     pub(super) fn staged_frame(&mut self, screenshot: window::Screenshot) -> Task<Message> {

@@ -589,7 +589,7 @@ impl App {
             space().height(8),
             section("SPELL CHECK"),
             self.preference_row(
-                "Check composer",
+                "Check messages and answers",
                 theme::switch(self.settings.spellcheck.enabled)
                     .on_toggle(Message::SpellcheckEnabled)
             ),
