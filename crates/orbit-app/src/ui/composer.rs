@@ -117,45 +117,30 @@ impl App {
         };
         self.draft_dirty = false;
         if self.active_questionnaire.is_none() {
-            self.spellcheck.clear();
-            self.check_draft(false);
+            self.spellcheck.draft.clear();
         }
         self.prepare_visible();
     }
-    pub(super) fn queue_spellcheck(&mut self, debounce: bool) {
-        self.tasks
-            .push(self.spellcheck.schedule(debounce).map(Message::Spellcheck));
-    }
-    pub(super) fn spelling_editor(&self) -> &text_editor::Content {
-        self.active_questionnaire
-            .as_ref()
-            .map_or(&self.editor, |id| self.questionnaires[id].editor())
-    }
-    pub(super) fn can_correct_spelling(&self) -> bool {
+    pub(super) fn spelling_editor(
+        &self,
+        field: spellcheck::Field,
+    ) -> Option<&text_editor::Content> {
+        if field == spellcheck::Field::Notes {
+            return self.note_for_correction();
+        }
         if let Some(id) = &self.active_questionnaire {
-            self.editor_available() && self.questionnaires[id].can_correct()
+            let draft = &self.questionnaires[id];
+            (self.editor_available() && draft.can_correct()).then(|| draft.editor())
         } else {
-            self.composer_available() && !self.imports.text_paste_pending()
-        }
-    }
-    pub(super) fn check_draft(&mut self, debounce: bool) {
-        if self.catalog.settings.spellcheck.enabled && !self.spelling_editor().is_empty() {
-            self.queue_spellcheck(debounce);
-        } else {
-            self.spellcheck.clear();
-        }
-    }
-    pub(super) fn discover_dictionaries(&mut self) {
-        if self.spellcheck.languages.is_none() {
-            self.queue_spellcheck(false);
+            (self.composer_available() && !self.imports.text_paste_pending())
+                .then_some(&self.editor)
         }
     }
     pub(super) fn composer_edited(&mut self, change: spellcheck::Recheck) {
         self.imports.selection_epoch += 1;
         // A pending clipboard import can complete behind a questionnaire.
         if self.active_questionnaire.is_none() {
-            self.spellcheck.edited(&self.editor, change);
-            self.check_draft(true);
+            self.spellcheck.draft.update(&self.editor, Some(change));
         }
         if self.draft_session.is_some() {
             self.new_draft.message = self.editor.text();
@@ -344,15 +329,16 @@ impl App {
             })
             .line_height(iced::widget::text::LineHeight::Absolute(line_height.into()))
             .min_height(COMPOSER_MIN_LINES as f32 * line_height)
+            .max_height(
+                COMPOSER_MAX_LINES as f32 * line_height + 2. * crate::growing_editor::PADDING,
+            )
             .size(self.catalog.settings.font_size);
         let editor = crate::growing_editor::growing_editor(
             editor,
             &self.editor,
-            Some(crate::growing_editor::Spelling::new(
-                &self.spellcheck,
-                |target| Message::Press(Press::SpellingMenu(target)),
-            )),
-            COMPOSER_MAX_LINES as f32 * line_height + 2. * crate::growing_editor::PADDING,
+            self.catalog.settings.spellcheck.enabled.then(|| {
+                crate::growing_editor::Spelling::new(&self.spellcheck.draft, Message::from)
+            }),
             Message::EditorScroll,
             |message| match message {
                 Message::Editor(text_editor::Action::Scroll { lines }) => Some(*lines),

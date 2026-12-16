@@ -1,6 +1,7 @@
 pub(super) mod images;
 use super::*;
 use crate::editor_history::History;
+use crate::growing_editor::{ScrollTo, Spelling, growing_editor};
 use iced::widget::column;
 use orbit_core::store::NoteImage;
 use std::time::Instant;
@@ -8,6 +9,8 @@ use std::time::Instant;
 #[derive(Clone, Debug)]
 pub enum Input {
     Editor(text_editor::Action),
+    Scroll(ScrollTo),
+    Correct(spellcheck::Mark, Arc<String>),
     History(Direction),
     DeletePreviousWord,
     Paste,
@@ -41,28 +44,6 @@ struct Note {
     saving: bool,
 }
 
-impl Note {
-    fn edit(&mut self, action: Input) {
-        let changed = match action {
-            Input::Editor(action) => {
-                let changed = matches!(action, text_editor::Action::Edit(_));
-                self.history.perform(&mut self.content, action);
-                changed
-            }
-            Input::DeletePreviousWord => {
-                self.history
-                    .transaction(&mut self.content, questionnaire::delete_previous_word);
-                true
-            }
-            Input::Paste => unreachable!("handled as a clipboard request"),
-            Input::History(dir) => self.history.replay(&mut self.content, dir),
-        };
-        if changed {
-            self.status = Status::Dirty(Instant::now() + Duration::from_millis(500));
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct State {
     active: Option<PathBuf>,
@@ -74,13 +55,6 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn forget(&mut self, project: &Path) {
-        self.notes.remove(project);
-        if self.active.as_deref() == Some(project) {
-            self.active = None;
-        }
-    }
-
     pub(super) fn image_io_pending(&self) -> bool {
         self.notes.values().any(|n| n.images.writing())
     }
@@ -123,6 +97,58 @@ impl State {
 }
 
 impl App {
+    pub(super) fn forget_note(&mut self, project: &Path) {
+        self.notes.notes.remove(project);
+        if self.notes.active.as_deref() == Some(project) {
+            self.notes.active = None;
+            self.spellcheck.notes.clear();
+        }
+    }
+
+    fn edit_note(&mut self, path: &Path, action: Input) {
+        let note = self.notes.notes.get_mut(path).expect("note to edit");
+        note.images.confirm = None;
+        let change = match action {
+            Input::Editor(action) => note.history.perform(&mut note.content, action),
+            Input::Scroll(scroll) => {
+                scroll.apply(&mut note.content);
+                None
+            }
+            Input::Correct(mark, word) => {
+                Some(note.history.correct(&mut note.content, &mark, word))
+            }
+            Input::DeletePreviousWord => note.history.delete_word(&mut note.content),
+            Input::Paste => unreachable!("handled as a clipboard request"),
+            Input::History(dir) => note
+                .history
+                .replay(&mut note.content, dir)
+                .then(spellcheck::Recheck::default),
+        };
+        if change.is_some() {
+            note.status = Status::Dirty(Instant::now() + Duration::from_millis(500));
+        }
+        // A delayed clipboard read can finish after a project switch.
+        if self.notes.active.as_deref() == Some(path) {
+            self.spellcheck.notes.update(&note.content, change);
+        }
+    }
+
+    pub(super) fn note_for_correction(&self) -> Option<&text_editor::Content> {
+        let note = &self.notes.notes[self.notes.active.as_ref()?];
+        (!self.io_busy && self.notes_editable() && !note.images.text_paste_pending())
+            .then_some(&note.content)
+    }
+
+    pub(super) fn correct_note(
+        &mut self,
+        mark: spellcheck::Mark,
+        word: Arc<String>,
+    ) -> Task<Message> {
+        let path = self.notes.active.clone().expect("marked note");
+        self.edit_note(&path, Input::Correct(mark, word));
+        widget::operation::focus("project-note")
+    }
+
     pub(super) fn sync_notes(&mut self) {
         let project = self
             .current()
@@ -151,6 +177,7 @@ impl App {
         {
             self.load_note(path);
         }
+        self.spellcheck.notes.clear();
     }
 
     fn load_note(&mut self, path: PathBuf) {
@@ -268,12 +295,14 @@ impl App {
             }
             Action::Images(path, action) => return self.note_image_action(path, action),
             Action::Edit(path, action) => {
-                if self.notes.active.as_ref() == Some(&path) && self.notes_editable() {
-                    let note = self.notes.notes.get_mut(&path).expect("mounted note");
-                    if !matches!(note.status, Status::Loading | Status::LoadFailed(_)) {
-                        note.images.confirm = None;
-                        note.edit(action);
-                    }
+                if self.notes.active.as_ref() == Some(&path)
+                    && self.notes_editable()
+                    && !matches!(
+                        self.notes.notes[&path].status,
+                        Status::Loading | Status::LoadFailed(_)
+                    )
+                {
+                    self.edit_note(&path, action);
                 }
             }
             Action::Loaded(path, generation, text) => {
@@ -329,9 +358,9 @@ impl App {
             return self
                 .panel_container(column![text("Select a project to write notes.").size(13)]);
         };
+        let edit = move |input| Message::Notes(Action::Edit(path.clone(), input));
         let mut editor = text_editor(&note.content)
             .id("project-note")
-            .padding(10)
             .style(|t, status| text_editor::Style {
                 placeholder: theme::colors(t).muted,
                 ..theme::transparent_editor(t, status)
@@ -339,23 +368,40 @@ impl App {
             .placeholder("Write project notes…")
             .size(self.catalog.settings.font_size)
             .height(Fill);
-        if !matches!(note.status, Status::Loading | Status::LoadFailed(_)) && self.notes_editable()
-        {
-            editor = editor.on_action(Input::Editor).key_binding(|event| {
-                if super::paste_key(&event) {
-                    Some(text_editor::Binding::Custom(Input::Paste))
-                } else if questionnaire::word_delete(&event) {
-                    Some(text_editor::Binding::Custom(Input::DeletePreviousWord))
-                } else if let Some(dir) = Direction::from_key_press(&event) {
-                    Some(text_editor::Binding::Custom(Input::History(dir)))
-                } else {
-                    text_editor::Binding::from_key_press(event)
-                }
-            });
+        let loaded = !matches!(note.status, Status::Loading | Status::LoadFailed(_));
+        if loaded && self.notes_editable() {
+            editor = editor
+                .on_action(move |a| edit(Input::Editor(a)))
+                .key_binding(move |event| {
+                    if super::paste_key(&event) {
+                        Some(text_editor::Binding::Custom(edit(Input::Paste)))
+                    } else if questionnaire::word_delete(&event) {
+                        Some(text_editor::Binding::Custom(edit(
+                            Input::DeletePreviousWord,
+                        )))
+                    } else if let Some(dir) = Direction::from_key_press(&event) {
+                        Some(text_editor::Binding::Custom(edit(Input::History(dir))))
+                    } else {
+                        text_editor::Binding::from_key_press(event)
+                    }
+                });
         }
-        let editor: Element<'_, Input> = editor.into();
-        let mut body = column![editor.map(move |a| Message::Notes(Action::Edit(path.clone(), a)))];
-        if !matches!(note.status, Status::Loading | Status::LoadFailed(_)) {
+        let editor = growing_editor(
+            editor,
+            &note.content,
+            (loaded && self.catalog.settings.spellcheck.enabled && self.notes.active.is_some())
+                .then(|| Spelling::new(&self.spellcheck.notes, Message::from)),
+            move |scroll| edit(Input::Scroll(scroll)),
+            |message| match message {
+                Message::Notes(Action::Edit(
+                    _,
+                    Input::Editor(text_editor::Action::Scroll { lines }),
+                )) => Some(*lines),
+                _ => None,
+            },
+        );
+        let mut body = column![editor];
+        if loaded {
             if let Some(strip) = note.images.view(path, &self.notes.copied_images) {
                 body = body.push(strip);
             }

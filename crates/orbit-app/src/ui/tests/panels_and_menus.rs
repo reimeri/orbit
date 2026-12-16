@@ -422,7 +422,7 @@ async fn spelling_menu_scrolls_after_five_single_line_suggestions() {
     let mut words: Vec<_> = (0..12).map(|i| format!("suggestion-{i}")).collect();
     words[1] = "a very long spelling suggestion that cannot fit on one line in the menu".into();
     let target = spellcheck::Target {
-        revision: 0,
+        revision: app.spellcheck.draft.revision(),
         mark: spellcheck::Mark {
             line: 0,
             bytes: 0..1,

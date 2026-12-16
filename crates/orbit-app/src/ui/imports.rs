@@ -403,13 +403,13 @@ impl App {
                     self.editor
                         .perform(text_editor::Action::Move(text_editor::Motion::Right));
                 }
-                let before = spellcheck::BeforeEdit::replacement(&self.editor, text.len());
-                self.histories.active.perform(
+                if let Some(change) = self.histories.active.perform(
                     &mut self.editor,
                     text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text))),
-                );
-                self.file_completion.edited(&self.editor);
-                self.composer_edited(spellcheck::Recheck::local(before));
+                ) {
+                    self.file_completion.edited(&self.editor);
+                    self.composer_edited(change);
+                }
             }
             Input::Empty => {}
         }

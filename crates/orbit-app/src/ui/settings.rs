@@ -589,13 +589,24 @@ impl App {
             space().height(8),
             section("SPELL CHECK"),
             self.preference_row(
-                "Check messages and answers",
+                "Check messages, answers and notes",
                 theme::switch(self.settings.spellcheck.enabled)
                     .on_toggle(Message::SpellcheckEnabled)
             ),
             self.preference_row("Dictionary", self.dictionary_picker())
         ]
         .spacing(3)
+    }
+
+    pub(super) fn discover_dictionaries(&mut self) {
+        if self.spellcheck.languages.is_none() {
+            let config = &self.catalog.settings.spellcheck;
+            self.tasks.push(
+                self.spellcheck
+                    .check(None, config.enabled.then(|| config.language.clone()))
+                    .map(Message::Spellcheck),
+            );
+        }
     }
 
     fn dictionary_picker(&self) -> Element<'_, Message> {

@@ -157,6 +157,88 @@ async fn focused_note_word_deletions_are_dirty_and_individually_undoable() {
 }
 
 #[tokio::test]
+async fn note_spelling_is_independent_of_chat_and_corrections_are_saved_and_undoable() {
+    let mut app = app();
+    let path = app.smoke_dir.clone().unwrap();
+    let store = app.harness.as_ref().unwrap().store.clone();
+    store.save_project_note(&path, "recieve reply").unwrap();
+    stored_session(&mut app, path.clone()).await;
+    app.spellcheck = spellcheck::tests::pair(&path, "fixture", "2\nreceive\nreply\n");
+    app.catalog.settings.spellcheck.enabled = true;
+    app.catalog.settings.spellcheck.language = "fixture".into();
+
+    redraw_editors(&mut app, None).await;
+    type_message(&mut app, "reply recieve").await;
+    dispatch(&mut app, Message::Notes(Action::Toggle)).await;
+    // The loaded note is checked on first sight, but the edit in the
+    // unfocused chat waits for the user to return to the composer.
+    redraw_editors(&mut app, None).await;
+    assert!(app.spellcheck.draft.marks.is_empty());
+    assert!(!app.spellcheck.notes.marks.is_empty());
+    // Neither deletion at the start should mark the note dirty.
+    for input in [
+        Input::Editor(text_editor::Action::Edit(text_editor::Edit::Backspace)),
+        Input::DeletePreviousWord,
+    ] {
+        dispatch(&mut app, Message::Notes(Action::Edit(path.clone(), input))).await;
+        assert!(app.notes.unsaved().is_empty());
+    }
+    redraw_editors(&mut app, Some(spellcheck::Field::Draft)).await;
+    let target = spellcheck::Target {
+        revision: app.spellcheck.notes.revision(),
+        mark: spellcheck::Mark {
+            line: 0,
+            bytes: 0..7,
+        },
+    };
+    dispatch(
+        &mut app,
+        Message::SpellingMenu(target.clone(), iced::Point::ORIGIN),
+    )
+    .await;
+    let Some(ContextMenu::At(MenuTarget::Spelling(_, Some(words)), _)) = &app.context_menu else {
+        panic!("missing note spelling suggestions")
+    };
+    let choice = words.iter().position(|word| word == "receive").unwrap();
+    dispatch(&mut app, Message::CorrectSpelling(target, choice)).await;
+    redraw_editors(&mut app, Some(spellcheck::Field::Notes)).await;
+    assert!(app.spellcheck.notes.marks.is_empty());
+    assert_eq!(app.editor.text(), "reply recieve");
+    assert_eq!(
+        app.spellcheck.draft.marks,
+        [spellcheck::Mark {
+            line: 0,
+            bytes: 6..13
+        }]
+    );
+    dispatch(
+        &mut app,
+        Message::Notes(Action::Autosave(
+            std::time::Instant::now() + Duration::from_secs(60),
+        )),
+    )
+    .await;
+    assert_eq!(store.load_project_note(&path).unwrap(), "receive reply");
+
+    dispatch(
+        &mut app,
+        Message::Notes(Action::Edit(path.clone(), Input::History(Direction::Undo))),
+    )
+    .await;
+    assert_eq!(app.notes.unsaved(), [(path, "recieve reply".into())]);
+    redraw_editors(&mut app, Some(spellcheck::Field::Draft)).await;
+    assert!(app.spellcheck.notes.marks.is_empty());
+    redraw_editors(&mut app, Some(spellcheck::Field::Notes)).await;
+    assert_eq!(
+        app.spellcheck.notes.marks,
+        [spellcheck::Mark {
+            line: 0,
+            bytes: 0..7
+        }]
+    );
+}
+
+#[tokio::test]
 async fn closing_clean_notes_reloads_on_next_visit() {
     let mut app = app();
     let path = app.smoke_dir.clone().unwrap();

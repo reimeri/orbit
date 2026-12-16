@@ -89,6 +89,10 @@ impl Strip {
         !self.reads.is_empty()
     }
 
+    pub(super) fn text_paste_pending(&self) -> bool {
+        self.reads.iter().any(|paste| !paste.image)
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.reading() || self.writing() || self.reloading
     }
@@ -254,9 +258,12 @@ impl App {
                             note.content
                                 .perform(text_editor::Action::Move(text_editor::Motion::Right));
                         }
-                        note.edit(Input::Editor(text_editor::Action::Edit(
-                            text_editor::Edit::Paste(Arc::new(text)),
-                        )));
+                        self.edit_note(
+                            &path,
+                            Input::Editor(text_editor::Action::Edit(text_editor::Edit::Paste(
+                                Arc::new(text),
+                            ))),
+                        );
                     }
                     Ok(Pasted::Attachment(bytes)) => {
                         strip.adding += 1;
@@ -415,12 +422,23 @@ mod tests {
         let store = app.harness.as_ref().unwrap().store.clone();
         store.save_project_note(&path, "suffix").unwrap();
         store.save_project_note(&other, "separate").unwrap();
+        app.spellcheck = spellcheck::tests::pair(&path, "fixture", "1\nseparate\n");
+        app.catalog.settings.spellcheck.enabled = true;
+        app.catalog.settings.spellcheck.language = "fixture".into();
         dispatch(&mut app, Message::Create(path.clone())).await;
         dispatch(&mut app, Message::Notes(Notes::Toggle)).await;
+        crate::ui::tests::redraw_editors(&mut app, None).await;
         let img = |action| Message::Notes(Notes::Images(path.clone(), action));
         // Withhold the native replies while typing, saving and switching projects.
         let _first = app.update(img(Action::Paste));
         let first = app.notes.paste_id;
+        // Correcting a different word must not redirect the pending insertion.
+        let target = spellcheck::Target {
+            revision: app.spellcheck.notes.revision(),
+            mark: app.spellcheck.notes.marks[0].clone(),
+        };
+        dispatch(&mut app, Message::SpellingMenu(target, iced::Point::ORIGIN)).await;
+        assert!(app.context_menu.is_none());
         let _second = app.update(img(Action::Paste));
         let second = app.notes.paste_id;
         dispatch(
@@ -454,6 +472,7 @@ mod tests {
         crate::ui::tests::drain(&mut app, next).await;
         assert_eq!(store.load_project_note(&path).unwrap(), "!suffixonetwo");
         assert_eq!(app.notes.notes[&other].content.text(), "separate");
+        assert!(app.spellcheck.notes.marks.is_empty());
     }
 
     #[tokio::test]

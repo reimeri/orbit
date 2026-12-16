@@ -1,13 +1,14 @@
-//! Local draft spelling. Dictionary discovery, parsing and checking never
+//! Local draft and note spelling. Dictionary discovery, parsing and checking never
 //! run on the iced thread, and only the current draft revision can paint.
 use iced::{
     Task,
-    advanced::graphics::text::cosmic_text::LineIter,
+    advanced::{Shell, graphics::text::cosmic_text::LineIter},
     task,
     widget::text_editor::{Action, Content, Cursor, Edit, Position},
 };
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     fs,
     ops::Range,
@@ -16,7 +17,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -43,10 +44,22 @@ impl Mark {
     }
 }
 
-/// A visible word in one particular draft revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Draft,
+    Notes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Revision {
+    pub field: Field,
+    id: u64,
+}
+
+/// A visible word in one particular editor revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    pub revision: u64,
+    pub revision: Revision,
     pub mark: Mark,
 }
 
@@ -58,21 +71,136 @@ pub struct Report {
 }
 
 #[derive(Debug, Clone)]
+pub enum Request {
+    Check(Revision, String),
+    Menu(Target),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Check {
+    field: Option<Field>,
+    id: u64,
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
-    Due(u64),
-    Checked(u64, Result<Report, String>),
+    Checked(Check, Result<Report, String>),
     Suggested(Target, Result<Vec<String>, String>),
 }
 
 pub struct State {
     dirs: Vec<PathBuf>,
     backend: Arc<Mutex<Backend>>,
-    revision: Arc<AtomicU64>,
-    task: Option<task::Handle>,
+    discovery: Job,
     pub languages: Option<Vec<String>>,
     pub unavailable: Option<String>,
+    pub draft: Document,
+    pub notes: Document,
+}
+
+#[derive(Clone, Copy)]
+enum Pending {
+    OnShow,
+    OnFocus(Instant),
+}
+
+// A dropped handle cancels queued work. The counter also invalidates a
+// blocking check already running or a result waiting in the UI queue.
+#[derive(Default)]
+struct Job {
+    revision: Arc<AtomicU64>,
+    task: Option<task::Handle>,
+}
+
+impl Job {
+    fn cancel(&mut self) {
+        self.task = None;
+        self.revision.fetch_add(1, Relaxed);
+    }
+
+    fn id(&self) -> u64 {
+        self.revision.load(Relaxed)
+    }
+}
+
+// Notes and a chat draft can be visible and edited simultaneously. They
+// share a dictionary but must not cancel each other's work or share marks.
+pub struct Document {
+    field: Field,
+    job: Job,
+    pending: Cell<Option<Pending>>,
     pub marks: Vec<Mark>,
     pub typing_at: Option<Position>,
+}
+
+impl Document {
+    fn new(field: Field) -> Self {
+        Self {
+            field,
+            job: Job::default(),
+            pending: Cell::new(Some(Pending::OnShow)),
+            marks: Vec::new(),
+            typing_at: None,
+        }
+    }
+
+    pub fn revision(&self) -> Revision {
+        Revision {
+            field: self.field,
+            id: self.job.id(),
+        }
+    }
+
+    // A redraw observes the real editor focus, including programmatic changes.
+    pub fn on_redraw<M>(
+        &self,
+        editor: &Content,
+        now: Instant,
+        focused: bool,
+        shell: &mut Shell<'_, M>,
+    ) -> Option<Request> {
+        match self.pending.get()? {
+            Pending::OnFocus(_) if !focused => return None,
+            Pending::OnFocus(deadline) if now < deadline => {
+                shell.request_redraw_at(deadline);
+                return None;
+            }
+            _ => {}
+        }
+        self.pending.set(None);
+        (!editor.is_empty()).then(|| Request::Check(self.revision(), snapshot(editor)))
+    }
+
+    pub fn update(&mut self, editor: &Content, change: Option<Recheck>) {
+        let Some(change) = change else {
+            if self.typing_at.is_some_and(|at| {
+                let cursor = editor.cursor();
+                cursor.position != at || cursor.selection.is_some()
+            }) {
+                self.typing_at = None;
+            }
+            return;
+        };
+        self.job.cancel();
+        // Edits before the first visible frame belong in that initial check.
+        if !matches!(self.pending.get(), Some(Pending::OnShow)) {
+            let deadline = Instant::now() + Duration::from_millis(180);
+            self.pending.set(Some(Pending::OnFocus(deadline)));
+        }
+        if let Some(before) = change.local {
+            before.retain_untouched(&mut self.marks, editor);
+        } else {
+            self.marks.clear();
+        }
+        self.typing_at = change.typing.then(|| editor.cursor().position);
+    }
+
+    pub fn clear(&mut self) {
+        self.job.cancel();
+        self.pending.set(Some(Pending::OnShow));
+        self.typing_at = None;
+        self.marks.clear();
+    }
 }
 
 fn absolute_env(name: &str) -> Option<PathBuf> {
@@ -97,28 +225,33 @@ impl State {
         Self {
             dirs,
             backend: Arc::default(),
-            revision: Arc::default(),
-            task: None,
+            discovery: Job::default(),
             languages: None,
             unavailable: None,
-            marks: Vec::new(),
-            typing_at: None,
+            draft: Document::new(Field::Draft),
+            notes: Document::new(Field::Notes),
         }
     }
 
-    fn cancel(&mut self) -> u64 {
-        self.task = None;
-        self.revision.fetch_add(1, Relaxed).wrapping_add(1)
+    fn document(&self, field: Field) -> &Document {
+        match field {
+            Field::Draft => &self.draft,
+            Field::Notes => &self.notes,
+        }
     }
 
-    pub fn revision(&self) -> u64 {
-        self.revision.load(Relaxed)
+    fn document_mut(&mut self, field: Field) -> &mut Document {
+        match field {
+            Field::Draft => &mut self.draft,
+            Field::Notes => &mut self.notes,
+        }
     }
 
     pub fn still_marked(&self, target: &Target) -> bool {
+        let document = self.document(target.revision.field);
         let mark = &target.mark;
-        self.revision() == target.revision
-            && self
+        document.revision() == target.revision
+            && document
                 .marks
                 .binary_search_by_key(&(mark.line, mark.bytes.start, mark.bytes.end), |m| {
                     (m.line, m.bytes.start, m.bytes.end)
@@ -126,16 +259,25 @@ impl State {
                 .is_ok()
     }
 
+    pub fn settings_changed(&mut self) {
+        // The first visible check under a new dictionary works like a fresh view.
+        self.draft.clear();
+        self.notes.clear();
+        self.discovery.cancel();
+        self.languages = None;
+        self.unavailable = None;
+    }
+
     pub fn suggest(&self, target: Target, editor: &Content) -> Task<Message> {
         let backend = self.backend.clone();
-        let current = self.revision.clone();
+        let current = self.document(target.revision.field).job.revision.clone();
         let revision = target.revision;
         let word = editor.with_editor(|e| {
             e.buffer().lines[target.mark.line].text()[target.mark.bytes.clone()].to_owned()
         });
         Task::future(async move {
             let backend = backend.lock_owned().await;
-            if current.load(Relaxed) != revision {
+            if current.load(Relaxed) != revision.id {
                 return None;
             }
             let choices = tokio::task::spawn_blocking(move || {
@@ -163,75 +305,44 @@ impl State {
         .and_then(Task::done)
     }
 
-    pub fn edited(&mut self, editor: &Content, change: Recheck) {
-        if let Some(before) = change.local {
-            before.retain_untouched(&mut self.marks, editor);
-        } else {
-            self.marks.clear();
-        }
-        self.typing_at = change.typing.then(|| editor.cursor().position);
-    }
-
-    pub fn cursor_moved(&mut self, editor: &Content) {
-        if self.typing_at.is_some_and(|at| {
-            let cursor = editor.cursor();
-            cursor.position != at || cursor.selection.is_some()
-        }) {
-            self.typing_at = None;
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.cancel();
-        self.typing_at = None;
-        self.marks.clear();
-    }
-
-    pub fn schedule(&mut self, debounce: bool) -> Task<Message> {
-        let revision = self.cancel();
-        if debounce {
-            let (task, handle) = Task::perform(
-                async { tokio::time::sleep(Duration::from_millis(180)).await },
-                move |()| Message::Due(revision),
-            )
-            .abortable();
-            self.task = Some(handle.abort_on_drop());
-            task
-        } else {
-            Task::done(Message::Due(revision))
-        }
-    }
-
     pub fn check(
         &mut self,
-        revision: u64,
-        editor: &Content,
+        request: Option<(Revision, String)>,
         language: Option<String>,
     ) -> Task<Message> {
-        if self.revision.load(Relaxed) != revision {
-            return Task::none();
-        }
-        let text = if language.is_some() {
-            snapshot(editor)
-        } else {
-            String::new()
-        };
         let backend = self.backend.clone();
         let dirs = self.dirs.clone();
-        let current = self.revision.clone();
+        let (field, text, job) = match request {
+            Some((revision, text)) => {
+                let doc = self.document_mut(revision.field);
+                if doc.revision() != revision {
+                    return Task::none();
+                }
+                (Some(revision.field), text, &mut doc.job)
+            }
+            None => {
+                self.discovery.cancel();
+                (None, String::new(), &mut self.discovery)
+            }
+        };
+        let check = Check {
+            field,
+            id: job.id(),
+        };
+        let current = job.revision.clone();
         let (task, handle) = Task::future(async move {
             // Hold the lock through blocking work, even if this UI task is
             // superseded. Only the most recent queued request can start next.
             let mut backend = backend.lock_owned().await;
             let result = tokio::task::spawn_blocking(move || {
-                let latest = || current.load(Relaxed) == revision;
+                let latest = || current.load(Relaxed) == check.id;
                 latest().then(|| backend.check(&dirs, language, &text, latest))
             })
             .await;
             match result {
-                Ok(report) => report.map(|report| Message::Checked(revision, Ok(report))),
+                Ok(report) => report.map(|report| Message::Checked(check, Ok(report))),
                 Err(error) => Some(Message::Checked(
-                    revision,
+                    check,
                     Err(format!(
                         "Spell checker stopped: {error}. Restart Orbit to retry."
                     )),
@@ -239,23 +350,35 @@ impl State {
             }
         })
         .abortable();
-        self.task = Some(handle.abort_on_drop());
+        job.task = Some(handle.abort_on_drop());
         task.and_then(Task::done)
     }
 
-    pub fn complete(&mut self, revision: u64, result: Result<Report, String>) {
-        if self.revision.load(Relaxed) == revision {
-            self.task = None;
-            match result {
-                Ok(report) => {
-                    self.languages = Some(report.languages);
-                    self.unavailable = report.unavailable;
-                    self.marks = report.marks;
+    pub fn complete(&mut self, check: Check, result: Result<Report, String>) {
+        let (job, marks) = match check.field {
+            Some(field) => {
+                let doc = self.document_mut(field);
+                (&mut doc.job, Some(&mut doc.marks))
+            }
+            None => (&mut self.discovery, None),
+        };
+        if job.id() != check.id {
+            return;
+        }
+        job.task = None;
+        match result {
+            Ok(report) => {
+                if let Some(marks) = marks {
+                    *marks = report.marks;
                 }
-                Err(error) => {
-                    self.unavailable = Some(error);
-                    self.marks.clear();
+                self.languages = Some(report.languages);
+                self.unavailable = report.unavailable;
+            }
+            Err(error) => {
+                if let Some(marks) = marks {
+                    marks.clear();
                 }
+                self.unavailable = Some(error);
             }
         }
     }
@@ -291,15 +414,12 @@ impl Recheck {
         }
     }
 
-    pub fn for_action(editor: &Content, action: &Action) -> Option<Self> {
-        let Action::Edit(edit) = action else {
-            return None;
-        };
-        Some(Self {
+    pub fn for_edit(editor: &Content, edit: &Edit) -> Self {
+        Self {
             local: Some(BeforeEdit::for_edit(editor, edit)),
             typing: matches!(edit, Edit::Insert(c)
                 if matches!(c, '\'' | '’') || (!c.is_whitespace() && !c.is_ascii_punctuation())),
-        })
+        }
     }
 }
 
@@ -814,21 +934,24 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn in_flight_result_cannot_reappear_after_draft_invalidation() {
-        use iced::futures::StreamExt as _;
+    async fn late_results_cannot_replace_the_current_document_or_dictionary() {
+        async fn checked(task: Task<Message>) -> (Check, Report) {
+            use iced::futures::StreamExt as _;
+            let mut stream = iced_runtime::task::into_stream(task).unwrap();
+            let Some(iced_runtime::Action::Output(Message::Checked(check, Ok(report)))) =
+                stream.next().await
+            else {
+                panic!("expected a completed check");
+            };
+            (check, report)
+        }
 
         let dir = tempfile::tempdir().unwrap();
-        pair(dir.path(), "en_US", "1\nhello\n");
-        let mut state = State::with_dirs(vec![dir.path().to_owned()]);
-        let editor = Content::with_text("hello mispelledd");
-        let revision = state.cancel();
-        let task = state.check(revision, &editor, Some("en_US".into()));
-        let mut stream = iced_runtime::task::into_stream(task).unwrap();
-        let Some(iced_runtime::Action::Output(Message::Checked(revision, Ok(report)))) =
-            stream.next().await
-        else {
-            panic!("expected a checked draft");
-        };
+        let mut state = pair(dir.path(), "en_US", "1\nhello\n");
+        let text = snapshot(&Content::with_text("hello mispelledd"));
+        let revision = state.draft.revision();
+        let (check, report) =
+            checked(state.check(Some((revision, text)), Some("en_US".into()))).await;
         assert_eq!(
             report.marks,
             [Mark {
@@ -836,9 +959,17 @@ pub(crate) mod tests {
                 bytes: 6..16
             }]
         );
-        state.clear();
-        state.complete(revision, Ok(report));
-        assert!(state.marks.is_empty());
+        state.draft.clear();
+        state.complete(check, Ok(report));
+        assert!(state.draft.marks.is_empty());
         assert!(state.languages.is_none());
+
+        let (old, missing) = checked(state.check(None, Some("fr_FR".into()))).await;
+        assert!(missing.unavailable.is_some());
+        state.settings_changed();
+        let (new, loaded) = checked(state.check(None, Some("en_US".into()))).await;
+        state.complete(new, Ok(loaded));
+        state.complete(old, Ok(missing));
+        assert!(state.unavailable.is_none());
     }
 }

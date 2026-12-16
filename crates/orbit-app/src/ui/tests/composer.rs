@@ -601,6 +601,7 @@ async fn spelling_menu_corrects_only_the_clicked_occurrence_as_one_edit() {
     app.catalog.settings.spellcheck.language = "fixture".into();
     let original = "recieve résumé\r\nrecieve!";
     type_message(&mut app, original).await;
+    redraw_editors(&mut app, Some(spellcheck::Field::Draft)).await;
     let pos = |column| text_editor::Position { line: 0, column };
     let selection = text_editor::Cursor {
         position: pos(0),
@@ -609,13 +610,14 @@ async fn spelling_menu_corrects_only_the_clicked_occurrence_as_one_edit() {
     app.editor.move_to(selection);
     let mark = app
         .spellcheck
+        .draft
         .marks
         .iter()
         .find(|m| m.line == 1)
         .expect("second misspelled occurrence")
         .clone();
     let target = spellcheck::Target {
-        revision: app.spellcheck.revision(),
+        revision: app.spellcheck.draft.revision(),
         mark,
     };
     dispatch(

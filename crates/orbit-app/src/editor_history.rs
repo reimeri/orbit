@@ -1,4 +1,5 @@
 //! In-memory undo for multiline editors. Only native text deltas are retained.
+use crate::spellcheck::{BeforeEdit, Mark, Recheck};
 use iced::{
     advanced::graphics::text::cosmic_text::{Change, ChangeItem, Cursor, Selection},
     keyboard,
@@ -9,6 +10,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     time::{Duration, Instant},
 };
+use unicode_segmentation::UnicodeSegmentation as _;
 
 const MAX_STEPS: usize = 128;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -67,17 +69,22 @@ impl History {
         self.group = None;
     }
 
-    pub fn perform(&mut self, content: &mut Content, action: Action) {
-        self.perform_at(content, action, Instant::now());
+    pub fn perform(&mut self, content: &mut Content, action: Action) -> Option<Recheck> {
+        self.perform_at(content, action, Instant::now())
     }
 
-    fn perform_at(&mut self, content: &mut Content, action: Action, now: Instant) {
+    fn perform_at(
+        &mut self,
+        content: &mut Content,
+        action: Action,
+        now: Instant,
+    ) -> Option<Recheck> {
         let Action::Edit(edit) = &action else {
             if !matches!(action, Action::Scroll { .. }) {
                 self.separate();
             }
             content.perform(action);
-            return;
+            return None;
         };
         let group = match edit {
             Edit::Insert(_) => Some(Group::Insert),
@@ -85,7 +92,24 @@ impl History {
             Edit::Delete => Some(Group::Delete),
             _ => None,
         };
-        self.record_at(content, group, now, |c| c.perform(action));
+        let change = Recheck::for_edit(content, edit);
+        let (_, changed) = self.record_at(content, group, now, |c| c.perform(action));
+        changed.then_some(change)
+    }
+
+    pub fn delete_word(&mut self, content: &mut Content) -> Option<Recheck> {
+        let before = BeforeEdit::replacement(content, 0);
+        let (_, changed) = self.record_at(content, None, Instant::now(), delete_previous_word);
+        changed.then_some(Recheck::local(before))
+    }
+
+    pub fn correct(
+        &mut self,
+        content: &mut Content,
+        mark: &Mark,
+        word: std::sync::Arc<String>,
+    ) -> Recheck {
+        Recheck::local(self.transaction(content, |editor| mark.replace(editor, word)))
     }
 
     /// Capture a compound edit including any preparatory selection changes.
@@ -94,7 +118,7 @@ impl History {
         content: &mut Content,
         edit: impl FnOnce(&mut Content) -> T,
     ) -> T {
-        self.record_at(content, None, Instant::now(), edit)
+        self.record_at(content, None, Instant::now(), edit).0
     }
 
     fn record_at<T>(
@@ -103,7 +127,7 @@ impl History {
         group: Option<Group>,
         now: Instant,
         edit: impl FnOnce(&mut Content) -> T,
-    ) -> T {
+    ) -> (T, bool) {
         let before = content.with_editor_mut(|e| {
             let before = e.selection_state();
             e.start_change();
@@ -113,7 +137,7 @@ impl History {
         let (mut change, after) =
             content.with_editor_mut(|e| (e.finish_change(), e.selection_state()));
         if change.items.is_empty() {
-            return result;
+            return (result, false);
         }
         self.redo.clear();
         let group = group.filter(|_| before.1 == Selection::None && after.1 == Selection::None);
@@ -144,7 +168,7 @@ impl History {
         while self.undo.len() > MAX_STEPS || self.undo_bytes > MAX_BYTES {
             self.undo_bytes -= self.undo.pop_front().expect("over budget").bytes;
         }
-        result
+        (result, true)
     }
 
     pub fn replay(&mut self, content: &mut Content, direction: Direction) -> bool {
@@ -171,6 +195,35 @@ impl History {
         }
         true
     }
+}
+
+/// Delete the selection or the preceding word using logical Unicode word boundaries.
+fn delete_previous_word(editor: &mut text_editor::Content) {
+    let cursor = editor.cursor();
+    if cursor.selection.is_none() {
+        let mut start = cursor.position;
+        if start.column > 0 {
+            let line = editor.line(start.line).expect("cursor line exists");
+            start.column = line.text[..start.column]
+                .split_word_bound_indices()
+                .rfind(|(_, word)| !word.trim_start().is_empty())
+                .map_or(0, |(index, _)| index);
+        } else if start.line > 0 {
+            start.line -= 1;
+            start.column = editor
+                .line(start.line)
+                .expect("previous cursor line exists")
+                .text
+                .len();
+        } else {
+            return;
+        }
+        editor.move_to(text_editor::Cursor {
+            position: cursor.position,
+            selection: Some(start),
+        });
+    }
+    editor.perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
 }
 
 #[derive(Clone, PartialEq, Eq)]

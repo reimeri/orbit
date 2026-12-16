@@ -472,15 +472,16 @@ async fn questionnaire_spelling_follows_the_answer_and_preserves_the_composer() 
         )))
     };
     dispatch(&mut app, answer(0, paste("recieve!"))).await;
+    redraw_editors(&mut app, Some(spellcheck::Field::Draft)).await;
     let mark = spellcheck::Mark {
         line: 0,
         bytes: 0..7,
     };
-    assert_eq!(app.spellcheck.marks, std::slice::from_ref(&mark));
+    assert_eq!(app.spellcheck.draft.marks, std::slice::from_ref(&mark));
     let menu = |app: &App| {
         Message::SpellingMenu(
             spellcheck::Target {
-                revision: app.spellcheck.revision(),
+                revision: app.spellcheck.draft.revision(),
                 mark: mark.clone(),
             },
             iced::Point::ORIGIN,
@@ -488,9 +489,10 @@ async fn questionnaire_spelling_follows_the_answer_and_preserves_the_composer() 
     };
     let stale = menu(&app);
     dispatch(&mut app, answer(0, Action::Next)).await;
-    assert!(app.spellcheck.marks.is_empty());
+    assert!(app.spellcheck.draft.marks.is_empty());
     dispatch(&mut app, answer(1, paste("recieve reply"))).await;
-    assert_eq!(app.spellcheck.marks, std::slice::from_ref(&mark));
+    redraw_editors(&mut app, Some(spellcheck::Field::Draft)).await;
+    assert_eq!(app.spellcheck.draft.marks, std::slice::from_ref(&mark));
     dispatch(&mut app, stale).await;
     assert!(app.context_menu.is_none());
 
@@ -504,13 +506,14 @@ async fn questionnaire_spelling_follows_the_answer_and_preserves_the_composer() 
     let correct = Message::CorrectSpelling(target.clone(), choice);
     dispatch(&mut app, correct).await;
     assert_eq!(app.questionnaires[&id].editor().text(), "receive reply");
-    assert!(app.spellcheck.marks.is_empty());
+    assert!(app.spellcheck.draft.marks.is_empty());
     dispatch(&mut app, answer(1, Action::History(Direction::Undo))).await;
     assert_eq!(app.questionnaires[&id].editor().text(), "recieve reply");
     dispatch(&mut app, answer(1, Action::Dismiss)).await;
+    redraw_editors(&mut app, Some(spellcheck::Field::Draft)).await;
     assert_eq!(app.editor.text(), "reply recieve");
     assert_eq!(
-        app.spellcheck.marks,
+        app.spellcheck.draft.marks,
         [spellcheck::Mark {
             line: 0,
             bytes: 6..13

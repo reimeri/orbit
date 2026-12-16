@@ -181,6 +181,42 @@ async fn type_message(app: &mut App, message: &str) {
     .await;
 }
 
+// Exercise the real focus gate without waiting for a debounce timer.
+pub(super) async fn redraw_editors(app: &mut App, focus: Option<spellcheck::Field>) {
+    use iced::futures::StreamExt;
+    let mut messages = vec![];
+    {
+        let mut renderer = header_renderer();
+        let size = Size::new(app.window_width, app.window_height);
+        let mut ui =
+            iced_runtime::UserInterface::build(app.view(), size, Default::default(), &mut renderer);
+        let focus: Task<Message> = match focus {
+            Some(spellcheck::Field::Draft) => match &app.active_questionnaire {
+                Some(id) => app.questionnaires[id].focus().map(|_| unreachable!()),
+                None => widget::operation::focus("composer"),
+            },
+            Some(spellcheck::Field::Notes) => widget::operation::focus("project-note"),
+            None => Task::none(),
+        };
+        if let Some(mut actions) = iced_runtime::task::into_stream(focus) {
+            while let Some(iced_runtime::Action::Widget(mut op)) = actions.next().await {
+                ui.operate(&renderer, op.as_mut());
+            }
+        }
+        let now = std::time::Instant::now() + Duration::from_secs(60);
+        ui.update(
+            &[iced::Event::Window(window::Event::RedrawRequested(now))],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+    }
+    for message in messages {
+        dispatch(app, message).await;
+    }
+}
+
 fn header_renderer() -> iced::Renderer {
     crate::test_renderer::new(16.)
 }

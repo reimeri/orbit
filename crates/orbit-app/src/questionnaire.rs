@@ -21,7 +21,6 @@ use orbit_core::{
     questionnaire::{Answer as SubmittedAnswer, Pending, QuestionKind},
 };
 use std::{cell::Cell, rc::Rc};
-use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -40,7 +39,7 @@ pub enum Action {
     Back,
     Editor(text_editor::Action),
     Scroll(crate::growing_editor::ScrollTo),
-    SpellingMenu(spellcheck::Target),
+    Spelling(spellcheck::Request),
     DeleteWord,
     History(Direction),
 }
@@ -77,32 +76,21 @@ impl Answer {
         }
     }
     fn apply(&mut self, change: EditorChange) {
-        match change {
-            EditorChange::Separate => self.history.separate(),
-            EditorChange::Native(action) => {
-                let recheck = Recheck::for_action(&self.editor, &action);
-                let cursor = self.editor.cursor();
-                self.history.perform(&mut self.editor, action);
-                if recheck.is_some() {
-                    self.recheck = recheck;
-                } else if let Some(pending) = &mut self.recheck {
-                    // A cursor move replayed after queued typing finishes the word.
-                    pending.typing &= cursor == self.editor.cursor();
-                }
-            }
-            EditorChange::DeleteWord => {
-                self.recheck = Some(Recheck::local(spellcheck::BeforeEdit::replacement(
-                    &self.editor,
-                    0,
-                )));
-                self.history
-                    .transaction(&mut self.editor, delete_previous_word);
-            }
-            EditorChange::History(direction) => {
-                if self.history.replay(&mut self.editor, direction) {
-                    self.recheck = Some(Recheck::default());
-                }
-            }
+        let cursor = self.editor.cursor();
+        let change = match change {
+            EditorChange::Separate => return self.history.separate(),
+            EditorChange::Native(action) => self.history.perform(&mut self.editor, action),
+            EditorChange::DeleteWord => self.history.delete_word(&mut self.editor),
+            EditorChange::History(direction) => self
+                .history
+                .replay(&mut self.editor, direction)
+                .then(Recheck::default),
+        };
+        if change.is_some() {
+            self.recheck = change;
+        } else if let Some(pending) = &mut self.recheck {
+            // A cursor move replayed after queued typing finishes the word.
+            pending.typing &= cursor == self.editor.cursor();
         }
     }
     fn replace_text(&mut self, text: String) {
@@ -195,11 +183,9 @@ impl Draft {
                 answer.attachment_epoch += 1;
             }
             crate::attachments::Input::Text(text) => {
-                answer.recheck = Some(Recheck::default());
-                answer.history.perform(
-                    &mut answer.editor,
-                    text_editor::Action::Edit(text_editor::Edit::Paste(text.into())),
-                );
+                answer.apply(EditorChange::Native(text_editor::Action::Edit(
+                    text_editor::Edit::Paste(text.into()),
+                )));
             }
             crate::attachments::Input::Empty => {}
         }
@@ -218,20 +204,12 @@ impl Draft {
         let count = self.options().len();
         let answer = &mut self.answers[self.current];
         answer.selected = Some(count);
-        let before = answer
-            .history
-            .transaction(&mut answer.editor, |editor| mark.replace(editor, word));
-        answer.recheck = Some(Recheck::local(before));
+        answer.recheck = Some(answer.history.correct(&mut answer.editor, mark, word));
     }
 
-    pub fn sync_spelling(&mut self, state: &mut spellcheck::State) -> bool {
+    pub fn sync_spelling(&mut self, state: &mut spellcheck::Document) {
         let answer = &mut self.answers[self.current];
-        let Some(recheck) = answer.recheck.take() else {
-            state.cursor_moved(&answer.editor);
-            return false;
-        };
-        state.edited(&answer.editor, recheck);
-        true
+        state.update(&answer.editor, answer.recheck.take());
     }
 
     pub fn separate_edits(&mut self) {
@@ -465,7 +443,7 @@ impl Draft {
             self.answers[old_current].edit(EditorChange::Separate);
         }
         let scroll = if old_current != self.current {
-            self.answers[self.current].recheck = Some(Recheck::default());
+            self.answers[self.current].recheck = None;
             widget::operation::snap_to(self.scroll_id(), scrollable::RelativeOffset::START)
         } else if reveal && !self.uses_editor() {
             iced::advanced::widget::operate(Reveal {
@@ -489,7 +467,7 @@ impl Draft {
     }
     pub fn view<'a>(
         &'a self,
-        spelling: Option<&'a spellcheck::State>,
+        spelling: Option<&'a spellcheck::Document>,
         font_size: f32,
         max_height: f32,
         enabled: bool,
@@ -645,6 +623,7 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                 );
             } else {
                 let editor = text_editor(&a.editor)
+                    .max_height(editor_height)
                     .style(theme::transparent_editor)
                     .id(self.editor_id())
                     .placeholder(if self.options().is_empty() {
@@ -682,10 +661,9 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                     &a.editor,
                     spelling.map(|state| {
                         crate::growing_editor::Spelling::new(state, move |target| {
-                            message(Action::SpellingMenu(target))
+                            message(Action::Spelling(target))
                         })
                     }),
-                    editor_height,
                     move |scroll| message(Action::Scroll(scroll)),
                     |message| match &message.action {
                         Action::Editor(text_editor::Action::Scroll { lines }) => Some(*lines),
@@ -762,33 +740,6 @@ pub fn word_delete(event: &text_editor::KeyPress) -> bool {
             }
         }
 }
-/// Delete the selection or the preceding word using logical Unicode word boundaries.
-pub fn delete_previous_word(editor: &mut text_editor::Content) {
-    let cursor = editor.cursor();
-    if cursor.selection.is_none() {
-        let mut start = cursor.position;
-        if start.column > 0 {
-            let line = editor.line(start.line).expect("cursor line exists");
-            start.column = line.text[..start.column]
-                .split_word_bound_indices()
-                .rfind(|(_, word)| !word.trim_start().is_empty())
-                .map_or(0, |(index, _)| index);
-        } else if start.line > 0 {
-            start.line -= 1;
-            start.column = editor
-                .line(start.line)
-                .expect("previous cursor line exists")
-                .text
-                .len();
-        }
-        editor.move_to(text_editor::Cursor {
-            position: cursor.position,
-            selection: Some(start),
-        });
-    }
-    editor.perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
-}
-
 // Reveal the actual laid-out row rather than estimating heights of wrapped options.
 struct Reveal {
     scroll: iced::advanced::widget::Id,

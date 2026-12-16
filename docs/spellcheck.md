@@ -1,13 +1,17 @@
 # Spell check
 
-Orbit checks composer drafts and questionnaire answers locally with [Spellbook](https://docs.rs/spellbook/).
+Orbit checks composer drafts, questionnaire answers, and project notes locally
+with [Spellbook](https://docs.rs/spellbook/). Each field is checked when first
+shown. After that, only changes to the focused field trigger a check. If you
+switch fields before a check starts, it waits until you return.
 Spell check is on by default with US English. Open **Settings → General →
 Spell Check** to turn it off or select another dictionary, then **Save**.
 Right-click an underlined word to see suggestions from the selected dictionary.
 The menu shows up to five single-line suggestions at a time; scroll for more.
 Choose a suggestion to insert its full text in place of just that occurrence,
 or dismiss the menu with Escape or an outside click. One undo restores the
-original text and selection.
+original text and selection. Corrections in Notes are saved with the project
+and leave your chat draft untouched.
 If the dictionary has no suggestions, the menu says so. Orbit never autocorrects
 as you type or sends text anywhere for spelling analysis. Code, URLs, paths, common identifier
 forms, and `@` file references are excluded. The word you are typing is not

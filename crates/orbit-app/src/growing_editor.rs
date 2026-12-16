@@ -24,21 +24,18 @@ use iced::{
 pub(crate) const PADDING: f32 = 12.;
 
 pub struct Spelling<'a, Message> {
-    pub marks: &'a [Mark],
-    pub typing_at: Option<text_editor::Position>,
-    pub on_press: Box<dyn Fn(Mark) -> Message + 'a>,
+    document: &'a spellcheck::Document,
+    request: Box<dyn Fn(spellcheck::Request) -> Message + 'a>,
 }
 
 impl<'a, Message> Spelling<'a, Message> {
     pub fn new(
-        state: &'a spellcheck::State,
-        on_press: impl Fn(spellcheck::Target) -> Message + 'a,
+        document: &'a spellcheck::Document,
+        request: impl Fn(spellcheck::Request) -> Message + 'a,
     ) -> Self {
-        let revision = state.revision();
         Self {
-            marks: &state.marks,
-            typing_at: state.typing_at,
-            on_press: Box::new(move |mark| on_press(spellcheck::Target { revision, mark })),
+            document,
+            request: Box::new(request),
         }
     }
 }
@@ -47,15 +44,11 @@ pub fn growing_editor<'a, Message: Clone + 'a, H: Highlighter>(
     editor: TextEditor<'a, H, Message>,
     content: &'a text_editor::Content,
     spelling: Option<Spelling<'a, Message>>,
-    max_height: f32,
     on_scroll: impl Fn(ScrollTo) -> Message + 'a,
     scroll_lines: fn(&Message) -> Option<i32>,
 ) -> Element<'a, Message> {
     Element::new(GrowingEditor {
-        editor: editor
-            .padding(editor_padding())
-            .height(Length::Shrink)
-            .max_height(max_height),
+        editor: editor.padding(editor_padding()),
         content,
         spelling,
         on_scroll: Box::new(on_scroll),
@@ -193,6 +186,7 @@ struct State {
     offset: f32,
     drag: Option<f32>,
     hovered: bool,
+    window_blurred: bool,
 }
 
 struct Scrollbar {
@@ -322,17 +316,43 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
-        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
-            && let Some(spelling) = &self.spelling
-            && cursor.is_over(*viewport)
-            && let Some(point) = cursor.position_in(layout.bounds().shrink(editor_padding()))
-            && let Some(mark) = self
-                .content
-                .with_editor(|editor| mark_at(editor, spelling.marks, spelling.typing_at, point))
-        {
-            shell.publish((spelling.on_press)(mark));
-            shell.capture_event();
-            return;
+        match event {
+            Event::Window(iced::window::Event::Unfocused) => {
+                state.window_blurred = true;
+                state.drag = None;
+            }
+            Event::Window(iced::window::Event::Focused) => state.window_blurred = false,
+            _ => {}
+        }
+        if let Some(spelling) = &self.spelling {
+            let document = spelling.document;
+            if let Event::Window(iced::window::Event::RedrawRequested(now)) = event
+                && layout.bounds().intersects(viewport)
+            {
+                let editor = tree.children[0]
+                    .state
+                    .downcast_ref::<text_editor::State<H>>();
+                let focused = !state.window_blurred && editor.is_focused();
+                if let Some(request) = document.on_redraw(self.content, *now, focused, shell) {
+                    shell.publish((spelling.request)(request));
+                }
+            }
+            if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
+                && cursor.is_over(*viewport)
+                && let Some(point) = cursor.position_in(layout.bounds().shrink(editor_padding()))
+                && let Some(mark) = self.content.with_editor(|editor| {
+                    mark_at(editor, &document.marks, document.typing_at, point)
+                })
+            {
+                shell.publish((spelling.request)(spellcheck::Request::Menu(
+                    spellcheck::Target {
+                        revision: document.revision(),
+                        mark,
+                    },
+                )));
+                shell.capture_event();
+                return;
+            }
         }
         let scrollbar = state.scrollbar(layout.bounds());
         let hovered = scrollbar
@@ -420,9 +440,6 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
         } else {
             state.drag = None;
         }
-        if matches!(event, Event::Window(iced::window::Event::Unfocused)) {
-            state.drag = None;
-        }
         let mut messages = Vec::new();
         let mut child_shell = Shell::new(&mut messages);
         self.editor.update(
@@ -488,7 +505,7 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
             viewport,
         );
         if let Some(spelling) = &self.spelling
-            && !spelling.marks.is_empty()
+            && !spelling.document.marks.is_empty()
         {
             let text_bounds = layout.bounds().shrink(editor_padding());
             if let Some(clip) = text_bounds.intersection(viewport) {
@@ -499,8 +516,8 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
                     let left = clip.x - text_bounds.x;
                     underline_spans(
                         editor,
-                        spelling.marks,
-                        spelling.typing_at,
+                        &spelling.document.marks,
+                        spelling.document.typing_at,
                         left..left + clip.width,
                         |x, y, width| {
                             let mut offset = 0.;
@@ -598,10 +615,10 @@ mod tests {
                 .size(15)
                 .line_height(iced::widget::text::LineHeight::Absolute(LINE_HEIGHT.into()))
                 .min_height(2. * LINE_HEIGHT)
+                .max_height(VISIBLE_ROWS as f32 * LINE_HEIGHT + 2. * PADDING)
                 .on_action(Message::Editor),
             content,
             None,
-            VISIBLE_ROWS as f32 * LINE_HEIGHT + 2. * PADDING,
             Message::Scroll,
             |action| match action {
                 Message::Editor(Action::Scroll { lines }) => Some(*lines),
