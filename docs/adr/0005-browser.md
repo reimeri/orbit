@@ -1,49 +1,38 @@
-# 5. Keep browser authority in Orbit
+# 5. Bind browser actions to the tab and its current driver
 
-**Context.** The [browser](../browser.md) spans a Rust session, a sandboxed CEF
-process and an untrusted page. A callback can outlive a tab, resize or user
-takeover. Reading a JavaScript value can itself run page code.
+The user and agent share a [browser tab](../browser.md). An operation can
+finish after the user takes control, closes the tab or replaces its login.
+Checking permission only at dispatch would let a late screenshot or script
+result cross that boundary.
 
-**Decision.** Rust owns host lifetime, tab identity, control leases and output
-files. Neither the model nor a widget chooses host handles, profiles or CDP
-methods. Share project identity only across Git-registered worktrees, preserving
-the project's relative subdirectory. Use private pipes, not a debugging port;
-separate protocol output from native diagnostics. On Linux the call path into
-`CefExecuteProcess` requires `NO_STACK_PROTECTOR`: Chromium changes the guard in
-forked children that return through that path ([CEF #3912](https://github.com/chromiumembedded/cef/issues/3912)).
+Orbit owns tab identity, driver changes and host lifetime. Requests use a
+private connection to the sandboxed CEF helper, not a debugging port.
+A result still has to belong to the same tab and driver after asynchronous
+processing. Taking control can suppress results but cannot undo actions
+already dispatched. Browser ownership does not restrict local shell access.
 
-- In `browser/host.cc`, CEF's UI thread owns objects and admits work. Copy
-  callback-owned buffers before returning. Parse large results and spool on
-  file workers. Count submitted calls through response and decoding even after
-  cancellation. Let one step per request access its decoder at a time. Drain
-  workers before shutdown. EOF allows cookie flushing. On unexpected exit,
-  terminate the process group before reaping its leader to avoid orphaned
-  renderers. Closing can erase a tab synchronously.
-- Recheck deadline and lease between steps and after Rust finishes asynchronous
-  processing, before returning page content, errors or files. Release transient
-  handles even after cancellation. Don't recreate a cancelled destination.
-  Keep large values out of the JS heap and nested JSON opaque to the shared IPC
-  decoder so one deep result can't disconnect unrelated tabs.
-- In `semantics.h`, follow accessibility child IDs, not wire order, in the main
-  frame. Exclude editable values, iframe trees and labels incorporating other
-  fields' values. Validate and act synchronously on the resolved node rather
-  than reselecting it or relying on current focus.
-- In `evaluation.h`, read own data descriptors in the page world without adding
-  user activation or bypassing CSP. Avoid deep serialization and stringify:
-  getters could execute after the requested script. Object handles aren't
-  identity; compare ancestors by strict equality. Reject unpaired UTF-16
-  escapes rather than silently collapsing distinct keys.
-- Match input to the current surface generation. Share the centered rectangle
-  for drawing and hit testing in DIPs, not backing pixels. During fit resizing
-  an old frame can stay visible but isn't a new input target. Use Linux XKB
-  codes and actual virtual-key mappings. Keep captured drags through release
-  outside the bounds; cancel on target loss. Repaint the old popup footprint.
-  Recycle frame storage only after the last reader releases it.
+## Page and host boundaries
 
-**Consequence.** Lifecycle errors belong to the originating request. Page
-results and late queued input cannot follow the user into a replacement tab.
+- A resized panel may still display an old frame. Its coordinates are not
+  valid for the new surface. Similarly, a semantic action targets the node
+  from inspection, not whatever element now has focus or a matching label.
+- Reading a JavaScript value can run page code. Calling a getter or
+  `toJSON` while collecting a result could perform an action the requested
+  expression never did. [Evaluation](../browser.md#evaluate-page-javascript)
+  returns data properties, not handles. An expression can have side effects
+  even if collecting its result fails. That's why Orbit opens a private
+  output file before dispatch: the size isn't known yet and rerunning the
+  script to recover lost output could repeat an action.
+- CEF callbacks can release their buffers on return and tab closure can be
+  synchronous. The [host](../../browser/host.cc) copies callback data before
+  handing it to workers. Shutdown needs to allow cookie flushing; unexpected
+  exit also requires cleaning up renderer processes.
 
-Track removal of the version-specific reader-mode switch in
-[Orbit #19](https://github.com/reimeri/orbit/issues/19). The regression check is
-`native_browser_spa_link_keeps_rendering`: the URL can change before the
-soft-navigation observer runs, so verify a subsequent paint.
+## Pinned CEF workarounds
+
+Chromium changes the stack guard in forked children that return through
+`CefExecuteProcess` ([CEF #3912](https://github.com/chromiumembedded/cef/issues/3912)).
+That explains `NO_STACK_PROTECTOR` on the Linux call path. Revisit the
+reader-mode switch on upgrade ([Orbit #19](https://github.com/reimeri/orbit/issues/19)).
+The `native_browser_spa_link_keeps_rendering` check looks for a subsequent
+paint because a URL change alone didn't catch the failure.

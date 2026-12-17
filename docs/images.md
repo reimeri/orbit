@@ -12,14 +12,12 @@ You can also drag one or more local files onto a main conversation window.
   The editor stays live during transfers; delayed text goes at the current caret
   without replacing a new selection.
 - **PNG, JPEG, WebP and GIF images** get a thumbnail and are sent as prepared
-  images. The existing per-image limits apply (79 MiB encoded, bounded decoded
-  pixels/animation memory). For a GIF the model sees the first frame; the
-  original animation remains available locally.
+  images. Each image can be up to 79 MiB encoded and 10,240,000 decoded
+  pixels. GIFs are limited to 512 frames and 256 MiB of decoded frame data.
+  The model sees the first frame; the animation remains available locally.
 - **Audio recordings** are sent to Astra as [native audio](#native-audio) in addition
   to the file reference. Other models receive just the reference.
-- **Videos and other files** show a file-type icon above the filename, centered
-  together in the tile. Hover over a shortened filename to see the full name.
-  Sent messages show the file-type icon next to the filename and byte count.
+- **Videos and other files** appear as file tiles. Hover for the full name.
   The model receives the name, exact byte size, absolute snapshot path and
   clipboard MIME type when available. No binary data is uploaded as a media
   part, no frames are extracted, and no audio is transcribed. The agent can inspect the file using local tools.
@@ -34,8 +32,10 @@ You can also drag one or more local files onto a main conversation window.
 The attachment strip above the editor shows pending imports. Hover a tile to
 remove it with **×**; click an image preview to open the full-size viewer. You
 can send attachments without typing a message, or as steering during a run.
-If one file fails to import, the others stay in the draft and a waiting send is
-cancelled. Imports stay with the draft where they started if you switch sessions.
+Sending during import waits for the current batch. If you edit the draft,
+change the attachments, leave the composer or an import fails, review the
+draft and send again. Successfully imported files stay with their original
+draft even if you switch sessions.
 In an expanded [questionnaire](questionnaires.md), they attach to the current
 answer instead. Read-only child conversations cannot accept attachments.
 
@@ -175,11 +175,10 @@ parent: it must not be in the config root’s `media/` (session cleanup) or
 directory. Other config paths, including managed worktrees, follow the normal
 destination rules.
 
-Orbit stages the complete file alongside its destination and publishes it with
-Linux `renameat2(RENAME_NOREPLACE)`. A competing destination writer wins
-without being overwritten. Files are caller-owned:
-session deletion never removes them. A crash can leave an uncommitted
-`.orbit-image-*.tmp` in the destination directory.
+If a file appears at the destination during generation, Orbit leaves it
+alone. The published file belongs to you; deleting the session does not
+remove it. A crash can leave an uncommitted `.orbit-image-*.tmp` file in
+the destination directory.
 
 Invalid arguments explain what to correct and are rejected before requests.
 Generation can consume usage even if cancelled or if a connection fails. Orbit
@@ -193,10 +192,8 @@ publication, the error identifies those bytes: copy them to a new destination,
 **do not regenerate**. Malformed/unexpected returned image bytes are preserved
 under `/tmp` when possible, with a complete-data fallback if preservation fails.
 A successful publication is never undone because of a later persistence failure.
-Publication and logical session deletion share a lifecycle lease. If deletion wins,
-received bytes are preserved outside the deleted session directory; the recovery
-path therefore remains usable. Successful tool return data is built from the
-received bytes, not by rereading a concurrently deletable preview.
+If the session is deleted before publication, the recovery copy is kept
+outside that session's directory.
 Restart marks unfinished calls interrupted; it never replays a generation request.
 
 ## Settings and credentials
@@ -260,12 +257,9 @@ If you switch away from Astra after emitting a clip, subsequent requests carry
 the saved path instead of audio. The original remains available if you switch back.
 [Audio attachments](#native-audio) use the same model-dependent behavior.
 
-JavaScript sees Codex-shaped result objects. Rust, SQLite and UI snapshots use
-ordered typed text/media parts and private file references, not repeated base64
-strings. Provider projection materializes bytes at the request boundary. Text
-budgets still preserve complete oversize output under `/tmp`; they never stringify
-or discard image/audio parts. Yields consume emitted content once. Compaction changes the provider context,
-not the transcript or its media references.
+[Code-mode output budgets](code-mode.md#output-and-cancellation) apply to
+text, not to image or audio parts. A yield delivers each emitted item once.
+Compaction changes model context, not the transcript or its media references.
 
 Private originals, prepared images and thumbnails live in `media/<session-id>/`
 under the existing **orbit storage root**. They survive restart and source-file
@@ -275,21 +269,11 @@ Failed cleanup after a committed deletion is reported without recreating the ses
 
 Click a thumbnail to view the image at natural size, scaled down if needed
 to fit the window. Hover for the path, resolution and byte size. Use Play/Pause
-for GIFs; click the image or backdrop, or press Escape, to close. The viewer
-and file preview use the same GIF playback clock. Both keep the current frame
-visible while preparing the next, then wait for its deadline. Late uploads get
-their full display time; after a UI stall, playback skips missed frames.
-Pausing cancels the pending frame. Closing cancels decoding and playback.
-Decoding runs on workers,
-with at most two UI decoders. Recently viewed decoded thumbnails can be reused
-when scrolling back, without rereading the saved thumbnail file.
+for GIFs; click the image or backdrop, or press Escape, to close.
 
-Resource policy: 79 MiB per media input, 10,240,000 decoded image pixels,
-512 GIF frames / 256 MiB cumulative decoded animation data, 256 MiB JS heap,
-16 MiB serializable store and 64 media emissions between yields. Two image-tool
-calls can be active globally; waiting acquisition is cancellable. Image preparation
-is serialized to bound decoded allocations. These are explicit Orbit resource
-limits, not promises about every backend's acceptance limits.
+Backend limits can differ from Orbit's [attachment limits](#attach-files-to-chat).
+For the current implementation, see [media preparation](../crates/orbit-core/src/media.rs)
+and [image tools](../crates/orbit-core/src/image_tools.rs).
 
 ## Markdown images in chat
 
@@ -311,7 +295,7 @@ Self-contained UTF-8 SVGs render as static images, both inline and in the viewer
 Orbit does not run SVG scripts or load external images referenced by the SVG.
 Data URLs and other source schemes are not supported.
 
-HTTP(S) images load **automatically** when their message is mounted in the chat.
+HTTP(S) images load **automatically** in and near the visible part of chat.
 This contacts the image host (including any tracking URL in the Markdown); Orbit
 sends no account credentials or browser cookies. Downloads have a 30-second timeout,
 at most five redirects and the same 79 MiB input limit, including responses without a
@@ -320,33 +304,16 @@ Content-Length header. Embedded URL credentials and non-HTTP(S) redirects are re
 Previews fit the chat column and show the image's alt text beneath them. The optional
 title appears on hover. Click a preview for the same natural-size viewer and
 GIF Play/Pause control. Chat previews themselves remain static.
-Loading previews are rectangles sized from image metadata, including EXIF rotation,
-before pixel decoding starts. The rectangle, loaded preview and error/retry state
-share the same aspect-ratio layout, so decoding completion does not move the chat.
-Metadata is probed during source loading where the format permits it. A bounded
-in-memory cache remembers the last 256 resolved sources' dimensions across scrolling
-and session switches. On the first load
-(or after that cache is evicted/restarted), a neutral rectangle can resize once the
-previously unknown dimensions arrive. Changed source dimensions can also resize it.
-Loading and error states preserve the alt text. Click a failed image rectangle to
-retry; hover it for the full error details (even for very thin images).
+Loading and error states preserve the alt text. Hover over a failed preview
+for the error and click to retry. If several large images exhaust preview
+memory, scroll other images out of view or use smaller files and retry.
 Ordinary links to image files remain links, not embedded previews.
 
-Markdown images are **not saved with the conversation** and are not added to model
-context as media. Only their Markdown source text is persisted. When a message leaves the mounted transcript, pending loads are
-cancelled. Successfully loaded previews can be reused immediately on scroll-back,
-including their original bytes for the viewer. This offscreen cache is shared with
-decoded tool/attachment thumbnails, retains up to 64 MiB and 256 entries, and
-evicts the least recently viewed entries first. Failures are not cached offscreen.
-Switching sessions clears offscreen Markdown previews, not saved-media thumbnails.
-When a later occurrence of the same image destination comes into view, Orbit reloads
-the source once and uses the new preview for every occurrence, including earlier
-messages. Scrolling back to an earlier link does not restore the old image.
-Orbit does not watch the source for changes between loads. An already open
-modal can finish using its loaded bytes. Two source loads and two shared decoders may run concurrently;
-the retained Markdown cache is capped at 256 MiB across visible messages. If that
-limit is reached, use fewer/smaller images or scroll other image messages out of view
-and retry. Images never create files in session media storage.
+Markdown images are **not saved with the conversation** or sent to the
+model as media. Only the Markdown source persists. Orbit may reuse a preview
+when you scroll back. It doesn't watch the source for edits, but loading a
+later occurrence of the same destination can update earlier previews too.
+To preserve the original bytes with a message, [attach the file](#attach-files-to-chat).
 
 ## Reference provenance and live acceptance
 

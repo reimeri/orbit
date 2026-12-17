@@ -1,72 +1,32 @@
-# 4. Keep document positions independent of widgets
+# 4. Identify positions in the document
 
-**Context.** The app mounts only part of a transcript. A reply can grow,
-reparse earlier Markdown, or reflow while the user is reading, finding text
-or dragging a selection. Neither widget identity nor screen coordinates are
-stable document positions.
+A reply can grow, reflow or leave the viewport while someone selects text or
+searches. A widget or a screen coordinate identifies what was visible in one
+frame, not the text the reader chose.
 
-**Decision.** Project the source without rewriting it. Use logical positions
-for document operations and the renderer's actual geometry for interaction.
+Orbit uses logical positions for [Find and copy](../chat-activity.md#reading-and-searching)
+and the renderer's actual line geometry for pointer input and scrolling.
+This lets the app omit offscreen widgets without losing text. It also means
+that a change to the displayed text can invalidate a position even if the
+underlying entry still exists.
 
-- `activity`, `message_window`, `chat_selection` and `conversation_find` share
-  display order, including row-major table cells, empty fences and image alt
-  text in every load state. Tool status follows the running command, not the
-  invocation that yielded. Index whole hard lines or Markdown items. Rebuild
-  copied text on demand across unmounted ranges. Keep Markdown and TeX source,
-  not rendered pixels, in persistence and the clipboard.
-- Reuse shared history and completed blocks, not stale offsets. Streaming
-  Markdown can change earlier items through reference resolution. Invalidate
-  affected selections and search results. A replacement query invalidates old
-  navigation immediately. Prefer visible hits, then nearest in transcript
-  order, forward on ties. Reveal the matching visual line, not just its block;
-  unfold hidden content and confirm after measurement. Losing a match during
-  streaming must not take over scrolling.
-- Observe actual clamped geometry even when everything fits or total height
-  hasn't changed. Measure mounted rows including overscan. Epochs reject stale
-  measurements but are not widget keys. Combine outer and inner measurements
-  from one redraw using the same previous bounds so only one layer adjusts the
-  anchor. Respect floating attachment clearance and pending Find reveals. A
-  shrinking transcript, growing composer or clamped prompt jump is **not**
-  user intent to follow the tail. Preserve numerical measurements, not inactive
-  widget trees. Keep width-defining code lines mounted to avoid horizontal
-  scrollbar jumps; fall back to ordinary layout when the mapping is ambiguous.
-- Move surviving keyed child trees on reorder and drop unmounted state. Keep
-  overlay positions stable in the widget hierarchy so focus and scroll survive.
-  Paint, sensors and hit testing use the same animated layout; topmost gets
-  first input. Capture the selector's own click but let outside clicks dismiss
-  a menu and reach their target. Resolve input against the active draft after
-  earlier batched edits. Neither stale questionnaire events nor shortcuts for a
-  hidden editor should act on a replacement.
+## Cases that distinguish the two
 
-**Text geometry.** Generic paragraph hits lose the hard-line index. Use one
-shaped paragraph for paint, links, decorations, hit tests and selection.
-Work from original byte offsets, including non-LF separators. A trailing-half
-hit can put the caret after the glyph while selecting the glyph's own word.
-Keep disjoint visual runs for bidi spans. Divide the entire shaping cluster's
-advance among graphemes, retaining float positions and affinity at wraps;
-omitted wrap spaces belong at the preceding row end. Re-hit after scrolling
-and at release. See [iced-graphics](../../patches/iced-graphics/README.md).
+- Streaming a Markdown reference definition can change an earlier paragraph.
+  Search hits and selections based on its old text can become invalid.
+  Changing the raw-input disclosure on a tool has a similar effect.
+- A transcript can contain a table, a wide code block or a folded prompt.
+  Revealing a match means bringing the right line and column into view, not
+  just scrolling to the top of the message. Copying a range can span content
+  that has no widgets at all.
+- A resize, a growing composer or a shorter transcript can clamp the scroll
+  offset without the user asking to follow new messages. Applying both an
+  outer row correction and an inner message correction to the same shift
+  can move the reader twice.
+- Glyphs and text offsets aren't one-to-one. A ligature can span graphemes,
+  a bidirectional selection can have disjoint visual ranges, and the same
+  offset can belong to either side of a wrap. The [iced graphics](../../patches/iced-graphics/README.md)
+  and [cosmic-text](../../patches/cosmic-text/README.md) notes explain how
+  the current renderer handles these cases.
 
-Apply viewport and metrics together before shaping. Estimate offscreen heights,
-seek by logical line and fraction, then measure the destination without moving
-the caret. An explicit seek cancels pending reveal. Re-resolve bidi direction
-on edit; reuse only unchanged prefixes with matching attributes, levels and
-word boundaries. Include direction in caches. Prefer the requested fallback
-family even at a nearby weight. Move the suffix once on multiline edits.
-Replay restores both selection ends and preserves separately edited CR and LF
-boundaries. See [cosmic-text](../../patches/cosmic-text/README.md).
-
-**Worker consequences.** Run grammars, dictionary checks, PDF rasterization,
-equation preparation and image decoding off the UI thread. Scope spelling to
-editor, revision and dictionary. Mask non-prose without shifting bytes; expand
-local invalidation to adjoining words. Carry grammar state through skipped
-lines without building spans. Coalesce streaming edits without delaying newly
-visible stable code. Render requested PDF pages, not entire documents.
-
-Load Markdown images from current rendered items, not stale parser URLs.
-Probe orientation and size from the same download, reserving stable layout
-across loading, error and retry. Separate network waits from decoder slots.
-Previews are ephemeral, not session media. Wait for GPU readiness, not a
-timer, before replacing the image transition. If the origin moved, fade in
-place. Animate only in the modal and skip expired GIF frames rather than
-restarting their delays.
+For representative workloads and behavior checks, see [performance diagnostics](../performance.md#rendering).

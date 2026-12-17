@@ -39,25 +39,17 @@ work. Desktops without notification action support still display the notificatio
 
 ## Lifecycle and delivery
 
-`orbit-core/src/agent/notifications.rs` keeps live, uniquely identified attention
-signals separate from the coalesced UI refresh stream. Events remain available
-until consumed, with superseded events invalidated. Terminal events survive
-in-process transcript eviction but are not persisted or replayed across restarts.
-Notification delivery is independent of the existing error acknowledgement state.
+Orbit uses `org.freedesktop.Notifications` on the session bus. Each
+conversation has at most one current notification. A new reason replaces
+the previous one. Orbit withdraws notifications for resolved questions,
+resumed or deleted sessions and conversations brought into focus, where
+the desktop supports withdrawal.
 
-`orbit-app/src/notifications.rs` applies focus/selection policy and delivers via
-`org.freedesktop.Notifications` on the session bus, identifying the desktop entry
-as `orbit`. One notification per conversation is replaced as its reason changes.
-Answered/dismissed questions, resumed/deleted sessions and conversations brought
-into focus are withdrawn where the desktop supports it. Dismissing or expiring a
-notification does not cause repeated delivery.
-
-D-Bus calls run asynchronously with a five-second timeout. If delivery fails, Orbit
-retains the latest still-actionable events and retries after three seconds. It
-reports the problem once using its existing informational notice and stderr;
-agent work is never stopped. Fix the desktop notification service/session bus;
-Orbit does not need restarting. Successfully delivered events are not replayed on
-reconnection. Smoke mode never connects to the desktop notification service.
+If delivery fails, Orbit reports the problem and retries still-actionable
+events without stopping the agent. Check the desktop notification service
+and session bus; there's no need to restart Orbit. Dismissed, expired or
+successfully delivered notifications aren't replayed on reconnection.
+Orbit doesn't replay desktop alerts on restart. Sidebar attention is separate.
 
 ### Native window activation
 
@@ -73,16 +65,14 @@ process-wide startup environment variable is needed.
 ## Sidebar status and unchecked completion
 
 The sidebar lists **Needs attention** (pending questions and errors) first, then
-**Working**, then **Sessions** (including unchecked completions). Ordering within
-each section is unchanged. Enable **Hide working sessions** in General settings to
+**Working**, then **Sessions** (including unchecked completions). Enable
+**Hide working sessions** in General settings to
 move Working into a collapsible section above Deferred and Settled. Search expands
 matching sections without changing their normal expansion state.
 
-Session rows have a subtle blue moving wave while the main agent or its children
-are working. A pending questionnaire takes priority and freezes the wave in yellow;
-otherwise unacknowledged errors/interruption (including child failures) freeze it in
-red once work stops. Opening an error session or the existing Escape acknowledgement
-clears error attention; questions remain yellow until answered or dismissed.
+The wave on a working session also covers work by its children. A pending
+question turns it yellow. Otherwise, when work stops, unacknowledged
+errors or interruptions turn it red. See [acknowledging errors](chat-activity.md#session-attention).
 
 Successful main-turn completion replaces the row's age label with a blue circle
 until that conversation is viewed. The selected conversation's flag clears and
@@ -93,14 +83,9 @@ opening or focusing a child does not check its parent. New work also clears it.
 Stop, errors, pending questions and turns waiting on children do not create
 completion circles.
 
-The flag lives in session metadata and sidebar summaries, independent of desktop
-notification delivery, dismissal and DND. Ordinary session saves (including eviction
-and shutdown) persist it across restarts; it is a sidebar hint, not a separate
-completion transaction or a guarantee against a crash before the next save.
-Both opening and focus-based acknowledgement use the existing edit/save path
-and its storage-error recovery.
-Waves use widget-local redraws only for visible working rows, retain their displayed
-phase when paused, and use a wgpu triangle mesh with shared theme colors.
+Orbit saves this indicator with the session, independently of desktop
+delivery, dismissal and Do Not Disturb. It can survive a restart, but a
+crash before the next save can lose the latest change.
 
 ## Verification
 
@@ -109,8 +94,7 @@ Run inside `nix develop`:
 ```sh
 cargo test --locked -p orbit-core agent::notifications
 cargo test --locked -p orbit-core agent::subagents
-cargo test --locked -p orbit notifications
-just verify
+just test notifications
 ```
 
 The protocol test starts its own private `dbus-daemon` and fake notification

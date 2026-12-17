@@ -32,8 +32,8 @@ Orbit requires x86_64 Linux, and only supports Wayland desktop.
 
 ### AppImage
 
-Download the `.AppImage` [GitHub release](https://github.com/reimeri/orbit/releases).
-In the download directory, using the filenames for your release:
+Download the `.AppImage` from [GitHub Releases](https://github.com/reimeri/orbit/releases).
+In the download directory, run following to launch the app:
 
 ```sh
 chmod +x Orbit-*-x86_64.AppImage

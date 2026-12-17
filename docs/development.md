@@ -17,7 +17,7 @@ profile. See the patch notes for the pin, rationale and regression checks:
 
 - [notification activation: iced runtime, iced-winit and winit](notifications.md#native-window-activation)
 - [winit: clipboard and file drops](../patches/winit/README.md)
-- [iced-winit: screenshot ordering](../patches/iced-winit/README.md)
+- [iced-winit: capture, clipboard and activation](../patches/iced-winit/README.md)
 - [iced-wgpu: image, quad and scissor snapping](../patches/iced-wgpu/README.md)
 - [iced-widget: editor, menus and Markdown](../patches/iced-widget/README.md)
   and [pulldown-cmark: block math](../patches/pulldown-cmark/README.md)
@@ -28,16 +28,16 @@ profile. See the patch notes for the pin, rationale and regression checks:
 
 ## Comment policy
 
-Keep source code free of comments, including doc, inline and block comments. Express
-intent through names and structure. Delete tautologies and stale explanations.
-File an issue for a workaround rather than defending it in the source. Record
-non-obvious choices, their constraints and consequences in [ADRs](adr/README.md).
+`just lint-comments` rejects new source comments, including doc, inline
+and block comments. It's part of `just lint` and `just verify`. The
+[checker](../scripts/lint_comments.py) covers tracked and non-ignored new
+source files, including tests and standalone scripts. It doesn't restrict
+comments in build recipes or configuration such as the `justfile`, Nix,
+TOML and YAML workflows.
 
-Run `just lint-comments` for the ratchet, also part of `just lint` and
-`just verify`. It checks tracked and non-ignored new source files, including
-tests and standalone scripts. Comments are welcome in build recipes and
-configuration files, including the `justfile`, Nix, TOML, YAML workflows,
-Git configuration and AppArmor profiles.
+Use names and structure to express intent. For a non-obvious trade-off,
+explain the problem and consequences in the relevant [decision record](adr/README.md)
+or dependency patch notes. Link workarounds to their tracking issues.
 
 For dependency patches, the parser sees only the resulting text of each hunk
 and reports additions. Include both delimiters when editing a multiline literal
@@ -80,9 +80,9 @@ test use `just test <test-name>` or
 Valgrind, and rendered frames on a private headless Weston compositor.
 Tests use temporary state and local fixtures; they do not verify login or live
 model access. The smoke and marketing recipes enable the `staged-capture`
-feature for the full fixture suite; those scenes and assets are not in the
-default binary. `just smoke-gpu` checks your desktop driver, which Lavapipe
-cannot validate.
+feature for screenshot ordering and representative scenes. The default binary
+uses a smaller startup and rendering check. `just smoke-gpu` checks your
+desktop driver, which Lavapipe cannot validate.
 
 - `nix flake check` checks formatting, builds the release package and captures
   a real frame from the wrapped installed binary. It does not run workspace
@@ -116,13 +116,14 @@ for cold measurements, or `CARGO_BUILD_JOBS=4` if memory is constrained.
 
 ## Publish a Linux AppImage
 
-On `master`, commit the code you want to ship, then run:
+On `master`, commit the code you want to ship, then run the following with a
+new version in place of `VERSION`:
 
 ```sh
-./scripts/release.sh 0.1.2
+./scripts/release.sh VERSION
 ```
 
-Use a new Cargo version (an optional leading `v` is accepted). The script
+An optional leading `v` is accepted. The script
 updates the workspace version and lockfile together, shows the diff, and runs
 `just verify` before committing **only** `Cargo.toml` and `Cargo.lock`.
 Keep unrelated edits out of those two files. It creates an annotated tag and
@@ -168,7 +169,9 @@ and keeps only the US English locale pack for Chromium’s built-in strings. ICU
 and rendering resources are retained for multilingual web content. Ubuntu
 supplies the ELF interpreter and system ABI. The launcher
 finds bundled resources relative to itself; it doesn't change the library
-search path or tools available to agent shell commands.
+search path or tools available to agent shell commands. The [build script](../packaging/appimage/build.sh)
+writes update metadata in place because rewriting the runtime ELF can move
+or discard the appended SquashFS payload.
 
 ## Capture a marketing screenshot
 
@@ -230,14 +233,25 @@ inside the dev shell.
   Test `just smoke-gpu` separately to distinguish CPU-driver/window plumbing from
   the host GPU stack. A Lavapipe check passing does not certify the host GPU.
 
-## Implementation notes
+## Where to look
 
-The [Part 3 architecture review](architecture-review.md) records the refactors
-and the reasoning behind the boundaries that were kept.
+- [`orbit-core`](../crates/orbit-core/src/) handles persistence, OAuth, the
+  [Responses transport](responses-websocket.md), the agent loop and
+  [code mode](code-mode.md). [`orbit-app`](../crates/orbit-app/src/) handles the
+  iced UI and desktop integration. [`browser/host.cc`](../browser/host.cc) runs
+  CEF in a separate process; see [browser setup and checks](browser.md#packaging-and-checks).
+- [Architecture decisions](adr/README.md) explain failure modes that span
+  components. See [performance diagnostics](performance.md) for send and
+  switch tracing, rendering workloads and offline benchmarks.
+- For UI changes, see the shared controls in [theme.rs](../crates/orbit-app/src/theme.rs)
+  and [scrollbar.rs](../crates/orbit-app/src/scrollbar.rs). The vertical
+  scrollbar reserves a gutter even when content fits, so row hit targets and
+  backgrounds can stay aligned as the content grows.
+- To update the model catalog, follow the
+  [model-update skill](../.agents/skills/update-openai-models/SKILL.md).
 
-`crates/orbit-core` owns persistence, OAuth, the provider, agent loop and tools.
-`crates/orbit-app` owns iced UI, clipboard, the browser panel and folder selection. `browser/host.cc` is the
-separate sandbox-enabled CEF host; see [the browser guide](browser.md).
+## Runtime dependencies
+
 Audio inspection runs FFmpeg’s `ffprobe` under `timeout` from `ORBIT_MEDIA_TOOLS` (Nix shell
 and package) or `PATH` (install FFmpeg and coreutils on the AppImage host).
 PDF previews run Poppler’s `pdfinfo` and `pdftoppm` from `ORBIT_PDF_TOOLS`
@@ -251,21 +265,3 @@ for the optional folder chooser. Manual path entry needs no portal.
 The Wayland app ID, desktop entry and icon name are all `orbit`. Packaging resizes
 [`assets/icon/orbit.png`](../assets/icon/orbit.png) for the desktop icon theme. The square sRGB master keeps
 its transparent corners; the package downsizes it without cropping.
-
-- [Code mode](code-mode.md) documents execution, resource limits and recovery.
-  [Responses transport](responses-websocket.md) covers connection reuse and fallback
-  to full input.
-- [Session and rendering performance](performance.md) covers storage boundaries,
-  recovery, and viewport caches. For measurements, see the
-  [whole-app performance audit (HTML)](benchmarks/app-performance.html),
-  [session and rendering benchmarks](benchmarks/session-and-rendering.md),
-  [editor benchmarks](editor-performance.md) and [file-index benchmarks](file-tags.md#verification-and-benchmarks).
-- Use `theme::button` and the shared styles in `crates/orbit-app/src/theme.rs`
-  rather than hard-coded colors. For vertical scrolls use `scrollbar::scroll`:
-  it reserves the rail even when content fits. Keep row backgrounds and hit
-  targets outside that gutter. Use `scrollbar::horizontal` for horizontal scrolls.
-- Test captures share one Vulkan engine. Serialize prepare/render/readback in
-  `test_renderer.rs` because cloned iced MSAA pipelines share resizable targets.
-  CPU fixture preparation can run in parallel.
-- To update the fixed model catalog, follow the
-  [model-update skill](../.agents/skills/update-openai-models/SKILL.md).

@@ -28,7 +28,7 @@ three additional delegation tools on `tools`; children have shell tools, `view_i
 and live web search (`web__run`), but cannot generate images. Children use
 their own web conversation identity and profile model; pass source URLs, not
 conversation-scoped web reference IDs, between agents.
-Nested tools return strings. Subagent results are JSON text unless an output
+Delegation tools return JSON text unless an output
 budget requires a complete-file reference.
 
 ```ts
@@ -82,9 +82,8 @@ timeout. It returns the status of each requested run and terminal results:
 ```
 
 - Default timeout: 10,000 ms; capped at 300,000 ms. Zero polls immediately.
-- Fixed inline output budget: 10,000 approximate tokens, using the existing lossless
-  output mechanism. Oversized results are saved completely in private `/tmp`
-  files with absolute paths and exact byte sizes, never truncated.
+- Large results use [private output files](code-mode.md#output-and-cancellation),
+  not truncated JSON.
 - Results can be retrieved repeatedly, including after continuing the same child
   or restarting Orbit. Waits identify assignments by run ID, not by the latest
   activity in a session.
@@ -97,7 +96,7 @@ timeout. It returns the status of each requested run and terminal results:
   the child assignments.
 - Unknown run IDs, or IDs owned by another parent, are rejected.
 
-`list_subagents()` returns this parent's children, each with its latest assignment
+`list_subagents({})` returns this parent's children, each with its latest assignment
 and lifecycle status. It does not return final answers or full transcripts.
 
 Example:
@@ -132,14 +131,10 @@ completion does not cancel children.
   assignment record is malformed, startup identifies it in a warning and skips
   it without changing the row. Other assignments and conversations still open.
 
-Session acceptance and assignment insertion share one SQLite transaction.
-Terminal results are stored separately from transcripts. Notification IDs make
-parent delivery idempotent across a crash between parent persistence and the
-assignment's delivery acknowledgement. A failed terminal-result write retains
-its complete result in memory. Sending to that parent retries its family's
-results before accepting new input; other parents can send and finish work
-independently. An explicit flush (including shutdown) retries every family and
-reports any that still cannot be saved, without rerunning assignments. Keep Orbit open if storage cannot be saved.
+If a terminal result can't be saved, **keep Orbit open**. Orbit retains
+the result in memory and retries the save before accepting more input for
+that parent and on shutdown. This doesn't rerun the assignment or prevent
+other parents from continuing.
 
 ## UI
 
@@ -149,12 +144,10 @@ of the assignment. Select a child to read its transcript or stop it; **Back to
 parent** restores the parent's draft and scroll position. Request continuations
 through the parent; children have no composer or editable model selector.
 
-Children do not clutter the main session list. Their parent remains in Working
-while children run, and unacknowledged child failures/interruption contribute to
-its attention indicator. Viewing the parent or acknowledging it with Escape clears
-existing child alerts without changing their outcomes. Children and results remain
-saved with the parent. Confirmed parent deletion atomically deletes the whole
-family and is refused while related turns are active. Project files are never deleted by session deletion.
+Children appear under their parent rather than as independent sidebar
+sessions. Their work and failures contribute to the parent's [attention
+status](chat-activity.md#session-attention). Deleting the parent deletes
+its children and results, not project files. Stop active turns first.
 
 For focused scheduler and recovery tests, run
 `cargo test --locked -p orbit-core agent::subagents` inside `nix develop`.

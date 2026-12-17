@@ -62,9 +62,8 @@ instead of replaying the request. Stop cancels either kind of retry.
 ## Provider error diagnostics
 
 When a turn or compaction ends with a structured provider error code, Orbit
-stores it on that failure's transcript entry (`kind.ProviderError.code` in
-`sessions.sqlite3`). Chat and copy use only the entry's message. The code
-is not sent back to the model. Earlier notices without a code remain unchanged.
+stores the code with the failure in the transcript. Chat and copy show
+only the message. The code isn't sent back to the model.
 
 ## Reasoning drop notices
 

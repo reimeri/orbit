@@ -22,17 +22,16 @@ in-memory UI drafts, not saved answers.
 
 - **Submit** sends one user message with the request ID, question IDs and prompts,
   and complete answers in order. It steers a running agent at the next response
-  boundary, or starts a new turn if the agent has finished or stopped. In chat,
-  each prompt and answer has its own row, with a muted question bubble for the
-  prompt and a checked bubble for the answer. The prompt takes one line; hover
-  over a shortened prompt to see the full question. Answers wrap without truncation.
-  Find and copy use that text; the IDs are only included in the agent message.
+  boundary, or starts a new turn if the agent has finished or stopped.
+  You can find and copy questions and answers in chat. Hover over a
+  shortened prompt to read it in full.
 - **Esc** dismisses the current request, even when collapsed, without sending a
   message or starting or stopping agent work. Menus, dialogs, search and side
   panels handle Esc first.
-- Submitting or dismissing leaves the ordinary composer draft alone. Answer text is literal, not composer file tags or skill mentions. Attachments follow
-  their corresponding answer in both chat and the agent message. If saving fails, the
-  panel retains the draft for retry; a committed reply cannot be sent twice.
+- Submitting or dismissing leaves the ordinary composer draft alone.
+  Answer text is literal, not composer file tags or skill mentions.
+  Attachments follow their answer in chat and in the agent message.
+  If saving fails, the panel retains the draft for retry.
 
 ## Validation and limits
 
@@ -52,36 +51,19 @@ The non-modal **Question** panel replaces the composer. Chat,
 selection/copy, sidebar navigation, search and settings remain available. Sessions
 with pending questions appear under **Needs attention**, ahead of Working.
 
-- Paste a screenshot or files, or drop one or more local files onto the expanded questionnaire.
-  The attachment strip above the panel shows only the current answer’s attachments. Click a
-  thumbnail to open it or its × to remove it. Switching options keeps the attachments.
-  Files are passed as local references, just like in chat. Attachments are supporting material: each question still needs text or a selected option.
-  You can move between answered questions while imports finish, but cannot submit
-  until they finish. A drop belongs to the answer on screen when Wayland delivers the
-  filenames, not when you release the mouse. If the drag source is slow, wait for the
-  attachment tiles before switching questions or submitting. Like answer text,
-  unsubmitted attachments are not restored on restart.
-- The header shows progress and previous/next arrows. Moving forward requires a
-  valid answer; only the footer’s final **Submit** sends the questionnaire.
-- No option is selected initially. Click the inline editor or pencil to use a custom
-  answer; selecting a numbered option leaves the custom draft intact. Blank
-  custom text disables Next/Submit.
-- Each predefined option has **Edit**. Edit/E seeds Custom answer with the option
-  text and puts the caret at the end, without changing the original option or
-  advancing. A different nonempty custom draft requires **Keep draft / Replace**,
-  defaulting to Keep draft. Typing during this confirmation does not edit the draft.
-- The header collapse/resume control hides the body and footer, retaining the
-  current question, answers, and replacement confirmation.
-- Each answer keeps its own in-memory text edit history across question navigation,
-  collapse, and session switches. Undoing **Edit** or **Replace** restores the prior
-  custom text (empty if there was none), not the selected preset. History goes
-  away with the questionnaire; undo cannot retract a submission.
-- Switching sessions preserves questionnaire drafts and the ordinary composer draft.
-- Long prompts/options scroll in a bounded body. Hover **Question** for keyboard hints.
-  The editor grows with multiline text, then follows the caret as you type.
-- Text and custom answers use the composer’s [spell check](spellcheck.md).
-  Right-click an underlined word for suggestions. Choosing a suggestion edits
-  only that answer and can be undone with Ctrl+Z.
+Choose an option or type a custom answer. **Edit** copies a preset into
+the custom field without changing the preset. If there's already a different
+draft, choose whether to keep or replace it. Each answer has its own undo
+history and [spell check](spellcheck.md). Switching questions, collapsing
+the panel or visiting another session keeps the drafts. Undo can't retract
+a submission.
+
+Paste or drop [attachments](images.md#attach-files-to-chat) onto the
+expanded panel. The strip shows only the current answer's files. A drop
+belongs to the answer on screen when Wayland delivers the filenames, so
+wait for the tiles before switching questions. Attachments don't replace a
+text answer or selection. **Submit** sends all answers together once the
+imports finish. Unsubmitted attachments don't survive restart.
 
 While the expanded panel is focused:
 
@@ -95,11 +77,9 @@ While the expanded panel is focused:
 | Ctrl+Z / Ctrl+Y | Undo / redo a text edit in the focused answer editor |
 | Ctrl+Backspace / Ctrl+W | Delete previous word, or selected text |
 
-Within text, letters, digits and arrows edit the answer. Text uses the same iced
-editor and logical Unicode word-deletion implementation as the composer, including
-selection/copy/cut/paste, word movement, Home/End, Shift selection and mouse selection.
-In replacement confirmation, Tab or Left/Right switches actions; Enter activates.
-Answer-editing and navigation shortcuts stop when focus moves outside the panel or it is collapsed.
+When editing text, letters, digits and arrows edit the answer instead of
+selecting options. In replacement confirmation, Tab or Left/Right switches
+actions; Enter activates.
 
 For local validation and UI tests, run `just test questionnaire` inside
 `nix develop`.

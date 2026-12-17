@@ -35,7 +35,7 @@ Orbit. Background tabs still consume memory and can run site JavaScript.
 - Browser ownership applies to Orbit's browser tool. It does not sandbox the
   agent's existing shell or restrict other programs running as the same user.
 
-The first version has one viewport per session. New-window links reuse that
+Each session has one viewport. New-window links reuse that
 viewport; sign-in flows that require a separate live opener/popup are not
 supported. Native file dialogs, downloads, browser extensions, and rich
 clipboard transfers are not part of this integration.
@@ -53,10 +53,6 @@ fresh paint and hides it again.
 await tools.browser({ action: "navigate", url: "http://localhost:5173" });
 image(await tools.browser({ action: "screenshot" }));
 ```
-
-Evaluation rejects results whose traversal exceeds 128 levels, 262,144 properties,
-16,384 inspector replies, or 64 MiB of cumulative inspector traffic. Return a smaller projection rather than retrying
-the original script. These limits are separate from the inline output budget.
 
 Use `click` with `x,y`, `type` with `text`, `key` for named keys, or `scroll`
 with `x,y,dy` (negative is down). Back, forward, stop and reload are also
@@ -91,7 +87,10 @@ await tools.browser({ action: "viewport", mode: "fit" });
   with depth, role, accessible name, and relevant states. Text-field values
   and editable contents aren't exported. Labels and ordinary visible text
   still come from the page; this is not a secret scanner. Iframe contents
-  are out of scope; use the screenshot and coordinates there.
+  are out of scope; use the screenshot and coordinates there. Large snapshots
+  return `snapshot_file` and `bytes` instead of `nodes`. The private file holds
+  the complete JSON snapshot. If saving fails, look for `warning` alongside
+  the inline nodes.
 - **Click by ref** activates the referenced HTML element; **fill** takes
   `ref` and `text`, replaces the contents of an editable text input, textarea
   or contenteditable, and dispatches input/change events. These are semantic
@@ -136,10 +135,13 @@ replays an evaluation or reloads the page on failure.
   value. Accessors, cycles, functions, `undefined`, and
   other non-JSON types produce a diagnostic rather than a live handle. Return
   `null` explicitly for a side-effect-only expression.
-- Small results are in `value`. For larger results Orbit returns
-  `result_file` and `bytes`; the private file contains the complete JSON value,
-  not a preview. If Chromium cannot serialize the result, the tool reports an
-  error; it does not return a truncated object. Page console output is not captured.
+- Small results are in `value`. Larger results return `result_file` and
+  `bytes` for the complete JSON in a private file. If Orbit cannot save
+  the result, it can return `warning` and the complete text in `value_json`.
+  Page console output is not captured.
+- Not every object can be serialized. A deeply nested or very large object
+  can exceed the browser's traversal limits. This produces a tool error,
+  not a truncated result. Return only the properties you need.
 - This works in both project and isolated tabs. Unlike `inspect`, a page
   script **can read form values** and act as the signed-in page. Expressions
   and their results (or file references) are recorded in tool history: don't
@@ -171,10 +173,11 @@ Ubuntu can restrict creation of unprivileged user namespaces. If the AppImage
 runs but the browser reports that no sandbox is available, keep the restriction
 enabled. An administrator can install the **verified** AppImage in extracted
 form at a fixed, root-owned path and load the included AppArmor profile. For a
-first install, from an empty directory containing the verified AppImage:
+first install, from a directory containing only the verified AppImage:
 
 ```sh
-./Orbit-0.1.1-x86_64.AppImage --appimage-extract
+chmod +x Orbit-*-x86_64.AppImage
+./Orbit-*-x86_64.AppImage --appimage-extract
 sudo cp -RT squashfs-root /opt/orbit
 sudo chmod -R go-w /opt/orbit
 sudo install -m644 /opt/orbit/usr/share/orbit/apparmor/orbit-browser /etc/apparmor.d/orbit-browser
@@ -182,8 +185,8 @@ sudo apparmor_parser -r /etc/apparmor.d/orbit-browser
 /opt/orbit/AppRun
 ```
 
-Use your downloaded filename. Launch Orbit as your normal user, **not** with
-sudo. The profile grants user namespaces only to the installed browser helper;
+Launch Orbit as your normal user, **not** with sudo. The profile grants
+user namespaces only to the installed browser helper;
 it deliberately does not match executables in writable directories or changing
 AppImage mount paths. For updates, quit Orbit and replace the installed tree
 with a fresh, verified extraction rather than overlaying old Chromium files.

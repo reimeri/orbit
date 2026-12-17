@@ -1,7 +1,7 @@
 # Cosmic-text editor performance patches
 
 Base: checksum-pinned crates.io **cosmic-text 0.15.0**. Nix applies
-`editor-performance.patch` with no fuzz and prepares `.build-deps/cosmic-text`.
+the [listed patches](default.nix) without fuzz and prepares `.build-deps/cosmic-text`.
 Cargo uses this same source for development and packaging. Never edit the
 symlink or Cargo registry cache.
 
@@ -28,9 +28,8 @@ The patch preserves the text and native advanced shaping pipeline:
 The app tests exercise actual pasted text, mixed line endings and selection
 replacement; bounded initial/seek shaping; fallback preference with a deliberately
 non-exact face weight; font removal invalidation; and cold-vs-cached bidi/cluster/
-attribute layout. Existing ligature, selection, wheel, fractional viewport and
-questionnaire tests run unchanged in scope. See `docs/editor-performance.md` for
-benchmarks, including distinct-word input that cannot fit entirely in the cache.
+attribute layout. See [rendering workloads](../../docs/performance.md#rendering)
+for comparisons that distinguish word-cache hits from shaping new text.
 
 For changes, regenerate the patch against the pinned official crate, re-enter
 `nix develop`, and invalidate **only the affected dependency** artifacts if needed:
@@ -61,8 +60,7 @@ this patch does not introduce a second font-generation mechanism.
 The differential app tests compare complete edited layouts with fresh shaping,
 including combining marks, mixed/changed bidi direction, isolates, tabs, repeated
 edits before layout, same-range replacement, split/join attributes and explicit
-invalidations. The benchmark now includes repeated tail insertion and backspace;
-see `docs/editor-performance.md` for the diagnostic breakdown and remaining costs.
+invalidations.
 
 ## Composer history replay
 

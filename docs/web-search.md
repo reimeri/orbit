@@ -93,51 +93,31 @@ Separate conversations, including children, do not share IDs. Each subagent uses
 own configured profile model and retains its web identity when continued. Web references
 are conversation-scoped; share source URLs rather than reference IDs between agents.
 The remote reference lifetime is not promised; after expiration, open the original URL or repeat the necessary search.
-No local result cache or remote-reference replay layer is added.
 
 Backend: `https://chatgpt.com/backend-api/codex/alpha/search`. This is experimental
 Codex backend functionality, not a promised public API. Account/model availability
 can change. Orbit never silently substitutes a different backend, model, access mode,
-or billing method. Search usage is not invented as model token counts: the inspected
-response does not provide token accounting.
+or billing method.
 
 ## Persistence, output limits and errors
 
-The usual nested tool row is persisted before dispatch. Completion stores:
+JavaScript receives text. The transcript also keeps the request timestamp
+and result metadata, including source links beyond those displayed. URLs
+with embedded credentials aren't clickable. These details and any response
+diagnostics aren't added to model context. Orbit redacts its access and
+refresh tokens.
 
-- The agent-facing text, also returned to JavaScript.
-- The request timestamp.
-- Complete structured result metadata in SQLite, including unknown result fields.
-- Up to 20 HTTP(S) source links for the expanded UI. Complete details remain
-  stored in SQLite, including results beyond that display-only link limit.
-  URLs containing embedded credentials are not made clickable.
+Long results follow the [code-mode output rules](code-mode.md#output-and-cancellation).
+If the HTTP response is too large to parse, the transcript records the
+path and exact size of the complete redacted response instead. Temporary
+files can disappear during OS cleanup.
 
-Metadata is not JavaScript output, provider history, or model-facing compaction data.
-Malformed/failed HTTP responses retain complete diagnostics in these UI-only
-web details, not in agent-visible errors. Orbit redacts its access and refresh tokens.
-Responses larger than 8 MiB are not parsed; the transcript instead records the location
-and size of the complete redacted response in private temporary storage. Non-UTF-8 diagnostics are base64 encoded.
-The chat has no Copy buttons; displayed tool text supports selection and Ctrl+C.
-
-Agent-facing text over 40,000 Unicode characters is saved in full to a private
-`/tmp/orbit-output-*` file, with an absolute path and exact byte count. Outer
-`exec`/`wait` budgets also apply. No partial preview replaces full received data.
-If a text spill fails, complete text is returned inline with an explicit warning.
-Temporary text artifacts are left to the OS, not deleted by Orbit; unlike SQLite
-metadata, they are not guaranteed to survive OS temporary-file cleanup.
-
-Requests have a 20-second connect timeout and a 120-second total HTTP timeout.
-They use an explicit Orbit User-Agent and reject redirects, preventing credentials
-from following a different endpoint. Only a definite first 401 triggers one
-synchronized OAuth refresh/retry. Connection failures, 429/5xx, malformed responses
-and uncertain outcomes are not automatically replayed. Received partial body bytes
-on a transport failure are retained as UI-only diagnostics.
-
-Stop/cell termination cancels local waiting/transport; it cannot guarantee that
-remote work stops or consumes no usage. Unawaited calls end with their cell. An
-unfinished persisted web call becomes interrupted on restart; it is never replayed.
-If result persistence fails, the in-memory transcript retains text/metadata for a
-save retry. Existing session deletion guards reject late persistence callbacks.
+A definite first 401 allows one OAuth refresh and retry. Orbit doesn't
+automatically replay connection failures, rate limits, server errors or
+malformed responses. A failed transfer can still leave partial body bytes
+in the diagnostic details. Stop cancels local waiting, not necessarily
+remote work or usage. After restart an unfinished search is marked interrupted,
+not replayed.
 
 ## Reference provenance
 
@@ -155,10 +135,6 @@ Repository: <https://github.com/openai/codex>. The command types in
 transport, QuickJS integration, persistence and UI. See the accompanying
 [Apache-2.0 license](licenses/codex-Apache-2.0.txt) and
 [upstream notice](licenses/codex-NOTICE.txt).
-
-Codex's `standalone_web_search` feature was under development and defaulted off
-at this revision, with a separate Responses Lite eligibility path. Source presence
-alone does not establish subscription entitlement.
 
 ## Verification
 

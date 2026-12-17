@@ -2,26 +2,24 @@
 
 Orbit sends `exec` and `wait` as top-level Responses tools.
 [Persistent mode](responses-websocket.md#persistent-mode) also exposes the local
-`clock` namespace. Shell, [session browser](browser.md), web, media, questionnaire and subagent tools are
-exposed on the JavaScript `tools` object, not duplicated in the top-level catalog.
+`clock` namespace. Shell, [browser](browser.md), web, media, questionnaire
+and subagent tools are available on the JavaScript `tools` object.
 
-Nested tool documentation lives in `exec.description`, not the system instructions.
-Each entry has a one-line purpose and a TypeScript declaration generated from its
-input and output JSON schemas in `crates/orbit-core/src/code_mode/catalog.rs`.
-The same catalog supplies JavaScript `tools`, `ALL_TOOLS` (including both schemas),
-and nested-call availability checks. Text-returning tools are
-correctly declared as `Promise<string>`, even when the string contains JSON.
+The [tool catalog](../crates/orbit-core/src/code_mode/catalog.rs) supplies
+the descriptions and TypeScript signatures in `exec`, the JavaScript
+`tools` object and `ALL_TOOLS`. When changing a handler, update its input and
+output schemas there. Some tools return JSON **text**: check the return type
+before using the result.
 
 The shell entry suggests `rg`, `fd`/`fdfind`, `locate`/`plocate`, and `jq` only
 when their executables are on the inherited `PATH` in the project directory.
 Discovery does not run commands or shell startup files. A login profile or a
 custom command environment can therefore change which tools are available.
 
-When adding a tool or changing its arguments/results, update its schemas
-alongside its Rust handler. Field descriptions become TypeScript comments.
+## Running a cell
 
 `exec` is an OpenAI **custom/freeform** tool using Codex's Lark source grammar.
-It accepts raw JavaScript, optionally preceded by:
+It accepts raw JavaScript with an optional first-line `@exec` pragma:
 
 ```js
 // @exec: {"yield_time_ms": 10000, "max_output_tokens": 2000}
@@ -47,7 +45,7 @@ include `text`, `exit`, `store`/`load`, timers, `ALL_TOOLS`, `notify` and `yield
 Unawaited promises do not keep a completed module alive. `store` values survive
 cells/turns in the current app process, not restarts.
 
-Nested shell inputs:
+## Shell commands
 
 ```ts
 exec_command({
@@ -71,26 +69,48 @@ the exit result matters, set `yield_time_ms: 300000` on both `write_stdin` and
 the enclosing `@exec` cell. The shell wait returns early on exit, not on new
 output; use shorter polls for prompts or readiness messages.
 
-Orbit resource policy: 256 MiB JS heap and 1 MiB stack per cell, 16 MiB serializable
-session store, 32 open cells, 64 concurrent nested calls and 64 shell sessions per
-conversation. Waits are bounded to 300 seconds. Command output uses a
-1 MiB in-memory spill threshold, spilling the complete unread output to a private file under
-`/tmp` when needed. Returned output exceeding the requested approximate token budget
-is likewise saved in full, not truncated. Results contain an absolute file path and
-exact byte size, with no partial preview. A zero budget still returns a file reference
-for nonempty output. Budgets use four Unicode characters per approximate token,
-capped at 100,000 tokens. Non-UTF-8 command output is always saved byte-for-byte to
-a file rather than decoded lossily. Each read consumes new output once; its file is
-an immutable snapshot, not a growing log. Files survive command, cell, session and
-app exit; Orbit does not clean them up. Read or search files using shell commands.
-If saving fails, buffered data is retained and the error provides the session/cell
-ID for retry after fixing disk space or permissions; do not rerun the command.
+## Working within runtime limits
+
+These are current [cell](../crates/orbit-core/src/code_mode.rs) and
+[shell](../crates/orbit-core/src/shell.rs) limits, separate from output budgets:
+
+- Each cell has a 256 MiB JS heap and a 1 MiB stack. The conversation's
+  serialized `store` holds 16 MiB. For large data, keep paths rather than
+  loading the whole file into JavaScript.
+- A conversation can have 32 open cells, 64 concurrent nested calls and
+  64 open command sessions. Collect finished results with `wait` or
+  `write_stdin` to free slots. A wait of up to 300 seconds limits how long
+  the caller blocks, not how long a command can run.
+- Yield or finish the cell after 64 media emissions to deliver the batch
+  before emitting more.
+
+## Output and cancellation
+
+Shell and cell budgets are independent. `max_output_tokens` on a shell call
+limits the text returned to JavaScript. The `@exec` pragma or `max_tokens`
+on `wait` limits what the cell emits inline. Budgets use four Unicode
+characters per approximate token, capped at 100,000 tokens.
+
+- Oversized results, including nonempty results with a zero budget, return
+  an absolute path and exact byte count for a complete private file under
+  `/tmp`. Non-UTF-8 command output is saved byte-for-byte, not decoded
+  lossily. Use shell commands to read or search the file. A later `wait`
+  won't replay that output.
+- Each file is a snapshot, not a growing log. Orbit leaves cleanup to the
+  OS. If saving buffered output fails, fix the storage issue and retry
+  with the reported session or cell ID rather than rerunning the command.
+  If one-shot diagnostics cannot be saved, Orbit reports the failure and
+  returns the complete data inline (hexadecimal for non-UTF-8 bytes).
+- Switching sessions preserves cell and command IDs, unread results and
+  `store` values while Orbit stays open. These live resources don't
+  survive an app restart.
+
 Session Stop cancels cells and process groups without discarding unread output.
 Use the original cell or command ID to collect it while Orbit remains open. If a
 shell read already consumed the output but Stop interrupted delivery to JavaScript,
 Orbit queues that result as a cell notification for the next turn.
-The app also cancels process groups on exit. Deliberately daemonized/re-parented processes can escape process-group
-cleanup; this is not a sandbox or a process supervisor.
+Orbit also cancels process groups on exit. A process that leaves its
+group can escape cleanup; this is not a sandbox or process supervisor.
 
 ### Stopping a single tool
 
@@ -133,19 +153,6 @@ and reconnection.
 Provider protocol errors, unaccounted-for side effects, and storage failures
 are not transport retries. Restart repair never automatically starts work.
 
-Cell text buffers spill to `/tmp` after 4 MiB of UTF-8 (including inserted separators),
-retaining all text. The outer `exec`/`wait` budget also uses complete-file references
-for oversized output, independently of nested shell tool budgets. Large JavaScript
-exception details use the same file-backed behavior. Empty emissions do not allocate
-fragments. Waiting cells are event-driven; timer callbacks scheduled during a tick
-run on a subsequent tick so resolved modules can finish. Tool-start persistence
-must succeed before commands launch. Session switching can release transcript
-bodies without discarding process/cell IDs, unread results or shared `store` values.
-
-Service error details use complete-file references when oversized. If saving
-one-shot diagnostics fails, Orbit reports the failure and returns the complete data
-inline (hexadecimal for non-UTF-8 bytes), rather than silently discarding it.
-
 ## Other built-in tools
 
 See [subagents](subagents.md), [questionnaires](questionnaires.md),
@@ -165,5 +172,4 @@ The top-level grammar/schema and execution semantics were checked against the
 - `codex-rs/core/src/tools/handlers/unified_exec.rs`
 
 The generated exec catalog follows Codex's code-mode-only description assembly,
-checked at revision `b1573f102413e96a6481087922bf425231222dee`. Orbit does not need
-Codex's deferred-tool discovery or general-purpose schema renderer.
+checked at revision `b1573f102413e96a6481087922bf425231222dee`.

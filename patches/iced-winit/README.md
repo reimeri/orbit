@@ -1,11 +1,17 @@
-# Iced screenshot ordering
+# iced-winit: Wayland integration and screenshot ordering
 
-Base: checksum-pinned crates.io **iced_winit 0.14.1**. Nix applies
-`screenshot-ordering.patch` with no fuzz and prepares `.build-deps/iced-winit`
-for development, packaging, and formatting checks. Cargo uses that same source
-in all three environments. Never edit the generated symlink or registry cache.
+Base: checksum-pinned crates.io **iced_winit 0.14.1**. See
+[default.nix](default.nix) for the patches applied without fuzz.
 
-## Failure and fix
+- [`notification-activation.patch`](notification-activation.patch) routes the
+  iced window ID and desktop activation token to the live winit window.
+  See [native window activation](../../docs/notifications.md#native-window-activation).
+- [`wayland-clipboard.patch`](wayland-clipboard.patch) reads standard text
+  from [winit's Wayland offer](../winit/README.md). Two independent data
+  devices don't reliably receive the same selection. Writes and primary
+  selection still use iced.
+
+## Screenshot ordering
 
 Upstream executes `window::screenshot` against the renderer's last recorded
 primitives, even after rebuilding the UI. Normal paragraph text is recorded via
@@ -13,7 +19,8 @@ weak references. Replacing the widgets or their paragraphs invalidates those
 references: screenshots retain stale backgrounds/icons but omit text. A delay
 before requesting a screenshot does not guarantee the next redraw's ordering.
 
-Screenshot requests are now queued on their owning window. A private control
+[`screenshot-ordering.patch`](screenshot-ordering.patch) queues requests on
+their owning window. A private control
 event runs the existing redraw handler's UI update/layout/draw and IME-preedit
 steps before rendering the screenshot offscreen. Multiple pending requests for
 the same window share the resulting image. No extra display-frame subscription
@@ -29,23 +36,18 @@ cancels the pending task by dropping its sender (the API has no error result).
 
 ## Regression coverage
 
-`crates/orbit-app/src/screenshot_check.rs` runs at the beginning of the existing
-native `--smoke-test`, before the usual app scenes. It replaces the view and
-requests a capture in the **same update**, with no settling timer, then changes
-the text and moves/recolors a marker while immediately requesting two captures.
-Each image must contain text and the current marker, with the old marker position
-cleared. Both queued responses must arrive and agree. This detects missing text,
-stale content/layout, and lost queued responses through the real window API.
+The [screenshot fixture](../../crates/orbit-app/src/screenshot_check.rs)
+requests a capture immediately after a view change, then changes the text
+and marker and requests two more captures. It checks for missing text,
+stale content and lost or inconsistent queued responses.
 
-The fixture uses explicit geometry/colors rather than production theme/layout
-snapshots. An offscreen validator test at integer and fractional scales also
-checks that deliberately stale or text-less images fail; it does not substitute
-for the native API check. The native regression runs in `just verify`,
-`just smoke-gpu`, and the installed package check. Minimized-window and
-surface-error lifecycle behavior is not separately simulated by these tests.
+This runs with `staged-capture` in `just smoke` (part of `just verify`) and
+`just smoke-gpu`. The installed package smoke check uses the default build
+and does **not** exercise the ordering fixture. These checks do not simulate
+minimized windows or surface errors.
 
-When changing this patch, re-enter `nix develop` and invalidate only the patched
-crate once with `cargo clean -p iced_winit`: Nix-normalized source mtimes can
-otherwise leave stale artifacts. Preserve the rest of `target/`. Run
+After changing a patch, re-enter `nix develop`. If Nix-normalized source
+mtimes leave stale artifacts, invalidate only the patched crate with
+`cargo clean -p iced_winit`. Preserve the rest of `target/`. Run
 `just verify`, `nix flake check`, and `just smoke-gpu` on a Wayland desktop.
 Remove this patch when upstream provides equivalent capture ordering.

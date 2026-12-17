@@ -1,11 +1,17 @@
-# Orbit Wayland image clipboard and file drops
+# winit: Wayland activation, clipboard and file drops
 
 Base: the official crates.io `winit` **0.30.13** release archive.
-`default.nix` pins its version and SHA-256; `wayland-image-input.patch` contains
-only Orbit's changes. Upstream source and its license are fetched into the Nix
-store, not copied into this repository.
+[default.nix](default.nix) pins the version, SHA-256 and patch order.
 
-Upstream 0.30 has no Wayland `wl_data_device` destination; iced's clipboard API
+[`notification-activation.patch`](notification-activation.patch) lets an
+existing Wayland window submit the notification server's activation token
+to the compositor. See [native window activation](../../docs/notifications.md#native-window-activation)
+for the corresponding iced patches.
+
+## Clipboard and drops
+
+[`wayland-image-input.patch`](wayland-image-input.patch) adds support for
+Wayland file transfers. Upstream 0.30 has no Wayland `wl_data_device` destination; iced's clipboard API
 only exposes text. Orbit's local patch registers an ordinary data device per seat,
 negotiates Copy for local `text/uri-list` drops, and emits the existing
 `WindowEvent::DroppedFile`. `platform::wayland::clipboard_offer` snapshots the selection identity on the input
@@ -43,14 +49,18 @@ imports; app tests exercise this API without including private winit sources. A 
 
 1. Download/unpack the official release in a temporary working directory. Verify
    its SHA-256 against the crates.io release checksum. Keep a pristine copy.
-2. Apply `wayland-image-input.patch` with `patch -p1 --fuzz=0`, make the desired
-   edits in that temporary source tree, and regenerate a unified diff against
-   the pristine release. Include newly added files with `/dev/null` as their old
-   path; exclude generated files, registry metadata and the upstream lockfile.
+2. Work in the order listed in `default.nix`, using `patch -p1 --fuzz=0`.
+   For each patch you change, save a copy of the tree **after earlier
+   patches but before this one**. Apply this patch, edit and diff against
+   that copy before applying the next patch. Both patches touch
+   `src/platform/wayland.rs`; a combined diff would apply changes twice.
+   Use `/dev/null` as the old path for new files and exclude generated
+   files, registry metadata and the upstream lockfile. Check the complete
+   series against a fresh copy of the release.
 3. When upgrading, update `version` and `hash` in `default.nix`, the exact app
    dependency in `crates/orbit-app/Cargo.toml`, and the root lockfile as needed.
    Never use a floating branch or relax the checksum to make a build pass.
 4. Run `nix develop --command just verify`, `nix flake check`, and
    `nix develop --command just smoke-gpu` on a Wayland desktop. Confirm
    `cargo tree --locked -e features -i winit` still has no X11 backend.
-   Follow `docs/images.md` for native input acceptance after behavior changes.
+   See the [native input checks](../../docs/images.md#native-input-implementation-and-acceptance) after behavior changes.
