@@ -81,6 +81,10 @@ struct ContextState {
     #[serde(default)]
     reported_drops: ReportedDrops,
     input_tokens: u64,
+    // The transcript length is the checkpoint position. Older points lack the
+    // input length and predate tracking of edits to either history.
+    #[serde(default)]
+    input_len: Option<usize>,
 }
 
 impl Points {
@@ -131,15 +135,12 @@ impl Session {
     pub fn can_fork(&self, index: usize) -> bool {
         self.points.records.contains_key(&index)
     }
-    pub(crate) fn checkpoint(&mut self) -> Result<()> {
+    pub(crate) fn checkpoint(&mut self) {
         // Include already queued observations in model order, without transferring
         // ownership of the runtime objects which produced them.
         let mut boundary = self.clone();
         boundary.consume_pending();
-        // Resolve the predecessor for the SQL delta before taking the writer lock.
-        if let Some((last, _)) = self.points.records.get_max() {
-            self.points.histories_at(*last)?;
-        }
+        let input_len = boundary.input.len();
         self.points.records.insert(
             self.entries.len(),
             Arc::new(Point {
@@ -150,10 +151,10 @@ impl Session {
                     account: self.context_account.clone(),
                     reported_drops: self.reported_drops.clone(),
                     input_tokens: self.usage.input,
+                    input_len: Some(input_len),
                 },
             }),
         );
-        Ok(())
     }
 
     pub(crate) fn fork(&self, entry: &str, settings: &Settings) -> Result<Self> {
@@ -244,43 +245,131 @@ fn restore<T: Record + DeserializeOwned>(rows: &mut History<T>, json: &str) -> R
     Ok(())
 }
 
+// Appended rows are implicit in the two lengths. For an unloaded baseline,
+// combine persisted edits with changes not yet saved (including consume_pending).
+fn tracked_delta<'a, T: Record>(
+    db: &Connection,
+    session: &str,
+    history: &str,
+    prefix: usize,
+    saved: &History<T>,
+    boundary: &'a History<T>,
+) -> Result<Delta<&'a T>> {
+    let len = boundary.len();
+    let prefix = prefix.min(len);
+    let mut stmt = db.prepare_cached(
+        "SELECT position FROM fork_changes WHERE session=?1 AND history=?2 AND position < ?3",
+    )?;
+    let mut edits = stmt
+        .query_map(params![session, history, prefix], |r| r.get::<_, usize>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    for (i, _) in saved.changes(boundary) {
+        if i < prefix {
+            edits.insert(i);
+        }
+    }
+    Ok(Delta {
+        len,
+        rows: edits
+            .into_iter()
+            .chain(prefix..len)
+            .map(|i| (i, &boundary[i]))
+            .collect(),
+    })
+}
+
 pub(super) struct Prepared<'a> {
     replace: bool,
     parent_media: Option<&'a str>,
     points: Vec<(i64, String, String, String)>,
+    edits: Vec<(&'static str, usize)>,
 }
 
-pub(super) fn prepare<'a>(before: Option<&Session>, next: &'a Session) -> Result<Prepared<'a>> {
-    let start = before
-        .and_then(|s| s.points.records.get_max())
-        .map_or(0, |(i, _)| i + 1);
-    let empty = Histories::default();
-    // A full save of a reopened session may need its stored prefix. A new
-    // fork has already resolved it and can be saved independently of its parent.
+pub(super) fn prepare<'a>(
+    store: &Store,
+    before: Option<&Session>,
+    next: &'a Session,
+    entries: &PreparedHistory,
+    context: &PreparedHistory,
+) -> Result<Prepared<'a>> {
+    let records = &next.points.records;
+    let mut previous = before.and_then(|s| s.points.records.iter().next_back());
+    let start = previous.map_or(0, |(i, _)| i + 1);
+    // New live checkpoints may now follow an unloaded prefix. A full rewrite
+    // (including a fork) still needs all inherited points, not just the tail.
     if before.is_none()
-        && let Some((last, _)) = next.points.records.get_max()
+        && let Some((last, _)) = records
+            .iter()
+            .rev()
+            .find(|(_, p)| matches!(p.history, PointHistory::Stored(_)))
     {
         next.points.histories_at(*last)?;
     }
-    let mut previous = next
-        .points
-        .records
-        .range(..start)
-        .next_back()
-        .map(|(_, p)| p);
+    let empty = Histories::default();
     let mut points = Vec::new();
-    for (index, p) in next.points.records.range(start..) {
-        let base = previous.map_or(&empty, |p| {
-            p.history.decoded().expect("checkpoint baseline")
-        });
-        let (entries, input) = p.history.decoded().expect("resolved checkpoint");
+    for (index, p) in records.range(start..) {
+        let current = p.history.decoded().expect("resolved checkpoint");
+        let (entry_delta, input_delta) = if let (Some(saved), Some((&len, prev))) =
+            (before, previous)
+            && matches!(prev.history, PointHistory::Stored(_))
+            && let Some(input_len) = prev.context.input_len
+        {
+            // Resumed histories don't share nodes with historical snapshots,
+            // even if an earlier fork already decoded the previous point.
+            let db = store.read_connection()?;
+            let id = &saved.id;
+            (
+                tracked_delta(&db, id, "entries", len, &saved.entries, &current.0)?,
+                tracked_delta(&db, id, "context", input_len, &saved.input, &current.1)?,
+            )
+        } else {
+            // Live snapshots share their unchanged subtrees. Older sessions
+            // without tracking replay the previous boundary once here.
+            let base = match previous {
+                Some((i, _)) => next.points.histories_at(*i)?,
+                None => &empty,
+            };
+            (delta(&base.0, &current.0), delta(&base.1, &current.1))
+        };
         points.push((
             *index as i64,
             serde_json::to_string(&p.context)?,
-            serde_json::to_string(&delta(&base.0, entries))?,
-            serde_json::to_string(&delta(&base.1, input))?,
+            serde_json::to_string(&entry_delta)?,
+            serde_json::to_string(&input_delta)?,
         ));
-        previous = Some(p);
+        previous = Some((index, p));
+    }
+
+    let mut edits = Vec::new();
+    if let Some((position, latest)) = records.get_max()
+        && let Some(input_len) = latest.context.input_len
+    {
+        // Truncation is represented by length; only surviving rows need markers.
+        let input_len = input_len.min(next.input.len());
+        let mut mark = |name, i, len| {
+            if i < len {
+                edits.push((name, i));
+            }
+        };
+        if points.is_empty() {
+            // Reuse ordinary save diffs. Appends need no extra SQL.
+            for &(i, _) in &entries.changes {
+                mark("entries", i, *position);
+            }
+            for &(i, _) in &context.changes {
+                mark("context", i, input_len);
+            }
+        } else {
+            // Reset relative to the pre-submission boundary, which can include
+            // pending observations not yet consumed by the saved session.
+            let (entries, input) = latest.history.decoded().expect("new checkpoint");
+            for (i, _) in entries.changes(&next.entries) {
+                mark("entries", i, *position);
+            }
+            for (i, _) in input.changes(&next.input) {
+                mark("context", i, input_len);
+            }
+        }
     }
     Ok(Prepared {
         replace: before.is_none(),
@@ -289,6 +378,7 @@ pub(super) fn prepare<'a>(before: Option<&Session>, next: &'a Session) -> Result
             .then(|| next.origin.as_ref().map(|o| o.parent.as_str()))
             .flatten(),
         points,
+        edits,
     })
 }
 
@@ -305,6 +395,15 @@ pub(super) fn write(db: &Connection, session_id: &str, prepared: &Prepared<'_>) 
             )?;
         }
         db.execute("DELETE FROM fork_points WHERE session=?1", [session_id])?;
+    }
+    if prepared.replace || !prepared.points.is_empty() {
+        db.execute("DELETE FROM fork_changes WHERE session=?1", [session_id])?;
+    }
+    if !prepared.edits.is_empty() {
+        let mut mark = db.prepare_cached("INSERT OR IGNORE INTO fork_changes VALUES (?1,?2,?3)")?;
+        for (history, position) in &prepared.edits {
+            mark.execute(params![session_id, history, position])?;
+        }
     }
     if prepared.points.is_empty() {
         return Ok(());
@@ -349,6 +448,55 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn resumed_checkpoint_includes_pending_input_after_compaction() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Store::open(root.path().into())?;
+        let settings = Settings::default();
+        let mut session = Session::new(root.path().into(), &settings);
+        for text in ["old", "superseded", "replaced"] {
+            session.input.push(json!({"role":"user","content":text}));
+        }
+        session.checkpoint();
+        session.accept_submission("first".into(), "start".into(), false);
+        db.save_session(&session)?;
+
+        let mut compacted = session.clone();
+        compacted.consume_pending();
+        let summary = json!({"type":"compaction","encrypted_content":"summary"});
+        compacted.input = vec![summary.clone()].into();
+        db.save_changes(Some(&session), &compacted)?;
+        let mut pending = compacted.clone();
+        pending.subagent_notices.push("result".into());
+        pending.accept_submission("steer".into(), "follow up".into(), true);
+        db.save_changes(Some(&compacted), &pending)?;
+
+        let saved = db.load_session(&session.id)?;
+        let mut next = saved.clone();
+        next.checkpoint();
+        next.accept_submission("second".into(), "new prompt".into(), false);
+        db.save_changes(Some(&saved), &next)?;
+        let reopened = db.load_session(&session.id)?;
+        assert_eq!(reopened.pending_submissions, ["steer", "second"]);
+        assert_eq!(reopened.subagent_notices, ["result"]);
+        let fork = reopened.fork("second", &settings)?;
+        assert_eq!(fork.input.len(), 3);
+        assert_eq!(fork.input[0], summary);
+        assert_eq!(fork.input[1], json!({"role":"user","content":"result"}));
+        assert_eq!(
+            fork.input[2],
+            json!({"type":"message","role":"user","content":"follow up"})
+        );
+        assert!(matches!(
+            fork.entries[1].kind,
+            EntryKind::User {
+                steering: false,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn forks_reopen_at_exact_boundaries_after_rewrites_and_parent_deletion() -> Result<()> {
         let root = tempfile::tempdir()?;
         let settings = Settings::default();
@@ -372,7 +520,7 @@ mod tests {
             source
                 .entries
                 .push(Entry::new(EntryKind::Notice, "original tool status"));
-            source.checkpoint()?;
+            source.checkpoint();
             source.accept_submission(
                 "first".into(),
                 UserMessage {
@@ -394,28 +542,37 @@ mod tests {
             source.entries[1].text = "updated tool status".into();
             source.input = vec![compact.clone()].into();
             source.context_account = Some("prior".into());
+            db.save_changes(Some(&saved), &source)?;
+            // The rewrite and compaction must survive a reopen. Also include a
+            // change made after the last save in the same commit as the checkpoint.
+            source = db.load_session(&source.id)?;
+            let saved = source.clone();
+            source.entries[0].text = "revised response".into();
             source.record_reasoning_drops(&[ReasoningDrop {
                 id: Some("rs_seen".into()),
                 reason: None,
             }]);
-            source.checkpoint()?;
+            source.checkpoint();
             source.accept_submission("second".into(), "different".into(), false);
             source.consume_pending();
             source.input = vec![json!({"content":"future"})].into();
-            source.checkpoint()?;
+            source.checkpoint();
             source.accept_submission("third".into(), "latest".into(), false);
             source.consume_pending();
             db.save_changes(Some(&saved), &source)?;
         }
         let db = Store::open(root.path().into())?;
+        // The live third point inherits a stored prefix that has never been
+        // decoded. Saving this branch must still copy both earlier boundaries.
+        let branch = source.fork("third", &settings)?;
+        db.save_session(&branch)?;
         let source = db.load_session(&source.id)?;
         assert!(source.fork(&source.entries[0].id, &settings).is_err());
         assert!(source.fork("steer", &settings).is_err());
-        // Resolve just the earliest point in this snapshot. Create a separate
-        // persisted branch with both earlier checkpoints, then remove its parent.
         assert_eq!(source.fork("first", &settings)?.input[1], before);
-        let branch = db.load_session(&source.id)?.fork("third", &settings)?;
-        db.save_session(&branch)?;
+        let restored = db.load_session(&source.id)?.fork("third", &settings)?;
+        assert_eq!(restored.entries, branch.entries);
+        assert_eq!(restored.input, branch.input);
         assert!(
             db.delete_sessions(&[source.id.clone()].into(), None)?
                 .is_empty()
@@ -435,6 +592,7 @@ mod tests {
         assert_eq!(fork.input.len(), 1);
         assert_eq!(fork.input[0], compact);
         assert_eq!(fork.context_account.as_deref(), Some("prior"));
+        assert_eq!(fork.entries[0].text, "revised response");
         assert_eq!(fork.entries[1].text, "updated tool status");
         assert!(fork.entries.by_id("second").is_none());
         assert!(fork.pending_submissions.is_empty() && !fork.interrupted);

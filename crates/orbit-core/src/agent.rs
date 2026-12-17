@@ -1209,7 +1209,7 @@ impl Harness {
         (message.skills, message.skill_links) =
             crate::skills::capture(&session.project, self.home.as_deref(), &message.text)?;
         let naming_message = session.needs_title().then(|| message.clone());
-        session.checkpoint()?;
+        session.checkpoint();
         session.accept_submission(submission.to_owned(), message, false);
         self.store.commit_new_session(&session)?;
         crate::send_trace::phase("publish acceptance");
@@ -1348,7 +1348,7 @@ impl Harness {
                         .is_cancelled();
                 let naming_message = candidate.needs_title().then(|| message.clone());
                 let checkpoint = if idle_boundary && candidate.in_progress_response.is_none() {
-                    candidate.checkpoint()?;
+                    candidate.checkpoint();
                     Some(candidate.points.clone())
                 } else {
                     None

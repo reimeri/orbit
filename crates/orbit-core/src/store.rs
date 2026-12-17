@@ -921,6 +921,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS subagent_parent ON subagent_runs(parent);
             CREATE TABLE IF NOT EXISTS fork_media (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, owner TEXT NOT NULL, PRIMARY KEY(session,owner));
             CREATE INDEX IF NOT EXISTS fork_media_owner ON fork_media(owner);
+            CREATE TABLE IF NOT EXISTS fork_changes (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, history TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(session,history,position)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS fork_points (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, position INTEGER NOT NULL, state TEXT NOT NULL, entries TEXT NOT NULL, input TEXT NOT NULL, PRIMARY KEY(session,position));
             CREATE TABLE IF NOT EXISTS context (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, position INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session,position));")?;
         activity::initialize(&db)?;
@@ -1204,7 +1205,7 @@ impl Store {
         let metadata_json = serde_json::to_string(session)?;
         let entries = prepare_history(before.map(|s| &s.entries), &session.entries)?;
         let context = prepare_history(before.map(|s| &s.input), &session.input)?;
-        let forks = forks::prepare(before, session)?;
+        let forks = forks::prepare(self, before, session, &entries, &context)?;
         let start_run = match checkpoint {
             Checkpoint::StartRun(run) => Some((run, serde_json::to_string(run)?)),
             _ => None,
@@ -1383,7 +1384,7 @@ fn read_history<T: Record + serde::de::DeserializeOwned + Send>(
 
 struct PreparedHistory {
     replace: bool,
-    changes: Vec<(i64, Option<String>)>,
+    changes: Vec<(usize, Option<String>)>,
 }
 
 fn prepare_history<T: Record + Serialize>(
@@ -1394,7 +1395,7 @@ fn prepare_history<T: Record + Serialize>(
     let mut changes = Vec::new();
     for (index, value) in before.unwrap_or(&empty).changes(next) {
         let json = value.map(serde_json::to_string).transpose()?;
-        changes.push((index as i64, json));
+        changes.push((index, json));
     }
     Ok(PreparedHistory {
         replace: before.is_none(),

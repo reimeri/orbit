@@ -42,13 +42,21 @@ limits. Execution limits remain per conversation; no global admission cap was ad
 - Cold session loads use a separate read-only WAL connection. Metadata,
   transcript, provider context and fork point headers come from a single
   committed snapshot, even during a turn save. Large transcript/context batches
-  decode in parallel and are indexed in their original order. Fork deltas stay
-  in SQLite until a fork or the first new checkpoint needs that historical state.
-  A separate reader fetches only the missing prefix through the requested boundary.
-  The reopened session caches the decoded histories with structural sharing,
-  not the encoded payloads. An unreadable fork delta blocks a
-  dependent fork or checkpoint without discarding the transcript. Loading an
-  already-resident session does not take its persistence lock. Clean switches skip unchanged session and
+  decode in parallel and are indexed in their original order. A historical fork
+  reads only the missing prefix of deltas and caches decoded histories with
+  structural sharing. An unreadable delta blocks dependent forks without
+  discarding the transcript.
+- Checkpoints record both history lengths. Appends need no extra writes.
+  For edits inside those lengths, the storage transaction records just the
+  affected positions alongside the usual row updates. After reopening, the next
+  checkpoint combines those positions with unsaved edits and the appended rows,
+  without reconstructing earlier checkpoints. The same transaction resets the
+  index relative to the new pre-submission boundary. Live checkpoints still use
+  shared tree diffs. A session saved before change tracking replays its previous
+  checkpoint once on the next send that creates a checkpoint. See the
+  [tool-heavy turn benchmark](benchmarks/session-and-rendering.md#tracking-checkpoint-changes-across-restarts).
+- Loading an already-resident session does not take its persistence lock.
+  Clean switches skip unchanged session and
   shared-draft writes; draft edits, recovery and acknowledgements still commit.
   Inactive-session cleanup is queued after the destination is ready, so it
   doesn't hold up display or evict the outgoing session if the switch fails.

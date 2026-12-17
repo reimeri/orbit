@@ -689,6 +689,37 @@ times in microseconds. The current [send trace](../performance.md#diagnosing-a-s
 can help distinguish queue delays from transaction and commit costs. It is not
 a reproduction of the concurrent-turn benchmark.
 
+## Tracking checkpoint changes across restarts
+
+Paired release builds against `eff787f` (lazy fork loading without change tracking),
+Ryzen 7 5800X3D, local Btrfs, warm OS caches. A temporary offline probe used a
+private copy of a 7,207-entry session with 862 provider items and 48 checkpoints.
+Each run started a fresh process and database copy. No commands were executed
+from the transcript and no model requests were made.
+
+The probe created a checkpoint, then simulated 800 tools using saved tool entries
+and provider items. Each tool had a start and completion save; every twentieth
+completion also edited a distinct tool row from before the checkpoint. The probe
+reopened the store, created and persisted another checkpoint and submission,
+then reloaded and forked there to check both histories against the pre-send state.
+Medians of 12 pairs, alternating build order:
+
+| Measurement | Before | Tracked |
+| --- | ---: | ---: |
+| Sum of 1,600 incremental saves | 201.5 ms | 200.3 ms |
+| Per-save p95 | 186.6 µs | 187.9 µs |
+| Median save editing an older tool row | 187.5 µs | 199.3 µs |
+| WAL file size after the turn | 47.06 MiB | 47.22 MiB |
+| First checkpoint and acceptance after reopen | 122.1 ms | 49.7 ms |
+
+Total save times overlapped (195–204 vs 195–203 ms); the difference is within
+run-to-run variation. Writes to earlier rows added about 12 µs each. These
+are single-writer storage timings, not end-to-end send latency. In six more
+pairs replaying only the original session's final interval from its last
+boundary, the resumed checkpoint and acceptance took 68.0 vs 15.9 ms.
+The first checkpoint on an older, untracked session still needs a one-time
+replay and is excluded from both resumed-checkpoint measurements.
+
 ## Cold sidebar switch to a tool-heavy session
 
 This investigation used a private copy of a session with 295 transcript records,

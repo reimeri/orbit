@@ -32,7 +32,8 @@ compaction state in the acceptance transaction. Comparing successive immutable
 histories keeps ordinary SQLite writes proportional to changed rows; replacing
 context during compaction does not erase earlier points. Fork creation writes
 the selected prefix and earlier points into a standalone session, with a fresh
-runtime and no pending submissions. Reopening a session loads the checkpoint
-boundaries but leaves their history on disk until needed for a fork or the
-next checkpoint. Creating a fork incurs storage proportional to the inherited
-history.
+runtime and no pending submissions. Reopening a session loads checkpoint
+boundaries, not their payloads. Orbit tracks edits since the latest checkpoint
+so resuming a chat does not require reconstructing historical forks. Older
+sessions initialize this tracking when they next create a checkpoint.
+Creating a fork incurs storage proportional to the inherited history.
