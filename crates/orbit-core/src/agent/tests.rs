@@ -77,7 +77,7 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
     let saved = h.store.load_session(&id)?;
     assert_eq!(saved.entries[0].text, "Use $project/release/release");
     assert_eq!(
-        saved.fork("first", &settings)?.draft,
+        saved.fork("first", &settings)?.draft.text,
         "Use $project/release/release"
     );
     std::fs::write(
@@ -322,7 +322,7 @@ async fn filing_persists_retries_and_only_accepted_messages_restore() {
         let h = Harness::new(store.clone(), vec![]).unwrap();
         let mut session = Session::new(dir.path().into(), &Settings::default());
         session.updated = 77;
-        session.draft = "Unsent draft λ".into();
+        session.set_draft("Unsent draft λ".into());
         let c = h.insert(session);
         c.save().unwrap();
         let revision = h.catalog_revision();
@@ -344,7 +344,7 @@ async fn filing_persists_retries_and_only_accepted_messages_restore() {
         h.evict_inactive(None).unwrap();
         let c = h.load(&c.id).unwrap();
         assert_eq!(c.snapshot().filing, Some(Filing { kind, at: 123 }));
-        assert_eq!(c.snapshot().draft, "Unsent draft λ");
+        assert_eq!(c.snapshot().draft.text, "Unsent draft λ");
 
         assert_eq!(
             h.file_session(&c.id, FilingAction::Undo).unwrap(),
@@ -699,7 +699,7 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
         );
     }
 
-    h.edit(&id, |s| s.draft = "Unrelated composer draft".into())?;
+    h.edit(&id, |s| s.set_draft("Unrelated composer draft".into()))?;
     std::fs::write(dir.path().join("private-notes"), "not an attachment")?;
     let answer = "  Engineers\n@private-notes worldwide\n\n[locale] Answer  ";
     let image = |color| -> Result<_> {
@@ -734,7 +734,7 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
     reply()?;
     assert!(reply().is_err(), "do not accept a stale submission");
     let state = store.load_session(&id)?;
-    assert_eq!(state.draft, "Unrelated composer draft");
+    assert_eq!(state.draft.text, "Unrelated composer draft");
     assert_eq!(state.pending_submissions.len(), 1);
     let entry = state.entries.by_id(&state.pending_submissions[0]).unwrap();
     assert!(
@@ -849,7 +849,7 @@ async fn file_submissions_are_durable_idempotent_and_keep_failed_drafts() {
     let store = Store::open(dir.path().join("state")).unwrap();
     let mut session = Session::new(project.clone(), &Settings::default());
     let text = "@@ -1 +1 @@\nRead @missing @\"bad\\q\" and @source.rs";
-    session.draft = text.into();
+    session.set_draft(text.into());
     std::fs::write(project.join("source.rs"), "captured λ").unwrap();
     let id = session.id.clone();
     store.save_session(&session).unwrap();

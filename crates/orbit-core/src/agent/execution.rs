@@ -96,7 +96,9 @@ impl Harness {
                 text,
                 reasoning,
             } => {
-                record_text(conversation, &id, text, reasoning);
+                if !text.is_empty() {
+                    conversation.update(|state| state.stream_text(&id, text, reasoning));
+                }
             }
         };
         let request = async {
@@ -281,34 +283,6 @@ impl Harness {
         }
         result
     }
-}
-
-fn record_text(conversation: &Conversation, wire: &str, text: String, reasoning: bool) {
-    if text.is_empty() {
-        return;
-    }
-    conversation.update(|state| {
-        let id = response_row(state.session(), wire);
-        state.progress(if reasoning {
-            ConversationStatus::Thinking
-        } else {
-            ConversationStatus::Writing(id.clone())
-        });
-        let session = state.session();
-        if let Some(entry) = session.entries.by_id_mut(&id) {
-            entry.text.push_str(&text);
-        } else {
-            session.entries.push(Entry {
-                id,
-                text,
-                kind: if reasoning {
-                    EntryKind::Reasoning
-                } else {
-                    EntryKind::Reply { final_at: None }
-                },
-            });
-        }
-    });
 }
 
 fn record_item(conversation: &Conversation, index: usize, item: Value) {

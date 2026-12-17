@@ -135,7 +135,7 @@ mod tests {
                 "rename" => h.edit(&id, |s| s.rename(fallback.clone())).unwrap(),
                 "delete" => h.remove(&id).unwrap(),
                 _ => h
-                    .edit(&id, |s| s.draft = "Unsent draft must survive".into())
+                    .edit(&id, |s| s.set_draft("Unsent draft must survive".into()))
                     .unwrap(),
             }
             naming_reply
@@ -174,7 +174,7 @@ mod tests {
                     "naming must not enter the agent context"
                 );
                 if scenario != "rename" {
-                    assert_eq!(saved.draft, "Unsent draft must survive");
+                    assert_eq!(saved.draft.text, "Unsent draft must survive");
                 }
                 h.evict_inactive(None).unwrap();
                 let c = h.load(&id).unwrap();

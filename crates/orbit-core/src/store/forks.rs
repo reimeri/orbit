@@ -194,9 +194,11 @@ impl Session {
             .map(|(i, p)| (*i, p.clone()))
             .collect();
         fork.reconcile_model(settings);
-        fork.draft.clone_from(&selected.text);
-        fork.draft_attachments.clone_from(attachments);
-        fork.draft_tagged_files.clone_from(tagged_files);
+        fork.draft = Arc::new(SessionDraft {
+            text: selected.text.clone(),
+            attachments: attachments.clone(),
+            tagged_files: tagged_files.as_slice().into(),
+        });
         Ok(fork)
     }
 }
@@ -564,7 +566,7 @@ mod tests {
         assert_eq!(fork.entries[1].text, "updated tool status");
         assert!(fork.entries.by_id("second").is_none());
         assert!(fork.pending_submissions.is_empty() && !fork.interrupted);
-        assert_eq!(fork.draft, "different");
+        assert_eq!(fork.draft.text, "different");
         let report = [ReasoningDrop {
             id: Some("rs_seen".into()),
             reason: None,
@@ -582,9 +584,13 @@ mod tests {
         assert_eq!(nested.input.len(), 2);
         assert_eq!(nested.input[1], before);
         assert_eq!(nested.entries[1].text, "original tool status");
-        assert_eq!(nested.draft, "Try @notes.txt");
-        assert_eq!(nested.draft_tagged_files, files);
+        assert_eq!(nested.draft.text, "Try @notes.txt");
+        assert_eq!(nested.draft.tagged_files.as_ref(), files);
+        nested.set_draft("Revise @notes.txt".into());
         db.save_session(&nested)?;
+        let saved = db.load_session(&nested.id)?;
+        assert_eq!(saved.draft.text, "Revise @notes.txt");
+        assert_eq!(saved.draft.tagged_files.as_ref(), files);
         assert!(
             db.delete_sessions(&[fork.id.clone()].into(), None)?
                 .is_empty()

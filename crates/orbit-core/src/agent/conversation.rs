@@ -100,6 +100,7 @@ pub(super) struct State {
     session: Arc<Session>,
     phase: Phase,
     revision: u64,
+    checkpoint_revision: u64,
     generation: u64,
     submissions: u64,
     usage: TurnUsage,
@@ -114,6 +115,7 @@ impl State {
             session,
             phase: Phase::Idle(ConversationStatus::Ready),
             revision: 0,
+            checkpoint_revision: 0,
             generation: 0,
             submissions: 0,
             usage: TurnUsage::default(),
@@ -124,7 +126,31 @@ impl State {
     }
 
     pub(super) fn session(&mut self) -> &mut Session {
+        self.checkpoint_revision += 1;
         Arc::make_mut(&mut self.session)
+    }
+
+    pub(super) fn stream_text(&mut self, wire: &str, text: String, reasoning: bool) {
+        let session = Arc::make_mut(&mut self.session);
+        let id = response_row(session, wire);
+        if let Some(entry) = session.entries.by_id_mut(&id) {
+            entry.text.push_str(&text);
+        } else {
+            self.session().entries.push(Entry {
+                id: id.clone(),
+                text,
+                kind: if reasoning {
+                    EntryKind::Reasoning
+                } else {
+                    EntryKind::Reply { final_at: None }
+                },
+            });
+        }
+        self.progress(if reasoning {
+            ConversationStatus::Thinking
+        } else {
+            ConversationStatus::Writing(id)
+        });
     }
 
     pub(super) fn progress(&mut self, status: ConversationStatus) {
@@ -702,26 +728,30 @@ impl Writer<'_> {
         change: impl Fn(&mut Session) -> R,
     ) -> Result<R> {
         self.retry_completion()?;
-        let (before, samples) = {
+        let (before, checkpoint_revision, samples) = {
             let mut state = self.owner.state();
-            (state.session.clone(), std::mem::take(&mut state.samples))
+            (
+                state.session.clone(),
+                state.checkpoint_revision,
+                std::mem::take(&mut state.samples),
+            )
         };
         let mut candidate = before.as_ref().clone();
         let result = change(&mut candidate);
         let candidate = Arc::new(candidate);
         self.write(candidate.clone(), checkpoint, samples)?;
         crate::send_trace::phase("publish acceptance");
-        let merged = self.owner.update(|state| {
+        let needs_checkpoint = self.owner.update(|state| {
             if candidate.pending_submissions.len() > before.pending_submissions.len()
                 || candidate.subagent_notices.len() > before.subagent_notices.len()
             {
                 state.submissions += 1;
             }
-            let merged = !Arc::ptr_eq(&state.session, &before);
-            if merged {
-                change(state.session());
-            } else {
+            let needs_checkpoint = state.checkpoint_revision != checkpoint_revision;
+            if Arc::ptr_eq(&state.session, &before) {
                 state.session = candidate;
+            } else {
+                change(state.session());
             }
             let front = state.session.async_questions.first();
             if front.map(|q| &q.id) != before.async_questions.first().map(|q| &q.id) {
@@ -733,9 +763,9 @@ impl Writer<'_> {
                     self.owner.notifications.clear_question(&self.owner.id);
                 }
             }
-            merged
+            needs_checkpoint
         });
-        if merged && let Err(error) = self.save() {
+        if needs_checkpoint && let Err(error) = self.save() {
             self.owner.edit(|s| s.entries.push(Entry::new(
                 EntryKind::Notice,
                 format!("The change was saved, but newer output could not be saved: {error:#}. Keep Orbit open, fix storage and retry saving."),

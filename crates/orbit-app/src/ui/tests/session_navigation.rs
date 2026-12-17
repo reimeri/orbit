@@ -111,7 +111,7 @@ async fn child_navigation_preserves_parent_draft_scroll_and_disables_child_edits
             .all(|s| s.child.is_none())
     );
     assert_eq!(
-        h.store.load_session(&parent).unwrap().draft,
+        h.store.load_session(&parent).unwrap().draft.text,
         "Keep this unsent parent draft λ"
     );
 
@@ -170,7 +170,7 @@ async fn clean_cold_switch_does_not_wait_for_a_database_writer() {
     let root = app.smoke_dir.clone().unwrap();
     let outgoing = Session::new(root.clone(), &app.catalog.settings);
     let mut incoming = Session::new(root, &app.catalog.settings);
-    incoming.draft = "destination draft".into();
+    incoming.set_draft("destination draft".into());
     incoming.unchecked_completion = true;
     store.save_session(&outgoing).unwrap();
     store.save_session(&incoming).unwrap();

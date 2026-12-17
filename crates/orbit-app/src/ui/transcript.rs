@@ -58,7 +58,11 @@ impl App {
                 self.chat_selection.borrow_mut().clear();
             }
         }
-        self.transcript.replace_tail(position, rows);
+        if position == 0 {
+            self.transcript.reset(rows);
+        } else {
+            self.transcript.replace_tail(position, rows);
+        }
     }
     pub(super) fn rebuild_transcript(&mut self) {
         self.chat_selection.borrow_mut().clear();
@@ -102,13 +106,12 @@ impl App {
             .map(|row| {
                 let height = self.transcript.position(row).map_or_else(
                     || {
+                        let entry = &session.entries[row.source()];
                         row.estimate(
-                            &session.entries,
+                            entry,
                             settings.font_size,
                             width,
-                            self.details
-                                .prompts
-                                .contains(&session.entries[row.source()].id),
+                            self.details.prompts.contains(&entry.id),
                         )
                     },
                     |pos| self.transcript.height(pos),
@@ -452,8 +455,8 @@ impl App {
             .padding([6, 2])
             .into(),
             ActivityRole::Activity => {
-                let block = self.activity.block(index);
-                let summary = block.summary.as_ref().expect("activity summary");
+                let block = self.activity.block(index).expect("activity row");
+                let summary = &block.summary;
                 let active = block.range.end == session.entries.len() && self.running();
                 let working = active || summary.running > 0;
                 let mut header = row![space().width(12).height(12)]
@@ -485,7 +488,12 @@ impl App {
                 .into()
             }
             ActivityRole::Execution => {
-                let wrappers = self.activity.block(index).folded.len();
+                let wrappers = self
+                    .activity
+                    .block(index)
+                    .expect("execution row")
+                    .folded
+                    .len();
                 container(
                     theme::button(
                         row![
@@ -507,7 +515,7 @@ impl App {
                 .into()
             }
             ActivityRole::Thinking => {
-                let preview = &self.activity.block(index).thinking[&index].1;
+                let preview = &self.activity.block(index).expect("thinking row").thinking[&index].1;
                 container(
                     theme::button(
                         row![

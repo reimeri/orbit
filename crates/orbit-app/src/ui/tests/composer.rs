@@ -15,7 +15,7 @@ async fn session_row_press_and_pending_load_keep_the_composer_focused() {
         .unwrap()
         .edit(&target, |s| {
             s.title = "Destination".into();
-            s.draft = "incoming draft".into();
+            s.set_draft("incoming draft".into());
         })
         .unwrap();
     stored_session(&mut app, project).await;
@@ -468,7 +468,7 @@ async fn text_fields_delete_words_or_selection_with_both_shortcuts() {
             .store
             .load_session(app.selected.as_ref().unwrap())
             .unwrap();
-        assert_eq!(saved.draft, expected);
+        assert_eq!(saved.draft.text, expected);
     }
 }
 

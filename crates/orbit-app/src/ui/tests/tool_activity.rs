@@ -207,7 +207,7 @@ async fn activity_expansion_streaming_selection_and_details_preserve_source_entr
         chat_text(&app).contains("complete output β"),
         "streaming must preserve expanded details"
     );
-    assert_eq!(app.activity.block(0).summary.as_ref().unwrap().failed, 1);
+    assert_eq!(app.activity.block(0).unwrap().summary.failed, 1);
     dispatch(&mut app, Message::ToggleExecution("r1".into())).await;
     assert!(chat_text(&app).contains("await tools.exec_command"));
     dispatch(&mut app, Message::ToggleGroup("r1".into())).await;

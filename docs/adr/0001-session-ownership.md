@@ -46,8 +46,16 @@ caller. Manual compaction is exclusive rather than a new agent turn.
 The per-conversation writer orders saves and remembers the last successful
 snapshot. For changes that require durable acceptance, it writes a candidate
 first. If the live session advanced during the write, it applies just the
-accepted edit to the newer session. Ordinary draft edits can appear before
-their save completes and remain available for retry on failure.
+accepted edit to the newer session. A new transcript row or other checkpoint
+change during acceptance requires another save to preserve ordering. Extra
+text on an existing streaming row belongs to the next normal checkpoint,
+just like text arriving immediately after acceptance. The writer keeps the
+actual saved snapshot as its baseline so those deltas are not lost.
+
+The draft is shared separately from the live session. A streaming update
+can copy the session without copying unsent text or attachments. Draft
+edits can appear before their save completes and remain available for retry
+on failure.
 
 A child’s final transcript and assignment result commit together. Otherwise
 a crash could leave a completed answer in the transcript but report an

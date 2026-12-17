@@ -82,7 +82,7 @@ fn main() -> Result<()> {
     })?;
     timed("Incremental durable draft update", 100, || {
         let before = session.clone();
-        session.draft.push('x');
+        std::sync::Arc::make_mut(&mut session.draft).text.push('x');
         store.save_changes(Some(&before), &session)
     })?;
     timed("Incremental durable one-entry update", 100, || {

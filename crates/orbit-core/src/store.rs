@@ -499,12 +499,21 @@ fn serialize_question_ids<S: serde::Serializer>(
     serializer.collect_seq(questions.iter().map(|q| &q.id))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionDraft {
+    #[serde(rename = "draft")]
+    pub text: String,
+    #[serde(rename = "draft_attachments")]
+    pub attachments: Vec<crate::chat_attachment::ChatAttachment>,
+    #[serde(rename = "draft_tagged_files")]
+    pub tagged_files: Arc<[crate::file_tags::Attachment]>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     pub origin: Option<ForkOrigin>,
     #[serde(skip)]
     pub(crate) points: forks::Points,
-    pub draft_tagged_files: Vec<crate::file_tags::Attachment>,
     pub id: String,
     pub child: Option<crate::agent::subagents::Child>,
     pub subagent_notices: Vec<String>,
@@ -523,8 +532,8 @@ pub struct Session {
     #[serde(skip)]
     pub input: History<Value>,
     pub usage: Usage,
-    pub draft: String,
-    pub draft_attachments: Vec<crate::chat_attachment::ChatAttachment>,
+    #[serde(flatten)]
+    pub draft: Arc<SessionDraft>,
     pub pending_submissions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) unanswered_submissions: Vec<String>,
@@ -568,7 +577,6 @@ impl Session {
             id: id(),
             origin: None,
             points: Default::default(),
-            draft_tagged_files: vec![],
             child: None,
             subagent_notices: vec![],
             project,
@@ -583,8 +591,7 @@ impl Session {
             entries: History::default(),
             input: History::default(),
             usage: Usage::default(),
-            draft: String::new(),
-            draft_attachments: vec![],
+            draft: Arc::default(),
             pending_submissions: vec![],
             unanswered_submissions: vec![],
             async_questions: vec![],
@@ -689,6 +696,13 @@ impl Session {
     pub fn accept(&mut self, message: UserMessage) {
         self.accept_submission(id(), message, false);
     }
+    pub fn set_draft(&mut self, message: UserMessage) {
+        self.draft = Arc::new(SessionDraft {
+            text: message.text,
+            attachments: message.attachments,
+            tagged_files: self.draft.tagged_files.clone(),
+        });
+    }
     pub fn accept_submission(&mut self, submission: String, message: UserMessage, steering: bool) {
         self.accept_submission_at(submission, message, steering, now(), None);
     }
@@ -717,9 +731,7 @@ impl Session {
         if let Some(reply) = &questionnaire {
             self.async_questions.retain(|q| q.id != reply.request);
         } else {
-            self.draft.clear();
-            self.draft_attachments.clear();
-            self.draft_tagged_files.clear();
+            self.draft = Arc::default();
         }
         self.entries.push(Entry {
             id: submission,
@@ -1606,7 +1618,7 @@ mod tests {
         };
         assert!(!message.is_empty());
         let mut session = Session::new(dir.path().into(), &Settings::default());
-        session.draft_attachments = message.attachments.clone();
+        session.set_draft(message.clone());
         session.accept_submission_at(
             "image-only".into(),
             message.clone(),
@@ -1614,7 +1626,7 @@ mod tests {
             1_750_000_123,
             None,
         );
-        assert!(session.draft_attachments.is_empty());
+        assert!(session.draft.attachments.is_empty());
         session.accept_submission(
             "steering".into(),
             UserMessage {

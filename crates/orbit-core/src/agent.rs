@@ -904,7 +904,7 @@ impl Harness {
             (message.skills, message.skill_links) =
                 crate::skills::capture(&snapshot.project, self.home.as_deref(), &message.text)?;
             message.tagged_files = crate::file_tags::capture_reusing(
-                &snapshot.draft_tagged_files,
+                &snapshot.draft.tagged_files,
                 &snapshot.project,
                 &self.store.root().join("media").join(id).join("files"),
                 &message.text,

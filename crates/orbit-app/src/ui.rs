@@ -1023,7 +1023,58 @@ impl App {
         if previous.is_some_and(|s| s.revision == snapshot.revision) {
             return false;
         }
-        if previous.is_none() {
+        if let Some(previous) = previous {
+            let old = &previous.entries;
+            for (index, entry) in old.changes(&snapshot.entries) {
+                self.chat_selection.borrow_mut().invalidate_entry(index);
+                let Some(entry) = entry else {
+                    continue;
+                };
+                if index < old.len()
+                    && matches!(entry.kind, EntryKind::User { .. })
+                    && old[index].text != entry.text
+                {
+                    self.prompt_windows.remove(&entry.id);
+                    self.message_heights.remove(&entry.id);
+                }
+                if let EntryKind::Tool { input, output, .. } = &entry.kind
+                    && let Some(view) = self.outputs.get_mut(&entry.id)
+                {
+                    view.set(input, output);
+                }
+                if let Some(markdown) = self.markdown.get_mut(&entry.id) {
+                    let was_eager = markdown.window.is_none();
+                    let from = if let Some(suffix) = entry.text.strip_prefix(&markdown.source.text)
+                    {
+                        markdown.content.push_str(suffix)
+                    } else {
+                        markdown.content = markdown::Content::parse(&entry.text);
+                        markdown.window = None;
+                        markdown.eager_heights.get_mut().clear();
+                        0
+                    };
+                    markdown.source = snapshot.entries.shared(index);
+                    markdown.sync_window(self.catalog.settings.font_size, from);
+                    if was_eager
+                        && let Some(window) = &mut markdown.window
+                        && let Some(pos) = self.transcript.position(ActivityRole::Entry.at(index))
+                    {
+                        window.restore(
+                            markdown
+                                .eager_heights
+                                .take()
+                                .into_iter()
+                                .enumerate()
+                                .collect(),
+                            &self.transcript,
+                            pos,
+                            self.auto_scroll,
+                        );
+                    }
+                    markdown.refresh_images();
+                }
+            }
+        } else {
             self.equations.leave_session();
             self.transcript_copy = Default::default();
             self.hold_prompt_at_bottom = false;
@@ -1038,56 +1089,6 @@ impl App {
             self.transcript = crate::virtual_list::List::with_overscan(CHAT_OVERSCAN);
             self.transcript.viewport = viewport;
             self.activity = activity::Projection::default();
-        }
-        let empty = orbit_core::history::History::default();
-        let old = previous.map_or(&empty, |session| &session.entries);
-        for (index, entry) in old.changes(&snapshot.entries) {
-            self.chat_selection.borrow_mut().invalidate_entry(index);
-            let Some(entry) = entry else {
-                continue;
-            };
-            if index < old.len()
-                && matches!(entry.kind, EntryKind::User { .. })
-                && old[index].text != entry.text
-            {
-                self.prompt_windows.remove(&entry.id);
-                self.message_heights.remove(&entry.id);
-            }
-            if let EntryKind::Tool { input, output, .. } = &entry.kind
-                && let Some(view) = self.outputs.get_mut(&entry.id)
-            {
-                view.set(input, output);
-            }
-            if let Some(markdown) = self.markdown.get_mut(&entry.id) {
-                let was_eager = markdown.window.is_none();
-                let from = if let Some(suffix) = entry.text.strip_prefix(&markdown.source.text) {
-                    markdown.content.push_str(suffix)
-                } else {
-                    markdown.content = markdown::Content::parse(&entry.text);
-                    markdown.window = None;
-                    markdown.eager_heights.get_mut().clear();
-                    0
-                };
-                markdown.source = snapshot.entries.shared(index);
-                markdown.sync_window(self.catalog.settings.font_size, from);
-                if was_eager
-                    && let Some(window) = &mut markdown.window
-                    && let Some(pos) = self.transcript.position(ActivityRole::Entry.at(index))
-                {
-                    window.restore(
-                        markdown
-                            .eager_heights
-                            .take()
-                            .into_iter()
-                            .enumerate()
-                            .collect(),
-                        &self.transcript,
-                        pos,
-                        self.auto_scroll,
-                    );
-                }
-                markdown.refresh_images();
-            }
         }
         let bookmark = self.chat_positions.remove(&snapshot.id);
         self.current_session = Some(snapshot);
@@ -1260,10 +1261,7 @@ impl App {
                 Message::Selected(
                     (|| {
                         if let Some((old, draft)) = draft {
-                            h.edit(&old, |s| {
-                                s.draft = draft.text;
-                                s.draft_attachments = draft.attachments;
-                            })?;
+                            h.edit(&old, |s| s.set_draft(draft))?;
                         }
                         mark("outgoing draft");
                         let id = if let Selection::Session(id) = &selection {
@@ -2834,8 +2832,7 @@ impl App {
                 }
                 if let Some(session) = &self.current_session
                     && let Some(index) = session.entries.index_of(&id)
-                    && let block = self.activity.block(index)
-                    && block.summary.is_some()
+                    && let Some(block) = self.activity.block(index)
                 {
                     let head = block.range.start;
                     self.details.groups.insert(session.entries[head].id.clone());
@@ -3532,10 +3529,7 @@ impl App {
                             .with_context(|| format!("Save notes for {}", project.display()))?;
                     }
                     if let Some((id, draft)) = draft {
-                        h.edit(&id, |s| {
-                            s.draft = draft.text;
-                            s.draft_attachments = draft.attachments;
-                        })?;
+                        h.edit(&id, |s| s.set_draft(draft))?;
                     }
                     h.store.save_new_draft(&new_draft)?;
                     writer.save_state(&h.store, catalog)?;

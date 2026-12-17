@@ -119,7 +119,7 @@ async fn image_drafts_survive_navigation_storage_and_failed_image_only_send() {
     .await;
     dispatch(&mut app, Message::New).await;
     assert_eq!(
-        h.store.load_session(&existing).unwrap().draft_attachments,
+        h.store.load_session(&existing).unwrap().draft.attachments,
         attachments
     );
     dispatch(&mut app, Message::Select(existing)).await;
@@ -133,7 +133,8 @@ async fn image_drafts_survive_navigation_storage_and_failed_image_only_send() {
         h.store
             .load_session(app.selected.as_ref().unwrap())
             .unwrap()
-            .draft_attachments
+            .draft
+            .attachments
             .is_empty()
     );
 }
@@ -158,7 +159,7 @@ async fn multiple_file_drops_are_ordered_and_cannot_leak_into_another_session() 
     dispatch(&mut app, Message::SaveDraft).await;
     let store = app.harness.as_ref().unwrap().store.clone();
     let id = id.unwrap();
-    assert_eq!(store.load_session(&id).unwrap().draft, "owner draft");
+    assert_eq!(store.load_session(&id).unwrap().draft.text, "owner draft");
     send_current(&mut app).await;
     assert!(store.load_session(&id).unwrap().entries.is_empty());
     dispatch(&mut app, Message::Create(root.clone())).await;
@@ -174,7 +175,8 @@ async fn multiple_file_drops_are_ordered_and_cannot_leak_into_another_session() 
         store
             .load_session(&id)
             .unwrap()
-            .draft_attachments
+            .draft
+            .attachments
             .iter()
             .map(|m| m.image().unwrap().mime.as_str())
             .collect::<Vec<_>>(),

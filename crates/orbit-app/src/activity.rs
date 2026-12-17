@@ -44,26 +44,20 @@ impl Row {
             _ => 2.,
         }
     }
-    pub fn estimate(
-        self,
-        entries: &History<Entry>,
-        font_size: f32,
-        width: f32,
-        expanded_prompt: bool,
-    ) -> f32 {
+    pub fn estimate(self, entry: &Entry, font_size: f32, width: f32, expanded_prompt: bool) -> f32 {
         match self.role() {
-            Role::Entry if !is_activity(&entries[self.source()]) => {
-                let text = &entries[self.source()].text;
+            Role::Entry if !is_activity(entry) => {
+                let text = &entry.text;
                 let columns = (width / (font_size * 0.5)).max(1.);
                 let (sample, rest) = text.as_bytes().split_at(text.len().min(4096));
-                let lines = sample
-                    .split(|&b| b == b'\n')
-                    .map(|line| (line.len() as f32 / columns).ceil().max(1.))
-                    .sum::<f32>()
-                    + rest.len() as f32 / columns;
-                let lines = if !expanded_prompt
-                    && matches!(entries[self.source()].kind, EntryKind::User { .. })
-                {
+                let mut lines = 0.;
+                let mut start = 0;
+                for end in memchr::memchr_iter(b'\n', sample).chain([sample.len()]) {
+                    lines += ((end - start) as f32 / columns).ceil().max(1.);
+                    start = end + 1;
+                }
+                lines += rest.len() as f32 / columns;
+                let lines = if !expanded_prompt && matches!(entry.kind, EntryKind::User { .. }) {
                     lines.min(crate::message_window::PROMPT_PREVIEW_LINES as f32 + 1.)
                 } else {
                     lines
@@ -134,7 +128,7 @@ impl Summary {
 }
 pub struct Block {
     pub range: Range<usize>,
-    pub summary: Option<Summary>,
+    pub summary: Summary,
     pub folded: HashSet<usize>,
     pub thinking: BTreeMap<usize, (Range<usize>, String)>,
 }
@@ -142,7 +136,7 @@ pub struct Block {
 pub struct Projection {
     source: History<Entry>,
     pub prompts: Vec<usize>,
-    pub blocks: BTreeMap<usize, Block>,
+    blocks: Vec<Block>,
     children: HashMap<String, usize>,
     cells: HashMap<String, String>,
 }
@@ -221,126 +215,116 @@ impl Projection {
             }
         }
         let first = first?;
+        let keep = self.blocks.partition_point(|block| block.range.end < first);
         let start = self
             .blocks
-            .range(..=first)
-            .next_back()
-            .map_or(first, |(&i, b)| {
-                if first < b.range.end || b.summary.is_some() && first == b.range.end {
-                    i
-                } else {
-                    first
-                }
-            });
-        self.blocks.split_off(&start);
+            .get(keep)
+            .map_or(first, |block| first.min(block.range.start));
+        self.blocks.truncate(keep);
         self.prompts
             .truncate(self.prompts.partition_point(|&i| i < start));
         let mut index = start;
-        while index < entries.len() {
+        let mut remaining = entries.range(start).peekable();
+        while let Some(entry) = remaining.next() {
             let begin = index;
-            let entry = &entries[index];
             if matches!(entry.kind, EntryKind::User { .. }) {
                 self.prompts.push(index);
             }
-            let activity = is_activity(entry);
             index += 1;
-            if activity {
-                while index < entries.len() && is_activity(&entries[index]) {
-                    index += 1;
-                }
+            if !is_activity(entry) {
+                continue;
+            }
+            while remaining.next_if(|next| is_activity(next)).is_some() {
+                index += 1;
             }
             let mut block = Block {
                 range: begin..index,
-                summary: activity.then(Summary::default),
+                summary: Summary::default(),
                 folded: HashSet::new(),
                 thinking: BTreeMap::new(),
             };
-            if let Some(summary) = &mut block.summary {
-                let mut i = begin;
-                while i < index {
-                    let entry = &entries[i];
-                    match &entry.kind {
-                        EntryKind::Reasoning => {
-                            let head = i;
-                            let mut group_preview = String::new();
-                            while i < index && matches!(entries[i].kind, EntryKind::Reasoning) {
-                                let preview = reasoning_preview(&entries[i].text);
-                                if !preview.is_empty() {
-                                    group_preview = preview.clone();
-                                    summary.thinking = preview;
-                                }
-                                i += 1;
+            let summary = &mut block.summary;
+            let mut i = begin;
+            while i < index {
+                let entry = &entries[i];
+                match &entry.kind {
+                    EntryKind::Reasoning => {
+                        let head = i;
+                        let mut group_preview = String::new();
+                        while i < index && matches!(entries[i].kind, EntryKind::Reasoning) {
+                            let preview = reasoning_preview(&entries[i].text);
+                            if !preview.is_empty() {
+                                group_preview = preview.clone();
+                                summary.thinking = preview;
                             }
-                            if group_preview.is_empty() {
-                                group_preview = "Thinking".into();
-                            }
-                            block.thinking.insert(head, (head..i, group_preview));
-                            continue;
+                            i += 1;
                         }
-                        EntryKind::Tool {
-                            name,
-                            input,
-                            complete,
-                            failed,
-                            command_status,
-                            ..
-                        } => {
-                            let status = tool_status(*complete, *failed, *command_status);
-                            let nested = self.wrapper_has_children(entry);
-                            if nested {
-                                if !*failed && status == CommandStatus::Succeeded {
-                                    block.folded.insert(i);
-                                }
-                            } else {
-                                summary.tools += 1;
-                                if status != CommandStatus::Running {
-                                    summary.completed += 1;
-                                } else {
-                                    summary.running += 1;
-                                }
-                                if matches!(
-                                    status,
-                                    CommandStatus::Failed | CommandStatus::Interrupted
-                                ) {
-                                    summary.failed += 1;
-                                }
-                                if name == "spawn_subagent"
-                                    && let Ok(input) =
-                                        serde_json::from_str::<serde_json::Value>(input)
-                                {
-                                    match input["type"].as_str() {
-                                        Some("review") => summary.reviews += 1,
-                                        Some("explore") => summary.explores += 1,
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            if status == CommandStatus::Running
-                                && (!nested || summary.current.is_empty())
-                            {
-                                summary.current = if wrapper(entry) {
-                                    tool_name(name).into()
-                                } else {
-                                    let preview = tool_preview(name, input);
-                                    if preview.is_empty() {
-                                        tool_name(name).into()
-                                    } else if name == "exec_command" {
-                                        preview
-                                    } else {
-                                        format!("{} · {preview}", tool_name(name))
-                                    }
-                                };
-                            }
+                        if group_preview.is_empty() {
+                            group_preview = "Thinking".into();
                         }
-                        EntryKind::Notice if summary.thinking.is_empty() => {
-                            summary.thinking = "Subagent update".into();
-                        }
-                        _ => {}
+                        block.thinking.insert(head, (head..i, group_preview));
+                        continue;
                     }
-                    i += 1;
+                    EntryKind::Tool {
+                        name,
+                        input,
+                        complete,
+                        failed,
+                        command_status,
+                        ..
+                    } => {
+                        let status = tool_status(*complete, *failed, *command_status);
+                        let nested = self.wrapper_has_children(entry);
+                        if nested {
+                            if !*failed && status == CommandStatus::Succeeded {
+                                block.folded.insert(i);
+                            }
+                        } else {
+                            summary.tools += 1;
+                            if status != CommandStatus::Running {
+                                summary.completed += 1;
+                            } else {
+                                summary.running += 1;
+                            }
+                            if matches!(status, CommandStatus::Failed | CommandStatus::Interrupted)
+                            {
+                                summary.failed += 1;
+                            }
+                            if name == "spawn_subagent"
+                                && let Ok(input) = serde_json::from_str::<serde_json::Value>(input)
+                            {
+                                match input["type"].as_str() {
+                                    Some("review") => summary.reviews += 1,
+                                    Some("explore") => summary.explores += 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if status == CommandStatus::Running
+                            && (!nested || summary.current.is_empty())
+                        {
+                            summary.current = if wrapper(entry) {
+                                tool_name(name).into()
+                            } else {
+                                let preview = tool_preview(name, input);
+                                if preview.is_empty() {
+                                    tool_name(name).into()
+                                } else if name == "exec_command" {
+                                    preview
+                                } else {
+                                    format!("{} · {preview}", tool_name(name))
+                                }
+                            };
+                        }
+                    }
+                    EntryKind::Notice if summary.thinking.is_empty() => {
+                        summary.thinking = "Subagent update".into();
+                    }
+                    _ => {}
                 }
+                i += 1;
             }
-            self.blocks.insert(begin, block);
+            self.blocks.push(block);
         }
         self.source = entries.clone();
         Some(start)
@@ -368,12 +352,13 @@ impl Projection {
         };
         self.children.get(execution).copied().unwrap_or(0) > 0
     }
-    pub fn block(&self, source: usize) -> &Block {
+    pub fn block(&self, source: usize) -> Option<&Block> {
+        let index = self
+            .blocks
+            .partition_point(|block| block.range.end <= source);
         self.blocks
-            .range(..=source)
-            .next_back()
-            .expect("projected source")
-            .1
+            .get(index)
+            .filter(|block| block.range.start <= source)
     }
     pub fn rows(
         &self,
@@ -383,11 +368,14 @@ impl Projection {
         expanded: &HashSet<String>,
     ) -> Vec<Row> {
         let mut rows = Vec::new();
-        for (&head, block) in self.blocks.range(start..) {
-            if block.summary.is_none() {
-                rows.push(Role::Entry.at(head));
-                continue;
-            }
+        let first = self
+            .blocks
+            .partition_point(|block| block.range.start < start);
+        let mut next = start;
+        for block in &self.blocks[first..] {
+            let head = block.range.start;
+            rows.extend((next..head).map(|i| Role::Entry.at(i)));
+            next = block.range.end;
             rows.push(Role::Activity.at(head));
             let id = &self.source[head].id;
             if !groups.contains(id) {
@@ -415,6 +403,7 @@ impl Projection {
                 i += 1;
             }
         }
+        rows.extend((next..self.source.len()).map(|i| Role::Entry.at(i)));
         rows
     }
 }
@@ -631,7 +620,7 @@ mod tests {
             1,
             "failed wrapper is not duplicated in execution details"
         );
-        let summary = p.block(1).summary.as_ref().unwrap();
+        let summary = &p.block(1).unwrap().summary;
         assert_eq!(
             (summary.tools, summary.completed, summary.failed),
             (2, 2, 0)
@@ -664,7 +653,7 @@ mod tests {
             .into();
         let mut projection = Projection::default();
         projection.sync(&source);
-        let summary = projection.block(0).summary.as_ref().unwrap();
+        let summary = &projection.block(0).unwrap().summary;
         assert_eq!(
             (summary.tools, summary.reviews, summary.explores),
             (3, 1, 2)
@@ -685,7 +674,7 @@ mod tests {
                 *command_status = Some(status);
             }
             assert_eq!(projection.sync(&source), Some(0));
-            let summary = projection.block(0).summary.as_ref().unwrap();
+            let summary = &projection.block(0).unwrap().summary;
             assert_eq!((summary.completed, summary.running, summary.failed), counts);
             if status == CommandStatus::Running {
                 assert_eq!(summary.label(false), "cargo test -p core");
@@ -708,7 +697,7 @@ mod tests {
         .into();
         let mut p = Projection::default();
         p.sync(&source);
-        let summary = p.block(2).summary.as_ref().unwrap();
+        let summary = &p.block(2).unwrap().summary;
         assert_eq!(summary.running, 2);
         if let EntryKind::Tool {
             complete, failed, ..
@@ -718,7 +707,7 @@ mod tests {
             *failed = true;
         }
         assert_eq!(p.sync(&source), Some(2));
-        let summary = p.block(2).summary.as_ref().unwrap();
+        let summary = &p.block(2).unwrap().summary;
         assert_eq!(
             (summary.completed, summary.running, summary.failed),
             (1, 1, 1)
@@ -735,9 +724,23 @@ mod tests {
             ]
         );
         assert_eq!(
-            p.block(0).summary.as_ref().unwrap().tools,
+            p.block(0).unwrap().summary.tools,
             0,
             "children in another block still account for their wrapper"
+        );
+
+        source[4].kind = EntryKind::Notice;
+        source.push(entry("retry", EntryKind::Reasoning, "Retrying"));
+        p.sync(&source);
+        assert_eq!(
+            rows(&p, &[], &[], &[]),
+            vec![
+                Role::Activity.at(0),
+                Role::Entry.at(1),
+                Role::Activity.at(2),
+                Role::Entry.at(4),
+                Role::Activity.at(5),
+            ]
         );
     }
     #[test]
@@ -813,8 +816,8 @@ mod tests {
             "pure JS and its observations remain inspectable"
         );
         assert!(rows(&p, &["wait1"], &["wait1"], &[]).contains(&Role::Entry.at(3)));
-        assert_eq!(p.block(3).summary.as_ref().unwrap().tools, 2);
-        assert_eq!(p.block(3).summary.as_ref().unwrap().failed, 0);
+        assert_eq!(p.block(3).unwrap().summary.tools, 2);
+        assert_eq!(p.block(3).unwrap().summary.failed, 0);
     }
 
     #[test]

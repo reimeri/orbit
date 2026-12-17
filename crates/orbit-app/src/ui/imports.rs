@@ -356,7 +356,8 @@ impl App {
                     self.tasks.push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
                         let saved = h.edit_background(&id, |s| {
                             if let Some(input) = pending.take() {
-                                append(input, &mut s.draft, &mut s.draft_attachments);
+                                let draft = Arc::make_mut(&mut s.draft);
+                                append(input, &mut draft.text, &mut draft.attachments);
                             }
                         });
                         match saved {

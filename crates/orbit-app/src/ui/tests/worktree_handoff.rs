@@ -246,7 +246,7 @@ async fn panel_selects_a_base_without_moving_the_original_chat_or_its_draft() {
     assert!(app.editor.is_empty());
     let saved = h.store.load_session(&session).unwrap();
     assert_eq!(saved.project, path);
-    assert_eq!(saved.draft, "keep here");
+    assert_eq!(saved.draft.text, "keep here");
     assert_eq!(saved.entries.len(), 1);
 }
 
@@ -288,7 +288,7 @@ async fn removing_an_idle_checkout_keeps_the_chat_readable_but_prevents_send() {
     send_current(&mut app).await;
     assert!(app.error.is_some());
     let saved = store.load_session(&id).unwrap();
-    assert_eq!(saved.draft, "keep this draft");
+    assert_eq!(saved.draft.text, "keep this draft");
     assert_eq!(saved.entries.len(), 1);
     assert!(!path.exists());
 }

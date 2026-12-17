@@ -54,18 +54,18 @@ impl App {
             },
         );
         let h = h.clone();
-        self.tasks.push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
+        let task = self.io.run_in([Lane::Family(h.family_id(&id))], move || {
             if cancel.load(Ordering::Acquire) {
                 return Message::DraftSaved(id, generation, Ok(()));
             }
-            let result = h.edit_background(&id, |s| {
-                s.draft = draft.text;
-                s.draft_attachments = draft.attachments;
-            }).map_err(|e| {
-                format!("Could not save draft: {e:#}. Keep Orbit open and retry after fixing storage.")
+            let result = h.edit_background(&id, |s| s.set_draft(draft)).map_err(|e| {
+                format!(
+                    "Could not save draft: {e:#}. Keep Orbit open and retry after fixing storage."
+                )
             });
             Message::DraftSaved(id, generation, result)
-        }));
+        });
+        self.tasks.push(task);
     }
     pub(super) fn save_draft(&mut self) {
         if self.io_busy {
@@ -101,7 +101,7 @@ impl App {
         let mut editor = text_editor::Content::with_text(if self.draft_session.is_some() {
             &self.new_draft.message
         } else {
-            self.current_session.as_ref().map_or("", |s| &s.draft)
+            self.current_session.as_ref().map_or("", |s| &s.draft.text)
         });
         let owner = self.draft_key();
         self.histories.switch(&self.editor, owner, &mut editor);
@@ -113,7 +113,7 @@ impl App {
         } else {
             self.current_session
                 .as_ref()
-                .map_or_else(Vec::new, |s| s.draft_attachments.clone())
+                .map_or_else(Vec::new, |s| s.draft.attachments.clone())
         };
         self.draft_dirty = false;
         if self.active_questionnaire.is_none() {

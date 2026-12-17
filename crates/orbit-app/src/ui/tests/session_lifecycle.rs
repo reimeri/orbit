@@ -210,6 +210,7 @@ async fn pending_transitions_block_stale_edits_autosaves_and_measurements() {
             .load_session(&first)
             .unwrap()
             .draft
+            .text
             .is_empty()
     );
 }

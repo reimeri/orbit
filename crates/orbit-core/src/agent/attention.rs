@@ -130,7 +130,7 @@ mod tests {
             }
             earlier = h.attention(&c.id);
         }
-        h.edit(&c.id, |s| s.draft = "Keep this unsent draft λ".into())
+        h.edit(&c.id, |s| s.set_draft("Keep this unsent draft λ".into()))
             .unwrap();
         h.evict_idle(&c.id).unwrap();
         let before = c.snapshot();
@@ -142,7 +142,7 @@ mod tests {
         let state = reloaded.snapshot();
         assert!(!state.needs_attention && !state.interrupted);
         assert!(h.attention(&c.id).is_none());
-        assert_eq!(state.draft, "Keep this unsent draft λ");
+        assert_eq!(state.draft.text, "Keep this unsent draft λ");
         assert!(state.entries.iter().eq(before.entries.iter()));
         assert!(state.input.iter().eq(before.input.iter()));
         assert_ne!(c.status(), ConversationStatus::NeedsAttention);

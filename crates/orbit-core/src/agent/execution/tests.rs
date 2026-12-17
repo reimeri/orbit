@@ -1252,49 +1252,70 @@ async fn dropped_partial_output_retries_from_history_until_stopped_or_exhausted(
 }
 
 #[tokio::test]
-async fn steering_commits_the_row_that_started_streaming_during_acceptance() {
+async fn steering_checkpoints_new_rows_and_stop_saves_later_text() {
     let mut f = Fixture::new().await;
     let request = f.request().await;
-    let (ready, prepared) = tokio::sync::oneshot::channel();
-    let (release, wait) = std::sync::mpsc::channel();
-    let c = f.c.clone();
-    let write = tokio::task::spawn_blocking(move || {
-        let gate = std::cell::Cell::new(Some((ready, wait)));
-        c.writer(Priority::Foreground)
-            .commit(Checkpoint::Save, |s| {
-                s.accept_submission_at("steer".into(), "Review instead".into(), true, 123, None);
-                if let Some((ready, wait)) = gate.take() {
-                    ready.send(()).unwrap();
-                    wait.recv().unwrap();
-                }
-            })
-    });
-    prepared.await.unwrap();
-    request
-        .reply
-        .send(
-            json!({
-                "type":"response.output_text.delta","item_id":"answer","delta":"Partial answer"
-            })
-            .to_string(),
-        )
-        .unwrap();
-    until(f.h.subscribe(), || {
-        matches!(f.c.status(), ConversationStatus::Writing(_))
-    })
-    .await;
-    let streaming = f.c.view();
-    assert!(streaming.entries.by_id("steer").is_none());
-    release.send(()).unwrap();
-    write.await.unwrap().unwrap();
-    let saved = f.saved();
-    let last = streaming.entries.len() - 1;
-    assert_eq!(saved.entries[last].text, "Partial answer");
-    assert_eq!(saved.entries[last + 1].id, "steer");
-    assert_eq!(saved.pending_submissions, ["steer"]);
-    assert_eq!(saved.entries, f.c.view().entries);
+    let reply = f.c.view().entries.len();
+    for (submission, prompt, delta) in [
+        ("steer", "Review instead", "Partial answer"),
+        ("again", "Check parsing", " with details"),
+    ] {
+        let (ready, prepared) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let c = f.c.clone();
+        let write = tokio::task::spawn_blocking(move || {
+            let gate = std::cell::Cell::new(Some((ready, wait)));
+            c.writer(Priority::Foreground)
+                .commit(Checkpoint::Save, |s| {
+                    s.accept_submission_at(submission.into(), prompt.into(), true, 123, None);
+                    if let Some((ready, wait)) = gate.take() {
+                        ready.send(()).unwrap();
+                        wait.recv().unwrap();
+                    }
+                })
+        });
+        prepared.await.unwrap();
+        request
+            .reply
+            .send(
+                json!({
+                    "type":"response.output_text.delta","item_id":"answer","delta":delta
+                })
+                .to_string(),
+            )
+            .unwrap();
+        until(f.h.subscribe(), || {
+            f.c.view()
+                .entries
+                .by_id("answer")
+                .is_some_and(|e| e.text.ends_with(delta))
+        })
+        .await;
+        let streaming = f.c.view();
+        assert!(streaming.entries.by_id(submission).is_none());
+        release.send(()).unwrap();
+        write.await.unwrap().unwrap();
+        let saved = f.saved();
+        assert_eq!(saved.entries[reply].text, "Partial answer");
+        assert_eq!(saved.entries[reply + 1].id, "steer");
+        if submission == "steer" {
+            assert_eq!(saved.pending_submissions, ["steer"]);
+            assert_eq!(saved.entries, f.c.view().entries);
+        } else {
+            assert_eq!(saved.entries[reply + 2].id, "again");
+            assert_eq!(saved.pending_submissions, ["steer", "again"]);
+            assert_eq!(
+                f.c.view().entries[reply].text,
+                "Partial answer with details"
+            );
+        }
+    }
     f.h.stop(&f.c.id);
     f.settled().await;
+    let saved = f.saved();
+    assert_eq!(saved.entries[reply].text, "Partial answer with details");
+    assert_eq!(saved.pending_submissions, ["steer", "again"]);
+    assert_eq!(saved.entries, f.c.view().entries);
 }
 
 #[tokio::test]
@@ -1308,9 +1329,9 @@ async fn restart_during_stop_does_not_hold_admission_waiting_for_final_save() {
             let h = f.h.clone();
             let id = f.c.id.clone();
             let task = tokio::task::spawn_blocking(move || {
-                h.edit_background(&id, |s| s.draft = "later draft".into())
+                h.edit_background(&id, |s| s.set_draft("later draft".into()))
             });
-            until(f.h.subscribe(), || !f.c.view().draft.is_empty()).await;
+            until(f.h.subscribe(), || !f.c.view().draft.text.is_empty()).await;
             Some(task)
         } else {
             None
@@ -1325,7 +1346,7 @@ async fn restart_during_stop_does_not_hold_admission_waiting_for_final_save() {
         let stopped = f.c.view();
         if saving_draft {
             assert_eq!(stopped.status, ConversationStatus::Stopping);
-            assert!(f.saved().draft.is_empty());
+            assert!(f.saved().draft.text.is_empty());
         } else {
             assert_eq!(stopped.status, ConversationStatus::Stopped);
         }
@@ -1351,7 +1372,7 @@ async fn restart_during_stop_does_not_hold_admission_waiting_for_final_save() {
         let saved = f.saved();
         assert!(!saved.interrupted);
         if saving_draft {
-            assert_eq!(saved.draft, "later draft");
+            assert_eq!(saved.draft.text, "later draft");
         }
         assert!(
             f.requests.try_recv().is_err(),
