@@ -985,8 +985,11 @@ impl Store {
     /// Independent WAL reader: statistics and historical lookups neither take
     /// the writer mutex nor serialize unrelated transcript hydration.
     pub(crate) fn read_connection(&self) -> Result<Connection> {
+        Self::open_reader(&self.root)
+    }
+    fn open_reader(root: &Path) -> Result<Connection> {
         let conn = Connection::open_with_flags(
-            self.root.join("sessions.sqlite3"),
+            root.join("sessions.sqlite3"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -1052,7 +1055,7 @@ impl Store {
             });
         }
         session.input = read_history(&db, "context", id)?;
-        forks::load(&db, &mut session)?;
+        forks::load(&db, &self.root, &mut session)?;
         db.commit()?;
         Ok(session)
     }

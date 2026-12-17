@@ -40,12 +40,13 @@ limits. Execution limits remain per conversation; no global admission cap was ad
   immediate completion checkpoint. Subagent completion notices commit alongside
   their `subagent_runs` notification flags in one transaction.
 - Cold session loads use a separate read-only WAL connection. Metadata,
-  transcript, provider context and fork points come from a single committed
-  snapshot, even during a turn save. Large transcript/context batches decode in
-  parallel and are indexed in their original order. Fork deltas stay encoded
-  until a fork or the first new checkpoint needs that historical state. The
-  reopened session caches decoded prefixes with structural sharing; new live
-  checkpoints share the original histories. An unreadable fork delta blocks a
+  transcript, provider context and fork point headers come from a single
+  committed snapshot, even during a turn save. Large transcript/context batches
+  decode in parallel and are indexed in their original order. Fork deltas stay
+  in SQLite until a fork or the first new checkpoint needs that historical state.
+  A separate reader fetches only the missing prefix through the requested boundary.
+  The reopened session caches the decoded histories with structural sharing,
+  not the encoded payloads. An unreadable fork delta blocks a
   dependent fork or checkpoint without discarding the transcript. Loading an
   already-resident session does not take its persistence lock. Clean switches skip unchanged session and
   shared-draft writes; draft edits, recovery and acknowledgements still commit.

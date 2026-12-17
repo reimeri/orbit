@@ -1,6 +1,6 @@
 //! Pre-submission checkpoints retain exact deltas, including rewritten tool rows
-//! and replaced provider context. Reopen keeps them encoded until a fork or the
-//! next checkpoint needs them; no parent lookups or command replay.
+//! and replaced provider context. Reopen reads only checkpoint headers. Fetch
+//! immutable deltas on demand, without holding a reader open between operations.
 use super::*;
 use serde::de::DeserializeOwned;
 
@@ -48,16 +48,20 @@ enum PointHistory {
     Live(Histories),
     Stored(StoredDelta),
 }
+#[derive(Debug, PartialEq)]
+struct Source {
+    root: PathBuf,
+    session: String,
+}
 #[derive(Debug)]
 struct StoredDelta {
-    entries: String,
-    input: String,
+    source: Arc<Source>,
     // Materialize in prefix order so even reverse-order forks share unchanged rows.
     decoded: std::sync::OnceLock<Histories>,
 }
 impl PartialEq for StoredDelta {
     fn eq(&self, other: &Self) -> bool {
-        self.entries == other.entries && self.input == other.input
+        self.source == other.source
     }
 }
 impl PointHistory {
@@ -81,7 +85,11 @@ struct ContextState {
 
 impl Points {
     fn histories_at(&self, index: usize) -> Result<&Histories> {
-        if let Some(ready) = self.records[&index].history.decoded() {
+        let delta = match &self.records[&index].history {
+            PointHistory::Live(histories) => return Ok(histories),
+            PointHistory::Stored(delta) => delta,
+        };
+        if let Some(ready) = delta.decoded.get() {
             return Ok(ready);
         }
         let previous = self
@@ -89,18 +97,28 @@ impl Points {
             .range(..index)
             .rev()
             .find_map(|(i, p)| Some((i + 1, p.history.decoded()?)));
+        let start = previous.map_or(0, |(start, _)| start);
         let mut histories = previous.map(|(_, h)| h);
-        for (i, p) in self
-            .records
-            .range(previous.map_or(0, |(start, _)| start)..=index)
-        {
+        // Existing boundaries never change on append. One ordered read gives
+        // the missing prefix a single WAL snapshot, even during a turn save.
+        let db = Store::open_reader(&delta.source.root)?;
+        let mut stmt = db.prepare(
+            "SELECT position,entries,input FROM fork_points
+             WHERE session=?1 AND position BETWEEN ?2 AND ?3 ORDER BY position",
+        )?;
+        let mut rows = stmt.query(params![delta.source.session, start, index])?;
+        for (i, p) in self.records.range(start..=index) {
+            let row = rows
+                .next()?
+                .with_context(|| format!("Missing fork checkpoint {i}"))?;
+            anyhow::ensure!(row.get::<_, usize>(0)? == *i, "Missing fork checkpoint {i}");
             let PointHistory::Stored(delta) = &p.history else {
                 unreachable!("started after the last decoded checkpoint")
             };
             let (mut entries, mut input) = histories.cloned().unwrap_or_default();
-            restore(&mut entries, &delta.entries)
+            restore(&mut entries, row.get_ref(1)?.as_str()?)
                 .with_context(|| format!("Invalid transcript at fork checkpoint {i}"))?;
-            restore(&mut input, &delta.input)
+            restore(&mut input, row.get_ref(2)?.as_str()?)
                 .with_context(|| format!("Invalid provider input at fork checkpoint {i}"))?;
             anyhow::ensure!(entries.len() == *i, "Invalid fork boundary");
             histories = Some(delta.decoded.get_or_init(|| (entries, input)));
@@ -229,12 +247,7 @@ fn restore<T: Record + DeserializeOwned>(rows: &mut History<T>, json: &str) -> R
 pub(super) struct Prepared<'a> {
     replace: bool,
     parent_media: Option<&'a str>,
-    points: Vec<(
-        i64,
-        String,
-        std::borrow::Cow<'a, str>,
-        std::borrow::Cow<'a, str>,
-    )>,
+    points: Vec<(i64, String, String, String)>,
 }
 
 pub(super) fn prepare<'a>(before: Option<&Session>, next: &'a Session) -> Result<Prepared<'a>> {
@@ -242,6 +255,13 @@ pub(super) fn prepare<'a>(before: Option<&Session>, next: &'a Session) -> Result
         .and_then(|s| s.points.records.get_max())
         .map_or(0, |(i, _)| i + 1);
     let empty = Histories::default();
+    // A full save of a reopened session may need its stored prefix. A new
+    // fork has already resolved it and can be saved independently of its parent.
+    if before.is_none()
+        && let Some((last, _)) = next.points.records.get_max()
+    {
+        next.points.histories_at(*last)?;
+    }
     let mut previous = next
         .points
         .records
@@ -250,26 +270,15 @@ pub(super) fn prepare<'a>(before: Option<&Session>, next: &'a Session) -> Result
         .map(|(_, p)| p);
     let mut points = Vec::new();
     for (index, p) in next.points.records.range(start..) {
-        let (entries, input) = match &p.history {
-            PointHistory::Stored(d) => (
-                std::borrow::Cow::Borrowed(d.entries.as_str()),
-                std::borrow::Cow::Borrowed(d.input.as_str()),
-            ),
-            PointHistory::Live((entries, input)) => {
-                let base = previous.map_or(&empty, |p| {
-                    p.history.decoded().expect("checkpoint baseline")
-                });
-                (
-                    std::borrow::Cow::Owned(serde_json::to_string(&delta(&base.0, entries))?),
-                    std::borrow::Cow::Owned(serde_json::to_string(&delta(&base.1, input))?),
-                )
-            }
-        };
+        let base = previous.map_or(&empty, |p| {
+            p.history.decoded().expect("checkpoint baseline")
+        });
+        let (entries, input) = p.history.decoded().expect("resolved checkpoint");
         points.push((
             *index as i64,
             serde_json::to_string(&p.context)?,
-            entries,
-            input,
+            serde_json::to_string(&delta(&base.0, entries))?,
+            serde_json::to_string(&delta(&base.1, input))?,
         ));
         previous = Some(p);
     }
@@ -302,20 +311,17 @@ pub(super) fn write(db: &Connection, session_id: &str, prepared: &Prepared<'_>) 
     }
     let mut insert = db.prepare_cached("INSERT INTO fork_points VALUES (?1,?2,?3,?4,?5)")?;
     for (position, state, entries, input) in &prepared.points {
-        insert.execute(params![
-            session_id,
-            position,
-            state,
-            entries.as_ref(),
-            input.as_ref()
-        ])?;
+        insert.execute(params![session_id, position, state, entries, input])?;
     }
     Ok(())
 }
-pub(super) fn load(db: &Connection, s: &mut Session) -> Result<()> {
-    let mut stmt = db.prepare(
-        "SELECT position,state,entries,input FROM fork_points WHERE session=?1 ORDER BY position",
-    )?;
+pub(super) fn load(db: &Connection, root: &Path, s: &mut Session) -> Result<()> {
+    let source = Arc::new(Source {
+        root: root.to_owned(),
+        session: s.id.clone(),
+    });
+    let mut stmt =
+        db.prepare("SELECT position,state FROM fork_points WHERE session=?1 ORDER BY position")?;
     let mut rows = stmt.query([&s.id])?;
     while let Some(row) = rows.next()? {
         let index = usize::try_from(row.get::<_, i64>(0)?)?;
@@ -327,8 +333,7 @@ pub(super) fn load(db: &Connection, s: &mut Session) -> Result<()> {
             index,
             Arc::new(Point {
                 history: PointHistory::Stored(StoredDelta {
-                    entries: row.get(2)?,
-                    input: row.get(3)?,
+                    source: source.clone(),
                     decoded: Default::default(),
                 }),
                 context: serde_json::from_str(&row.get::<_, String>(1)?)?,
@@ -397,17 +402,33 @@ mod tests {
             source.accept_submission("second".into(), "different".into(), false);
             source.consume_pending();
             source.input = vec![json!({"content":"future"})].into();
+            source.checkpoint()?;
+            source.accept_submission("third".into(), "latest".into(), false);
+            source.consume_pending();
             db.save_changes(Some(&saved), &source)?;
         }
         let db = Store::open(root.path().into())?;
         let source = db.load_session(&source.id)?;
         assert!(source.fork(&source.entries[0].id, &settings).is_err());
         assert!(source.fork("steer", &settings).is_err());
-        let fork = source.fork("second", &settings)?;
+        // Resolve just the earliest point in this snapshot. Create a separate
+        // persisted branch with both earlier checkpoints, then remove its parent.
+        assert_eq!(source.fork("first", &settings)?.input[1], before);
+        let branch = db.load_session(&source.id)?.fork("third", &settings)?;
+        db.save_session(&branch)?;
+        assert!(
+            db.delete_sessions(&[source.id.clone()].into(), None)?
+                .is_empty()
+        );
+        // A stale snapshot cannot load missing deltas, but its resolved prefix
+        // remains usable. The reopened branch reads from its own session.
+        assert!(source.fork("second", &settings).is_err());
+        assert_eq!(source.fork("first", &settings)?.input[1], before);
+        let branch = db.load_session(&branch.id)?;
+        let fork = branch.fork("second", &settings)?;
         db.save_session(&fork)?;
         assert!(
-            db.delete_sessions(&[source.id.clone()].into(), None)
-                .unwrap()
+            db.delete_sessions(&[branch.id.clone()].into(), None)?
                 .is_empty()
         );
         let mut fork = db.load_session(&fork.id)?;
@@ -447,7 +468,7 @@ mod tests {
             .delete_sessions(&[nested.id.clone()].into(), None)?
             .into_iter()
             .collect();
-        assert_eq!(unused, [source.id, fork.id, nested.id].into());
+        assert_eq!(unused, [source.id, branch.id, fork.id, nested.id].into());
         Ok(())
     }
 }
