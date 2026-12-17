@@ -162,12 +162,11 @@ impl App {
         width: f32,
     ) -> Element<'a, Message> {
         let colors = &self.preset().colors;
-        let conversation = self.harness.as_ref().and_then(|h| h.get(&session.id));
-        let turn_usage = conversation
+        let turn_usage = self
+            .current_session
             .as_ref()
-            .map_or(orbit_core::agent::TurnUsage::default(), |c| {
-                *c.turn_usage.lock().expect("turn usage lock")
-            });
+            .map(|view| view.turn_usage)
+            .unwrap_or_default();
         let seconds = turn_usage.request_time.as_secs_f64();
         let output = turn_usage.output;
         let rate = if seconds > 0. {

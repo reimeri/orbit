@@ -13,7 +13,7 @@ fn fixture(source: &str) -> App {
         .entries
         .push(Entry::new(EntryKind::Reply { final_at: None }, source));
     app.selected = Some(session.id.clone());
-    app.current_session = Some(session);
+    app.current_session = Some(snapshot(session));
     app.rebuild_transcript();
     app.auto_scroll = false;
     app
@@ -469,7 +469,7 @@ async fn returning_to_measured_reply_preserves_visible_text_and_scroll_anchor() 
         })
         .collect();
     let mut app = fixture(&"Earlier line.  \n".repeat(24));
-    let session = app.current_session.as_mut().unwrap();
+    let session = Arc::make_mut(&mut app.current_session.as_mut().unwrap().session);
     let reply = Entry::new(EntryKind::Reply { final_at: None }, source);
     session.entries.push(reply);
     for i in 0..90 {
@@ -574,7 +574,7 @@ fn visible_text(
 
 fn streaming_fixture(source: &str) -> App {
     let mut app = fixture(source);
-    let session = app.current_session.take().unwrap();
+    let session = Arc::unwrap_or_clone(app.current_session.take().unwrap().session);
     app.harness.as_ref().unwrap().insert(session);
     app.refresh();
     app
@@ -786,7 +786,7 @@ async fn find_reveals_offscreen_occurrence_inside_a_virtual_reply_and_wide_code(
     let code = "ordinary code line\n".repeat(450);
     let source = format!("first **needle**\n\n{filler}```txt\n{code}{wide}\n{code}```\n\n{filler}");
     let mut app = fixture("a different message");
-    let session = app.current_session.as_mut().unwrap();
+    let session = Arc::make_mut(&mut app.current_session.as_mut().unwrap().session);
     for i in 0..250 {
         session.entries.push(Entry::new(
             EntryKind::Reply { final_at: None },
@@ -956,7 +956,7 @@ async fn prompt_rail_browses_independently_and_jumps_across_virtualized_history(
             .push(Entry::new(EntryKind::Reply { final_at: None }, "Answer"));
     }
     app.selected = Some(session.id.clone());
-    app.current_session = Some(session);
+    app.current_session = Some(snapshot(session));
     app.rebuild_transcript();
     app.prepare_visible();
     let mut renderer = header_renderer();
@@ -1064,7 +1064,7 @@ async fn last_prompt_jump_keeps_the_whole_bottom_viewport_rendered() {
         "Short final reply.",
     ));
     app.selected = Some(session.id.clone());
-    app.current_session = Some(session);
+    app.current_session = Some(snapshot(session));
     app.rebuild_transcript();
     app.prepare_visible();
     let size = Size::new(app.catalog.settings.chat_width + 200., 1000.);

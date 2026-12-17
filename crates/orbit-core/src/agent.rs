@@ -1,4 +1,6 @@
 pub mod attention;
+mod conversation;
+pub use conversation::{Activity, Conversation, ConversationSnapshot};
 mod execution;
 mod lifecycle;
 pub use lifecycle::DeletionCommitted;
@@ -14,7 +16,9 @@ use crate::{
     provider::{Provider, is_tool_call},
     questionnaire::Pending,
     shell::Shell,
-    store::{Entry, EntryKind, Filing, FilingKind, Session, SessionSummary, Settings, Store},
+    store::{
+        Checkpoint, Entry, EntryKind, Filing, FilingKind, Session, SessionSummary, Settings, Store,
+    },
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -96,302 +100,6 @@ fn error_notice(error: &anyhow::Error, text: String) -> Entry {
     Entry::new(kind, text)
 }
 
-pub struct Conversation {
-    pub id: String,
-    notifications: Arc<notifications::Notifications>,
-    front_question: Mutex<Option<String>>,
-    revision: AtomicU64,
-    changes: tokio::sync::watch::Sender<()>,
-    pub state: Mutex<Session>,
-    pub running: AtomicBool,
-    manual_compaction: AtomicBool,
-    finishing: AtomicBool,
-    naming: AtomicBool,
-    naming_cancel: CancellationToken,
-    status: Mutex<ConversationStatus>,
-    pub turn_usage: Mutex<TurnUsage>,
-    cancel: Mutex<CancellationToken>,
-    deleted: AtomicBool,
-    code: CodeMode,
-    live_calls: Arc<Calls>,
-    last_settings: Mutex<Settings>,
-    persisted: PriorityMutex<Option<Session>>,
-    pending_activity: Mutex<Vec<crate::store::activity::Sample>>,
-    submissions: AtomicU64,
-    turn_generation: AtomicU64,
-    attention_pin: Arc<()>,
-    loaded: AtomicBool,
-    restart_after_stop: AtomicBool,
-    store: Store,
-}
-impl Conversation {
-    fn activity_guard(
-        self: &Arc<Self>,
-        generation: u64,
-    ) -> scopeguard::ScopeGuard<Arc<Self>, impl FnOnce(Arc<Self>) + use<>> {
-        scopeguard::guard(self.clone(), move |c| {
-            let Ok(mut state) = c.state.lock() else {
-                eprintln!(
-                    "Session {} panicked under its state lock; restart for recovery",
-                    c.id
-                );
-                return;
-            };
-            if c.turn_generation.load(Ordering::Acquire) == generation {
-                state.needs_attention = true;
-                state.entries.push(Entry::new(
-                    EntryKind::Notice,
-                    "Session worker stopped unexpectedly. Inspect completed work before resuming.",
-                ));
-                c.set_status(ConversationStatus::NeedsAttention);
-                c.running.store(false, Ordering::Release);
-                c.finishing.store(false, Ordering::Release);
-                c.manual_compaction.store(false, Ordering::Release);
-                c.changed();
-            }
-        })
-    }
-
-    pub fn status(&self) -> ConversationStatus {
-        self.status.lock().expect("status lock").clone()
-    }
-    fn set_status(&self, status: ConversationStatus) {
-        let mut current = self.status.lock().expect("status lock");
-        if *current == ConversationStatus::Stopping
-            && !matches!(
-                status,
-                ConversationStatus::Stopped
-                    | ConversationStatus::Completed
-                    | ConversationStatus::NeedsAttention
-                    | ConversationStatus::Ready
-            )
-        {
-            return;
-        }
-        *current = status;
-    }
-    pub fn revision(&self) -> u64 {
-        self.revision.load(Ordering::Acquire)
-    }
-    fn changed(&self) {
-        self.revision.fetch_add(1, Ordering::Release);
-        self.changes.send_replace(());
-    }
-
-    fn commit_change(
-        &self,
-        saved: &mut Option<Session>,
-        priority: Priority,
-        edit: impl Fn(&mut Session),
-    ) -> Result<()> {
-        let mut candidate = self.snapshot();
-        edit(&mut candidate);
-        self.store.save_session_transaction(
-            saved.as_ref(),
-            &candidate,
-            crate::store::Checkpoint::Save(&[]),
-            priority,
-        )?;
-        let candidate_entries = candidate.entries.len();
-        *saved = Some(candidate);
-        let resync = {
-            let mut state = self.state.lock().expect("session lock");
-            edit(&mut state);
-            (state.entries.len() != candidate_entries).then(|| state.clone())
-        };
-        if let Some(synced) = resync {
-            let _ = self
-                .store
-                .save_session_transaction(
-                    saved.as_ref(),
-                    &synced,
-                    crate::store::Checkpoint::Save(&[]),
-                    priority,
-                )
-                .map(|()| {
-                    *saved = Some(synced);
-                });
-        }
-        Ok(())
-    }
-
-    fn questions_changed(&self) {
-        self.sync_question_alert(&self.state.lock().expect("session lock"));
-        self.changed();
-    }
-
-    fn sync_question_alert(&self, state: &Session) {
-        let mut front = self.front_question.lock().expect("front question");
-        let next = state.async_questions.first().map(|q| &q.id);
-        if front.as_ref() == next {
-            return;
-        }
-        if let Some(id) = next
-            && !self.deleted.load(Ordering::Acquire)
-        {
-            self.notifications
-                .publish(state, notifications::Kind::Question(id.clone()));
-        } else {
-            self.notifications.clear_question(&self.id);
-        }
-        *front = next.cloned();
-    }
-
-    pub fn snapshot(&self) -> Session {
-        self.state.lock().expect("session lock").clone()
-    }
-    fn save_locked(&self, saved: &mut Option<Session>, priority: Priority) -> Result<()> {
-        self.save_locked_with(saved, priority, &[])
-    }
-    fn save_locked_with(
-        &self,
-        saved: &mut Option<Session>,
-        priority: Priority,
-        delivered_runs: &[subagents::RunInfo],
-    ) -> Result<()> {
-        if self.deleted.load(Ordering::Acquire) || !self.loaded.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let (snapshot, samples) = {
-            let state = self.state.lock().expect("session lock");
-            let samples =
-                std::mem::take(&mut *self.pending_activity.lock().expect("activity lock"));
-            (state.clone(), samples)
-        };
-        if samples.is_empty() && delivered_runs.is_empty() && saved.as_ref() == Some(&snapshot) {
-            return Ok(());
-        }
-        let checkpoint = if delivered_runs.is_empty() {
-            crate::store::Checkpoint::Save(&samples)
-        } else {
-            crate::store::Checkpoint::DeliverNotices(&samples, delivered_runs)
-        };
-        if let Err(error) =
-            self.store
-                .save_session_transaction(saved.as_ref(), &snapshot, checkpoint, priority)
-        {
-            self.pending_activity
-                .lock()
-                .expect("activity lock")
-                .extend(samples);
-            return Err(error);
-        }
-        *saved = Some(snapshot);
-        Ok(())
-    }
-    pub fn save(&self) -> Result<()> {
-        self.save_with_priority(Priority::Background)
-    }
-    fn save_with_priority(&self, priority: Priority) -> Result<()> {
-        self.save_locked(&mut self.persisted.lock(priority), priority)
-    }
-    async fn save_async(self: &Arc<Self>) -> Result<()> {
-        let conversation = self.clone();
-        tokio::task::spawn_blocking(move || conversation.save()).await?
-    }
-    fn finish_turn(
-        &self,
-        result: Result<(String, Option<String>)>,
-        submission: u64,
-        generation: u64,
-        cancel: &CancellationToken,
-    ) -> Option<(Result<String>, Result<()>)> {
-        let mut saved = self.persisted.background();
-        let text = {
-            let mut state = self.state.lock().expect("session lock");
-            let cancelled = cancel.is_cancelled();
-            if let Err(error) = &result {
-                let notice = if cancelled {
-                    "Turn stopped. Completed commands are not undone. Send a new message to continue.".into()
-                } else {
-                    format!("{error:#}")
-                };
-                state.entries.push(error_notice(error, notice));
-                repair_calls(&mut state);
-            }
-            let submitted = self.submissions.load(Ordering::Acquire) != submission;
-            if !cancelled && state.has_pending_input() && (submitted || result.is_ok()) {
-                return None;
-            }
-            state.interrupted = false;
-            state.needs_attention = result.is_err() && !cancelled;
-            let text = result.map(|(text, last_answer)| {
-                if !cancelled && let Some(id) = last_answer {
-                    state
-                        .entries
-                        .by_id_mut(&id)
-                        .expect("reconciled answer")
-                        .kind = EntryKind::Reply {
-                        final_at: Some(crate::store::now()),
-                    };
-                }
-                text
-            });
-            self.set_status(if cancelled {
-                ConversationStatus::Stopped
-            } else if text.is_ok() {
-                ConversationStatus::Completed
-            } else {
-                ConversationStatus::NeedsAttention
-            });
-            self.finishing.store(true, Ordering::Release);
-            self.running.store(false, Ordering::Release);
-            text
-        };
-        let checkpoint = self.save_locked(&mut saved, Priority::Background);
-        if let Err(error) = &checkpoint {
-            let mut state = self.state.lock().expect("session lock");
-            if self.turn_generation.load(Ordering::Acquire) == generation && !cancel.is_cancelled()
-            {
-                state.needs_attention = true;
-                self.set_status(ConversationStatus::NeedsAttention);
-            }
-            state.entries.push(Entry::new(
-                EntryKind::Notice,
-                format!("Could not save session: {error:#}. Keep Orbit open, free disk space or fix permissions, then retry saving."),
-            ));
-        }
-        Some((text, checkpoint))
-    }
-
-    pub fn idle_body(&self) -> bool {
-        self.loaded.load(Ordering::Acquire)
-            && !self.naming.load(Ordering::Acquire)
-            && !self.is_turn_active()
-    }
-    pub fn is_turn_active(&self) -> bool {
-        self.is_running() || self.finishing.load(Ordering::Acquire)
-    }
-    pub fn is_executing(&self) -> bool {
-        self.is_turn_active() || self.code.is_executing()
-    }
-    pub fn tool_stop_state(&self, entry: &str) -> Option<crate::code_mode::ToolStop> {
-        self.live_calls.state(entry)
-    }
-    pub fn stop_tool(&self, entry: &str) {
-        self.live_calls.stop(entry);
-    }
-    pub fn cancel(&self) {
-        let state = self.state.lock().expect("session lock");
-        self.restart_after_stop.store(false, Ordering::Release);
-        self.cancel.lock().expect("cancel lock").cancel();
-        self.code.stop_all();
-        self.notifications.clear_terminal(&self.id);
-        self.sync_question_alert(&state);
-        self.set_status(if self.is_running() {
-            ConversationStatus::Stopping
-        } else {
-            ConversationStatus::Stopped
-        });
-        self.changed();
-    }
-    pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::Acquire) || self.is_manually_compacting()
-    }
-    pub fn is_manually_compacting(&self) -> bool {
-        self.manual_compaction.load(Ordering::Acquire)
-    }
-}
 #[derive(Clone, Copy, Default)]
 pub struct TurnUsage {
     pub output: u64,
@@ -432,7 +140,7 @@ pub struct Harness {
     runtime: Option<tokio::runtime::Runtime>,
     conversations: Mutex<HashMap<String, Arc<Conversation>>>,
     summaries: Mutex<indexmap::IndexMap<String, Arc<SessionSummary>>>,
-    catalog_revision: AtomicU64,
+    catalog_revision: Arc<AtomicU64>,
     library: RwLock<()>,
     families: Mutex<FamilyRegistry>,
     loading: Mutex<HashMap<String, Weak<Mutex<()>>>>,
@@ -487,7 +195,7 @@ impl Harness {
             provider,
             runtime: Some(runtime),
             conversations: Mutex::new(HashMap::new()),
-            catalog_revision: AtomicU64::new(0),
+            catalog_revision: Arc::default(),
             summaries: Mutex::new(
                 sessions
                     .into_iter()
@@ -505,14 +213,13 @@ impl Harness {
     fn make_conversation(&self, session: Session, persisted: bool) -> Arc<Conversation> {
         let summary = SessionSummary::from(&session);
         let id = session.id.clone();
-        let saved = persisted.then(|| session.clone());
         let conversation = Arc::new_cyclic(|weak: &std::sync::Weak<Conversation>| {
             let target = weak.clone();
             let harness = self.weak.clone();
             let observer = Arc::new(move |event: CodeEvent| -> Result<()> {
                 let conversation = target.upgrade().context("Conversation closed")?;
-                let mut saved = conversation.persisted.background();
-                if conversation.deleted.load(Ordering::Acquire) {
+                let mut writer = conversation.writer(Priority::Background);
+                if conversation.deleted() {
                     bail!("Session deleted");
                 }
                 match event {
@@ -547,58 +254,49 @@ impl Harness {
                                 id: id.clone(),
                                 request: Arc::new(crate::questionnaire::Request::parse(&input)?),
                             };
-                            conversation
-                                .commit_change(&mut saved, Priority::Background, |s| {
+                            writer
+                                .commit(Checkpoint::Save, |s| {
                                     s.entries.push(entry(None));
                                     s.async_questions.push(q.clone());
                                 })
                                 .context("Questionnaire not posted. Fix storage and try again")
                         })();
                         if let Err(error) = result {
-                            conversation
-                                .state
-                                .lock()
-                                .expect("session lock")
-                                .entries
-                                .push(entry(Some(format!("{error:#}"))));
-                            conversation.changed();
+                            conversation.edit(|s| s.entries.push(entry(Some(format!("{error:#}")))));
                             return Err(error);
                         }
                         if let Some(h) = harness.upgrade() {
-                            h.catalog_revision.fetch_add(1, Ordering::Release);
+                            h.catalog_changed();
                         }
-                        conversation.questions_changed();
                         return Ok(());
                     }
-                    CodeEvent::Notification { parent, text } => {
-                        let mut session = conversation.state.lock().expect("session lock");
+                    CodeEvent::Notification { parent, text } => conversation.edit(|session| {
                         session.pending_tool_outputs.push(json!({"type":"custom_tool_call_output","call_id":parent,"output":text}));
                         session.entries.push(Entry::new(
                             EntryKind::Notice,
                             format!("Cell notification: {text}"),
                         ));
-                    }
+                    }),
                     CodeEvent::ExecutionStatus { id, status } => {
-                        let mut session = conversation.state.lock().expect("session lock");
-                        let entry = session.entries.by_id_mut(&id).expect("execution entry");
-                        let EntryKind::Tool {
-                            command_status,
-                            name,
-                            complete,
-                            ..
-                        } = &mut entry.kind
-                        else {
-                            unreachable!("execution status belongs to a tool entry");
-                        };
-                        *command_status = Some(status);
-                        if matches!(name.as_str(), "exec" | "exec_command") && !*complete {
-                            drop(session);
-                            conversation.changed();
+                        let pending = conversation.edit(|session| {
+                            let entry = session.entries.by_id_mut(&id).expect("execution entry");
+                            let EntryKind::Tool {
+                                command_status,
+                                name,
+                                complete,
+                                ..
+                            } = &mut entry.kind
+                            else {
+                                unreachable!("execution status belongs to a tool entry");
+                            };
+                            *command_status = Some(status);
+                            matches!(name.as_str(), "exec" | "exec_command") && !*complete
+                        });
+                        if pending {
                             return Ok(());
                         }
                     }
-                    CodeEvent::Tool(event) => {
-                        let mut session = conversation.state.lock().expect("session lock");
+                    CodeEvent::Tool(event) => conversation.edit(|session| {
                         if let Some(result) = event.output {
                             if let Some(entry) = session.entries.by_id_mut(&event.id)
                                 && let EntryKind::Tool {
@@ -634,13 +332,17 @@ impl Harness {
                                 },
                             });
                         }
-                    }
+                    }),
                 }
-                let result = conversation.save_locked(&mut saved, Priority::Background);
+                let result = writer.save();
                 if let Err(error) = &result {
-                    conversation.state.lock().expect("session lock").entries.push(Entry::new(EntryKind::Notice,format!("Could not save tool state: {error:#}. Fix storage and retry saving before quitting.")));
+                    conversation.edit(|s| {
+                        s.entries.push(Entry::new(
+                            EntryKind::Notice,
+                            format!("Could not save tool state: {error:#}. Fix storage and retry saving before quitting."),
+                        ));
+                    });
                 }
-                conversation.changed();
                 result
             });
             let history_target = weak.clone();
@@ -652,7 +354,7 @@ impl Harness {
                 session.child.is_none(),
                 Arc::new(move || {
                     let conversation = history_target.upgrade().context("Session closed")?;
-                    if conversation.deleted.load(Ordering::Acquire) {
+                    if conversation.deleted() {
                         bail!("Session deleted");
                     }
                     Ok(conversation.snapshot())
@@ -666,79 +368,45 @@ impl Harness {
                     id.clone(),
                     Arc::new(move || {
                         let conversation = target.upgrade().context("Session closed")?;
-                        if conversation.deleted.load(Ordering::Acquire) {
+                        if conversation.deleted() {
                             bail!("Session deleted");
                         }
-                        Ok(conversation
-                            .state
-                            .lock()
-                            .expect("session lock")
-                            .model
-                            .clone())
+                        Ok(conversation.session().model.clone())
                     }),
                     self.web_client.clone(),
                 ))
             };
-            Conversation {
+            let code = CodeMode::with_tools(
+                Arc::new(Shell::with_runtime(
+                    session.project.clone(),
+                    self.runtime
+                        .as_ref()
+                        .expect("live runtime")
+                        .handle()
+                        .clone(),
+                )),
+                observer,
+                session.child.is_none().then(|| {
+                    let harness = self.weak.clone();
+                    let owner = id.clone();
+                    Arc::new(
+                        move |name: &str, args: &str, request: &str, cancel: &CancellationToken| {
+                            harness
+                                .upgrade()
+                                .context("Harness closed")?
+                                .subagent_tool(&owner, name, args, request, cancel)
+                        },
+                    ) as crate::code_mode::Delegation
+                }),
+            )
+            .with_images(images)
+            .with_web(web)
+            .with_browser(session.child.is_none().then(|| crate::browser::AgentTab {
+                browser: self.browser.clone(),
                 id: id.clone(),
-                notifications: self.notifications.clone(),
-                revision: AtomicU64::new(0),
-                changes: self.changes.clone(),
-                last_settings: Mutex::new(Settings::default()),
-                live_calls: Arc::new(Calls::new(self.changes.clone())),
-                code: CodeMode::with_tools(
-                    Arc::new(Shell::with_runtime(
-                        session.project.clone(),
-                        self.runtime
-                            .as_ref()
-                            .expect("live runtime")
-                            .handle()
-                            .clone(),
-                    )),
-                    observer,
-                    session.child.is_none().then(|| {
-                        let harness = self.weak.clone();
-                        let owner = id.clone();
-                        Arc::new(
-                            move |name: &str,
-                                  args: &str,
-                                  request: &str,
-                                  cancel: &CancellationToken| {
-                                harness
-                                    .upgrade()
-                                    .context("Harness closed")?
-                                    .subagent_tool(&owner, name, args, request, cancel)
-                            },
-                        ) as crate::code_mode::Delegation
-                    }),
-                )
-                .with_images(images)
-                .with_web(web)
-                .with_browser(session.child.is_none().then(|| crate::browser::AgentTab {
-                    browser: self.browser.clone(),
-                    id: id.clone(),
-                    project: session.project.clone(),
-                })),
-                front_question: Mutex::new(session.async_questions.first().map(|q| q.id.clone())),
-                state: Mutex::new(session),
-                running: AtomicBool::new(false),
-                manual_compaction: AtomicBool::new(false),
-                finishing: AtomicBool::new(false),
-                naming: AtomicBool::new(false),
-                naming_cancel: CancellationToken::new(),
-                status: Mutex::new(ConversationStatus::Ready),
-                turn_usage: Mutex::new(TurnUsage::default()),
-                cancel: Mutex::new(CancellationToken::new()),
-                deleted: AtomicBool::new(false),
-                persisted: PriorityMutex::new(saved),
-                pending_activity: Mutex::default(),
-                submissions: AtomicU64::new(0),
-                turn_generation: AtomicU64::new(0),
-                attention_pin: Arc::new(()),
-                loaded: AtomicBool::new(true),
-                restart_after_stop: AtomicBool::new(false),
-                store: self.store.clone(),
-            }
+                project: session.project.clone(),
+            }));
+            Conversation::new(self, session, persisted, code)
         });
         self.summaries
             .lock()
@@ -748,8 +416,7 @@ impl Harness {
             .lock()
             .expect("conversations lock")
             .insert(id, conversation.clone());
-        self.catalog_revision.fetch_add(1, Ordering::Release);
-        self.changes.send_replace(());
+        self.catalog_changed();
         conversation
     }
     pub fn family_id(&self, id: &str) -> String {
@@ -795,13 +462,9 @@ impl Harness {
     }
     fn load_locked(&self, id: &str) -> Result<Arc<Conversation>> {
         if let Some(c) = self.get(id) {
-            if !c.loaded.load(Ordering::Acquire) {
-                let mut saved = c.persisted.foreground();
+            if c.evicted() {
                 let session = self.store.load_session(id)?;
-                *saved = Some(session.clone());
-                *c.state.lock().expect("session lock") = session;
-                c.loaded.store(true, Ordering::Release);
-                c.changed();
+                c.writer(Priority::Foreground).restore(session);
             }
             return Ok(c);
         }
@@ -815,6 +478,11 @@ impl Harness {
         };
         Ok(self.make_conversation(session, true))
     }
+    fn catalog_changed(&self) {
+        self.catalog_revision.fetch_add(1, Ordering::Release);
+        self.changes.send_replace(());
+    }
+
     pub fn catalog_revision(&self) -> u64 {
         self.catalog_revision.load(Ordering::Acquire)
     }
@@ -826,21 +494,31 @@ impl Harness {
     }
 
     pub fn summaries(&self) -> Vec<Arc<SessionSummary>> {
+        self.session_list().0
+    }
+
+    pub fn session_list(&self) -> (Vec<Arc<SessionSummary>>, HashSet<String>) {
+        let mut active = HashSet::new();
         let updates: Vec<_> = self
             .all()
             .into_iter()
             .map(|c| {
-                let summary = SessionSummary::from(&*c.state.lock().expect("session lock"));
-                (c, summary)
+                let view = c.view();
+                let mut summary = SessionSummary::from(view.session.as_ref());
+                summary.needs_attention |= view.status == ConversationStatus::NeedsAttention;
+                if view.activity != Activity::Idle {
+                    active.insert(c.id.clone());
+                }
+                summary
             })
             .collect();
         let mut summaries = self.summaries.lock().expect("summary lock");
-        for (conversation, summary) in updates {
-            if !conversation.deleted.load(Ordering::Acquire) {
-                summaries.insert(summary.id.clone(), Arc::new(summary));
+        for summary in updates {
+            if let Some(row) = summaries.get_mut(&summary.id) {
+                *row = Arc::new(summary);
             }
         }
-        summaries.values().cloned().collect()
+        (summaries.values().cloned().collect(), active)
     }
     #[cfg(test)]
     pub fn evict_inactive(&self, selected: Option<&str>) -> Result<()> {
@@ -863,7 +541,7 @@ impl Harness {
             {
                 return Ok(());
             }
-            c.save_with_priority(Priority::Background)?;
+            c.save()?;
         }
         if cancel.load(Ordering::Acquire) {
             return Ok(());
@@ -880,22 +558,16 @@ impl Harness {
         {
             return Ok(());
         }
-        let mut saved = c.persisted.background();
-        c.save_locked(&mut saved, Priority::Background)?;
-        let mut state = c.state.lock().expect("session lock");
-        if cancel.load(Ordering::Acquire) || Arc::strong_count(&c.attention_pin) > 1 {
+        let mut writer = c.writer(Priority::Background);
+        writer.save()?;
+        if cancel.load(Ordering::Acquire) || !writer.evict() {
             return Ok(());
         }
+        let summary = Arc::new(SessionSummary::from(c.session().as_ref()));
         self.summaries
             .lock()
             .expect("summary lock")
-            .insert(c.id.clone(), Arc::new(SessionSummary::from(&*state)));
-        state.points = Default::default();
-        state.entries = Default::default();
-        state.input = Default::default();
-        c.loaded.store(false, Ordering::Release);
-        drop(state);
-        *saved = None;
+            .insert(c.id.clone(), summary);
         if !c.code.has_work() {
             self.conversations
                 .lock()
@@ -909,7 +581,7 @@ impl Harness {
         let mut errors = Vec::new();
         errors.extend(self.flush_results().err());
         for c in self.all() {
-            errors.extend(c.save_with_priority(Priority::Foreground).err());
+            errors.extend(c.writer(Priority::Foreground).save().err());
         }
         errors.extend(self.store.checkpoint_wal().err());
         match errors.len() {
@@ -950,32 +622,31 @@ impl Harness {
         let body = self.load_gate(id);
         let loading = body.lock().expect("loading lock");
         let conversation = self.load_locked(id)?;
-        if conversation.is_running()
-            || conversation
-                .state
-                .lock()
-                .expect("session lock")
-                .has_current_model()
-        {
+        if conversation.is_running() || conversation.session().has_current_model() {
             return Ok(None);
         }
-        let mut saved = conversation.persisted.foreground();
+        let mut writer = conversation.writer(Priority::Foreground);
         drop(loading);
-        let mut session = conversation.snapshot();
-        let Some(model) = session.reconcile_model(settings) else {
-            return Ok(None);
-        };
-        self.store.save_changes(saved.as_ref(), &session)?;
-        conversation
-            .state
-            .lock()
-            .expect("session lock")
-            .reconcile_model(settings);
-        *saved = Some(session);
-        self.catalog_revision.fetch_add(1, Ordering::Release);
-        conversation.changed();
-        Ok(Some(model))
+        let model = writer.commit(Checkpoint::Save, |s| s.reconcile_model(settings))?;
+        self.catalog_changed();
+        Ok(model)
     }
+    pub fn edit_session_settings(&self, id: &str, edit: impl FnOnce(&mut Session)) -> Result<()> {
+        let (_library, family) = self.admit(id);
+        let _coordinator = family.lock().expect("family lifecycle");
+        let conversation = self.load(id)?;
+        let view = conversation.view();
+        anyhow::ensure!(
+            view.activity == Activity::Idle
+                && view.child.is_none()
+                && view.async_questions.is_empty(),
+            "Session is busy or read-only. Settings were not changed."
+        );
+        let mut writer = conversation.writer(Priority::Foreground);
+        conversation.edit(edit);
+        writer.save()
+    }
+
     pub fn edit(&self, id: &str, edit: impl FnOnce(&mut Session)) -> Result<()> {
         self.edit_with_priority(id, Priority::Foreground, edit)
     }
@@ -991,29 +662,27 @@ impl Harness {
         let body = self.load_gate(id);
         let loading = body.lock().expect("loading lock");
         let conversation = self.load_locked(id)?;
-        let mut saved = conversation.persisted.lock(priority);
+        let mut writer = conversation.writer(priority);
         drop(loading);
-        let metadata_changed = {
-            let mut state = conversation.state.lock().expect("session lock");
+        let metadata_changed = conversation.edit(|state| {
             let before = SessionSummary::from(&*state);
-            edit(&mut state);
+            edit(state);
             if state.title != before.title {
                 state.title_manually_set = true;
             }
             before != SessionSummary::from(&*state)
-        };
-        let result = conversation.save_locked(&mut saved, priority);
+        });
+        let result = writer.save();
         if metadata_changed {
-            self.catalog_revision.fetch_add(1, Ordering::Release);
+            self.catalog_changed();
         }
-        conversation.changed();
         result
     }
     pub fn file_session(&self, id: &str, action: FilingAction) -> Result<FilingOutcome> {
         let (_library, family) = self.admit(id);
         let mut coordinator = family.lock().expect("family lifecycle");
         let conversation = self.load(id)?;
-        let state = conversation.snapshot();
+        let state = conversation.session();
         if state.child.is_some() {
             bail!("Only main sessions can be filed away");
         }
@@ -1072,7 +741,7 @@ impl Harness {
                     return self.file_session(id, FilingAction::File(kind));
                 }
                 if self.run_index().runs(id).any(|r| !r.notified) {
-                    self.retry_results(&mut coordinator, id, Priority::Foreground)
+                    self.retry_results(&mut coordinator, Priority::Foreground)
                         .and_then(|()| self.deliver_notices(&mut coordinator, id, Priority::Foreground))
                         .context("Could not finish saving child results before filing the session. Keep Orbit open, check disk space and permissions, then retry")?;
                 }
@@ -1188,21 +857,15 @@ impl Harness {
         let (_library, family) = self.admit(id);
         let _coordinator = family.lock().expect("family lifecycle");
         let c = self.load(id)?;
-        let mut saved = c.persisted.foreground();
+        let mut writer = c.writer(Priority::Foreground);
         anyhow::ensure!(
-            c.state
-                .lock()
-                .expect("session lock")
-                .async_questions
-                .iter()
-                .any(|q| q.id == request),
+            c.session().async_questions.iter().any(|q| q.id == request),
             "This questionnaire is no longer active"
         );
-        c.commit_change(&mut saved, Priority::Foreground, |s| {
+        writer.commit(Checkpoint::Save, |s| {
             s.async_questions.retain(|q| q.id != request)
         })?;
-        self.catalog_revision.fetch_add(1, Ordering::Release);
-        c.questions_changed();
+        self.catalog_changed();
         Ok(())
     }
 
@@ -1219,7 +882,7 @@ impl Harness {
         crate::send_trace::phase("session load");
         let conversation = self.load(id)?;
         crate::send_trace::phase("prepare submission");
-        let snapshot = conversation.snapshot();
+        let snapshot = conversation.session();
         if snapshot.child.is_some() {
             bail!("Continue child sessions through spawn_subagent in their parent");
         }
@@ -1248,87 +911,45 @@ impl Harness {
             )?;
         }
         anyhow::ensure!(
-            !conversation.deleted.load(Ordering::Acquire),
-            "Session deleted before file attachments could be accepted"
-        );
-        anyhow::ensure!(
-            !conversation.is_manually_compacting(),
+            !conversation.manually_compacting(),
             "Wait for compaction to finish before sending a message"
         );
         crate::send_trace::phase("pending child notices");
-        self.retry_results(&mut coordinator, id, Priority::Foreground)?;
+        self.retry_results(&mut coordinator, Priority::Foreground)?;
         self.deliver_notices(&mut coordinator, id, Priority::Foreground)?;
-        let needs_start = {
-            crate::send_trace::phase("persistence lock");
-            let mut saved = conversation.persisted.foreground();
-            crate::send_trace::phase("prepare checkpoint");
-            let idle_boundary = !conversation.is_running();
-            let mut candidate = conversation.snapshot();
-            if candidate.entries.by_id(submission).is_some() {
-                candidate
-                    .pending_submissions
-                    .iter()
-                    .any(|id| id == submission)
-            } else {
-                let steering = conversation.is_running()
-                    && !conversation
-                        .cancel
-                        .lock()
-                        .expect("cancel lock")
-                        .is_cancelled();
-                let naming_message = candidate.needs_title().then(|| message.clone());
-                let checkpoint = if idle_boundary && candidate.in_progress_response.is_none() {
-                    candidate.checkpoint();
-                    Some(candidate.points.clone())
-                } else {
-                    None
-                };
-                let accepted_at = crate::store::now();
-                candidate.accept_submission_at(
+        crate::send_trace::phase("persistence lock");
+        let mut writer = conversation.writer(Priority::Foreground);
+        crate::send_trace::phase("prepare checkpoint");
+        let view = conversation.view();
+        let needs_start = if view.entries.by_id(submission).is_some() {
+            view.pending_submissions.iter().any(|id| id == submission)
+        } else {
+            let steering =
+                view.activity == Activity::Running && view.status != ConversationStatus::Stopping;
+            let name = view.needs_title();
+            let checkpoint = !view.activity.is_running() && view.in_progress_response.is_none();
+            let accepted_at = crate::store::now();
+            writer.commit(Checkpoint::Save, |session| {
+                if checkpoint {
+                    session.checkpoint();
+                }
+                session.accept_submission_at(
                     submission.to_owned(),
                     message.clone(),
                     steering,
                     accepted_at,
                     answered_question.clone(),
                 );
-                self.store.save_changes(saved.as_ref(), &candidate)?;
-                crate::send_trace::phase("publish acceptance");
-                let candidate_entries = candidate.entries.len();
-                *saved = Some(candidate);
-                let resync = {
-                    let mut state = conversation.state.lock().expect("session lock");
-                    if let Some(points) = checkpoint {
-                        state.points = points;
-                    }
-                    state.accept_submission_at(
-                        submission.to_owned(),
-                        message,
-                        steering,
-                        accepted_at,
-                        answered_question,
-                    );
-                    if let Some(message) = naming_message {
-                        self.name_session(&conversation, message);
-                    }
-                    conversation.submissions.fetch_add(1, Ordering::Release);
-                    self.catalog_revision.fetch_add(1, Ordering::Release);
-                    conversation.changed();
-                    (state.entries.len() != candidate_entries).then(|| state.clone())
-                };
-                if let Some(synced) = resync
-                    && self.store.save_changes(saved.as_ref(), &synced).is_ok()
-                {
-                    *saved = Some(synced);
-                }
-                true
+            })?;
+            if name {
+                self.name_session(&conversation, message);
             }
+            self.catalog_changed();
+            true
         };
-        if is_answer {
-            conversation.questions_changed();
-        }
         if needs_start {
             coordinator.parent_stopped = false;
-            self.start_inner(conversation, settings)?;
+            self.start_inner(conversation.clone(), settings)?;
         }
         Ok(())
     }

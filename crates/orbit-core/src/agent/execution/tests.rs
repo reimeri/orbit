@@ -719,6 +719,10 @@ async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
     let mut settings = Settings::default();
     settings.models.get_mut(ASTRA.family).unwrap().effort = "high".into();
     assert!(f.h.compact(&id, &settings).is_err(), "a turn is active");
+    assert!(
+        f.h.edit_session_settings(&id, |s| s.fast = !s.fast)
+            .is_err()
+    );
     let activity = f.h.store.subscribe_activity();
     f.finish().await;
     assert!(activity.has_changed().unwrap());
@@ -732,7 +736,7 @@ async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
     })
     .unwrap();
     let before = f.saved();
-    let turn_output = f.c.turn_usage.lock().unwrap().output;
+    let turn_output = f.c.view().turn_usage.output;
 
     f.h.compact(&id, &settings).unwrap();
     let request = f.request().await;
@@ -756,7 +760,16 @@ async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
             .is_err()
     );
     let compacted = json!({"type":"compaction","encrypted_content":"compacted fixture"});
+    let db = rusqlite::Connection::open(f.h.store.root().join("sessions.sqlite3")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
     request.reply.send(completed(json!([compacted]))).unwrap();
+    until(f.h.subscribe(), || {
+        f.c.view().activity == Activity::Finishing
+    })
+    .await;
+    f.h.stop(&id);
+    assert_ne!(f.c.status(), ConversationStatus::Stopping);
+    db.execute_batch("ROLLBACK").unwrap();
     until(f.h.subscribe(), || !f.c.is_turn_active()).await;
 
     let saved = f.saved();
@@ -767,7 +780,7 @@ async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
         turn_output,
         "compaction updates session totals, not picker activity"
     );
-    assert_eq!(f.c.turn_usage.lock().unwrap().output, turn_output);
+    assert_eq!(f.c.view().turn_usage.output, turn_output);
     assert_eq!(saved.entries.len(), before.entries.len() + 1);
     assert!(
         before
@@ -1239,30 +1252,107 @@ async fn dropped_partial_output_retries_from_history_until_stopped_or_exhausted(
 }
 
 #[tokio::test]
+async fn steering_commits_the_row_that_started_streaming_during_acceptance() {
+    let mut f = Fixture::new().await;
+    let request = f.request().await;
+    let (ready, prepared) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let c = f.c.clone();
+    let write = tokio::task::spawn_blocking(move || {
+        let gate = std::cell::Cell::new(Some((ready, wait)));
+        c.writer(Priority::Foreground)
+            .commit(Checkpoint::Save, |s| {
+                s.accept_submission_at("steer".into(), "Review instead".into(), true, 123, None);
+                if let Some((ready, wait)) = gate.take() {
+                    ready.send(()).unwrap();
+                    wait.recv().unwrap();
+                }
+            })
+    });
+    prepared.await.unwrap();
+    request
+        .reply
+        .send(
+            json!({
+                "type":"response.output_text.delta","item_id":"answer","delta":"Partial answer"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    until(f.h.subscribe(), || {
+        matches!(f.c.status(), ConversationStatus::Writing(_))
+    })
+    .await;
+    let streaming = f.c.view();
+    assert!(streaming.entries.by_id("steer").is_none());
+    release.send(()).unwrap();
+    write.await.unwrap().unwrap();
+    let saved = f.saved();
+    let last = streaming.entries.len() - 1;
+    assert_eq!(saved.entries[last].text, "Partial answer");
+    assert_eq!(saved.entries[last + 1].id, "steer");
+    assert_eq!(saved.pending_submissions, ["steer"]);
+    assert_eq!(saved.entries, f.c.view().entries);
+    f.h.stop(&f.c.id);
+    f.settled().await;
+}
+
+#[tokio::test]
 async fn restart_during_stop_does_not_hold_admission_waiting_for_final_save() {
-    for stop_again in [false, true] {
+    for (saving_draft, stop_again) in [(true, false), (true, true), (false, false), (false, true)] {
         let mut f = Fixture::new().await;
         let _old_request = f.request().await;
-        std::thread::scope(|scope| {
-            let disk = f.c.persisted.foreground();
+        let db = rusqlite::Connection::open(f.h.store.root().join("sessions.sqlite3")).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let draft_save = if saving_draft {
+            let h = f.h.clone();
+            let id = f.c.id.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                h.edit_background(&id, |s| s.draft = "later draft".into())
+            });
+            until(f.h.subscribe(), || !f.c.view().draft.is_empty()).await;
+            Some(task)
+        } else {
+            None
+        };
+        f.h.stop(&f.c.id);
+        if !saving_draft {
+            until(f.h.subscribe(), || {
+                f.c.view().activity == Activity::Finishing
+            })
+            .await;
+        }
+        let stopped = f.c.view();
+        if saving_draft {
+            assert_eq!(stopped.status, ConversationStatus::Stopping);
+            assert!(f.saved().draft.is_empty());
+        } else {
+            assert_eq!(stopped.status, ConversationStatus::Stopped);
+        }
+        assert!(f.saved().interrupted, "final checkpoint is still blocked");
+        f.h.start(&f.c.id, Settings::default()).unwrap();
+        if stop_again {
             f.h.stop(&f.c.id);
-            let (started, result) = std::sync::mpsc::channel();
-            let h = &f.h;
-            let id = &f.c.id;
-            scope.spawn(move || started.send(h.start(id, Settings::default())).unwrap());
-            let admitted = result.recv_timeout(Duration::from_secs(5));
-            if admitted.is_ok() && stop_again {
-                h.stop(id);
-            }
-            drop(disk);
-            admitted
-                .expect("start should reserve, not wait for terminal persistence")
-                .unwrap();
-        });
+        }
+        db.execute_batch("ROLLBACK").unwrap();
+        if let Some(task) = draft_save {
+            task.await.unwrap().unwrap();
+        }
         if !stop_again {
-            f.request().await.reply.send(completed(json!([]))).unwrap();
+            let next = f.request().await;
+            let running = f.c.view();
+            assert_eq!(running.activity, Activity::Running);
+            assert!(running.interrupted);
+            assert_eq!(stopped.interrupted, saving_draft);
+            next.reply.send(completed(json!([]))).unwrap();
         }
         f.settled().await;
+        assert_eq!(f.c.view().activity, Activity::Idle);
+        let saved = f.saved();
+        assert!(!saved.interrupted);
+        if saving_draft {
+            assert_eq!(saved.draft, "later draft");
+        }
         assert!(
             f.requests.try_recv().is_err(),
             "Stop must cancel an armed restart"

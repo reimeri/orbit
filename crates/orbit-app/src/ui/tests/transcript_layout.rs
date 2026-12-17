@@ -227,7 +227,7 @@ async fn fitting_chat_expansions_keep_prose_mounted_with_real_viewport_feedback(
             "Checks completed.\n\n- First result\n- Second result\nAll expected content remains visible."));
     }
     app.selected = Some(session.id.clone());
-    app.current_session = Some(session);
+    app.current_session = Some(snapshot(session));
     app.rebuild_transcript();
     app.prepare_visible();
     let mut renderer = crate::test_renderer::new(16.);
@@ -283,7 +283,7 @@ async fn fitting_chat_expansions_keep_prose_mounted_with_real_viewport_feedback(
     app.transcript = crate::virtual_list::List::with_overscan(CHAT_OVERSCAN);
     app.view_epoch += 1;
     let id = orbit_core::store::id();
-    app.current_session.as_mut().unwrap().id = id.clone();
+    Arc::make_mut(&mut app.current_session.as_mut().unwrap().session).id = id.clone();
     app.selected = Some(id);
     app.rebuild_transcript();
     app.prepare_visible();
@@ -367,7 +367,7 @@ async fn opening_child_at_bottom_measures_offscreen_mounted_rows_without_scrolli
         "Final report with **verified results**.\n\n".repeat(25),
     ));
     app.selected = Some(session.id.clone());
-    app.current_session = Some(session);
+    app.current_session = Some(snapshot(session));
     app.auto_scroll = true;
     app.transcript = crate::virtual_list::List::with_overscan(overscan);
     app.rebuild_transcript();
@@ -425,7 +425,7 @@ async fn chat_measurements_prepare_newly_exposed_rows_without_a_scroll() {
             format!("**Row {i}** with λ"),
         ));
     }
-    app.current_session = Some(session);
+    app.current_session = Some(snapshot(session));
     app.auto_scroll = false;
     app.rebuild_transcript();
     let viewport = 240.;
@@ -572,7 +572,7 @@ async fn popup_transitions_preserve_sidebar_and_chat_scroll() {
         }));
     }
     app.selected = Some(session.id.clone());
-    app.current_session = Some(session);
+    app.current_session = Some(snapshot(session));
     app.rebuild_transcript();
     app.prepare_visible();
     app.prepare_sidebar();

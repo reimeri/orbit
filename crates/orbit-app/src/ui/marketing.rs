@@ -91,10 +91,11 @@ impl App {
             },
         );
         self.selected = Some(session.id.clone());
-        harness
-            .insert(session)
-            .running
-            .store(true, Ordering::Release);
+        harness.insert(session);
         self.refresh();
+        let view = self.current_session.as_mut().expect("staged session");
+        view.activity = Activity::Running;
+        self.active_turns.insert(view.id.clone());
+        self.prepare_sidebar();
     }
 }

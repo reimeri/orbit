@@ -418,8 +418,11 @@ async fn hidden_background_turn_animates_only_when_shown_and_returns_when_finish
     session.title = "Background task".into();
     session.updated = orbit_core::store::now() - 5 * 3600;
     let h = app.harness.as_ref().unwrap().clone();
+    h.flush().unwrap();
     let other = h.insert(session);
-    other.running.store(true, Ordering::Release);
+    let db = rusqlite::Connection::open(h.store.root().join("sessions.sqlite3")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    h.start(&other.id, Settings::default()).unwrap();
     app.refresh();
     app.child_statuses
         .entry(other.id.clone())
@@ -448,9 +451,11 @@ async fn hidden_background_turn_animates_only_when_shown_and_returns_when_finish
     .await;
     dispatch(&mut app, Message::Select(other.id.clone())).await;
     assert_activity_clock(&app, true).await;
-    other.running.store(false, Ordering::Release);
-    h.edit(&other.id, |s| s.unchecked_completion = true)
-        .unwrap();
+    h.stop(&other.id);
+    db.execute_batch("ROLLBACK").unwrap();
+    settle_turns(&h).await;
     dispatch(&mut app, Message::Changed).await;
+    assert_eq!(sidebar_status(&app, &other.id), SessionStatus::Idle);
+    assert_activity_clock(&app, false).await;
     assert!(sidebar(&app).contains("Background task"));
 }

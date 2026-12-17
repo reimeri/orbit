@@ -11,15 +11,15 @@ pub(super) struct Recovery {
 }
 impl Recovery {
     fn notice(&mut self, conversation: &Conversation, message: String) {
-        let mut session = conversation.state.lock().expect("session lock");
-        if let Some(id) = &self.notice {
-            session.entries.by_id_mut(id).expect("recovery notice").text = message;
-        } else {
-            let entry = Entry::new(EntryKind::Notice, message);
-            self.notice = Some(entry.id.clone());
-            session.entries.push(entry);
-        }
-        conversation.changed();
+        conversation.edit(|session| {
+            if let Some(id) = &self.notice {
+                session.entries.by_id_mut(id).expect("recovery notice").text = message;
+            } else {
+                let entry = Entry::new(EntryKind::Notice, message);
+                self.notice = Some(entry.id.clone());
+                session.entries.push(entry);
+            }
+        });
     }
 
     pub(super) async fn retry(
@@ -39,7 +39,7 @@ impl Recovery {
             conversation,
             format!("Retrying… ({}/{MAX_RECOVERIES})", self.attempts),
         );
-        conversation.set_status(ConversationStatus::Connecting);
+        conversation.update(|s| s.progress(ConversationStatus::Connecting));
         conversation.save_async().await?;
         tokio::select! {
             _ = cancel.cancelled() => bail!("Turn cancelled"),
@@ -78,35 +78,18 @@ impl Harness {
         cancel: &CancellationToken,
         recovery: &mut Recovery,
     ) -> Result<(Response, Option<String>)> {
-        conversation
-            .state
-            .lock()
-            .expect("session lock")
-            .in_progress_response = Some(InProgressResponse::default());
+        conversation.edit(|s| s.in_progress_response = Some(InProgressResponse::default()));
         let work_cancel = cancel.child_token();
         let (items, mut received) = tokio::sync::mpsc::unbounded_channel();
         let emit = |delta| match delta {
             Delta::OutputItem { index, item } => {
                 if item["type"] == "message" && item["phase"] == "commentary" {
-                    let session = conversation.state.lock().expect("session lock");
-                    let progress = session
-                        .in_progress_response
-                        .as_ref()
-                        .expect("active response");
-                    let row = item["id"]
-                        .as_str()
-                        .and_then(|id| progress.text_rows.get(id));
-                    let mut status = conversation.status.lock().expect("status lock");
-                    if matches!(&*status, ConversationStatus::Writing(id) if Some(id) == row) {
-                        *status = ConversationStatus::Thinking;
-                        conversation.changed();
-                    }
+                    conversation.update(|state| state.commentary_done(item["id"].as_str()));
                 }
                 items.send((index, item)).expect("live response consumer");
             }
             Delta::Retrying(status) => {
-                conversation.set_status(ConversationStatus::Retrying(status));
-                conversation.changed();
+                conversation.update(|state| state.progress(ConversationStatus::Retrying(status)));
             }
             Delta::Text {
                 id,
@@ -139,28 +122,23 @@ impl Harness {
                     _ = cancel.cancelled() => bail!("Turn cancelled"),
                     result = &mut request, if response.is_none() => {
                         let completed = result?;
-                        let last_answer = {
-                            let mut session = conversation.state.lock().expect("session lock");
+                        let last_answer = conversation.update(|state| {
+                            state.record_response(snapshot, &completed);
+                            let session = state.session();
                             let progress = session.in_progress_response.as_mut().expect("active response");
                             while let Ok((index, item)) = received.try_recv() {
                                 progress.items.insert(index, item);
                             }
-                            conversation.turn_usage.lock().expect("turn usage lock")
-                                .record_response(&completed);
-                            session.usage.record_response(completed.usage.clone());
                             if crate::provider::handled_request(&completed.output) {
                                 session.unanswered_submissions.clear();
                             }
-                            conversation.pending_activity.lock().expect("activity lock")
-                                .push(crate::store::activity::Sample::new(snapshot, &completed));
-                            let answer = reconcile_text(&mut session, &completed.output);
-                            if let Some(id) = &answer {
-                                conversation.set_status(ConversationStatus::Writing(id.clone()));
-                            }
+                            let answer = reconcile_text(session, &completed.output);
                             session.record_reasoning_drops(&completed.reasoning_drops);
-                            conversation.changed();
+                            if let Some(id) = &answer {
+                                state.progress(ConversationStatus::Writing(id.clone()));
+                            }
                             answer
-                        };
+                        });
                         response = Some((completed, last_answer));
                         conversation.save_async().await?;
                     }
@@ -179,10 +157,7 @@ impl Harness {
                     }
                 }
                 while active.is_none() {
-                    let item = conversation
-                        .state
-                        .lock()
-                        .expect("session lock")
+                    let item = conversation.session()
                         .in_progress_response
                         .as_ref()
                         .expect("active response")
@@ -224,7 +199,7 @@ impl Harness {
             }
             if let Some(work) = active {
                 let started = {
-                    let session = conversation.state.lock().expect("session lock");
+                    let session = conversation.session();
                     let call = &session
                         .in_progress_response
                         .as_ref()
@@ -246,60 +221,62 @@ impl Harness {
                 }
             }
             if dropped && !cancel.is_cancelled() {
-                let mut session = conversation.state.lock().expect("session lock");
-                let progress = session
-                    .in_progress_response
-                    .as_ref()
-                    .expect("active response");
-                let completed_ids: HashSet<_> = progress
-                    .items
-                    .values()
-                    .filter_map(|item| {
-                        progress
-                            .text_rows
-                            .get(item["id"].as_str()?)
-                            .map(String::as_str)
-                    })
-                    .collect();
-                let partial: Vec<_> = session
-                    .entries
-                    .range(snapshot.entries.len())
-                    .filter(|e| {
-                        (matches!(e.kind, EntryKind::Reply { .. } | EntryKind::Reasoning))
-                            && !completed_ids.contains(e.id.as_str())
-                    })
-                    .map(|e| e.id.clone())
-                    .collect();
-                let pending: Vec<_> = progress
-                    .items
-                    .iter()
-                    .filter(|(index, item)| {
-                        is_tool_call(item) && !progress.results.contains_key(index)
-                    })
-                    .map(|(i, item)| (*i, item.clone()))
-                    .collect();
-                for id in partial {
-                    let entry = session.entries.by_id_mut(&id).expect("partial entry");
-                    entry.kind = EntryKind::Notice;
-                    entry
-                        .text
-                        .insert_str(0, "Interrupted partial output (not sent on retry):\n");
-                }
-                for (index, item) in pending {
-                    let id = item["call_id"].as_str().expect("validated call");
-                    if session.entries.by_id(id).is_some() {
-                        bail!(
-                            "Response interrupted during tool {id}. Its outcome is unknown. Inspect its effects before continuing."
-                        );
+                conversation.edit(|session| -> Result<()> {
+                    let progress = session
+                        .in_progress_response
+                        .as_ref()
+                        .expect("active response");
+                    let completed_ids: HashSet<_> = progress
+                        .items
+                        .values()
+                        .filter_map(|item| {
+                            progress
+                                .text_rows
+                                .get(item["id"].as_str()?)
+                                .map(String::as_str)
+                        })
+                        .collect();
+                    let partial: Vec<_> = session
+                        .entries
+                        .range(snapshot.entries.len())
+                        .filter(|e| {
+                            (matches!(e.kind, EntryKind::Reply { .. } | EntryKind::Reasoning))
+                                && !completed_ids.contains(e.id.as_str())
+                        })
+                        .map(|e| e.id.clone())
+                        .collect();
+                    let pending: Vec<_> = progress
+                        .items
+                        .iter()
+                        .filter(|(index, item)| {
+                            is_tool_call(item) && !progress.results.contains_key(index)
+                        })
+                        .map(|(i, item)| (*i, item.clone()))
+                        .collect();
+                    for id in partial {
+                        let entry = session.entries.by_id_mut(&id).expect("partial entry");
+                        entry.kind = EntryKind::Notice;
+                        entry
+                            .text
+                            .insert_str(0, "Interrupted partial output (not sent on retry):\n");
                     }
-                    let kind = if item["type"] == "custom_tool_call" {
-                        "custom_tool_call_output"
-                    } else {
-                        "function_call_output"
-                    };
-                    session.in_progress_response.as_mut().expect("active response").results.insert(index,
-                        json!({"type":kind, "call_id":id, "output":"Not executed: the response was interrupted before this call was dispatched."}));
-                }
+                    for (index, item) in pending {
+                        let id = item["call_id"].as_str().expect("validated call");
+                        if session.entries.by_id(id).is_some() {
+                            bail!(
+                                "Response interrupted during tool {id}. Its outcome is unknown. Inspect its effects before continuing."
+                            );
+                        }
+                        let kind = if item["type"] == "custom_tool_call" {
+                            "custom_tool_call_output"
+                        } else {
+                            "function_call_output"
+                        };
+                        session.in_progress_response.as_mut().expect("active response").results.insert(index,
+                            json!({"type":kind, "call_id":id, "output":"Not executed: the response was interrupted before this call was dispatched."}));
+                    }
+                    Ok(())
+                })?;
             }
         }
         result
@@ -310,38 +287,39 @@ fn record_text(conversation: &Conversation, wire: &str, text: String, reasoning:
     if text.is_empty() {
         return;
     }
-    let mut session = conversation.state.lock().expect("session lock");
-    let id = response_row(&mut session, wire);
-    conversation.set_status(if reasoning {
-        ConversationStatus::Thinking
-    } else {
-        ConversationStatus::Writing(id.clone())
-    });
-    if let Some(entry) = session.entries.by_id_mut(&id) {
-        entry.text.push_str(&text);
-    } else {
-        session.entries.push(Entry {
-            id,
-            text,
-            kind: if reasoning {
-                EntryKind::Reasoning
-            } else {
-                EntryKind::Reply { final_at: None }
-            },
+    conversation.update(|state| {
+        let id = response_row(state.session(), wire);
+        state.progress(if reasoning {
+            ConversationStatus::Thinking
+        } else {
+            ConversationStatus::Writing(id.clone())
         });
-    }
-    conversation.changed();
+        let session = state.session();
+        if let Some(entry) = session.entries.by_id_mut(&id) {
+            entry.text.push_str(&text);
+        } else {
+            session.entries.push(Entry {
+                id,
+                text,
+                kind: if reasoning {
+                    EntryKind::Reasoning
+                } else {
+                    EntryKind::Reply { final_at: None }
+                },
+            });
+        }
+    });
 }
 
 fn record_item(conversation: &Conversation, index: usize, item: Value) {
-    let mut session = conversation.state.lock().expect("session lock");
-    session
-        .in_progress_response
-        .as_mut()
-        .expect("active response")
-        .items
-        .insert(index, item);
-    conversation.changed();
+    conversation.edit(|session| {
+        session
+            .in_progress_response
+            .as_mut()
+            .expect("active response")
+            .items
+            .insert(index, item);
+    });
 }
 
 async fn execute_call(
@@ -372,9 +350,9 @@ async fn execute_call(
     } else {
         name.clone()
     };
-    conversation.set_status(ConversationStatus::RunningTool(label.clone()));
-    let deadline = {
-        let mut session = conversation.state.lock().expect("session lock");
+    let deadline = conversation.update(|state| {
+        state.progress(ConversationStatus::RunningTool(label.clone()));
+        let session = state.session();
         session.entries.push(Entry {
             id: call_id.clone(),
             text: String::new(),
@@ -391,9 +369,8 @@ async fn execute_call(
                 web: None,
             },
         });
-        conversation.changed();
         session.persistent_deadline
-    };
+    });
     conversation.save_async().await?;
     let result = if deadline.is_some_and(|end| chrono::Utc::now() >= end) {
         Err(anyhow::anyhow!("Not executed: Persistent deadline reached"))
@@ -415,8 +392,11 @@ async fn execute_call(
         output.failed = true;
         output
     });
-    {
-        let mut session = conversation.state.lock().expect("session lock");
+    let summary = output.summary();
+    let media_items = output.media();
+    let history = json!({"type":if custom { "custom_tool_call_output" } else { "function_call_output" },
+                "call_id":call_id,"output":output.history()});
+    conversation.edit(|session| {
         let entry = session
             .entries
             .by_id_mut(&call_id)
@@ -434,14 +414,16 @@ async fn execute_call(
         };
         *failed = output.failed;
         *cell_id = output.cell_id.clone();
-        *result = output.summary();
-        *media = output.media();
+        *result = summary;
+        *media = media_items;
         *complete = true;
-        session.in_progress_response.as_mut().expect("active response").results.insert(index,
-            json!({"type":if custom { "custom_tool_call_output" } else { "function_call_output" },
-                "call_id":call_id,"output":output.history()}));
-        conversation.changed();
-    }
+        session
+            .in_progress_response
+            .as_mut()
+            .expect("active response")
+            .results
+            .insert(index, history);
+    });
     conversation.save_async().await?;
     Ok(())
 }

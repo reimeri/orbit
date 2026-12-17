@@ -72,7 +72,7 @@ impl App {
     fn working_row(&self, session: &Session) -> Option<ActivityRow> {
         let index = session.entries.len().checked_sub(1)?;
         let tail = &session.entries[index];
-        let waiting = match &self.current_status {
+        let waiting = match &self.current_session.as_ref()?.status {
             ConversationStatus::Connecting
             | ConversationStatus::Thinking
             | ConversationStatus::RunningTool(_)

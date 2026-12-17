@@ -22,6 +22,23 @@ mod worktree_handoff;
 
 use super::*;
 
+async fn settle_turns(h: &Harness) {
+    let mut changes = h.subscribe();
+    while h.all().iter().any(|c| c.is_turn_active()) {
+        changes.changed().await.unwrap();
+    }
+}
+
+fn snapshot(session: Session) -> ConversationSnapshot {
+    ConversationSnapshot {
+        session: Arc::new(session),
+        revision: 0,
+        activity: Activity::Idle,
+        status: ConversationStatus::Ready,
+        turn_usage: Default::default(),
+    }
+}
+
 pub(super) fn app() -> App {
     App::new(crate::Launch::Smoke, Arc::new(AtomicBool::new(false))).0
 }

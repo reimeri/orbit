@@ -1,7 +1,6 @@
 use super::*;
 use crate::session_wave;
 use iced::widget::column;
-use orbit_core::agent::ConversationStatus;
 
 #[derive(Clone)]
 pub(super) enum SidebarRow {
@@ -119,21 +118,13 @@ impl App {
         0.
     }
 
-    fn session_status(
-        &self,
-        s: &SessionSummary,
-        resident: Option<&orbit_core::agent::Conversation>,
-    ) -> SessionStatus {
+    fn session_status(&self, s: &SessionSummary) -> SessionStatus {
         let children = self.child_statuses.get(&s.id).copied().unwrap_or_default();
         if s.has_async_question {
             SessionStatus::Question
-        } else if resident.is_some_and(|c| c.is_turn_active()) || children.running > 0 {
+        } else if self.active_turns.contains(&s.id) || children.running > 0 {
             SessionStatus::Working
-        } else if children.needs_attention
-            || s.interrupted
-            || s.needs_attention
-            || resident.is_some_and(|c| c.status() == ConversationStatus::NeedsAttention)
-        {
+        } else if children.needs_attention || s.interrupted || s.needs_attention {
             SessionStatus::Error
         } else if s.unchecked_completion {
             SessionStatus::Unchecked
@@ -143,12 +134,6 @@ impl App {
     }
 
     pub(super) fn prepare_sidebar(&mut self) {
-        let residents: HashMap<_, _> = self
-            .harness
-            .iter()
-            .flat_map(|h| h.all())
-            .map(|c| (c.id.clone(), c))
-            .collect();
         let mut index = Index::default();
         index.keys.resize(self.sessions.len(), 0);
         for (i, s) in self.sessions.iter().enumerate() {
@@ -168,7 +153,7 @@ impl App {
                 index.collapsed[CollapsedSection::from_filing(filing.kind) as usize].push(i);
                 continue;
             }
-            let status = self.session_status(s, residents.get(&s.id).map(Arc::as_ref));
+            let status = self.session_status(s);
             if status == SessionStatus::Working && self.catalog.settings.hide_working_sessions {
                 index.collapsed[CollapsedSection::Working as usize].push(i);
             } else {

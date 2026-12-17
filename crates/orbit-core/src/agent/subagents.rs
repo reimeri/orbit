@@ -207,10 +207,14 @@ impl Family {
     }
 }
 
-type AssignmentResult = (Option<String>, Option<String>);
+pub(crate) struct Completion {
+    pub run: RunInfo,
+    pub text: Option<String>,
+    pub error: Option<String>,
+}
 
 pub(super) struct Coordinator {
-    unsaved: HashMap<String, AssignmentResult>,
+    unsaved: HashMap<String, Arc<Completion>>,
     pub parent_stopped: bool,
 }
 impl Coordinator {
@@ -460,7 +464,7 @@ impl Harness {
             bail!("Parent stopped; no child was started");
         }
         let owner = self.load(parent)?;
-        let snapshot = owner.snapshot();
+        let snapshot = owner.session();
         if snapshot.child.is_some() {
             bail!("Subagents cannot delegate");
         }
@@ -475,8 +479,8 @@ impl Harness {
             .as_deref()
             .map(|session| self.load(session))
             .transpose()?;
-        let mut session = if let Some(child) = &existing {
-            let snapshot = child.snapshot();
+        let session_id = if let Some(child) = &existing {
+            let snapshot = child.session();
             if snapshot.child.as_ref()
                 != Some(&Child {
                     parent_id: parent.into(),
@@ -493,31 +497,20 @@ impl Harness {
             {
                 bail!("Child is busy. Wait for its current assignment before continuing it.");
             }
-            snapshot
+            child.id.clone()
         } else {
-            let mut session = Session::new(snapshot.project, &settings);
-            session.child = Some(Child {
-                parent_id: parent.into(),
-                profile: args.profile,
-            });
-            session
+            id()
         };
         let configuration = &settings.subagents[&args.profile];
-        session.model.clone_from(&configuration.model);
-        session.effort.clone_from(&configuration.effort);
-        session.fast = configuration.fast;
         let title = args
             .title
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
                 crate::store::title_excerpt(&args.task, 80).expect("validated nonblank task")
             });
-        session.title = title.clone();
-        session.consume_pending();
-        session.unanswered_submissions.clear();
         let run = RunInfo {
             run_id: id(),
-            session_id: session.id.clone(),
+            session_id: session_id.clone(),
             parent_id: parent.into(),
             request_id: request.into(),
             profile: args.profile,
@@ -529,7 +522,7 @@ impl Harness {
                     .read_connection()?
                     .query_row(
                         "SELECT COUNT(*) + 1 FROM subagent_runs WHERE session=?1",
-                        [&session.id],
+                        [&session_id],
                         |row| row.get::<_, i64>(0),
                     )?
                     .try_into()?
@@ -541,33 +534,47 @@ impl Harness {
             notified: false,
             attention_acknowledged: false,
         };
-        session.accept_submission(run.run_id.clone(), args.task.into(), false);
+        let assign = |s: &mut Session| {
+            s.model.clone_from(&configuration.model);
+            s.effort.clone_from(&configuration.effort);
+            s.fast = configuration.fast;
+            s.title.clone_from(&run.title);
+            s.consume_pending();
+            s.unanswered_submissions.clear();
+            s.accept_submission_at(
+                run.run_id.clone(),
+                args.task.clone().into(),
+                false,
+                run.started,
+                None,
+            );
+        };
         if let Some(child) = &existing {
-            let mut saved = child.persisted.background();
-            self.store.save_session_transaction(
-                saved.as_ref(),
-                &session,
-                crate::store::Checkpoint::StartRun(&run),
-                Priority::Background,
-            )?;
-            *child.state.lock().expect("session lock") = session.clone();
-            *saved = Some(session);
-            child.changed();
+            child
+                .writer(Priority::Background)
+                .commit(Checkpoint::StartRun(&run), assign)?;
         } else {
+            let mut session = Session::new(snapshot.project.clone(), &settings);
+            session.id = session_id;
+            session.child = Some(Child {
+                parent_id: parent.into(),
+                profile: args.profile,
+            });
+            assign(&mut session);
             let body = self.load_gate(&session.id);
             let _publishing = body.lock().expect("loading lock");
             self.store.save_session_transaction(
                 None,
                 &session,
-                crate::store::Checkpoint::StartRun(&run),
+                Checkpoint::StartRun(&run),
+                &[],
                 Priority::Background,
             )?;
             self.make_conversation(session, true);
         }
         self.record_run(run.clone());
         self.start_inner(self.load(&run.session_id)?, settings)?;
-        self.catalog_revision.fetch_add(1, Ordering::Release);
-        self.changes.send_replace(());
+        self.catalog_changed();
         Ok(run)
     }
     fn wait_subagent(
@@ -595,7 +602,9 @@ impl Harness {
                         for run in runs {
                             let mut result = json!({"run_id":run.run_id,"session_id":run.session_id,"status":run.status});
                             if run.status != RunStatus::Running {
-                                let (text,error) = if let Some(result) = coordinator.unsaved.get(&run.run_id).cloned() { result } else {
+                                let (text,error) = if let Some(result) = coordinator.unsaved.get(&run.run_id) {
+                                    (result.text.clone(), result.error.clone())
+                                } else {
                                     if reader.is_none() { reader = Some(self.store.read_connection()?); }
                                     reader.as_ref().expect("reader").query_row("SELECT result,error FROM subagent_runs WHERE id=?1",[&run.run_id],|r| Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<String>>(1)?)))?
                                 };
@@ -618,32 +627,22 @@ impl Harness {
     pub(super) fn finish_assignment(
         self: &Arc<Self>,
         child: &Arc<Conversation>,
+        mut writer: conversation::Writer<'_>,
         result: Result<String>,
         cancelled: bool,
-        generation: u64,
-    ) -> Result<()> {
+    ) {
         let parent = child
-            .state
-            .lock()
-            .expect("session lock")
+            .session()
             .child
             .as_ref()
             .expect("child assignment")
             .parent_id
             .clone();
-        let (_library, family) = self.admit(&parent);
-        let mut coordinator = family.lock().expect("family lifecycle");
-        let _finishing = scopeguard::guard(&child.finishing, |flag| {
-            flag.store(false, Ordering::Release)
-        });
-        let Some(mut run) = self
+        let mut run = self
             .run_index()
             .latest_run(&parent, &child.id)
-            .filter(|r| r.status == RunStatus::Running)
-            .cloned()
-        else {
-            return Ok(());
-        };
+            .expect("running child assignment")
+            .clone();
         let (text, error) = if cancelled {
             run.status = RunStatus::Cancelled;
             (
@@ -663,64 +662,40 @@ impl Harness {
             }
         };
         run.finished = Some(now());
-        self.record_run(run.clone());
-        coordinator
-            .unsaved
-            .insert(run.run_id.clone(), (text, error));
+        let completion = Arc::new(Completion { run, text, error });
+        let checkpoint = writer.finish_run(completion.clone());
+        drop(writer);
+        let (_library, family) = self.admit(&parent);
+        let mut coordinator = family.lock().expect("family lifecycle");
+        self.record_run(completion.run.clone());
+        if checkpoint.is_err() {
+            coordinator
+                .unsaved
+                .insert(completion.run.run_id.clone(), completion);
+        }
         let delivered = (|| {
-            self.retry_results(&mut coordinator, &parent, Priority::Background)?;
-            self.deliver_notices(&mut coordinator, &run.parent_id, Priority::Background)?;
+            checkpoint?;
+            self.retry_results(&mut coordinator, Priority::Background)?;
+            self.deliver_notices(&mut coordinator, &parent, Priority::Background)?;
             if !coordinator.parent_stopped {
-                let parent = self.load(&run.parent_id)?;
+                let parent = self.load(&parent)?;
                 let settings = self.store.load_catalog()?.settings;
                 self.start_inner(parent, settings)?;
             }
             Ok::<_, anyhow::Error>(())
         })();
-        if let Err(error) = &delivered {
-            let mut state = child.state.lock().expect("session lock");
-            state.entries.push(Entry::new(EntryKind::Notice, format!("Could not save/deliver subagent completion: {error:#}. Result retained in memory; fix storage and retry saving before quitting.")));
-            if child.turn_generation.load(Ordering::Acquire) == generation {
-                child.set_status(ConversationStatus::NeedsAttention);
-            }
-            drop(state);
-            child.changed();
-            let _ = child.save_with_priority(Priority::Background);
-        }
-        delivered
+        child.finish_child(delivered);
     }
     pub(super) fn retry_results(
         &self,
         coordinator: &mut Coordinator,
-        parent: &str,
         priority: Priority,
     ) -> Result<()> {
-        if coordinator.unsaved.is_empty() {
-            return Ok(());
-        }
-        let prepared: Vec<_> = {
-            let index = self.run_index();
-            coordinator
-                .unsaved
-                .iter()
-                .map(|(id, (text, error))| {
-                    let metadata =
-                        serde_json::to_string(index.run(parent, id).expect("unsaved assignment"))?;
-                    Ok((id.as_str(), metadata, text.as_deref(), error.as_deref()))
-                })
-                .collect::<Result<_>>()?
-        };
-        let mut db = self.store.writer(priority);
-        let tx = db.transaction()?;
-        {
-            let mut update = tx.prepare_cached(
-                "UPDATE subagent_runs SET metadata=?2,result=?3,error=?4 WHERE id=?1",
-            )?;
-            for (id, metadata, text, error) in prepared {
-                update.execute(params![id, metadata, text, error])?;
+        for completion in coordinator.unsaved.values() {
+            if let Some(child) = self.get(&completion.run.session_id) {
+                child.writer(priority).retry_completion()?;
             }
         }
-        tx.commit()?;
         coordinator.unsaved.clear();
         Ok(())
     }
@@ -731,7 +706,7 @@ impl Harness {
             let family = self.family(&parent);
             let mut coordinator = family.lock().expect("family lifecycle");
             if let Err(error) = self
-                .retry_results(&mut coordinator, &parent, Priority::Foreground)
+                .retry_results(&mut coordinator, Priority::Foreground)
                 .and_then(|()| {
                     self.deliver_notices(&mut coordinator, &parent, Priority::Foreground)
                 })
@@ -762,9 +737,11 @@ impl Harness {
             return Ok(());
         }
         let conversation = self.load(parent)?;
-        let mut saved = conversation.persisted.lock(priority);
-        {
-            let mut state = conversation.state.lock().expect("session lock");
+        for run in &mut runs {
+            run.notified = true;
+        }
+        crate::send_trace::phase("child notice checkpoint");
+        conversation.writer(priority).commit(Checkpoint::DeliverNotices(&runs), |state| {
             for run in &runs {
                 let notice_id = format!("subagent-{}", run.run_id);
                 if state.entries.by_id(&notice_id).is_none() {
@@ -777,7 +754,6 @@ impl Harness {
                         run.run_id
                     );
                     state.subagent_notices.push(text.clone());
-                    conversation.submissions.fetch_add(1, Ordering::Release);
                     state.entries.push(Entry {
                         id: notice_id,
                         kind: EntryKind::Notice,
@@ -785,18 +761,12 @@ impl Harness {
                     });
                 }
             }
-        }
-        for run in &mut runs {
-            run.notified = true;
-        }
-        crate::send_trace::phase("child notice checkpoint");
-        conversation.save_locked_with(&mut saved, priority, &runs)?;
+        })?;
         let mut index = self.run_index();
         for run in runs {
             index.record(run);
         }
         drop(index);
-        conversation.changed();
         Ok(())
     }
 }

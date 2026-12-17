@@ -810,13 +810,11 @@ impl From<&Session> for SessionSummary {
 }
 
 pub(crate) enum Checkpoint<'a> {
-    Save(&'a [activity::Sample]),
+    Save,
     ConsumeDraft,
     StartRun(&'a crate::agent::subagents::RunInfo),
-    DeliverNotices(
-        &'a [activity::Sample],
-        &'a [crate::agent::subagents::RunInfo],
-    ),
+    FinishRun(&'a crate::agent::subagents::Completion),
+    DeliverNotices(&'a [crate::agent::subagents::RunInfo]),
 }
 
 #[derive(Debug)]
@@ -1139,6 +1137,7 @@ impl Store {
             None,
             session,
             Checkpoint::ConsumeDraft,
+            &[],
             Priority::Foreground,
         )
     }
@@ -1146,13 +1145,14 @@ impl Store {
         self.save_changes(None, session)
     }
     pub fn save_changes(&self, before: Option<&Session>, session: &Session) -> Result<()> {
-        self.save_session_transaction(before, session, Checkpoint::Save(&[]), Priority::Foreground)
+        self.save_session_transaction(before, session, Checkpoint::Save, &[], Priority::Foreground)
     }
     pub(crate) fn save_session_transaction(
         &self,
         before: Option<&Session>,
         session: &Session,
         checkpoint: Checkpoint<'_>,
+        samples: &[activity::Sample],
         priority: Priority,
     ) -> Result<()> {
         Uuid::parse_str(&session.id)?;
@@ -1165,16 +1165,18 @@ impl Store {
             Checkpoint::StartRun(run) => Some((run, serde_json::to_string(run)?)),
             _ => None,
         };
+        let finish_run = match checkpoint {
+            Checkpoint::FinishRun(completion) => {
+                Some((completion, serde_json::to_string(&completion.run)?))
+            }
+            _ => None,
+        };
         let delivered_runs: Vec<(&str, String)> = match checkpoint {
-            Checkpoint::DeliverNotices(_, runs) => runs
+            Checkpoint::DeliverNotices(runs) => runs
                 .iter()
                 .map(|run| Ok((run.run_id.as_str(), serde_json::to_string(run)?)))
                 .collect::<Result<_>>()?,
             _ => Vec::new(),
-        };
-        let samples = match checkpoint {
-            Checkpoint::Save(samples) | Checkpoint::DeliverNotices(samples, _) => samples,
-            Checkpoint::ConsumeDraft | Checkpoint::StartRun(_) => &[],
         };
         crate::send_trace::phase("database mutex");
         let mut db = self.writer(priority);
@@ -1187,6 +1189,17 @@ impl Store {
         forks::write(&tx, &session.id, &forks)?;
         if let Some((run, metadata)) = &start_run {
             tx.execute("INSERT INTO subagent_runs (id,parent,session,request,metadata) VALUES (?1,?2,?3,?4,?5)", params![run.run_id,run.parent_id,run.session_id,run.request_id,metadata])?;
+        }
+        if let Some((completion, metadata)) = finish_run {
+            tx.execute(
+                "UPDATE subagent_runs SET metadata=?2,result=?3,error=?4 WHERE id=?1",
+                params![
+                    completion.run.run_id,
+                    metadata,
+                    completion.text,
+                    completion.error
+                ],
+            )?;
         }
         for sample in samples {
             sample.insert(&tx)?;

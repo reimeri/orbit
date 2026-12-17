@@ -137,6 +137,32 @@ async fn child_navigation_preserves_parent_draft_scroll_and_disables_child_edits
 }
 
 #[tokio::test]
+async fn failed_switch_refreshes_the_retained_session_after_a_missed_update() {
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, root).await;
+    let id = app.selected.clone().unwrap();
+    type_message(&mut app, "unsent").await;
+    let switch = app.update(Message::Select(orbit_core::store::id()));
+    app.harness
+        .as_ref()
+        .unwrap()
+        .edit(&id, |s| {
+            s.entries.push(Entry::new(
+                EntryKind::Reply { final_at: None },
+                "Updated reply",
+            ));
+        })
+        .unwrap();
+    dispatch(&mut app, Message::Changed).await;
+    drain(&mut app, switch).await;
+    assert!(app.error.is_some());
+    assert_eq!(app.selected.as_ref(), Some(&id));
+    assert_eq!(app.current().unwrap().entries[0].text, "Updated reply");
+    assert_eq!(app.editor.text(), "unsent");
+}
+
+#[tokio::test]
 async fn clean_cold_switch_does_not_wait_for_a_database_writer() {
     use iced::futures::StreamExt;
     let mut app = app();

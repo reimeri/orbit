@@ -30,6 +30,30 @@ undo newer edits.
   results, cell IDs and JS store values can outlive an in-memory transcript.
   A delayed import still belongs to the draft that requested it.
 
+## One owner per conversation
+
+The [conversation](../../crates/orbit-core/src/agent/conversation.rs) owns
+the session, turn phase, cancellation and usage together. The UI reads a
+revision, transcript and execution status from one immutable snapshot.
+Streaming can continue while an older snapshot is displayed or saved.
+
+A turn can be stopping or finishing without being idle. A start requested
+during either phase waits for the previous checkpoint and bookkeeping;
+another Stop cancels the queued restart. The worker doesn't wait for a
+save while holding the live state, and a queued start doesn't block its
+caller. Manual compaction is exclusive rather than a new agent turn.
+
+The per-conversation writer orders saves and remembers the last successful
+snapshot. For changes that require durable acceptance, it writes a candidate
+first. If the live session advanced during the write, it applies just the
+accepted edit to the newer session. Ordinary draft edits can appear before
+their save completes and remain available for retry on failure.
+
+A child’s final transcript and assignment result commit together. Otherwise
+a crash could leave a completed answer in the transcript but report an
+interrupted assignment to its parent. Delivering the notice to the parent
+is a separate step that can be retried without running the child again.
+
 ## Concurrency in the current implementation
 
 When nested, locks in [the agent](../../crates/orbit-core/src/agent.rs) follow

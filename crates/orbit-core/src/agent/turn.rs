@@ -7,12 +7,7 @@ impl Harness {
         let mut coordinator = family.lock().expect("family lifecycle");
         let conversation = self.load(id)?;
         anyhow::ensure!(
-            conversation
-                .state
-                .lock()
-                .expect("session lock")
-                .child
-                .is_none(),
+            conversation.session().child.is_none(),
             "Start child assignments through their parent"
         );
         self.start_inner(conversation, settings)?;
@@ -26,57 +21,20 @@ impl Harness {
         settings: Settings,
     ) -> Result<()> {
         crate::send_trace::phase("turn start");
-        anyhow::ensure!(
-            !conversation.is_manually_compacting(),
-            "Wait for compaction to finish before starting a turn"
-        );
-        self.start_turn(conversation, settings);
+        if let Some(turn) = conversation.start(settings)? {
+            self.launch_turn(conversation, turn);
+        }
         Ok(())
     }
 
-    pub(super) fn start_turn(
-        self: &Arc<Self>,
-        conversation: Arc<Conversation>,
-        settings: Settings,
-    ) {
-        *conversation.last_settings.lock().expect("settings lock") = settings.clone();
-        let (cancel, after_stop, is_child, generation) = {
-            let mut state = conversation.state.lock().expect("session lock");
-            if conversation.is_running() {
-                if conversation
-                    .cancel
-                    .lock()
-                    .expect("cancel lock")
-                    .is_cancelled()
-                {
-                    conversation
-                        .restart_after_stop
-                        .store(true, Ordering::Release);
-                }
-                return;
-            }
-            conversation
-                .restart_after_stop
-                .store(false, Ordering::Release);
-            let cancel = CancellationToken::new();
-            let after_stop = std::mem::replace(
-                &mut *conversation.cancel.lock().expect("cancel lock"),
-                cancel.clone(),
-            )
-            .is_cancelled();
-            *conversation.turn_usage.lock().expect("turn usage lock") = TurnUsage::default();
-            conversation.set_status(ConversationStatus::Connecting);
-            let generation = conversation.turn_generation.fetch_add(1, Ordering::AcqRel) + 1;
-            state.reconcile_model(&settings);
-            state.start_budget(chrono::Utc::now());
-            state.unchecked_completion = false;
-            state.filing = None;
-            conversation.running.store(true, Ordering::Release);
-            conversation.notifications.clear_terminal(&conversation.id);
-            (cancel, after_stop, state.child.is_some(), generation)
-        };
-        conversation.changed();
-        self.catalog_revision.fetch_add(1, Ordering::Release);
+    fn launch_turn(self: &Arc<Self>, conversation: Arc<Conversation>, turn: conversation::Turn) {
+        let conversation::Turn {
+            generation,
+            settings,
+            cancel,
+            after_stop,
+            child,
+        } = turn;
         let harness = self.clone();
         let activity = conversation.activity_guard(generation);
         self.runtime
@@ -91,7 +49,7 @@ impl Harness {
                 }
                 let mut recovery = execution::Recovery::default();
                 loop {
-                    let submission = conversation.submissions.load(Ordering::Acquire);
+                    let submission = conversation.submissions();
                     let result =
                         futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
                             harness.run(&conversation, &settings, &cancel, &mut recovery),
@@ -107,70 +65,32 @@ impl Harness {
                         recovery.stopped(&conversation, cancel.is_cancelled());
                     }
                     let c = conversation.clone();
-                    let token = cancel.clone();
-                    let Some((result, save_result)) = tokio::task::spawn_blocking(move || {
-                        c.finish_turn(result, submission, generation, &token)
+                    let h = harness.clone();
+                    let finished = tokio::task::spawn_blocking(move || {
+                        let mut writer = c.writer(Priority::Background);
+                        let Some((result, cancelled)) = c.prepare_finish(result, submission) else {
+                            return false;
+                        };
+                        if child {
+                            h.finish_assignment(&c, writer, result, cancelled);
+                        } else {
+                            if let Err(error) = writer.save() {
+                                c.checkpoint_failed(&error);
+                            }
+                            drop(writer);
+                            let (_library, family) = h.admit(&c.id);
+                            let _coordinator = family.lock().expect("family lifecycle");
+                            if let Some(next) = c.finish_parent(h.active_children(&c.id) != 0) {
+                                h.launch_turn(c, next);
+                            }
+                        }
+                        true
                     })
                     .await
-                    .expect("turn checkpoint worker") else {
-                        continue;
-                    };
-                    if !is_child {
-                        let failed = result.is_err() || save_result.is_err();
-                        let harness = harness.clone();
-                        let conversation = conversation.clone();
-                        let cancel = cancel.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let (_library, family) = harness.admit(&conversation.id);
-                            let _coordinator = family.lock().expect("family lifecycle");
-                            let mut state = conversation.state.lock().expect("session lock");
-                            if conversation.turn_generation.load(Ordering::Acquire) == generation {
-                                if !cancel.is_cancelled() {
-                                    if failed {
-                                        conversation
-                                            .notifications
-                                            .publish(&state, notifications::Kind::Failed);
-                                    } else if state.async_questions.is_empty()
-                                        && harness.active_children(&conversation.id) == 0
-                                    {
-                                        state.unchecked_completion = true;
-                                        state.updated = crate::store::now();
-                                        conversation
-                                            .notifications
-                                            .publish(&state, notifications::Kind::Finished);
-                                    }
-                                }
-                                conversation.finishing.store(false, Ordering::Release);
-                                drop(state);
-                                if conversation
-                                    .restart_after_stop
-                                    .swap(false, Ordering::AcqRel)
-                                {
-                                    let settings = conversation
-                                        .last_settings
-                                        .lock()
-                                        .expect("settings lock")
-                                        .clone();
-                                    harness.start_turn(conversation.clone(), settings);
-                                }
-                            }
-                        })
-                        .await
-                        .expect("parent completion worker");
-                    } else {
-                        let finish_harness = harness.clone();
-                        let child = conversation.clone();
-                        let cancelled = cancel.is_cancelled();
-                        tokio::task::spawn_blocking(move || {
-                            finish_harness.finish_assignment(&child, result, cancelled, generation)
-                        })
-                        .await
-                        .expect("assignment completion worker")
-                        .ok();
+                    .expect("turn checkpoint worker");
+                    if finished {
+                        break;
                     }
-                    harness.catalog_revision.fetch_add(1, Ordering::Release);
-                    conversation.changed();
-                    break;
                 }
                 scopeguard::ScopeGuard::into_inner(activity);
             });
@@ -184,29 +104,7 @@ impl Harness {
             !conversation.is_executing() && self.active_children(id) == 0,
             "Wait for session activity to finish before compacting"
         );
-        let cancel = CancellationToken::new();
-        let generation = {
-            let mut state = conversation.state.lock().expect("session lock");
-            anyhow::ensure!(state.child.is_none(), "Child sessions are read-only");
-            anyhow::ensure!(
-                !state.input.is_empty(),
-                "There is no conversation context to compact yet"
-            );
-            anyhow::ensure!(
-                state.pending_submissions.is_empty() && state.subagent_notices.is_empty(),
-                "Resume the pending work before compacting"
-            );
-            state.reconcile_model(settings);
-            *conversation.cancel.lock().expect("cancel lock") = cancel.clone();
-            let generation = conversation.turn_generation.fetch_add(1, Ordering::AcqRel) + 1;
-            conversation
-                .manual_compaction
-                .store(true, Ordering::Release);
-            conversation.set_status(ConversationStatus::CompactingContext);
-            generation
-        };
-        self.catalog_revision.fetch_add(1, Ordering::Release);
-        conversation.changed();
+        let (generation, cancel) = conversation.begin_compaction(settings)?;
         let harness = self.clone();
         let runtime = self.runtime.as_ref().expect("live runtime");
         let activity = conversation.activity_guard(generation);
@@ -222,41 +120,18 @@ impl Harness {
             .await;
             let mut status = ConversationStatus::Ready;
             if let Err(error) = result {
-                status = if cancel.is_cancelled() {
-                    ConversationStatus::Stopped
-                } else {
-                    ConversationStatus::NeedsAttention
-                };
-                {
-                    let mut state = conversation.state.lock().expect("session lock");
-                    state.needs_attention |= !cancel.is_cancelled();
-                    state.entries.push(error_notice(
-                        &error,
-                        format!("Could not finish manual compaction: {error:#}. The transcript is preserved."),
-                    ));
-                }
+                status = conversation.compaction_failed(&error);
                 if let Err(error) = conversation.save_async().await {
-                    conversation
-                        .state
-                        .lock()
-                        .expect("session lock")
-                        .entries
-                        .push(Entry::new(
+                    conversation.edit(|s| {
+                        s.entries.push(Entry::new(
                             EntryKind::Notice,
                             format!("Could not save session: {error:#}. Keep Orbit open, fix storage, and retry saving."),
                         ));
+                    });
                     status = ConversationStatus::NeedsAttention;
                 }
             }
-            {
-                let _state = conversation.state.lock().expect("session lock");
-                conversation.set_status(status);
-                conversation
-                    .manual_compaction
-                    .store(false, Ordering::Release);
-            }
-            harness.catalog_revision.fetch_add(1, Ordering::Release);
-            conversation.changed();
+            conversation.end_compaction(status);
             scopeguard::ScopeGuard::into_inner(activity);
         });
         Ok(())
@@ -269,11 +144,10 @@ impl Harness {
     ) -> Result<String> {
         let credentials = self.auth.token(None).await?;
         let account = credentials.account_id.or(credentials.email);
-        {
-            let mut s = conversation.state.lock().expect("session lock");
+        let (cwd, profile, persistent) = conversation.edit(|s| {
             if s.context_account != account && s.context_account.is_some() {
                 s.consume_pending();
-                s.input = plaintext_context(&s).into();
+                s.input = plaintext_context(s).into();
                 s.reported_drops = Default::default();
                 s.effort_baseline = None;
                 s.usage.input = 0;
@@ -283,17 +157,13 @@ impl Harness {
                 ));
             }
             s.context_account = account;
-            conversation.changed();
-        }
-        conversation.save_async().await?;
-        let (cwd, profile, persistent) = {
-            let session = conversation.state.lock().expect("session lock");
             (
-                session.project.clone(),
-                session.child.as_ref().map(|child| child.profile),
-                session.effort == crate::models::PERSISTENT,
+                s.project.clone(),
+                s.child.as_ref().map(|child| child.profile),
+                s.effort == crate::models::PERSISTENT,
             )
-        };
+        });
+        conversation.save_async().await?;
         let workspace = cwd.clone();
         let home = self.home.clone();
         let (project_guidance, catalog) = tokio::select! {
@@ -305,8 +175,7 @@ impl Harness {
                 ))
             }) => result.context("Project context worker")??,
         };
-        {
-            let mut s = conversation.state.lock().expect("session lock");
+        conversation.edit(|s| {
             s.prepare_effort();
             if !persistent {
                 crate::project_guidance::Fragment::Clock.apply(&mut s.input, None);
@@ -314,7 +183,7 @@ impl Harness {
             crate::project_guidance::Fragment::Skills.apply(&mut s.input, catalog.as_deref());
             crate::project_guidance::Fragment::Project
                 .apply(&mut s.input, project_guidance.as_deref());
-        }
+        });
         let mut instructions = format!(
             "You are a Codex, an agent based on GPT. You and the user share a workspace: {}. Return a concise explanation of changes and tests.\n",
             cwd.display()
@@ -343,13 +212,11 @@ impl Harness {
         cancel: &CancellationToken,
         recovery: &mut execution::Recovery,
     ) -> Result<(String, Option<String>)> {
-        {
-            let mut s = conversation.state.lock().expect("session lock");
-            repair_calls(&mut s);
+        conversation.edit(|s| {
+            repair_calls(s);
             s.interrupted = true;
             s.needs_attention = false;
-            conversation.changed();
-        }
+        });
         conversation.save_async().await?;
         let instructions = self.prepare_context(conversation, cancel).await?;
         let mut compacted_size = None;
@@ -357,14 +224,12 @@ impl Harness {
             if cancel.is_cancelled() {
                 bail!("Turn cancelled");
             }
-            let snapshot = {
-                let mut s = conversation.state.lock().expect("session lock");
+            let snapshot = conversation.edit(|s| -> Result<_> {
                 s.prepare_effort();
                 s.consume_pending();
                 s.remind_time(chrono::Utc::now())?;
-                conversation.changed();
-                s.clone()
-            };
+                Ok(s.clone())
+            })?;
             conversation.save_async().await?;
             let can_compact = compacted_size.is_none_or(|size| {
                 snapshot
@@ -376,16 +241,14 @@ impl Harness {
                 > settings.context_limit * u64::from(settings.compact_percent) / 100
                 && can_compact
             {
-                conversation.set_status(ConversationStatus::CompactingContext);
-                conversation.changed();
+                conversation.update(|state| state.progress(ConversationStatus::CompactingContext));
                 compacted_size = Some(
                     self.compact_context(conversation, &snapshot, &instructions, cancel)
                         .await?,
                 );
                 continue;
             }
-            conversation.set_status(ConversationStatus::Thinking);
-            conversation.changed();
+            conversation.update(|state| state.progress(ConversationStatus::Thinking));
             let result = self
                 .respond_and_execute(conversation, &snapshot, &instructions, cancel, recovery)
                 .await;
@@ -398,11 +261,7 @@ impl Harness {
                     if crate::provider::FailureKind::Interrupted.matches(&error)
                         && !cancel.is_cancelled() =>
                 {
-                    {
-                        let mut session = conversation.state.lock().expect("session lock");
-                        commit_progress(&mut session);
-                        conversation.changed();
-                    }
+                    conversation.edit(commit_progress);
                     recovery
                         .retry(&self.provider, error, conversation, cancel)
                         .await?;
@@ -411,21 +270,16 @@ impl Harness {
                 Err(error)
                     if crate::provider::FailureKind::ContextLimit.matches(&error)
                         && conversation
-                            .state
-                            .lock()
-                            .expect("session lock")
+                            .session()
                             .in_progress_response
                             .as_ref()
                             .is_some_and(|response| response.items.is_empty())
                         && can_compact =>
                 {
-                    conversation
-                        .state
-                        .lock()
-                        .expect("session lock")
-                        .in_progress_response = None;
-                    conversation.set_status(ConversationStatus::RecoveringContext);
-                    conversation.changed();
+                    conversation.update(|state| {
+                        state.session().in_progress_response = None;
+                        state.progress(ConversationStatus::RecoveringContext);
+                    });
                     compacted_size = Some(
                         self.compact_context(conversation, &snapshot, &instructions, cancel)
                             .await?,
@@ -436,22 +290,14 @@ impl Harness {
             };
             let final_text = crate::provider::final_text(&response.output);
             let has_calls = response.output.iter().any(is_tool_call);
-            {
-                let mut s = conversation.state.lock().expect("session lock");
+            conversation.edit(|s| {
                 s.input.extend(response.output);
                 let progress = s.in_progress_response.take().expect("active response");
                 s.input
                     .extend(progress.results.into_iter().map(|(_, value)| value));
-                conversation.changed();
-            }
+            });
             conversation.save_async().await?;
-            if !has_calls
-                && !conversation
-                    .state
-                    .lock()
-                    .expect("session lock")
-                    .has_pending_input()
-            {
+            if !has_calls && !conversation.session().has_pending_input() {
                 return Ok((final_text, last_answer));
             }
         }
@@ -464,25 +310,15 @@ impl Harness {
         instructions: &str,
         cancel: &CancellationToken,
     ) -> Result<usize> {
-        let manual = conversation.is_manually_compacting();
+        let manual = conversation.manually_compacting();
         let (input, omitted) = self
             .provider
             .compact(snapshot, instructions, cancel, &|response| {
-                let mut session = conversation.state.lock().expect("session lock");
-                session.usage.total_input += response.usage.input;
-                session.usage.total_cached += response.usage.cached;
-                session.usage.total_output += response.usage.output;
-                if !manual {
-                    conversation
-                        .turn_usage
-                        .lock()
-                        .expect("turn usage lock")
-                        .record_response(response);
-                }
+                conversation.update(|state| state.record_compaction(response));
             })
             .await?;
-        let size = {
-            let mut session = conversation.state.lock().expect("session lock");
+        let size = conversation.update(|state| -> Result<_> {
+            let session = state.session();
             anyhow::ensure!(!cancel.is_cancelled(), "Compaction cancelled");
             session.input = input.into();
             session.reported_drops = Default::default();
@@ -518,15 +354,11 @@ impl Harness {
                 ));
             }
             session.entries.push(Entry::new(EntryKind::Notice, notice));
-            conversation.set_status(if manual {
-                ConversationStatus::Ready
-            } else {
-                ConversationStatus::Thinking
-            });
-            session.input.len()
-        };
+            let size = session.input.len();
+            state.installed_compaction();
+            Ok(size)
+        })?;
         conversation.save_async().await?;
-        conversation.changed();
         Ok(size)
     }
 }

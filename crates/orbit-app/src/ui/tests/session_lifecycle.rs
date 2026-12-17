@@ -71,7 +71,7 @@ async fn escape_dismisses_ui_before_stopping_only_the_selected_running_agent() {
     let mut app = app();
     let path = app.smoke_dir.clone().unwrap();
     stored_session(&mut app, path.clone()).await;
-    let h = app.harness.as_ref().unwrap();
+    let h = app.harness.clone().unwrap();
     let selected = h.get(app.selected.as_ref().unwrap()).unwrap();
     let other = h.insert(Session::new(path, &app.catalog.settings));
     let escape = Message::Event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -87,8 +87,12 @@ async fn escape_dismisses_ui_before_stopping_only_the_selected_running_agent() {
     dispatch(&mut app, escape.clone()).await;
     assert_eq!(selected.status(), idle_status);
 
-    selected.running.store(true, Ordering::Release);
-    other.running.store(true, Ordering::Release);
+    let db = rusqlite::Connection::open(h.store.root().join("sessions.sqlite3")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    h.start(&selected.id, Settings::default()).unwrap();
+    h.start(&other.id, Settings::default()).unwrap();
+    let running = selected.status();
+    assert!(selected.is_running() && other.is_running());
 
     app.context_menu = Some(ContextMenu::At(
         MenuTarget::Session(other.id.clone()),
@@ -96,25 +100,25 @@ async fn escape_dismisses_ui_before_stopping_only_the_selected_running_agent() {
     ));
     dispatch(&mut app, escape.clone()).await;
     assert!(app.context_menu.is_none());
-    assert_eq!(selected.status(), idle_status);
+    assert_eq!(selected.status(), running);
 
     app.modal = Some(Modal::AddProject);
     dispatch(&mut app, escape.clone()).await;
     assert!(app.modal.is_none());
-    assert_eq!(selected.status(), idle_status);
+    assert_eq!(selected.status(), running);
 
     dispatch(&mut app, Message::ToggleSearch).await;
     dispatch(&mut app, Message::Search("no matches".into())).await;
     dispatch(&mut app, escape.clone()).await;
     assert!(!app.search_active);
     assert!(app.search.is_empty());
-    assert_eq!(selected.status(), idle_status);
+    assert_eq!(selected.status(), running);
 
     for panel in [RightPanel::Settings, RightPanel::Browser] {
         app.right_panel = Some(panel);
         dispatch(&mut app, escape.clone()).await;
         assert!(app.right_panel.is_none());
-        assert_eq!(selected.status(), idle_status);
+        assert_eq!(selected.status(), running);
     }
 
     let other_status = other.status();
@@ -122,8 +126,9 @@ async fn escape_dismisses_ui_before_stopping_only_the_selected_running_agent() {
     assert_eq!(selected.status(), ConversationStatus::Stopping);
     assert_eq!(other.status(), other_status);
 
-    selected.running.store(false, Ordering::Release);
-    other.running.store(false, Ordering::Release);
+    h.stop(&other.id);
+    db.execute_batch("ROLLBACK").unwrap();
+    settle_turns(&h).await;
 }
 
 #[tokio::test]
@@ -310,14 +315,13 @@ async fn stop_bypasses_a_blocked_sqlite_write_but_not_its_own_send() {
     let root = app.smoke_dir.clone().unwrap();
     stored_session(&mut app, root.clone()).await;
     let h = app.harness.as_ref().unwrap().clone();
-    let other = h.get(app.selected.as_ref().unwrap()).unwrap();
-    other.running.store(true, Ordering::Release);
-    stored_session(&mut app, root).await;
+    let other = h.insert(Session::new(root, &app.catalog.settings));
     let owner = h.get(app.selected.as_ref().unwrap()).unwrap();
     type_message(&mut app, "Durably accepted before Stop").await;
 
     let db = rusqlite::Connection::open(h.store.root().join("sessions.sqlite3")).unwrap();
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    h.start(&other.id, Settings::default()).unwrap();
     let send = app.update(Message::Send(owner.id.clone()));
     let same_stop = app.update(Message::StopAgent(owner.id.clone()));
     dispatch(&mut app, Message::StopAgent(other.id.clone())).await;
@@ -331,7 +335,7 @@ async fn stop_bypasses_a_blocked_sqlite_write_but_not_its_own_send() {
 
     db.execute_batch("ROLLBACK").unwrap();
     drain(&mut app, Task::batch([send, same_stop])).await;
-    other.running.store(false, Ordering::Release);
+    settle_turns(&h).await;
     assert_eq!(
         h.store.load_session(&owner.id).unwrap().entries[0].text,
         "Durably accepted before Stop"

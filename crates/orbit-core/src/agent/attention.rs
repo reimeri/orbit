@@ -9,14 +9,8 @@ pub struct Attention {
 impl Harness {
     pub fn attention(&self, session: &str) -> Option<Attention> {
         let conversation = self.get(session).and_then(|c| {
-            let state = c.state.lock().expect("session lock");
-            let generation = c.turn_generation.load(Ordering::Acquire);
-            let needs_attention = c.loaded.load(Ordering::Acquire)
-                && !c.is_executing()
-                && (state.needs_attention
-                    || state.interrupted
-                    || c.status() == ConversationStatus::NeedsAttention);
-            needs_attention.then(|| (c.clone(), generation, c.attention_pin.clone()))
+            let (generation, pin) = c.attention()?;
+            Some((c, generation, pin))
         });
         let parent = self.family_id(session);
         let ranges = self.run_index().attention_ranges(&parent, session);
@@ -33,7 +27,7 @@ impl Harness {
         let mut coordinator = family.lock().expect("family lifecycle");
         let mut skipped = Vec::new();
         if !attention.ranges.is_empty() {
-            self.retry_results(&mut coordinator, &attention.parent, Priority::Background)?;
+            self.retry_results(&mut coordinator, Priority::Background)?;
             let mut resident = Vec::new();
             {
                 let mut db = self.store.writer(Priority::Background);
@@ -77,8 +71,7 @@ impl Harness {
             index.acknowledged(&attention.parent, &attention.ranges);
             drop(index);
             self.run_changes.send_replace(());
-            self.catalog_revision.fetch_add(1, Ordering::Release);
-            self.changes.send_replace(());
+            self.catalog_changed();
         }
         let result = if skipped.is_empty() {
             Ok(())
@@ -87,23 +80,12 @@ impl Harness {
                 .context(RecoveryHint("Damaged subagent records were preserved. Repair them or restore a backup, then restart Orbit.")))
         };
         if let Some((c, generation, _pin)) = attention.conversation {
-            let mut saved = c.persisted.background();
-            {
-                let mut state = c.state.lock().expect("session lock");
-                if c.turn_generation.load(Ordering::Acquire) != generation
-                    || c.is_executing()
-                    || c.deleted.load(Ordering::Acquire)
-                {
-                    return result;
-                }
-                c.notifications.clear_terminal(&c.id);
-                state.needs_attention = false;
-                state.interrupted = false;
-                c.set_status(ConversationStatus::Ready);
-                self.catalog_revision.fetch_add(1, Ordering::Release);
-                c.changed();
+            let mut writer = c.writer(Priority::Background);
+            if !c.acknowledge(generation) {
+                return result;
             }
-            return match (c.save_locked(&mut saved, Priority::Background), result) {
+            self.catalog_changed();
+            return match (writer.save(), result) {
                 (Ok(()), result) => result,
                 (Err(error), Ok(())) => Err(error),
                 (Err(error), Err(damaged)) => {

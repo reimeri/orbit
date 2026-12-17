@@ -279,10 +279,7 @@ async fn pending_question_prevents_completion_notification_across_a_new_main_tur
         .reply
         .send(answer("Main response ended, but input is still needed"))
         .unwrap();
-    until(f.h.subscribe(), || {
-        !c.is_running() && !c.finishing.load(Ordering::Acquire)
-    })
-    .await;
+    until(f.h.subscribe(), || !c.is_turn_active()).await;
     let events = f.h.take_notifications();
     assert_eq!(events.len(), 1);
     assert_eq!(
@@ -1180,6 +1177,7 @@ fn restart_keeps_history_cold_but_addressable_and_acknowledgeable() {
             Some(&child),
             &child,
             crate::store::Checkpoint::StartRun(&later),
+            &[],
             Priority::Foreground,
         )
         .unwrap();

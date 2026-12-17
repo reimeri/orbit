@@ -60,7 +60,7 @@ use iced::{
 use orbit_core::CancellationToken;
 use orbit_core::{
     agent::{
-        ConversationStatus, FilingAction, FilingOutcome, Harness,
+        Activity, ConversationSnapshot, ConversationStatus, FilingAction, FilingOutcome, Harness,
         subagents::{ChildStatus, Profile, RunInfo, RunKey},
     },
     auth::{
@@ -244,8 +244,7 @@ pub struct App {
     harness: Option<Arc<Harness>>,
     catalog: Catalog,
     sessions: Vec<Arc<SessionSummary>>,
-    current_session: Option<Session>,
-    current_status: ConversationStatus,
+    current_session: Option<ConversationSnapshot>,
     draft_session: Option<Session>,
     new_draft: NewSessionDraft,
     new_draft_dirty: bool,
@@ -285,7 +284,7 @@ pub struct App {
     closing: bool,
     close_requested: bool,
     submissions: HashMap<String, (UserMessage, String)>,
-    current_revision: u64,
+    active_turns: HashSet<String>,
     outputs: HashMap<String, tool_output::Output>,
     tool_previews: HashMap<String, (Arc<Entry>, String)>,
     historical_runs: HashMap<String, Option<RunInfo>>,
@@ -684,7 +683,6 @@ impl App {
             catalog,
             sessions: vec![],
             current_session: None,
-            current_status: ConversationStatus::Ready,
             draft_session: None,
             new_draft,
             new_draft_dirty: false,
@@ -727,7 +725,7 @@ impl App {
             attachments: vec![],
             attachment_epoch: 0,
             imports: Default::default(),
-            current_revision: 0,
+            active_turns: HashSet::new(),
             outputs: HashMap::new(),
             tool_previews: Default::default(),
             historical_runs: HashMap::new(),
@@ -847,7 +845,7 @@ impl App {
     }
     fn current(&self) -> Option<&Session> {
         self.current_session
-            .as_ref()
+            .as_deref()
             .or(self.draft_session.as_ref())
     }
     fn git_info(&self) -> Option<&crate::git::Info> {
@@ -895,15 +893,11 @@ impl App {
         })
     }
     fn running(&self) -> bool {
-        self.selected
+        self.current_session
             .as_ref()
-            .and_then(|id| self.harness.as_ref()?.get(id))
-            .is_some_and(|c| c.is_running())
+            .is_some_and(|view| view.activity.is_running())
     }
     fn sync_questionnaires(&mut self) {
-        let Some(h) = &self.harness else {
-            return;
-        };
         let mut active: Option<String> = {
             #[cfg(any(test, feature = "staged-capture"))]
             {
@@ -917,14 +911,8 @@ impl App {
         self.questionnaires
             .retain(|id, draft| draft.owner.is_some() || Some(id) == active.as_ref());
         if active.is_none()
-            && let Some(c) = self.selected.as_ref().and_then(|id| h.get(id))
-            && let Some(pending) = c
-                .state
-                .lock()
-                .expect("session lock")
-                .async_questions
-                .first()
-                .cloned()
+            && let Some(c) = &self.current_session
+            && let Some(pending) = c.async_questions.first().cloned()
         {
             active = Some(pending.id.clone());
             self.questionnaires
@@ -977,7 +965,7 @@ impl App {
         }
         self.catalog_revision = revision;
         self.child_statuses = h.child_statuses();
-        self.sessions = h.summaries();
+        (self.sessions, self.active_turns) = h.session_list();
         self.sessions
             .sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
         if !self.questionnaires.is_empty() {
@@ -1004,7 +992,6 @@ impl App {
             return false;
         };
         self.refresh_catalog(&h);
-        self.sync_questionnaires();
         if self.switching_session {
             return false;
         }
@@ -1013,7 +1000,7 @@ impl App {
                 self.details = Default::default();
                 self.equations.leave_session();
                 self.transcript_copy = Default::default();
-                self.current_status = ConversationStatus::Ready;
+                self.sync_questionnaires();
                 self.find = None;
                 self.transcript = crate::virtual_list::List::with_overscan(CHAT_OVERSCAN);
                 self.activity = activity::Projection::default();
@@ -1028,16 +1015,14 @@ impl App {
             self.prepare_visible();
             return false;
         };
-        let revision = conversation.revision();
+        let snapshot = conversation.view();
         let previous = self
             .current_session
             .as_ref()
-            .filter(|s| s.id == conversation.id);
-        if previous.is_some() && self.current_revision == revision {
+            .filter(|s| s.id == snapshot.id);
+        if previous.is_some_and(|s| s.revision == snapshot.revision) {
             return false;
         }
-        self.current_revision = revision;
-        let snapshot = conversation.snapshot();
         if previous.is_none() {
             self.equations.leave_session();
             self.transcript_copy = Default::default();
@@ -1105,8 +1090,8 @@ impl App {
             }
         }
         let bookmark = self.chat_positions.remove(&snapshot.id);
-        self.current_status = conversation.status();
         self.current_session = Some(snapshot);
+        self.sync_questionnaires();
         self.find_sync();
         self.acknowledge_focused_completion();
         self.append_transcript();
@@ -1137,7 +1122,10 @@ impl App {
             self.io_busy = true;
             self.tasks
                 .push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
-                    Message::SessionSettingsEdited(h.edit(&id, edit).map_err(|e| format!("{e:#}")))
+                    Message::SessionSettingsEdited(
+                        h.edit_session_settings(&id, edit)
+                            .map_err(|e| format!("{e:#}")),
+                    )
                 }));
         }
     }
@@ -1958,6 +1946,7 @@ impl App {
                     }
                     Err(error) => {
                         self.jump_after_select = None;
+                        self.refresh();
                         if self.worktrees.retry.as_ref().is_some_and(|(origin, _)| {
                             self.current().is_some_and(|s| &s.project == origin)
                         }) {
@@ -4015,8 +4004,8 @@ impl App {
     fn session_view<'a>(&'a self, session: &'a Session) -> Element<'a, Message> {
         let colors = &self.preset().colors;
         let compacting = matches!(
-            self.current_status,
-            ConversationStatus::CompactingContext | ConversationStatus::RecoveringContext
+            self.current_session.as_ref().map(|s| &s.status),
+            Some(ConversationStatus::CompactingContext | ConversationStatus::RecoveringContext)
         );
         let questionnaire = self
             .active_questionnaire
@@ -4328,10 +4317,9 @@ impl App {
                 .push(space().height(10));
         }
         let manual_compaction = self
-            .harness
+            .current_session
             .as_ref()
-            .and_then(|h| h.get(&session.id))
-            .is_some_and(|c| c.is_manually_compacting());
+            .is_some_and(|s| s.activity == Activity::ManualCompaction);
         let has_input =
             !self.editor.is_empty() || !self.attachments.is_empty() || self.composer_importing();
         let (icon, action, on_press) = if self.sending_message {

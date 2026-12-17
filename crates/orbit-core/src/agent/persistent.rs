@@ -82,7 +82,7 @@ impl Conversation {
                 let stop = cancel.child_token();
                 let _live = self.live_calls.register(id.into(), &stop);
                 loop {
-                    if self.state.lock().expect("session lock").has_pending_input() {
+                    if self.session().has_pending_input() {
                         return Ok(Output::text("Sleep interrupted by new input."));
                     }
                     tokio::select! {

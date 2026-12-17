@@ -82,10 +82,6 @@ impl<T> PriorityMutex<T> {
     pub(crate) fn foreground(&self) -> PriorityGuard<'_, T> {
         self.lock(Priority::Foreground)
     }
-
-    pub(crate) fn background(&self) -> PriorityGuard<'_, T> {
-        self.lock(Priority::Background)
-    }
 }
 
 impl<T: fmt::Debug> fmt::Debug for PriorityMutex<T> {
@@ -243,7 +239,7 @@ mod tests {
         locked_rx.recv().unwrap();
         let m2 = Arc::clone(&mutex);
         let waiter = thread::spawn(move || {
-            let _g = m2.background();
+            let _g = m2.lock(Priority::Background);
         });
         wait_queued(&mutex, Priority::Background, 1);
         panic_tx.send(()).unwrap();

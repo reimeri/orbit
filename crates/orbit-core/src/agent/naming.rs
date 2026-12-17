@@ -10,11 +10,10 @@ impl Harness {
         message.tagged_files.clear();
         message.skills.clear();
         message.skill_links.clear();
-        conversation.naming.store(true, Ordering::Release);
+        conversation.set_naming(true);
         let harness = self.clone();
         let conversation = scopeguard::guard(conversation.clone(), |c| {
-            c.naming.store(false, Ordering::Release);
-            c.changed();
+            c.set_naming(false);
         });
         self.runtime.as_ref().expect("live runtime").spawn(async move {
             let result = tokio::time::timeout(
@@ -25,22 +24,16 @@ impl Harness {
                 Ok(title) => {
                     let worker = Arc::clone(&conversation);
                     tokio::task::spawn_blocking(move || {
-                        let mut saved = worker.persisted.background();
-                        if worker.deleted.load(Ordering::Acquire) {
+                        let mut writer = worker.writer(Priority::Background);
+                        if worker.deleted() || worker.session().title_manually_set {
                             return;
                         }
-                        {
-                            let mut state = worker.state.lock().expect("session lock");
-                            if state.title_manually_set {
-                                return;
-                            }
-                            state.title = title;
-                        }
-                        if let Err(error) = worker.save_locked(&mut saved, Priority::Background) {
-                            worker.state.lock().expect("session lock").entries.push(Entry::new(
+                        worker.edit(|session| session.title = title);
+                        if let Err(error) = writer.save() {
+                            worker.edit(|session| session.entries.push(Entry::new(
                                 EntryKind::Notice,
                                 format!("Could not save the automatic session title: {error:#}. The title is retained in memory; keep Orbit open, free disk space or fix permissions, then retry saving."),
-                            ));
+                            )));
                         }
                     }).await.expect("session naming worker");
                 }

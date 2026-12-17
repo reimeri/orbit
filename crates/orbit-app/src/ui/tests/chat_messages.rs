@@ -25,7 +25,7 @@ async fn working_line_follows_quiet_turn_gaps_not_streaming_or_real_activity() {
         true
     };
     let update = |app: &mut App, status| {
-        app.current_status = status;
+        app.current_session.as_mut().unwrap().status = status;
         app.append_transcript();
         has_working_tail(app)
     };
@@ -178,7 +178,7 @@ async fn prompt_preview_counts_wrapped_lines_at_the_current_width() {
         )
         .into(),
     );
-    app.current_session = Some(session);
+    app.current_session = Some(snapshot(session));
     app.rebuild_transcript();
     app.prepare_visible();
 
@@ -388,7 +388,7 @@ async fn message_footers_copy_source_and_only_date_recorded_replies() {
         },
         "A **new reply**",
     ));
-    app.current_session = Some(session);
+    app.current_session = Some(snapshot(session));
     app.rebuild_transcript();
     app.prepare_visible();
 

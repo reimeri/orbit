@@ -510,7 +510,7 @@ fn command_status_tracks_yielded_processes_without_polling() {
         let original_output = output.clone();
         h.evict_inactive(None).unwrap();
         assert!(
-            c.loaded.load(Ordering::Acquire),
+            c.snapshot().entries.by_id(&entry_id).is_some(),
             "live commands must stay observable across session switches"
         );
         if stop {
@@ -952,7 +952,6 @@ fn evicting_transcript_keeps_completed_cell_results_and_shared_store() {
         .block_on(c.code.settle_stopped_calls());
     c.code.shell().runtime().block_on(c.code.shell().settled());
     h.evict_inactive(None).unwrap();
-    assert!(!c.loaded.load(Ordering::Acquire));
     assert!(c.snapshot().entries.is_empty());
     let loaded = h.load(&id).unwrap();
     assert_eq!(loaded.snapshot().entries[0].text, "preserved history");
@@ -1065,7 +1064,7 @@ fn missing_login_preserves_a_message_across_retry_and_restart() {
             .as_ref()
             .unwrap()
             .block_on(crate::test_support::until(harness.subscribe(), || {
-                !harness.get(&id).unwrap().is_running()
+                !harness.get(&id).unwrap().is_turn_active()
             }));
         let snapshot = harness.get(&id).unwrap().snapshot();
         assert_eq!(

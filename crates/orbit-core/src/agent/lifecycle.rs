@@ -34,8 +34,7 @@ impl Harness {
                 }
             }
         }
-        self.catalog_revision.fetch_add(1, Ordering::Release);
-        self.changes.send_replace(());
+        self.catalog_changed();
     }
     pub fn remove(&self, session: &str) -> Result<()> {
         self.remove_sessions(Deletion::Session(session))
@@ -126,7 +125,10 @@ impl Harness {
             .map(|gate| gate.lock().expect("loading lock"))
             .collect();
         let family: Vec<_> = order.into_iter().filter_map(|id| self.get(id)).collect();
-        let _saved: Vec<_> = family.iter().map(|c| c.persisted.foreground()).collect();
+        let _saved: Vec<_> = family
+            .iter()
+            .map(|c| c.writer(Priority::Foreground))
+            .collect();
         let mut media_leases: Vec<_> = family
             .iter()
             .filter_map(|c| c.code.media_lifecycle())
@@ -138,9 +140,7 @@ impl Harness {
         drop(media_leases);
         for id in &ids {
             if let Some(c) = self.get(id) {
-                c.deleted.store(true, Ordering::Release);
-                c.naming_cancel.cancel();
-                c.cancel();
+                c.mark_deleted();
             }
             self.provider.discard_continuation(id);
             self.browser.forget(id);
@@ -187,8 +187,7 @@ impl Harness {
                 cleanup_errors.push(format!("{owner}: {e:#}"));
             }
         }
-        self.catalog_revision.fetch_add(1, Ordering::Release);
-        self.changes.send_replace(());
+        self.catalog_changed();
         if !cleanup_errors.is_empty() {
             return Err(DeletionCommitted(format!(
                 "{} was deleted, but private media cleanup needs attention under {}: {}",

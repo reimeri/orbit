@@ -502,12 +502,7 @@ impl App {
 }
 
 fn checkout_busy(h: &Harness, path: &Path) -> bool {
-    h.all().iter().any(|c| {
-        c.is_executing()
-            && c.state
-                .lock()
-                .expect("session lock")
-                .project
-                .starts_with(path)
-    })
+    h.all()
+        .iter()
+        .any(|c| c.is_executing() && c.view().project.starts_with(path))
 }
