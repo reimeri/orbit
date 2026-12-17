@@ -38,7 +38,6 @@ async fn project_notes_follow_the_project_not_the_chat_and_flush_on_quit() {
     )
     .await;
     dispatch(&mut app, paste(&alpha, "λ checklist")).await;
-    // Switching conversations must not steal focus and turn Enter into a chat submission.
     drive_ui_messages(
         App::view,
         &mut app,
@@ -48,7 +47,6 @@ async fn project_notes_follow_the_project_not_the_chat_and_flush_on_quit() {
         vec![Message::Select(other_chat)],
     )
     .await;
-    // Send Enter through the real focused widget while a nonempty chat draft is mounted.
     let mut ui = iced_runtime::UserInterface::build(app.view(), size, cache, &mut renderer);
     let Message::Event(enter) = footer_key(keyboard::key::Named::Enter) else {
         unreachable!()
@@ -66,7 +64,6 @@ async fn project_notes_follow_the_project_not_the_chat_and_flush_on_quit() {
         dispatch(&mut app, message).await;
     }
     assert_eq!(app.editor.text(), "unsent worktree chat");
-    // The first save's acknowledgement must not discard edits made while it was in flight.
     let save = app.update(Message::Notes(Action::Autosave(
         std::time::Instant::now() + Duration::from_secs(60),
     )));
@@ -86,7 +83,7 @@ async fn project_notes_follow_the_project_not_the_chat_and_flush_on_quit() {
     let quit = app.quit();
     drain(&mut app, quit).await;
     assert!(app.closing);
-    app.smoke_dir = None; // Keep the test database for the restart.
+    app.smoke_dir = None;
     drop(app);
     let reopened = Store::open(root.clone()).unwrap();
     assert_eq!(
@@ -170,12 +167,9 @@ async fn note_spelling_is_independent_of_chat_and_corrections_are_saved_and_undo
     redraw_editors(&mut app, None).await;
     type_message(&mut app, "reply recieve").await;
     dispatch(&mut app, Message::Notes(Action::Toggle)).await;
-    // The loaded note is checked on first sight, but the edit in the
-    // unfocused chat waits for the user to return to the composer.
     redraw_editors(&mut app, None).await;
     assert!(app.spellcheck.draft.marks.is_empty());
     assert!(!app.spellcheck.notes.marks.is_empty());
-    // Neither deletion at the start should mark the note dirty.
     for input in [
         Input::Editor(text_editor::Action::Edit(text_editor::Edit::Backspace)),
         Input::DeletePreviousWord,

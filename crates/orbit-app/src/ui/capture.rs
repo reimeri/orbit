@@ -1,4 +1,3 @@
-//! The installed package checks the actual window; staged scenes are opt-in.
 use super::*;
 
 impl App {

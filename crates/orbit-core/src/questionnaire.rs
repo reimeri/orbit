@@ -1,4 +1,3 @@
-//! Questionnaire schema and conversation replies.
 use crate::{chat_attachment::ChatAttachment, store::UserMessage};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -18,7 +17,6 @@ struct RawQuestion {
     id: String,
     question: String,
     kind: Kind,
-    // Ignored for text, including values that are not arrays.
     options: Option<serde_json::Value>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -164,12 +162,9 @@ impl Pending {
     }
 }
 
-/// Byte ranges in the literal transcript text. Keeping the boundaries at submission
-/// avoids parsing arbitrary multiline answers or storing another copy of their contents.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AnswerPair {
     id: String,
-    /// Indices in the user entry’s flat list of chat attachments.
     pub attachments: Range<usize>,
     pub question: Range<usize>,
     pub answer: Range<usize>,

@@ -1,4 +1,3 @@
-//! A single-line label fitted with real font measurements, not character counts.
 use iced::{
     Color, Element, Font, Length, Rectangle, Size,
     advanced::{
@@ -61,7 +60,6 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Label {
     }
 
     fn size(&self) -> Size<Length> {
-        // Whole-pixel line heights keep repeated sidebar rows on the same pixel grid.
         Size::new(self.width, Length::Fixed((self.size * 1.3).round()))
     }
 
@@ -137,8 +135,6 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Label {
 
 type Plain = paragraph::Plain<<iced::Renderer as text::Renderer>::Paragraph>;
 
-/// Fit a selectable prefix of the first hard line. The caller renders the
-/// ellipsis separately so it never introduces fictitious source byte offsets.
 pub fn preview_prefix(value: &str, width: f32, size: f32) -> (&str, bool) {
     let line = &value[crate::chat_selection::hard_lines(value).next().unwrap()];
     let continued = line.len() < value.len();
@@ -190,10 +186,6 @@ fn fit_line(
         return;
     }
 
-    // Start with roughly three graphemes per em plus a little headroom. This is only
-    // a work estimate: actual glyph measurements decide whether more is needed.
-    // Double the prefix until it overflows or reaches the original end, rather
-    // than shaping a long suffix that cannot appear in this single-line label.
     let mut count = ((width / size).ceil() as usize)
         .saturating_mul(3)
         .saturating_add(8)
@@ -222,10 +214,6 @@ fn fit_line(
         return;
     }
 
-    // Glyphs are in visual (bidi) order, but truncation removes a logical suffix.
-    // Charge each cluster's advance at its start, then accumulate in byte order.
-    // A ligature spanning several graphemes is charged in full at the first one;
-    // this may select a slightly shorter prefix, but never cuts a grapheme.
     let buffer = state.paragraph.raw().buffer();
     let mut offset = 0;
     let offsets: Vec<_> = buffer
@@ -267,9 +255,6 @@ fn fit_line(
         if state.fitted_width <= width {
             return;
         }
-        // Cutting a shaping run can change ligatures, joining and bidi layout.
-        // Verify the final text, backing off by the actual excess only if needed.
-        // The ordinary path shapes one candidate, not every binary-search probe.
         let budget = advance - (state.fitted_width - width);
         index = prefixes[..index]
             .partition_point(|(_, advance)| *advance <= budget)
@@ -353,8 +338,6 @@ mod tests {
         let renderer = renderer();
         let value = "nix develop --command cargo test --locked -p orbit-core";
         let mut state = State::default();
-        // Model contextual shaping: adding an ellipsis to a run can make it
-        // wider than the sum of its separately measured pieces.
         let shaped_width = |paragraph: &mut Plain, text: &str| {
             measure(&renderer, paragraph, text)
                 + if text != "…" && text.ends_with('…') {
@@ -465,7 +448,6 @@ mod tests {
             .width;
         assert!(wide_small > 120. && wide_small <= 900.);
 
-        // Change only size: changing the text too would hide a stale-size cache.
         let mut bigger = shrinking_ellipsized_text::<()>(text, 18., None);
         tree.diff(bigger.as_widget());
         let wide_large = bigger

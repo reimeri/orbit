@@ -1,5 +1,3 @@
-//! Clipboard reads belong to the originating project. Only completed image transfers
-//! enter the ordered storage lane.
 use super::*;
 use crate::attachments::{Clipboard, Input as Pasted};
 use iced::widget::column;
@@ -23,7 +21,7 @@ pub struct Tile(NoteImage, widget::image::Handle);
 
 impl Tile {
     fn load(image: NoteImage) -> anyhow::Result<Self> {
-        image.original()?; // A preview without its original is not a usable tile.
+        image.original()?;
         let path = image.thumbnail();
         let bytes = orbit_core::media::read(&path)?;
         let (preview, _) = orbit_core::media::decode_image(&bytes)
@@ -183,8 +181,6 @@ impl Strip {
             tiles = tiles.push(column![preview, buttons].spacing(GAP).align_x(iced::Center));
         }
         if adding {
-            // Reserve both the preview and the action row so completing the paste
-            // doesn't resize the editor or move the earlier tiles.
             tiles = tiles.push(
                 column![
                     container(Icon::LoaderCircle.spinning(18., true))
@@ -254,7 +250,6 @@ impl App {
                     Ok(Pasted::Text(text)) => {
                         let cursor = note.content.cursor();
                         if cursor.selection.is_some() && cursor != target {
-                            // Never replace a *new* selection made during a stalled transfer.
                             note.content
                                 .perform(text_editor::Action::Move(text_editor::Motion::Right));
                         }
@@ -429,10 +424,8 @@ mod tests {
         dispatch(&mut app, Message::Notes(Notes::Toggle)).await;
         crate::ui::tests::redraw_editors(&mut app, None).await;
         let img = |action| Message::Notes(Notes::Images(path.clone(), action));
-        // Withhold the native replies while typing, saving and switching projects.
         let _first = app.update(img(Action::Paste));
         let first = app.notes.paste_id;
-        // Correcting a different word must not redirect the pending insertion.
         let target = spellcheck::Target {
             revision: app.spellcheck.notes.revision(),
             mark: app.spellcheck.notes.marks[0].clone(),
@@ -461,14 +454,12 @@ mod tests {
         dispatch(&mut app, Message::Create(other.clone())).await;
         assert_eq!(store.load_project_note(&path).unwrap(), "!suffix");
         assert_eq!(app.notes.notes[&other].content.text(), "separate");
-        // Release in FIFO order, without polling the stand-in for the second native pipe.
         let next = app.update(img(Action::Read(first, Ok(Pasted::Text("one".into())))));
         dispatch(
             &mut app,
             img(Action::Read(second, Ok(Pasted::Text("two".into())))),
         )
         .await;
-        // Deliver the first background save's acknowledgement after the second edit.
         crate::ui::tests::drain(&mut app, next).await;
         assert_eq!(store.load_project_note(&path).unwrap(), "!suffixonetwo");
         assert_eq!(app.notes.notes[&other].content.text(), "separate");

@@ -115,7 +115,6 @@ async fn unfocused_checkout_still_polls_at_a_reduced_rate() {
     let _ = app.update(tick);
     let _ = app.update(snapshot());
 
-    // Closing Changes partway through the next poll must not restart the clock.
     let start = tokio::time::Instant::now();
     tokio::time::advance(ACTIVE_GIT_POLL_INTERVAL / 2).await;
     let _ = app.update(Message::Changes(changes::Action::Toggle));
@@ -161,8 +160,6 @@ async fn git_cache_follows_projects_and_retains_background_results() {
         );
     };
 
-    // Drop capture tasks and deliver their results explicitly to model
-    // switching projects while Git is still running, without timing races.
     let _ = app.update(Message::Selected(Ok((
         Selection::Draft(a.clone(), None),
         None,
@@ -281,7 +278,6 @@ async fn footer_selector_outside_click_focuses_editor_and_activates_buttons() {
     let mut bounds = UiBounds::default();
     ui.operate(&renderer, &mut bounds);
     let editor = bounds.composer.expect("composer bounds");
-    // Click the editor on the side opposite the toolbar's model picker.
     let point = iced::Point::new(
         editor.x + editor.width - crate::growing_editor::PADDING,
         editor.center_y(),
@@ -293,8 +289,6 @@ async fn footer_selector_outside_click_focuses_editor_and_activates_buttons() {
     }
     assert!(!app.footer_menu_open);
 
-    // Rebuild as the application does after dismissal, keeping widget focus.
-    // Typing must work without a second click or a programmatic focus operation.
     let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
     let mut messages = Vec::new();
     ui.update(
@@ -318,7 +312,6 @@ async fn footer_selector_outside_click_focuses_editor_and_activates_buttons() {
     }
     assert_eq!(app.editor.text(), "x");
 
-    // A real event loop may rebuild between the selector press and release.
     dispatch(&mut app, Message::ToggleFooterMenu).await;
     let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
     let mut bounds = UiBounds::default();
@@ -509,8 +502,7 @@ async fn changes_counts_toggle_panel_and_refresh_expanded_file_after_same_size_e
         "expanded patch must follow edits even with identical counts"
     );
 
-    // Hold a real patch completion until after close; a stale result must not repopulate its diff.
-    dispatch(&mut app, Message::Changes(Action::File(path.clone()))).await; // collapse
+    dispatch(&mut app, Message::Changes(Action::File(path.clone()))).await;
     let expand = app.update(Message::Changes(Action::File(path.clone())));
     let mut stream = iced_runtime::task::into_stream(expand).unwrap();
     let Some(iced_runtime::Action::Output(late @ Message::Changes(Action::Patch(..)))) =

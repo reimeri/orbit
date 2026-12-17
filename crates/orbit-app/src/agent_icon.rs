@@ -1,4 +1,3 @@
-//! Lucide robot with a separate running-subagent indicator.
 use iced::{
     Element,
     widget::{container, space, stack},

@@ -16,7 +16,6 @@ async fn click(app: &mut App, action: Action) {
     drain(app, task).await;
 }
 
-// Drive one asynchronous stage without delivering its completion to the panel.
 async fn completion(task: Task<Message>) -> Message {
     let mut stream = iced_runtime::task::into_stream(task).unwrap();
     let Some(iced_runtime::Action::Output(message)) = stream.next().await else {
@@ -127,8 +126,6 @@ async fn code_is_selectable_before_colors_and_keeps_selection_across_batches() {
     let selection = current(&app).editor.cursor();
     assert!(selection.selection.is_some());
 
-    // Mount a short viewport at the deep anchor. Its first redraw, not the
-    // file-load task or a guessed screenful at line zero, starts coloring.
     let mut renderer = crate::test_renderer::new(16.);
     let mut cache = Default::default();
     let mut redraw = |app: &App| {
@@ -192,7 +189,6 @@ async fn code_is_selectable_before_colors_and_keeps_selection_across_batches() {
     assert!(spans(&app, anchor / 2).is_empty());
     assert_eq!(current(&app).editor.cursor(), selection);
 
-    // Jump beyond the published prefix before delivering the rest of the colors.
     let last = source.lines().count() - 1;
     click(&mut app, Action::Follow(format!("#L{}", last + 1))).await;
     redraw(&app);
@@ -205,12 +201,9 @@ async fn code_is_selectable_before_colors_and_keeps_selection_across_batches() {
     let code = spans(&app, last);
     assert!(!code.is_empty() && code != comment);
 
-    // Earlier, previously offscreen rows must get painted when scrolling back.
     click(&mut app, Action::Follow("#L2".into())).await;
     redraw(&app);
     assert_eq!(numbers(&app).iter().filter(|&&n| n == 2).count(), 1);
-    // Wheel down within the wrapped comment. Rows immediately below it
-    // are now on screen, even though its logical index has not changed.
     let rows = current(&app)
         .editor
         .with_editor(|e| e.buffer().lines[1].layout_opt().as_ref().unwrap().len());
@@ -340,7 +333,6 @@ async fn extensionless_attachment_uses_its_name_for_static_svg_or_tsv() {
 #[tokio::test]
 async fn pdf_link_renders_the_requested_page_and_reloads_after_replacement() {
     let dir = tempfile::tempdir().unwrap();
-    // An attachment or extensionless agent artifact still has a PDF signature.
     let path = dir.path().join("field notes");
     let bytes = include_bytes!("../../fixtures/field-notes.pdf");
     fs::write(&path, bytes).unwrap();
@@ -374,7 +366,6 @@ async fn pdf_link_renders_the_requested_page_and_reloads_after_replacement() {
         panic!("expected a GPU-ready preview");
     };
 
-    // Closing cancels an opening PDF even if the renderer already replied.
     dispatch(&mut app, Message::CloseRightPanel).await;
     let reopen = app.open_preview(text.clone(), None, Mode::Rendered);
     drain(&mut app, reopen).await;
@@ -401,8 +392,6 @@ async fn pdf_link_renders_the_requested_page_and_reloads_after_replacement() {
     click(&mut app, Action::Page(1)).await;
     let (w, h) = dimensions(&app);
     assert!(w > h, "first page is landscape");
-    // A render can already be in the event queue when the user leaves a page
-    // and returns to it. Its page number alone no longer identifies the request.
     let task = control(&mut app, Action::Page(2));
     let stale = completion(task).await;
     click(&mut app, Action::Page(1)).await;
@@ -441,8 +430,6 @@ async fn gif_playback_waits_for_upload_and_frame_delay_and_ignores_stale_frames(
     let mut task = app.update(completion(open).await);
     let renderer = crate::test_renderer::new(16.);
     let mut displayed = Vec::new();
-    // Fixture delays are 70 and 230 ms. Withhold the first upload during
-    // replacement, then withhold frame one past its intended display time.
     for (index, delay) in [(0, 0), (1, 70), (0, 230), (1, 70)] {
         let mut stream = iced_runtime::task::into_stream(task).unwrap();
         let Some(Runtime::Image(iced_runtime::image::Action::Allocate(handle, sender))) =
@@ -476,8 +463,6 @@ async fn gif_playback_waits_for_upload_and_frame_delay_and_ignores_stale_frames(
             panic!("expected drawable frame");
         };
         if displayed.len() >= 2 {
-            // Tokio's paused clock jumps to the timer (millisecond resolution).
-            // A ready upload must not shorten the encoded delay.
             assert!(uploaded.elapsed().abs_diff(wait) <= Duration::from_millis(1));
             assert_eq!(handle.id(), displayed[index]);
         }

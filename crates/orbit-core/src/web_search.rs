@@ -1,4 +1,3 @@
-//! Built-in Codex standalone web access. Only result text enters code mode.
 mod commands;
 mod schema;
 use crate::{auth::Auth, output, store::now};
@@ -9,7 +8,6 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-/// Display-only links. Complete backend metadata is retained in `Metadata::details`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub title: String,
@@ -19,7 +17,6 @@ pub struct Source {
 pub struct Metadata {
     pub searched_at: u64,
     pub sources: Vec<Source>,
-    /// Complete result metadata or response diagnostics, persisted in SQLite; never model input.
     pub details: String,
 }
 impl Metadata {
@@ -63,7 +60,6 @@ pub(crate) struct ToolResult {
     pub text: String,
     pub metadata: Metadata,
 }
-/// Remote failures retain complete UI-only diagnostics without leaking them through JS errors.
 #[derive(Debug)]
 pub(crate) struct Failure {
     message: String,

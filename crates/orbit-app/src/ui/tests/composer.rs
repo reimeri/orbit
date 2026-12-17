@@ -38,7 +38,6 @@ async fn session_row_press_and_pending_load_keep_the_composer_focused() {
     };
     assert_eq!(id, &target);
     let pending = app.update(select.clone());
-    // A core change can arrive before the UI receives the selection result. It must not unmount the outgoing editor.
     let mut actions = iced_runtime::task::into_stream(pending).unwrap();
     let selected = loop {
         if let iced_runtime::Action::Output(message @ Message::Selected(_)) =
@@ -63,7 +62,6 @@ async fn session_row_press_and_pending_load_keep_the_composer_focused() {
     assert_eq!(bounds.focused, Some(Id::new("composer")));
     drop(ui);
 
-    // A row click must not give an unfocused composer focus.
     let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
     let mut bounds = UiBounds::default();
     ui.operate(&renderer, &mut bounds);
@@ -91,8 +89,6 @@ async fn image_paste_preserves_composer_focus_across_attachment_changes() {
     ui.operate(&renderer, &mut focusable::focus("composer".into()));
     let mut cache = ui.into_cache();
 
-    // Keep the real widget cache through the first image, another image,
-    // and removal of the strip. Typing must work without refocusing.
     let mut expected = String::new();
     for (change, keys) in ["@x ", "y", "z", "w"].into_iter().enumerate() {
         match change {
@@ -183,7 +179,6 @@ async fn composer_tabs_indent_at_caret_or_across_selection_as_one_edit() {
     assert_eq!(app.editor.cursor().position, pos(0, "  λ     ".len()));
     dispatch(&mut app, Message::ComposerHistory(Direction::Undo)).await;
 
-    // Backward selection starts inside a partial indent and ends at column zero.
     let selected = Cursor {
         position: pos(0, 1),
         selection: Some(pos(3, 0)),
@@ -247,8 +242,6 @@ async fn completed_tag_for_a_deleted_file_sends_as_authored_text() {
     let root = app.smoke_dir.clone().unwrap();
     std::fs::write(root.join("source notes.md"), "tagged contents").unwrap();
     dispatch(&mut app, Message::Create(root.clone())).await;
-    // Before the first index response, the complete-looking tag is still
-    // being checked. Don't send it and don't accept a stale suggestion.
     let enter_before_rebuild = composer_enter(&app);
     type_message(&mut app, "Compare @source").await;
     dispatch(&mut app, enter_before_rebuild).await;
@@ -395,7 +388,6 @@ async fn text_fields_delete_words_or_selection_with_both_shortcuts() {
     use iced::advanced::widget::operation::{focusable, text_input as input};
     let mut renderer = header_renderer();
     for ctrl_w in [false, true] {
-        // Cursor/selection columns here are grapheme indices, not bytes.
         for (value, start, end, expected) in [
             ("prefix foo/bar tail", 14, 14, "prefix foo/ tail"),
             ("prefix foo/ tail", 11, 11, "prefix foo tail"),
@@ -439,7 +431,6 @@ async fn text_fields_delete_words_or_selection_with_both_shortcuts() {
         }
     }
 
-    // Composer integration: preserves suffix/selection, joins lines, and saves drafts.
     let mut app = app();
     let root = app.smoke_dir.clone().unwrap();
     stored_session(&mut app, root).await;
@@ -495,7 +486,6 @@ fn delete_word_in_composer(app: &mut App, ctrl_w: bool) {
             iced_runtime::user_interface::Cache::new(),
             &mut renderer,
         );
-        // Focus the real widget, but keep the cursor/selection set by the case.
         ui.update(
             &[iced::Event::Mouse(mouse::Event::ButtonPressed(
                 mouse::Button::Left,
@@ -531,13 +521,11 @@ async fn sidebar_search_shares_the_window_with_composer_completions() {
     let mut cache = Default::default();
     let escape = footer_key(keyboard::key::Named::Escape);
 
-    // A modal owns Escape even while a composer completion is open underneath.
     app.modal = Some(Modal::AddProject);
     dispatch(&mut app, escape.clone()).await;
     assert!(app.modal.is_none());
     assert!(app.file_completion.is_open());
 
-    // Escape in the search input closes search, not the visible suggestion.
     drive_ui_messages(
         App::view,
         &mut app,
@@ -572,8 +560,6 @@ async fn sidebar_search_shares_the_window_with_composer_completions() {
     assert_eq!(app.editor.text(), "/compact");
     assert!(app.search_active);
 
-    // Undo restores the partial command. The clicked suggestion returned focus
-    // to the composer, so this Escape dismisses only its picker.
     dispatch(&mut app, Message::ComposerHistory(Direction::Undo)).await;
     assert_eq!(app.editor.text(), "/com");
     assert!(app.file_completion.is_open());

@@ -150,8 +150,6 @@ async fn clean_cold_switch_does_not_wait_for_a_database_writer() {
     store.save_session(&incoming).unwrap();
     dispatch(&mut app, Message::Select(outgoing.id)).await;
 
-    // WAL readers can see the last committed version while another writer is active,
-    // and clearing unchecked_completion persists once the writer releases.
     let writer = rusqlite::Connection::open(store.root().join("sessions.sqlite3")).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
     let pending = app.update(Message::Select(incoming.id.clone()));

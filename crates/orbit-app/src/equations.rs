@@ -1,4 +1,3 @@
-//! Display TeX only. All persistent/chat/clipboard data stays Markdown source.
 use crate::ui::copy::{EntryCopy, Part};
 use iced::{
     Element, Pixels, Task,
@@ -13,7 +12,6 @@ const CACHE_ENTRIES: usize = 64;
 #[derive(Clone, Debug)]
 pub struct Formula {
     handle: svg::Handle,
-    // Dimensions in em, independent of chat font size / DPI.
     width: f32,
     height: f32,
 }
@@ -21,7 +19,6 @@ pub struct Formula {
 fn typeset(source: &str) -> Option<Formula> {
     use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
     use ratex_types::math_style::MathStyle;
-    // The Markdown block parser supplies a complete two-byte delimiter pair.
     let body = source[2..source.len() - 2].trim();
     if body.is_empty() || source.len() > MAX_SOURCE {
         return None;
@@ -35,7 +32,6 @@ fn typeset(source: &str) -> Option<Formula> {
     let list = to_display_list(&boxes);
     let width = list.width + 0.2;
     let height = list.height + list.depth + 0.2;
-    // Bound both SVG conversion and the texture the UI will rasterize.
     if !(0.0..=128.).contains(&width) || !(0.0..=32.).contains(&height) || list.items.len() > 2048 {
         return None;
     }
@@ -62,8 +58,6 @@ fn typeset(source: &str) -> Option<Formula> {
 #[derive(Clone, Debug)]
 pub struct Rendered(String, Option<Formula>);
 
-/// A viewport sensor requests only formulas that are about to scroll into view,
-/// including formulas deep within a single long entry. Cache failures as well.
 pub struct Cache {
     completed: std::cell::RefCell<LruCache<String, Option<Formula>>>,
     queue: VecDeque<String>,
@@ -151,8 +145,6 @@ impl Formula {
         entry: EntryCopy<'a>,
         block: usize,
     ) -> Element<'a, crate::ui::Message> {
-        // Rasterization happens before clipping. Limit the logical surface area
-        // as well as the em bounds (256k logical pixels = 4 MiB RGBA at 2x).
         let em = (size.0 * 1.42).min((256_000. / (self.width * self.height)).sqrt());
         let glyph = svg(self.handle.clone())
             .width(self.width * em)

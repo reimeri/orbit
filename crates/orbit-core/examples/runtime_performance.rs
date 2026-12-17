@@ -1,4 +1,3 @@
-//! Offline probes for the app performance audit. Run in release, outside the UI.
 use anyhow::{Result, ensure};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use orbit_core::{CancellationToken, code_mode::CodeMode, media, shell::Shell};
@@ -49,7 +48,6 @@ fn main() -> Result<()> {
     }
 
     for (w, h) in [(1280, 720), (3840, 2160)] {
-        // Reproducible photographic-noise stressor, not a screenshot compression model.
         let mut seed = 7_u32;
         let pixels = RgbImage::from_fn(w, h, |_, _| {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);

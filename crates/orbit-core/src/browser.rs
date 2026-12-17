@@ -1,5 +1,3 @@
-//! Session-scoped off-screen browser. The sandboxed CEF helper owns web content;
-//! the model never sees a host handle, profile path, or another session's ID.
 use crate::CancellationToken;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
@@ -46,8 +44,6 @@ pub struct Status {
 }
 type PixelPool = Mutex<Option<Vec<Vec<u8>>>>;
 
-/// Recycled BGRA frame storage. Dropping the last `Arc` returns the allocation
-/// to its surface pool so steady-state paints avoid multi-megabyte zero-fills.
 #[derive(Debug)]
 pub struct FramePixels {
     data: Vec<u8>,
@@ -81,8 +77,6 @@ pub struct Frame {
     pub view: (u32, u32),
     pub scale: f32,
 }
-/// Native UI commands. Agent leases, tab identity and host lifecycle commands
-/// are owned by Browser and cannot be supplied by a widget.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum UserCommand {
@@ -331,8 +325,6 @@ impl Browser {
             .args([
                 "--ozone-platform=headless",
                 "--disable-background-networking",
-                // Alloy has no Chrome tab for Chromium 151's reader-mode
-                // soft-navigation observer (CEF #4234).
                 "--disable-features=ImmersiveReadAnything",
             ])
             .stdin(Stdio::piped())
@@ -370,7 +362,6 @@ impl Browser {
                 let mut s = browser.state.lock().unwrap();
                 if s.host.as_ref().is_some_and(|h| h.id == host_id) {
                     if s.host.as_ref().unwrap().tx.is_none() {
-                        // shutdown owns reaping, including the forced-exit path.
                         return;
                     }
                     s.host = None;
@@ -389,8 +380,6 @@ impl Browser {
                     browser.changed();
                 }
             }
-            // Terminate the entire process group on unexpected exit so Chromium
-            // renderer/GPU children are never orphaned, then reap the leader.
             let mut child = reap.lock().unwrap();
             let _ = nix::sys::signal::killpg(
                 nix::unistd::Pid::from_raw(child.id() as i32),
@@ -455,8 +444,6 @@ impl Browser {
         if let Some(surface) = s.tabs.get(id).and_then(|t| t.surface.as_ref()) {
             return Ok(surface.id);
         }
-        // If a previous shutdown timed out and the host has since exited, reap it
-        // so the browser is never left permanently bricked.
         if let Some(host) = s.host.as_ref()
             && host.tx.is_none()
             && host.child.lock().unwrap().try_wait()?.is_some()
@@ -513,7 +500,6 @@ impl Browser {
     pub fn hide(&self, id: &str) {
         let s = self.state.lock().unwrap();
         if let Some(surface) = s.tabs.get(id).and_then(|t| t.surface.as_ref()) {
-            // In-flight frames must not return their buffers to a hidden tab.
             *surface.pool.lock().unwrap() = None;
             let _ = s.send(json!({"op":"visible","tab":surface.id,"show":false}));
         }
@@ -571,7 +557,6 @@ impl Browser {
                 user_control: t.status.user_control,
                 ..Default::default()
             };
-            // Retiring the generation also invalidates input already in CEF's queue.
             let _ = f.file.as_file().write_all_at(&t.epoch.to_ne_bytes(), 12);
             let _ = s.send(json!({"tab":f.id,"op":"close"}));
         }
@@ -623,7 +608,7 @@ impl Browser {
                 return Ok(());
             };
             host.stopping.store(true, Ordering::Release);
-            host.tx.take(); // EOF asks CEF to flush cookies before closing.
+            host.tx.take();
             (host.id, host.child.clone())
         };
         let mut deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -636,7 +621,6 @@ impl Browser {
                 }
                 if std::time::Instant::now() >= deadline {
                     ensure!(!killed, "Browser is still shutting down; retry closing");
-                    // The unreaped leader still owns its process group ID.
                     match nix::sys::signal::killpg(
                         nix::unistd::Pid::from_raw(child.id() as i32),
                         nix::sys::signal::Signal::SIGKILL,
@@ -837,8 +821,6 @@ fn profile_key(project: &Path) -> Result<String> {
         .canonicalize()
         .context("Cannot resolve browser project directory")?;
     let mut hash = Sha256::new();
-    // Only a checkout actually registered in Git's list may share the primary
-    // identity. Preserve the relative path of projects rooted below a checkout.
     let out = if has_git_ancestor(&checkout) {
         match Command::new("git")
             .current_dir(&checkout)
@@ -1116,8 +1098,6 @@ impl AgentTab {
             biased;
             _ = cancel.cancelled() => Outcome::LocalErr(anyhow!("Browser action cancelled")),
             reply = tokio::time::timeout(timeout, rx) => match reply {
-                // Already removed from pending. A local lifecycle error has no
-                // page payload and belongs to this request, even after a reopen.
                 Ok(Ok(Reply::Retired(reason))) => bail!("{reason}"),
                 Ok(Ok(Reply::Host(v))) => Outcome::Host(match v["error"].as_str() {
                     Some(error) => Err(anyhow!("{error}")),
@@ -1159,7 +1139,6 @@ impl AgentTab {
                 host_result
             }
         };
-        // Decode/spill outside the shared browser lock and off Tokio async workers.
         let needs_blocking = match &host_result {
             Ok(value) => {
                 capture.is_some()
@@ -1233,8 +1212,6 @@ impl AgentTab {
         } else {
             (host_result.map(|value| (value, None)), None)
         };
-        // Final lease check after all async processing, before returning any
-        // page-derived value, error, or file path.
         if !lease_valid() {
             if let Some(path) = kept_file {
                 let _ = fs::remove_file(path);
@@ -1259,8 +1236,6 @@ fn save_browser_json(prefix: &str, bytes: &[u8]) -> Result<PathBuf> {
 }
 
 fn evaluation_value(reply: &mut Value, raw: &str) {
-    // Keep the renderer-encoded JSON intact on the wire: an unusually deep
-    // value must not trip the IPC decoder and disconnect every tab.
     if raw.len() <= INLINE_BROWSER_BYTES {
         match serde_json::from_str::<Value>(raw) {
             Ok(v) => {
@@ -1288,7 +1263,6 @@ fn evaluation_value(reply: &mut Value, raw: &str) {
     }
 }
 
-/// Keep large semantic results out of QuickJS's bounded heap without losing nodes.
 pub(crate) fn externalize_snapshot(value: &mut Value) {
     let bytes = serde_json::to_vec(value).expect("JSON snapshot");
     if bytes.len() <= INLINE_BROWSER_BYTES {

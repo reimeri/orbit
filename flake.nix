@@ -8,6 +8,10 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
       lib = pkgs.lib;
+      lintPython = pkgs.python3.withPackages (ps: [ ps.tree-sitter ] ++ (with ps.tree-sitter-grammars; [
+        tree-sitter-bash tree-sitter-c tree-sitter-cpp tree-sitter-javascript
+        tree-sitter-python tree-sitter-rust
+      ]));
       runtimeLibraries = with pkgs; [ wayland libxkbcommon vulkan-loader libGL fontconfig ];
       runtimePath = lib.makeLibraryPath runtimeLibraries;
       testVulkanIcd = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
@@ -267,64 +271,70 @@
         package = orbit; # Includes the installed Wayland smoke test.
         inherit formatting;
       };
-      devShells.${system}.default = pkgs.mkShell {
-        packages = with pkgs; [
-          dbus
-          rustc cargo cargo-edit rustfmt clippy rust-analyzer
-          pkg-config mold git just time xdg-utils valgrind
-          weston wayland-utils
-          imagemagick
-        ];
-        buildInputs = runtimeLibraries ++ [ pkgs.sqlite ];
-        LD_LIBRARY_PATH = runtimePath;
-        FONTCONFIG_FILE = fontConfig;
-        # Expose the test driver path, but do not select it for cargo run/the app.
-        ORBIT_TEST_VULKAN_ICD = testVulkanIcd;
-        ORBIT_MEDIA_TOOLS = "${mediaTools}/bin";
-        ORBIT_PDF_TOOLS = "${pkgs.poppler-utils}/bin";
-        ORBIT_DICTIONARY_DIR = spellingData;
-        ORBIT_TEST_DICTIONARY_DIR = spellingData;
-        ORBIT_BROWSER_HOST = "${browser}/libexec/orbit/orbit-browser";
-        RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
-        shellHook = ''
-          # Outside NixOS the host's Vulkan manifests can reference libraries
-          # the Nix loader cannot find. Add Mesa's absolute paths, not Lavapipe.
-          if [[ ! -d /run/opengl-driver &&
-                -z "''${VK_DRIVER_FILES:-}" && -z "''${VK_ICD_FILENAMES:-}" &&
-                -z "''${VK_ADD_DRIVER_FILES:-}" ]]; then
-            for icd in ${pkgs.mesa}/share/vulkan/icd.d/*.json; do
-              [[ "$icd" == "$ORBIT_TEST_VULKAN_ICD" ]] && continue
-              VK_ADD_DRIVER_FILES="''${VK_ADD_DRIVER_FILES:+$VK_ADD_DRIVER_FILES:}$icd"
-            done
-            export VK_ADD_DRIVER_FILES
-            unset icd
-          fi
-
-          # Locate this checkout even when entering from a package subdirectory.
-          root="$PWD"
-          while [[ ! -f "$root/patches/winit/default.nix" ]]; do
-            if [[ "$root" == / ]]; then
-              echo "Enter nix develop from the Orbit checkout to prepare its patched dependencies." >&2
-              exit 1
+      devShells.${system} = {
+        lint = pkgs.mkShellNoCC {
+          packages = [ lintPython pkgs.git pkgs.just ];
+        };
+        default = pkgs.mkShell {
+          packages = with pkgs; [
+            lintPython
+            dbus
+            rustc cargo cargo-edit rustfmt clippy rust-analyzer
+            pkg-config mold git just time xdg-utils valgrind
+            weston wayland-utils
+            imagemagick
+          ];
+          buildInputs = runtimeLibraries ++ [ pkgs.sqlite ];
+          LD_LIBRARY_PATH = runtimePath;
+          FONTCONFIG_FILE = fontConfig;
+          # Expose the test driver path, but do not select it for cargo run/the app.
+          ORBIT_TEST_VULKAN_ICD = testVulkanIcd;
+          ORBIT_MEDIA_TOOLS = "${mediaTools}/bin";
+          ORBIT_PDF_TOOLS = "${pkgs.poppler-utils}/bin";
+          ORBIT_DICTIONARY_DIR = spellingData;
+          ORBIT_TEST_DICTIONARY_DIR = spellingData;
+          ORBIT_BROWSER_HOST = "${browser}/libexec/orbit/orbit-browser";
+          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          shellHook = ''
+            # Outside NixOS the host's Vulkan manifests can reference libraries
+            # the Nix loader cannot find. Add Mesa's absolute paths, not Lavapipe.
+            if [[ ! -d /run/opengl-driver &&
+                  -z "''${VK_DRIVER_FILES:-}" && -z "''${VK_ICD_FILENAMES:-}" &&
+                  -z "''${VK_ADD_DRIVER_FILES:-}" ]]; then
+              for icd in ${pkgs.mesa}/share/vulkan/icd.d/*.json; do
+                [[ "$icd" == "$ORBIT_TEST_VULKAN_ICD" ]] && continue
+                VK_ADD_DRIVER_FILES="''${VK_ADD_DRIVER_FILES:+$VK_ADD_DRIVER_FILES:}$icd"
+              done
+              export VK_ADD_DRIVER_FILES
+              unset icd
             fi
-            root="$(dirname "$root")"
-          done
-          mkdir -p "$root/.build-deps" &&
-            ln -sfnT ${patchedWinit} "$root/.build-deps/winit" &&
-            ln -sfnT ${patchedCmark} "$root/.build-deps/pulldown-cmark" &&
-            ln -sfnT ${patchedIcedWinit} "$root/.build-deps/iced-winit" &&
-            ln -sfnT ${patchedIcedRuntime} "$root/.build-deps/iced-runtime" &&
-            ln -sfnT ${patchedIcedWidget} "$root/.build-deps/iced-widget" &&
-            ln -sfnT ${patchedCosmicText} "$root/.build-deps/cosmic-text" &&
-            ln -sfnT ${patchedIcedGraphics} "$root/.build-deps/iced-graphics" &&
-            ln -sfnT ${patchedCryoglyph} "$root/.build-deps/cryoglyph" &&
-            ln -sfnT ${patchedIcedWgpu} "$root/.build-deps/iced-wgpu" &&
-            ln -sfnT ${patchedQuickjs.sys} "$root/.build-deps/rquickjs-sys" &&
-            ln -sfnT ${patchedQuickjs.core} "$root/.build-deps/rquickjs-core" || {
-              echo "Could not prepare .build-deps. Check checkout permissions and re-enter nix develop." >&2
-              exit 1
-            }
-        '';
+
+            # Locate this checkout even when entering from a package subdirectory.
+            root="$PWD"
+            while [[ ! -f "$root/patches/winit/default.nix" ]]; do
+              if [[ "$root" == / ]]; then
+                echo "Enter nix develop from the Orbit checkout to prepare its patched dependencies." >&2
+                exit 1
+              fi
+              root="$(dirname "$root")"
+            done
+            mkdir -p "$root/.build-deps" &&
+              ln -sfnT ${patchedWinit} "$root/.build-deps/winit" &&
+              ln -sfnT ${patchedCmark} "$root/.build-deps/pulldown-cmark" &&
+              ln -sfnT ${patchedIcedWinit} "$root/.build-deps/iced-winit" &&
+              ln -sfnT ${patchedIcedRuntime} "$root/.build-deps/iced-runtime" &&
+              ln -sfnT ${patchedIcedWidget} "$root/.build-deps/iced-widget" &&
+              ln -sfnT ${patchedCosmicText} "$root/.build-deps/cosmic-text" &&
+              ln -sfnT ${patchedIcedGraphics} "$root/.build-deps/iced-graphics" &&
+              ln -sfnT ${patchedCryoglyph} "$root/.build-deps/cryoglyph" &&
+              ln -sfnT ${patchedIcedWgpu} "$root/.build-deps/iced-wgpu" &&
+              ln -sfnT ${patchedQuickjs.sys} "$root/.build-deps/rquickjs-sys" &&
+              ln -sfnT ${patchedQuickjs.core} "$root/.build-deps/rquickjs-core" || {
+                echo "Could not prepare .build-deps. Check checkout permissions and re-enter nix develop." >&2
+                exit 1
+              }
+          '';
+        };
       };
     };
 }

@@ -1,4 +1,3 @@
-//! Built-in schemas shared by exec's description and the JavaScript tool catalog.
 use rustix::fs::{Access, AtFlags, CWD, accessat};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -256,8 +255,6 @@ pub(super) fn description(base: &str, tools: &[Tool]) -> String {
     description
 }
 
-// Only built-in schemas reach this renderer. Add support here when introducing
-// another schema shape, rather than silently publishing an inaccurate signature.
 fn typescript(schema: &Value, depth: usize) -> String {
     if schema.as_object().is_some_and(|s| s.is_empty()) {
         return "unknown".into();
@@ -388,7 +385,6 @@ mod tests {
         ] {
             assert!(rendered.contains(prose), "missing documentation: {prose}");
         }
-        // Check type distinctions, not Markdown layout, property order or indentation.
         let declaration: String = rendered
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))

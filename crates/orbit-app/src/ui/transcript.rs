@@ -124,10 +124,6 @@ impl App {
         let Some(pos) = self.transcript.position(ActivityRole::Entry.at(index)) else {
             return Task::none();
         };
-        // Near the tail the prompt may not reach the top of the pane. Mount
-        // the rows for the reachable viewport: if already at the bottom, iced
-        // won't report any scroll change to correct an overshooting row window.
-        // Use the scrollable's actual extent, including any floating attachment clearance.
         let max_scroll = self
             .chat_scroll
             .filter(|(epoch, _)| *epoch == self.view_epoch)
@@ -157,8 +153,6 @@ impl App {
     ) -> Task<Message> {
         let spacing = self.current().map_or(8., |s| row.spacing(&s.entries));
         let visible = self.transcript.visible();
-        // Decide which layer owns the anchor using the SAME pre-measurement
-        // row bounds, including when a resizing row crosses the viewport edge.
         let Some(pos) = self.transcript.position(row) else {
             return Task::none();
         };
@@ -177,8 +171,6 @@ impl App {
             self.prepare_visible();
             return bottom();
         }
-        // The same redraw can reveal a Find match and measure chunks above it.
-        // Do not undo the reveal with a correction to the old reading position.
         let revealing = self.find.as_ref().is_some_and(find::Find::revealing_match);
         if !self.auto_scroll && !revealing && (corrected || inside != 0.) {
             self.transcript.offset = (self.transcript.offset + inside).max(0.);
@@ -230,8 +222,6 @@ impl App {
                 }
             }
             for (id, markdown) in self.markdown.extract_if(|id, _| !ids.contains(id.as_str())) {
-                // Keep only numerical measurements in this session, not the
-                // parsed items, text, images or widget trees.
                 if let Some(window) = markdown.window
                     && !window.known.is_empty()
                 {
@@ -271,7 +261,6 @@ impl App {
                     && !self.historical_runs.contains_key(&entry.id)
                     && h.resident_subagent(&session.id, key).is_none()
                 {
-                    // Bound historical reads independently of the foreground job lanes.
                     self.historical_read_pending = true;
                     let parent = session.id.clone();
                     let entry = session.entries.shared(index);
@@ -297,7 +286,6 @@ impl App {
                     ..
                 } = &entry.kind
                 {
-                    // User cards take two thirds of the lane with 12px padding on either side.
                     let width = lane * 2. / 3. - 24.;
                     self.prompt_windows
                         .entry(entry.id.clone())
@@ -337,7 +325,6 @@ impl App {
                     }
                     visible_media.extend(tagged_files.iter().filter_map(|file| file.image.clone()));
                 }
-                // User text is literal, including newlines and Markdown syntax.
                 if matches!(entry.kind, EntryKind::Reply { .. } | EntryKind::Reasoning) {
                     let markdown = self.markdown.entry(entry.id.clone()).or_insert_with(|| {
                         let content = markdown::Content::parse(&entry.text);
@@ -361,12 +348,9 @@ impl App {
                         markdown.refresh_images();
                         markdown
                     });
-                    // A value-equal final reconciliation is invisible to the
-                    // history diff, but geometry messages carry the Arc identity.
                     if !std::ptr::eq(entry, markdown.source.as_ref()) {
                         markdown.source = session.entries.shared(index);
                     }
-                    // Rows are visited in transcript order, so the newest link wins.
                     image_urls.extend(
                         markdown
                             .images
@@ -926,7 +910,6 @@ impl App {
                 if let EntryKind::User { steering, .. } = entry.kind {
                     let bubble = message_bubble(content);
                     if steering {
-                        // Blend the whole bubble, including thumbnails, into the chat background.
                         stack![
                             bubble,
                             container(space().width(Fill).height(Fill)).style(|_| {

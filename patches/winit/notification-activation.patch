@@ -1,11 +1,9 @@
 --- a/src/platform/wayland.rs
 +++ b/src/platform/wayland.rs
-@@ -79,11 +79,24 @@
+@@ -79,11 +79,22 @@
  ///
  /// [`Window`]: crate::window::Window
  pub trait WindowExtWayland {
-+    /// Submit an externally supplied activation token for this existing surface.
-+    /// Returns whether a request was sent, not whether the compositor accepted it.
 +    fn activate_with_token(&self, token: String) -> bool;
 +
      /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.

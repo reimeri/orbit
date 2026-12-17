@@ -1,5 +1,3 @@
-//! A panel keeps its laid-out width as it slides out from behind the rail.
-//! Only the revealed strip participates in the surrounding row's layout.
 use super::Message;
 use iced::{
     Element, Event, Fill, Length, Rectangle, Size, Vector,
@@ -40,7 +38,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Slide<'_> {
         if tree.state.downcast_ref::<State>().mount == self.mount {
             tree.diff_children(std::slice::from_ref(&self.content));
         } else {
-            // A close/reopen before the exit settles must not revive focus or an open dropdown.
             tree.state = self.state();
             tree.children = self.children();
         }
@@ -49,8 +46,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Slide<'_> {
         Size::new(self.visible.into(), Fill)
     }
     fn size_hint(&self) -> Size<Length> {
-        // Row elides Fixed(0) children. Keep the newly opened panel mounted so
-        // its editor can receive the opening focus operation before frame one.
         Size::new(Length::Shrink, Fill)
     }
     fn layout(
@@ -133,8 +128,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Slide<'_> {
             return;
         }
         let clip = layout.bounds().intersection(viewport).unwrap_or_default();
-        // A batch shares its latest cursor. Hit-test a tap at its own position,
-        // without reviving a cursor masked by a higher layer.
         let cursor = match (event, cursor) {
             (
                 Event::Touch(
@@ -155,8 +148,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Slide<'_> {
             | Event::Window(iced::window::Event::Unfocused) => state.left_down = false,
             _ => {}
         }
-        // Text editors need ordinary motion coordinates for an ongoing selection.
-        // New hits and releases behind the rail must still be masked.
         let selecting =
             state.left_down && matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. }));
         let cursor = if layout.bounds().width < self.full && !over && !selecting {

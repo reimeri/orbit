@@ -1,4 +1,3 @@
-//! Lucide disclosures with header-wide hover behavior for activity groups.
 use iced::{
     Element, Length, Rectangle, Size,
     advanced::{Layout, Widget, layout, renderer, widget::Tree},
@@ -14,8 +13,6 @@ pub fn chevron_icon<'a, Message: 'a>(open: bool) -> Element<'a, Message> {
     .view(12.)
 }
 
-/// An overlay spanning the group header so hovering anywhere on the button
-/// reveals its disclosure. The base header reserves the 12 px icon slot.
 pub fn activity_disclosure<'a, Message: 'a>(
     open: bool,
     working: bool,

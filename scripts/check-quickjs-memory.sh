@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Cargo runner for lifetime regressions; without arguments, check raw bytecode reads.
 set -euo pipefail
 if (( $# == 0 )); then
   root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

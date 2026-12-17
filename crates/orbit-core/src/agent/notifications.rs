@@ -1,4 +1,3 @@
-//! Live desktop-attention events, independent of transcript replay and UI refresh coalescing.
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,7 +15,6 @@ pub struct Event {
     pub kind: Kind,
 }
 
-/// A pending question and a finished/failed turn are independent alerts.
 #[derive(Default)]
 struct Alerts {
     question: Option<Event>,
@@ -57,7 +55,6 @@ impl Notifications {
             title: session.title.clone(),
             kind,
         };
-        // A superseded alert is obsolete even if nothing ever polled it.
         let question = matches!(event.kind, Kind::Question(_));
         state.pending.retain(|e| {
             e.session_id != event.session_id || matches!(e.kind, Kind::Question(_)) != question
@@ -97,8 +94,6 @@ impl Notifications {
     }
 }
 impl Harness {
-    /// Single-consumer queue: refresh signals can coalesce without losing live events.
-    /// Superseded events (answered questions, stopped/restarted/deleted work) are obsolete.
     pub fn take_notifications(&self) -> Vec<Event> {
         let mut state = self.notifications.0.lock().expect("notifications");
         let pending = std::mem::take(&mut state.pending);
@@ -149,7 +144,6 @@ mod tests {
         h.send(&id, "first", "Work".into(), Settings::default())
             .unwrap();
         let (_, reply) = requests.recv().await.unwrap();
-        // Age the running session without sleeping across wall-clock seconds.
         h.edit(&id, |s| s.updated = 77).unwrap();
         let completed_after = crate::store::now();
         reply.send((200, crate::test_support::completed(json!([{"type":"message","id":"final","phase":"final_answer","content":[{"type":"output_text","text":"Private response, not notification content"}]}])))).unwrap();

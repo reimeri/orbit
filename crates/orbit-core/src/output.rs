@@ -1,4 +1,3 @@
-//! Lossless output: budgets limit inline text, never the captured data.
 use anyhow::{Context, Result};
 use std::{
     fs::{File, OpenOptions},
@@ -17,8 +16,6 @@ pub(crate) fn preserve_default(text: &str) -> String {
     preserve_text(text, character_budget(DEFAULT_OUTPUT_TOKENS))
 }
 
-// Keep a possible token prefix for the next network chunk. Redact before
-// bytes reach either the transcript or an oversized diagnostic's spool.
 pub(crate) fn redact_prefix(
     bytes: &mut Vec<u8>,
     secrets: &[&[u8]],
@@ -98,7 +95,6 @@ impl Spill {
 pub(crate) struct OutputBuffer {
     pending: Vec<u8>,
     spill: Option<Spill>,
-    // Keep unwritten bytes in memory on failure and retry when the caller reads.
     spill_failed: bool,
 }
 impl OutputBuffer {
@@ -106,14 +102,11 @@ impl OutputBuffer {
         self.pending.is_empty() && self.spill.is_none()
     }
 
-    /// Whether appending would write to the spool file (blocking disk I/O).
     pub(crate) fn would_spill(&self, incoming: usize, memory_limit: usize) -> bool {
         !self.spill_failed && self.pending.len() + incoming > memory_limit
     }
 
     pub(crate) fn append(&mut self, bytes: &[u8], memory_limit: usize) {
-        // Batch subsequent writes too; a poll flushes any remaining tail before
-        // publishing the spool, even when the tail is smaller than the limit.
         let flush = self.would_spill(bytes.len(), memory_limit);
         self.pending.extend_from_slice(bytes);
         if flush && self.flush().is_err() {
@@ -141,7 +134,6 @@ impl OutputBuffer {
             }
             Ok(())
         })();
-        // Even a partial write is accounted for exactly; retries never duplicate bytes.
         self.pending.drain(..written);
         result.with_context(|| {
             format!("Could not save complete output to {}", spill.path.display())
@@ -150,8 +142,6 @@ impl OutputBuffer {
         Ok(())
     }
 
-    /// A completed request cannot be polled again. Even if the spool fails
-    /// mid-write, expose the saved prefix and all remaining bytes in order.
     pub(crate) fn finish_diagnostic(mut self) -> String {
         match self.read(0) {
             Ok(notice) => notice,
@@ -165,14 +155,11 @@ impl OutputBuffer {
             }
         }
     }
-    /// Consume only after successful preservation. A returned file is a closed,
-    /// immutable snapshot of this read, not a live log. Files are left to the OS.
     pub(crate) fn read(&mut self, characters: usize) -> Result<String> {
         let result = self.prepare_read(characters)?;
         *self = Self::default();
         Ok(result)
     }
-    /// Prepare without consuming: ordered multimodal batches commit all buffers together.
     pub(crate) fn prepare_read(&mut self, characters: usize) -> Result<String> {
         let inline = if self.spill.is_some() || self.spill_failed {
             None
@@ -191,8 +178,6 @@ impl OutputBuffer {
     }
 }
 
-/// Already-materialized diagnostics/summaries cannot be polled again. If saving
-/// fails, return all their text inline with an explicit warning, never a fragment.
 pub(crate) fn preserve_text(text: &str, characters: usize) -> String {
     preserve_bytes(text.as_bytes(), characters)
 }
@@ -279,7 +264,6 @@ mod tests {
     #[test]
     fn streamed_spills_are_complete_immutable_and_consume_only_new_bytes() {
         let mut buffer = OutputBuffer::default();
-        // The last chunk stays buffered after earlier batches have spilled.
         let bytes: Vec<_> = (0..937)
             .map(|i| b"abcdefghijklmnopqrstuvwxyz0123456789"[(i * 17 + i / 29) % 36])
             .collect();
@@ -294,7 +278,6 @@ mod tests {
         drop(buffer);
         assert_eq!(saved_output(&notice), bytes);
 
-        // Even tiny non-UTF-8 output must not be decoded with replacement chars.
         let mut binary = OutputBuffer::default();
         binary.append(b"before\xffafter", 1024);
         assert_eq!(saved_output(&binary.read(100).unwrap()), b"before\xffafter");

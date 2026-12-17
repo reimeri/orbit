@@ -1,5 +1,3 @@
-//! Drive the real transcript, including resize observations and the scroll
-//! corrections they return. No GPU submission/readback in the timing probe.
 use super::*;
 use iced::advanced::{
     clipboard,
@@ -142,8 +140,6 @@ async fn opening_at_bottom_mounts_rendered_markdown_not_an_offset_into_its_sourc
     app.auto_scroll = true;
     app.transcript.end();
     app.prepare_visible();
-    // Before any redraw/geometry feedback, the viewport should already have
-    // a screenful of tail items, not just the final row after a blank spacer.
     let rendered = chat_text(&app);
     assert!(rendered.contains("Item 127") && rendered.contains("Item 124"));
     assert!(!rendered.contains("Item 0"));
@@ -168,8 +164,6 @@ async fn a_single_fence_windows_its_lines_but_copies_the_whole_selection() {
     let mut top = None;
     for jump in [0., 1., 0.] {
         settle(&mut app, &mut renderer, &mut cache, size, Some(jump)).await;
-        // Let the real worker finish for this viewport before hit testing and
-        // copying. Moving away and back exercises distant pages of the same fence.
         let mut work = Task::batch(app.tasks.drain(..));
         while let Some(mut stream) = iced_runtime::task::into_stream(work) {
             work = Task::none();
@@ -183,7 +177,6 @@ async fn a_single_fence_windows_its_lines_but_copies_the_whole_selection() {
         let fences = &app.markdown.values().next().unwrap().fences;
         assert!(fences.line(0, visible_line).is_some());
         if jump == 1. {
-            // Same Rust token inside and outside a comment opened far above the viewport.
             assert_ne!(
                 fences.line(0, 1996).unwrap()[0].color,
                 fences.line(0, 1998).unwrap()[0].color
@@ -203,7 +196,6 @@ async fn a_single_fence_windows_its_lines_but_copies_the_whole_selection() {
                 "lost horizontal position while moving vertically"
             );
         }
-        // Return to the left edge to hit a real line in each slice.
         horizontal.seek = Some(0.);
         ui.operate(&renderer, &mut horizontal);
         let mut labels = UiBounds::default();
@@ -242,7 +234,6 @@ async fn a_single_fence_windows_its_lines_but_copies_the_whole_selection() {
 
 #[tokio::test]
 async fn embedded_paragraph_breaks_do_not_hide_the_tail_of_a_fence() {
-    // These are one Markdown line but many paragraphs to the text renderer.
     let source = format!(
         "```txt\n{}\n{}last line\n```",
         "first\u{1c}".repeat(200),
@@ -269,7 +260,6 @@ async fn embedded_paragraph_breaks_do_not_hide_the_tail_of_a_fence() {
 
 #[tokio::test]
 async fn folded_prompt_expands_and_finds_and_copies_across_unmounted_text() {
-    // A single logical paragraph spans many screens and crosses chunk boundaries.
     let mut paragraph = String::new();
     for i in 0..400 {
         if i == 110 {
@@ -478,7 +468,6 @@ async fn returning_to_measured_reply_preserves_visible_text_and_scroll_anchor() 
             )
         })
         .collect();
-    // A measured prefix that will revert to an estimate on a session switch.
     let mut app = fixture(&"Earlier line.  \n".repeat(24));
     let session = app.current_session.as_mut().unwrap();
     let reply = Entry::new(EntryKind::Reply { final_at: None }, source);
@@ -498,8 +487,6 @@ async fn returning_to_measured_reply_preserves_visible_text_and_scroll_anchor() 
     let mut renderer = header_renderer();
     let size = Size::new(525., 540.);
     let mut cache = Cache::new();
-    // Read several non-uniform sections so the row has real measurements on
-    // both sides of the eventual anchor. Use absolute wheel-like offsets.
     for offset in [0., 950., 2400., 4100.] {
         move_to(&app, &mut renderer, &mut cache, size, offset);
         settle(&mut app, &mut renderer, &mut cache, size, None).await;
@@ -515,7 +502,6 @@ async fn returning_to_measured_reply_preserves_visible_text_and_scroll_anchor() 
         "same text moved from {y} to {restored_y}"
     );
 
-    // Unlike scrolling away, switching sessions tears down the height indexes.
     let other = Session::new(app.smoke_dir.clone().unwrap(), &app.catalog.settings);
     let other_id = other.id.clone();
     h.store.save_session(&other).unwrap();
@@ -627,7 +613,6 @@ async fn image_paste_preserves_tail_following_and_scrolled_up_position() {
     let full_height = app.transcript.viewport;
 
     for (offset, following) in [(end, true), (end / 2., false)] {
-        // Wheel scrolling leaves an absolute offset, even at the bottom.
         move_to(&app, &mut renderer, &mut cache, size, offset);
         settle(&mut app, &mut renderer, &mut cache, size, None).await;
         assert_eq!(app.auto_scroll, following);
@@ -769,7 +754,6 @@ async fn find_refresh_keeps_the_selection_without_scrolling_back() {
         "revealing the older match should pause following"
     );
 
-    // Return to the stream without changing Find's selection.
     settle(&mut app, &mut renderer, &mut cache, size, Some(1.)).await;
     append_text(
         &mut app,
@@ -817,7 +801,6 @@ async fn find_reveals_offscreen_occurrence_inside_a_virtual_reply_and_wide_code(
     let size = Size::new(680., 460.);
     let mut renderer = header_renderer();
     let mut cache = Cache::new();
-    // Drive both native widget handling and the window keyboard subscription.
     async fn key(
         app: &mut App,
         renderer: &mut iced::Renderer,
@@ -871,7 +854,6 @@ async fn find_reveals_offscreen_occurrence_inside_a_virtual_reply_and_wide_code(
         visible
     };
 
-    // Scroll into history first: opening Find must preserve the scrolled position.
     move_to(&app, &mut renderer, &mut cache, size, 1200.);
     settle(&mut app, &mut renderer, &mut cache, size, None).await;
     let before_open = first_unrelated(&app, &mut renderer, &mut cache);
@@ -936,7 +918,6 @@ async fn find_reveals_offscreen_occurrence_inside_a_virtual_reply_and_wide_code(
             viewport.dy
         );
         if label == wide {
-            // The occurrence ends at the last glyph of a line far wider than the viewport.
             let mut horizontal = Horizontal::default();
             ui.operate(&renderer, &mut horizontal);
             assert!(
@@ -948,7 +929,6 @@ async fn find_reveals_offscreen_occurrence_inside_a_virtual_reply_and_wide_code(
         cache = ui.into_cache();
     }
 
-    // Closing Find must keep the transcript where the last revealed match landed.
     dispatch(&mut app, Message::Find(find::Action::Close)).await;
     settle(&mut app, &mut renderer, &mut cache, size, None).await;
     let mut ui = UserInterface::build(app.center(), size, cache, &mut renderer);
@@ -1044,7 +1024,6 @@ async fn prompt_rail_browses_independently_and_jumps_across_virtualized_history(
     let label = s.entries[i].text.clone();
     assert!(matches!(s.entries[i].kind, EntryKind::User { .. }));
     assert!(!app.transcript.order[app.chat_range()].contains(&ActivityRole::Entry.at(i)));
-    // Drive the actual jump and settle the newly mounted row measurements.
     let size = Size::new(app.center_dimensions().1, 700.);
     let mut cache = Cache::new();
     drive_messages(

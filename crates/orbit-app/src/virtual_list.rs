@@ -1,5 +1,3 @@
-//! Variable-height viewport index. Unseen rows use estimates; measured rows update
-//! a Fenwick tree in O(log n), keeping the visible anchor stable during reflow.
 use std::{collections::HashMap, hash::Hash, ops::Range};
 pub struct List<Id = usize> {
     pub order: Vec<Id>,
@@ -24,7 +22,6 @@ impl<Id> Default for List<Id> {
     }
 }
 impl<Id: Copy + Eq + Hash> List<Id> {
-    /// Fixed pixel margin for chat; the default keeps viewport-sized overscan.
     pub fn with_overscan(pixels: f32) -> Self {
         Self {
             overscan: Some(pixels),
@@ -57,8 +54,6 @@ impl<Id: Copy + Eq + Hash> List<Id> {
 
     pub fn reset(&mut self, rows: impl IntoIterator<Item = (Id, f32)>) {
         let (order, mut heights): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-        // Estimates apply only to new rows. With unchanged IDs even the
-        // height tree is still valid; only the viewport may have changed.
         if order == self.order {
             self.restore_anchor(None);
             return;
@@ -164,15 +159,12 @@ impl<Id: Copy + Eq + Hash> List<Id> {
     }
     pub fn visible_at(&self, offset: f32, height: f32) -> Range<usize> {
         let margin = self.overscan.unwrap_or(height);
-        // A freshly laid-out tail may be taller than the indexed estimate.
-        // Keep its last row mounted until the resize observation catches up.
         let start = self
             .at((offset - margin).max(0.))
             .min(self.order.len().saturating_sub(1));
         let end = (self.at(offset + height + margin) + 1).min(self.order.len());
         start..end
     }
-    /// Returns true when preserving the viewport anchor requires a scroll correction.
     pub fn measure(&mut self, id: Id, height: f32) -> bool {
         let Some(&index) = self.positions.get(&id) else {
             return false;
@@ -243,7 +235,6 @@ mod tests {
             );
         };
 
-        // Partially visible edge rows and jumps remain covered and bounded.
         for offset in [1500., 1511., 4017., 0.] {
             chat.offset = offset;
             assert_covers(&chat);
@@ -281,8 +272,6 @@ mod tests {
         assert!(list.visible().contains(&2));
         assert!(list.prefix(list.visible().end) >= list.offset + list.viewport);
 
-        // Refreshing unchanged rows keeps their measurements but must clamp
-        // the scroll position to the new viewport.
         list.viewport = 2100.;
         list.reset([(0, 40.), (1, 50.), (2, 60.), (3, 70.), (4, 80.)]);
         assert_eq!(list.at(990.), 0);

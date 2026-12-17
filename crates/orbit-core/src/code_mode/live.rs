@@ -1,4 +1,3 @@
-//! Transient stop handles, owned by the execution they control (not its transcript row).
 use super::ToolStop;
 use std::{
     collections::HashMap,

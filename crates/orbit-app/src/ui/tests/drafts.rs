@@ -5,7 +5,6 @@ use orbit_core::models::ASTRA;
 async fn reopening_a_new_draft_resumes_at_its_last_caret() {
     let mut app = app();
     let root = app.smoke_dir.clone().unwrap();
-    // A draft loaded from storage has no in-memory caret or undo history.
     app.new_draft.message = "first line\n東京!".into();
     dispatch(&mut app, Message::Create(root.clone())).await;
     assert_eq!(
@@ -155,7 +154,6 @@ async fn multiple_file_drops_are_ordered_and_cannot_leak_into_another_session() 
     let second = app.update(Message::Event(iced::Event::Window(
         window::Event::FileDropped(gif),
     )));
-    // Autosave and navigation complete even with both results outstanding.
     type_message(&mut app, "owner draft").await;
     dispatch(&mut app, Message::SaveDraft).await;
     let store = app.harness.as_ref().unwrap().store.clone();
@@ -167,7 +165,6 @@ async fn multiple_file_drops_are_ordered_and_cannot_leak_into_another_session() 
     assert!(app.attachments.is_empty());
     dispatch(&mut app, Message::Select(id.clone())).await;
     let switch = app.update(Message::Create(root.clone()));
-    // Deliver the first result during the switch; the queued drop must follow it.
     drain(&mut app, first).await;
     drain(&mut app, switch).await;
     assert!(app.draft_session.is_some());
@@ -281,7 +278,6 @@ async fn enter_during_import_sends_the_complete_draft_once() {
     let first = app.update(drop_file(png.clone()));
     let second = app.update(drop_file(gif));
 
-    // Image-only new draft: repeated Enter must wait for all drops and send once.
     press_composer_enter(&mut app).await;
     press_composer_enter(&mut app).await;
     drain(&mut app, second).await;
@@ -306,7 +302,6 @@ async fn enter_during_import_sends_the_complete_draft_once() {
     );
     assert!(app.attachments.is_empty());
 
-    // Enter waits for a pending text paste before submitting.
     stored_session(&mut app, root.clone()).await;
     let paste_id = app.selected.clone().unwrap();
     type_message(&mut app, "Review: ").await;
@@ -323,7 +318,6 @@ async fn enter_during_import_sends_the_complete_draft_once() {
         "Review: pasted prompt"
     );
 
-    // Edits or failed imports cancel a waiting send without losing the draft or valid siblings.
     stored_session(&mut app, root.clone()).await;
     let cancel_id = app.selected.clone().unwrap();
     let pending = app.update(drop_file(png));

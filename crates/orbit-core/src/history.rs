@@ -1,4 +1,3 @@
-//! Cheap snapshots and indexed edits. Tree diffs skip unchanged shared subtrees.
 use im::{HashMap, OrdMap, ordmap::DiffItem};
 use serde::{Serialize, Serializer};
 use std::{
@@ -20,7 +19,6 @@ pub struct History<T: Record> {
 }
 impl<T: Record> PartialEq for History<T> {
     fn eq(&self, other: &Self) -> bool {
-        // The ID index derives from the rows. OrdMap equality skips shared subtrees.
         self.rows == other.rows
     }
 }

@@ -1,6 +1,3 @@
-//! Pre-submission checkpoints retain exact deltas, including rewritten tool rows
-//! and replaced provider context. Reopen reads only checkpoint headers. Fetch
-//! immutable deltas on demand, without holding a reader open between operations.
 use super::*;
 use serde::de::DeserializeOwned;
 
@@ -21,8 +18,6 @@ pub(crate) struct Points {
 }
 impl PartialEq for Points {
     fn eq(&self, other: &Self) -> bool {
-        // The common save comparison is between shared snapshots. Independently
-        // reopened sessions can encode the very same histories differently.
         self.records == other.records
             || (self.records.len() == other.records.len()
                 && self.records.iter().all(|(i, p)| {
@@ -56,7 +51,6 @@ struct Source {
 #[derive(Debug)]
 struct StoredDelta {
     source: Arc<Source>,
-    // Materialize in prefix order so even reverse-order forks share unchanged rows.
     decoded: std::sync::OnceLock<Histories>,
 }
 impl PartialEq for StoredDelta {
@@ -81,8 +75,6 @@ struct ContextState {
     #[serde(default)]
     reported_drops: ReportedDrops,
     input_tokens: u64,
-    // The transcript length is the checkpoint position. Older points lack the
-    // input length and predate tracking of edits to either history.
     #[serde(default)]
     input_len: Option<usize>,
 }
@@ -103,8 +95,6 @@ impl Points {
             .find_map(|(i, p)| Some((i + 1, p.history.decoded()?)));
         let start = previous.map_or(0, |(start, _)| start);
         let mut histories = previous.map(|(_, h)| h);
-        // Existing boundaries never change on append. One ordered read gives
-        // the missing prefix a single WAL snapshot, even during a turn save.
         let db = Store::open_reader(&delta.source.root)?;
         let mut stmt = db.prepare(
             "SELECT position,entries,input FROM fork_points
@@ -136,8 +126,6 @@ impl Session {
         self.points.records.contains_key(&index)
     }
     pub(crate) fn checkpoint(&mut self) {
-        // Include already queued observations in model order, without transferring
-        // ownership of the runtime objects which produced them.
         let mut boundary = self.clone();
         boundary.consume_pending();
         let input_len = boundary.input.len();
@@ -245,8 +233,6 @@ fn restore<T: Record + DeserializeOwned>(rows: &mut History<T>, json: &str) -> R
     Ok(())
 }
 
-// Appended rows are implicit in the two lengths. For an unloaded baseline,
-// combine persisted edits with changes not yet saved (including consume_pending).
 fn tracked_delta<'a, T: Record>(
     db: &Connection,
     session: &str,
@@ -295,8 +281,6 @@ pub(super) fn prepare<'a>(
     let records = &next.points.records;
     let mut previous = before.and_then(|s| s.points.records.iter().next_back());
     let start = previous.map_or(0, |(i, _)| i + 1);
-    // New live checkpoints may now follow an unloaded prefix. A full rewrite
-    // (including a fork) still needs all inherited points, not just the tail.
     if before.is_none()
         && let Some((last, _)) = records
             .iter()
@@ -314,8 +298,6 @@ pub(super) fn prepare<'a>(
             && matches!(prev.history, PointHistory::Stored(_))
             && let Some(input_len) = prev.context.input_len
         {
-            // Resumed histories don't share nodes with historical snapshots,
-            // even if an earlier fork already decoded the previous point.
             let db = store.read_connection()?;
             let id = &saved.id;
             (
@@ -323,8 +305,6 @@ pub(super) fn prepare<'a>(
                 tracked_delta(&db, id, "context", input_len, &saved.input, &current.1)?,
             )
         } else {
-            // Live snapshots share their unchanged subtrees. Older sessions
-            // without tracking replay the previous boundary once here.
             let base = match previous {
                 Some((i, _)) => next.points.histories_at(*i)?,
                 None => &empty,
@@ -344,7 +324,6 @@ pub(super) fn prepare<'a>(
     if let Some((position, latest)) = records.get_max()
         && let Some(input_len) = latest.context.input_len
     {
-        // Truncation is represented by length; only surviving rows need markers.
         let input_len = input_len.min(next.input.len());
         let mut mark = |name, i, len| {
             if i < len {
@@ -352,7 +331,6 @@ pub(super) fn prepare<'a>(
             }
         };
         if points.is_empty() {
-            // Reuse ordinary save diffs. Appends need no extra SQL.
             for &(i, _) in &entries.changes {
                 mark("entries", i, *position);
             }
@@ -360,8 +338,6 @@ pub(super) fn prepare<'a>(
                 mark("context", i, input_len);
             }
         } else {
-            // Reset relative to the pre-submission boundary, which can include
-            // pending observations not yet consumed by the saved session.
             let (entries, input) = latest.history.decoded().expect("new checkpoint");
             for (i, _) in entries.changes(&next.entries) {
                 mark("entries", i, *position);
@@ -530,8 +506,6 @@ mod tests {
                 false,
             );
             db.save_session(&source)?;
-            // The next checkpoint must delta against the *stored* predecessor,
-            // even after reopening and before there is a live tail to reuse.
             let reopened = db.load_session(&source.id)?;
             assert_eq!(source, reopened);
             source = db.load_session(&source.id)?;
@@ -543,8 +517,6 @@ mod tests {
             source.input = vec![compact.clone()].into();
             source.context_account = Some("prior".into());
             db.save_changes(Some(&saved), &source)?;
-            // The rewrite and compaction must survive a reopen. Also include a
-            // change made after the last save in the same commit as the checkpoint.
             source = db.load_session(&source.id)?;
             let saved = source.clone();
             source.entries[0].text = "revised response".into();
@@ -562,8 +534,6 @@ mod tests {
             db.save_changes(Some(&saved), &source)?;
         }
         let db = Store::open(root.path().into())?;
-        // The live third point inherits a stored prefix that has never been
-        // decoded. Saving this branch must still copy both earlier boundaries.
         let branch = source.fork("third", &settings)?;
         db.save_session(&branch)?;
         let source = db.load_session(&source.id)?;
@@ -577,8 +547,6 @@ mod tests {
             db.delete_sessions(&[source.id.clone()].into(), None)?
                 .is_empty()
         );
-        // A stale snapshot cannot load missing deltas, but its resolved prefix
-        // remains usable. The reopened branch reads from its own session.
         assert!(source.fork("second", &settings).is_err());
         assert_eq!(source.fork("first", &settings)?.input[1], before);
         let branch = db.load_session(&branch.id)?;
@@ -597,7 +565,6 @@ mod tests {
         assert!(fork.entries.by_id("second").is_none());
         assert!(fork.pending_submissions.is_empty() && !fork.interrupted);
         assert_eq!(fork.draft, "different");
-        // Both branches see the same report; only the earlier checkpoint predates it.
         let report = [ReasoningDrop {
             id: Some("rs_seen".into()),
             reason: None,

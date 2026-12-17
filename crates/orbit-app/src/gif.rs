@@ -1,5 +1,3 @@
-//! Shared by the image viewer and file preview. Pin the displayed frame while
-//! uploading just its successor; wake the UI only when a new frame is due.
 use iced::{Task, widget::image};
 use iced_runtime::image::{Allocation, allocate};
 use std::{sync::Arc, time::Duration};
@@ -32,8 +30,6 @@ impl Ready {
         self.next(Instant::now())
     }
 
-    /// Check the timeline on delivery, not just when the upload completed.
-    /// None means keep the old picture until the correct frame is drawable.
     pub fn present(
         mut self,
         current: Option<&Allocation>,
@@ -58,7 +54,6 @@ impl Ready {
                 }
             }
         } else {
-            // Start the first frame when the viewer actually opens.
             self.since = now;
         }
         let next = self.next(self.since);
@@ -74,8 +69,6 @@ impl Ready {
     fn upload(frames: Arc<[Frame]>, index: usize, due: Instant) -> Task<Result<Self, String>> {
         allocate(frames[index].handle.clone())
             .and_then(move |allocation| {
-                // A late upload still gets its full delay. Otherwise keep the
-                // original deadline so timer and UI jitter do not accumulate.
                 let now = Instant::now();
                 let ready = Self {
                     allocation,

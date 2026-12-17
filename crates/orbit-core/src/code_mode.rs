@@ -1,4 +1,3 @@
-//! Fresh QuickJS cells implementing Codex's public code-mode contract.
 use crate::{
     image_tools::ImageTools,
     media::{Output, Part},
@@ -192,7 +191,6 @@ impl CodeMode {
     ) -> Result<Output> {
         self.exec_cell(source, parent, cancel, None)
     }
-    /// The harness has already checkpointed the transcript row for this call.
     pub(crate) fn invoke(
         &self,
         name: &str,
@@ -389,8 +387,6 @@ impl CodeMode {
                         cell.cancel.cancel();
                         interrupted = true;
                         deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                        // Wait for the cell to finish emitting before draining its output.
-                        // Returning an error here would discard buffered text and media.
                     }
                     _ = stop_wait.cancelled(), if !interrupted => break,
                     _ = tokio::time::sleep_until(deadline) => break,
@@ -448,7 +444,6 @@ impl CodeMode {
             )
         };
         drop(state);
-        // Release the cell state lock before acquiring the cells map lock.
         if done {
             self.cells.lock().expect("cell lock").remove(id);
         }
@@ -470,8 +465,6 @@ impl CodeMode {
         self.active_cells.available_permits() < CELL_LIMIT as usize
             || self.workers.available_permits() < WORKER_LIMIT as usize
     }
-    /// Called only between Session Stop and its next turn, never for a normal
-    /// follow-up: live yielded cells are allowed to span ordinary turns.
     pub(crate) async fn settle_stopped_calls(&self) {
         let _cells = self
             .active_cells
@@ -526,8 +519,6 @@ struct Services {
     images: Option<Arc<ImageTools>>,
     web: Option<Arc<crate::web_search::WebSearch>>,
 }
-// A shell read is consumptive. If Stop interrupts delivery to JavaScript, route
-// the result through the ordinary durable notification path instead of losing it.
 struct Completion {
     id: String,
     output: String,
@@ -687,7 +678,6 @@ fn run_cell(
         ctx.globals().set("__tools", serde_json::to_string(&definitions)?).map_err(js_error)?;
         let stop = cell.cancel.clone();
         let cancellation = stop.child_token();
-        // Unawaited native calls end with their cell; that is not a user Stop.
         let _end_native = cancellation.clone().drop_guard();
         let calls = cell.calls.clone();
         ctx.globals()
@@ -717,7 +707,6 @@ fn run_cell(
                         let web = web.clone();
                         let tx = tx.clone();
                         let observer = observer.clone();
-                        // A yielded command and its panel outlive the starting cell.
                         let token = if name == "exec_command" {
                             CancellationToken::new()
                         } else {
@@ -729,8 +718,6 @@ fn run_cell(
                         let on_stop = matches!(name.as_str(), "exec_command" | "write_stdin")
                             .then(|| (stop.clone(), observer.clone(), parent.clone()));
                         if name == "ask_user_async" {
-                            // Posting is one atomic operation, not a running tool that
-                            // needs separate start and finish checkpoints.
                             shell.runtime().spawn_blocking(move || {
                                 let _permit = permit;
                                 let _live = live;
@@ -932,7 +919,6 @@ fn run_cell(
                                                     Some((
                                                         &token,
                                                         Arc::new(move |status| {
-                                                            // Keep the command stoppable after its invocation yields.
                                                             let _keep_alive = &command;
                                                             observer(Event::ExecutionStatus {
                                                                 id: id.clone(),
@@ -1023,8 +1009,6 @@ fn run_cell(
             if exited.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            // Promise continuations have now had a chance to observe the last result;
-            // disarm stop-recovery before dropping so a later Stop never duplicates it.
             if let Some(mut reply) = delivering.take() {
                 reply.on_stop = None;
             }
@@ -1405,7 +1389,6 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
             "start λ crucial end".as_bytes()
         );
 
-        // Hold the cell in notify until exec has returned its running ID.
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let waiter = release.clone();
@@ -1492,7 +1475,6 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
         let mode = mode();
         let cancelled = CancellationToken::new();
         cancelled.cancel();
-        // Cross the open-cell limit: rejecting a call must not leak its slot.
         for _ in 0..40 {
             assert!(mode.exec("store('ran', true);", "p", &cancelled).is_err());
         }
@@ -1522,8 +1504,6 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
     fn yielding_and_waiting_consume_output_once() {
         let mode = mode();
         let cancel = CancellationToken::new();
-        // Explicitly hand off the first batch; a five-millisecond deadline can
-        // elapse before the JS worker even starts on a busy test runner.
         let out = mode
             .exec_output(
                 "text('first'); await yield_control(); while (!load('resume')) await new Promise(r => setTimeout(r, 1)); text('last');",

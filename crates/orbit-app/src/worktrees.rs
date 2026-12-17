@@ -1,4 +1,3 @@
-//! Local Git worktrees. Run on a worker, never on the window thread.
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -68,7 +67,6 @@ pub struct Repo {
     pub base: Option<OsString>,
 }
 
-/// The oldest surviving reflog entry is only a birth date if it records creation.
 async fn reflog_birth(dir: &Path, loose_logs: Option<&Path>, branch: &OsStr) -> Option<u64> {
     let creation = |subject: &[u8]| {
         subject.starts_with(b"branch: Created")
@@ -77,16 +75,12 @@ async fn reflog_birth(dir: &Path, loose_logs: Option<&Path>, branch: &OsStr) -> 
     };
     if let Some(logs) = loose_logs {
         use tokio::io::AsyncBufReadExt;
-        // The files backend stores the oldest record first. Don't start Git or
-        // read the remaining history just to sort an unmanaged checkout.
         let file = tokio::fs::File::open(logs.join(branch)).await.ok()?;
         let mut first = Vec::new();
         tokio::io::BufReader::new(file)
             .read_until(b'\n', &mut first)
             .await
             .ok()?;
-        // A committer name can contain tabs. Only the tab after <email>
-        // separates the timestamp/timezone fields from the reflog message.
         let identity_end = first.iter().position(|&b| b == b'>')?;
         let mut record = first[identity_end + 1..].splitn(2, |&b| b == b'\t');
         let header = record.next()?;
@@ -96,7 +90,6 @@ async fn reflog_birth(dir: &Path, loose_logs: Option<&Path>, branch: &OsStr) -> 
         let timestamp = header.rsplit(|&b| b == b' ').nth(1)?;
         return std::str::from_utf8(timestamp).ok()?.parse().ok();
     }
-    // Reftable has no loose log files; use Git's backend-neutral reader.
     let mut reference = OsString::from("refs/heads/");
     reference.push(branch);
     let out = crate::git::local_command(dir)
@@ -276,8 +269,6 @@ impl Repo {
         })
     }
 
-    /// Check against a live Git root, not just an existing directory: a
-    /// checkout could have been removed/replaced since the list opened.
     pub async fn open(&self, path: &Path) -> Result<PathBuf> {
         let toplevel = git_path(path, "--show-toplevel").await?;
         let same_root = toplevel == path
@@ -352,8 +343,6 @@ impl Repo {
             }
             let mut candidate_ref = OsString::from("refs/heads/");
             candidate_ref.push(&name);
-            // Atomically reserve the branch before checkout so a checkout failure
-            // (e.g. smudge filter) is never mistaken for a branch-name collision.
             if let Err(error) = git(
                 &self.current,
                 [
@@ -396,7 +385,6 @@ impl Repo {
             )
             .await
             {
-                // Only release our empty reservation. Never recursively undo Git.
                 let removed = if tokio::fs::try_exists(&path).await? {
                     tokio::fs::remove_dir(&path).await.with_context(|| {
                         format!(
@@ -447,8 +435,6 @@ impl Repo {
                 .any(|t| t.path == path && t.removable_from(&fresh.current)),
             "This worktree cannot be removed."
         );
-        // Git's removal check ignores ignored files, and user status
-        // configuration can hide untracked files. Neither is disposable.
         ensure!(
             git(
                 path,
@@ -543,8 +529,6 @@ mod tests {
             "discovery/selection must not allocate a worktree"
         );
         assert!(repo.remove(&main, &state).await.is_err());
-        // A generated name may collide with an unmounted branch or with a
-        // directory that Git would otherwise adopt. Neither may be reused.
         command(&main, &["branch", "reserved-name"]);
         fs::create_dir_all(repo.managed.join("occupied")).unwrap();
         let from_default = repo
@@ -708,8 +692,6 @@ mod tests {
         command(&main, &["add", "."]);
         command(&main, &["commit", "-m", "initial"]);
 
-        // A failing required smudge filter fails checkout after branch reservation:
-        // create must surface the error without spawning extra branches.
         command(&main, &["config", "filter.failer.smudge", "false"]);
         command(&main, &["config", "filter.failer.required", "true"]);
         let repo = Repo::read(&main, &state).await.unwrap();

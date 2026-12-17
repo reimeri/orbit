@@ -61,7 +61,6 @@ async fn questionnaires_preserve_session_drafts_queue_and_modal_priority() {
     assert_eq!(app.editor.text(), "Unsent composer draft");
     assert!(app.questionnaires["first-ask"].collapsed);
     dispatch(&mut app, q("first-ask", questionnaire::Action::Toggle)).await;
-    // The ordinary composer must neither mutate nor submit while an ask is open.
     type_message(&mut app, "Should not be pasted").await;
     send_current(&mut app).await;
     assert_eq!(app.editor.text(), "Unsent composer draft");
@@ -77,8 +76,6 @@ async fn questionnaires_preserve_session_drafts_queue_and_modal_priority() {
         h.store.load_session(&owner).unwrap().async_questions.len(),
         2
     );
-    // Opening Find by shortcut (rather than clicking outside the panel) must
-    // release questionnaire keyboard focus without disabling its buttons.
     let mut renderer = header_renderer();
     let size = Size::new(830., 600.);
     let cache =
@@ -136,7 +133,7 @@ async fn questionnaires_preserve_session_drafts_queue_and_modal_priority() {
     );
     dispatch(&mut app, escape(false)).await;
     assert!(app.find.is_none());
-    dispatch(&mut app, escape(true)).await; // Holding Esc after closing Find.
+    dispatch(&mut app, escape(true)).await;
     assert_eq!(app.active_questionnaire.as_deref(), Some("second-ask"));
     dispatch(&mut app, escape(false)).await;
     assert!(app.active_questionnaire.is_none());
@@ -174,7 +171,6 @@ async fn sidebar_search_leaves_questionnaire_interactive() {
         dispatch(&mut app, message).await;
     }
 
-    // Enter now belongs to the clicked panel, not the still-open sidebar.
     let mut messages = Vec::new();
     {
         let mut ui = iced_runtime::UserInterface::build(app.center(), size, cache, &mut renderer);
@@ -244,7 +240,7 @@ async fn questionnaire_draft_survives_eviction_and_dismiss_does_not_send() {
         .clone()
         .expect("second async request");
     assert_ne!(second, id);
-    dispatch(&mut app, action(questionnaire::Action::Dismiss)).await; // stale panel event
+    dispatch(&mut app, action(questionnaire::Action::Dismiss)).await;
     assert_eq!(app.active_questionnaire.as_ref(), Some(&second));
     dispatch(
         &mut app,
@@ -342,8 +338,6 @@ async fn questionnaire_drops_follow_the_answer_and_never_replace_required_text()
 
     let pdf = root.join("brief.pdf");
     std::fs::write(&pdf, b"example document").unwrap();
-    // Resolve a single ambiguous paste into two independent file imports. Move
-    // to the next answer before either result comes back.
     let _ = app.update(action(0, Action::Paste { editor: true }));
     let batch = app.update(Message::AttachmentPaths(vec![root.join("before.png"), pdf]));
     dispatch(&mut app, action(0, Action::Select(0))).await;
@@ -379,7 +373,7 @@ async fn questionnaire_drops_follow_the_answer_and_never_replace_required_text()
     assert_eq!(attachments.len(), 3);
     let remove = Action::RemoveAttachment(0, app.questionnaires["ask"].attachment_epoch());
     dispatch(&mut app, action(0, remove.clone())).await;
-    dispatch(&mut app, action(0, remove)).await; // stale click on an identical snapshot
+    dispatch(&mut app, action(0, remove)).await;
     assert_eq!(app.questionnaires["ask"].attachments().len(), 2);
     dispatch(&mut app, action(0, Action::Next)).await;
     dispatch(&mut app, action(1, Action::Next)).await;
@@ -549,12 +543,10 @@ async fn questionnaire_delayed_text_pastes_keep_edits_in_order_even_on_failure()
         )))
     };
     let paste = || action(Action::Paste { editor: true });
-    // Drive the clipboard completions explicitly, after later keystrokes have arrived.
     let _ = app.update(paste());
     dispatch(&mut app, type_char('B')).await;
     let _ = app.update(paste());
     dispatch(&mut app, type_char('C')).await;
-    // Publishing the first result also starts the second (still pending) transfer.
     let _ = app.update(Message::AttachmentLoaded(Ok(Input::Text("A".into()))));
     dispatch(
         &mut app,

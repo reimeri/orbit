@@ -206,7 +206,6 @@ async fn project_guidance_changes_append_and_compaction_keeps_only_the_current_v
             let serialized = serde_json::to_string(&previous).unwrap();
             assert!(serialized.contains("Use amber."));
             assert!(!serialized.contains("Use sapphire."));
-            // The previous commentary-only response did not answer turn-1.
             let turn1 = previous
                 .iter()
                 .position(|item| item["content"] == "turn-1")
@@ -224,7 +223,6 @@ async fn project_guidance_changes_append_and_compaction_keeps_only_the_current_v
         }
         previous.push(response);
         until(h.subscribe(), || !h.get(&id).unwrap().is_turn_active()).await;
-        // Exercise the durable context rather than an in-memory "already sent" flag.
         h.evict_inactive(None).unwrap();
     }
     server.abort();
@@ -303,7 +301,6 @@ async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> 
                 next.reply.send(completed(json!([answer(turn)])))?;
             }
             _ => {
-                // Luna's "none" cannot be sent to Sol, but its conversation is retained.
                 assert_eq!(
                     req.body["input"],
                     json!([input[0],compact,{"type":"message","role":"user","content":"turn 2"},answer(2),{"type":"message","role":"user","content":msg}])
@@ -366,7 +363,6 @@ async fn filing_persists_retries_and_only_accepted_messages_restore() {
                 .is_err()
         );
         assert!(c.snapshot().filing.is_some());
-        // No credentials: acceptance is local, then the provider fails offline.
         h.send(&c.id, "retry", "Continue".into(), Settings::default())
             .unwrap();
         assert!(c.snapshot().filing.is_none());
@@ -423,7 +419,6 @@ fn filing_confirms_only_lingering_commands_in_the_clicked_session() {
         assert!(clicked.snapshot().filing.is_none());
         assert!(clicked.code.shell().has_running_commands());
 
-        // Confirmation cannot override activity or attention flags that appeared with the dialog open.
         for flag in 0..3 {
             h.edit(&clicked.id, |s| {
                 s.unchecked_completion = flag == 0;
@@ -679,7 +674,6 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
     first.reply.send(completed(
         json!([{"type":"custom_tool_call","name":"exec","call_id":"ask","input":source}]),
     ))?;
-    // A new model request, not just a yielded cell, before either answer.
     let working = requests.recv().await.unwrap();
     let out = working.body["input"]
         .as_array()
@@ -767,7 +761,6 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
     let rebuilt_text: String = parts.iter().filter_map(|p| p["text"].as_str()).collect();
     assert!(rebuilt_text.contains(&early.id) && rebuilt_text.contains(answer));
     assert!(!rebuilt_text.contains("not an attachment"));
-    // The queued multimodal answer must also survive automatic compaction.
     let mut completion: Value = serde_json::from_str(&completed(json!([])))?;
     completion["response"]["usage"]["input_tokens"] = json!(settings.context_limit);
     working.reply.send(completion.to_string())?;
@@ -817,7 +810,6 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
         "an otherwise idle session still has an unanswered questionnaire"
     );
 
-    // Stop a later turn with a question outstanding, then reload as on restart.
     h.send(&id, "next", "Check sources".into(), settings.clone())?;
     let front = h.take_notifications().pop().expect("outstanding question");
     assert_eq!(front.kind, notifications::Kind::Question(late.id.clone()));
@@ -899,7 +891,6 @@ async fn file_submissions_are_durable_idempotent_and_keep_failed_drafts() {
         !snapshot_path.exists(),
         "last fork releases the durable capture"
     );
-    // First-send retries use the accepted session, not the original unsaved draft.
     let mut fresh = Session::new(project.clone(), &Settings::default());
     fresh.title = "Fixture".into();
     std::fs::write(project.join("fresh"), "first version").unwrap();
@@ -989,8 +980,6 @@ fn deleting_a_session_stops_its_yielded_tool_without_recreating_the_session() {
     let store = Store::open(dir.path().join("state")).unwrap();
     let harness = Harness::new(store.clone(), vec![]).unwrap();
     let c = harness.insert(Session::new(dir.path().into(), &Settings::default()));
-    // The marker is written by the nested command, not by the JS caller:
-    // deletion must race with real work rather than an unstarted cell.
     for name in ["started", "hold"] {
         crate::test_support::fifo(&dir.path().join(name));
     }

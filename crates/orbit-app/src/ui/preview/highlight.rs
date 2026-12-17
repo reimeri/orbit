@@ -1,5 +1,3 @@
-//! One forward grammar pass, off the UI thread. Publish the visible prefix
-//! (plus lookahead) first; keep the parser state for multiline constructs.
 use iced::{
     Font, Task,
     advanced::text::{Highlighter, highlighter::Format},
@@ -99,8 +97,6 @@ impl Lines {
 
 pub struct Prepared {
     lines: Option<Lines>,
-    // Contiguous rows replayed in the editor. On a jump, start at the actual
-    // top of the viewport, not at line zero or the last offscreen row.
     painted: Cell<(usize, usize)>,
 }
 impl Highlighter for Prepared {

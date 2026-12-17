@@ -1,6 +1,3 @@
-//! One graphics device per test process; each fixture owns its recorded renderer state.
-//! Engine clones still share MSAA targets, so capture preparation/render/readback is serialized.
-//! Automated checks select Lavapipe in scripts/test-renderer.sh, never in the app.
 use std::sync::{LazyLock, Mutex};
 
 use iced::advanced::graphics::{Antialiasing, Shell, color};
@@ -61,7 +58,6 @@ pub fn new(text_size: f32) -> iced::Renderer {
     iced::Renderer::new(ENGINE.clone(), iced::Font::DEFAULT, iced::Pixels(text_size))
 }
 
-/// Complete a single image upload, not the next playback task it triggers.
 pub async fn upload<T: 'static>(renderer: &iced::Renderer, task: iced::Task<T>) -> T {
     use iced::{advanced::image::Renderer as _, futures::StreamExt};
     use iced_runtime::Action;
@@ -78,8 +74,6 @@ pub async fn upload<T: 'static>(renderer: &iced::Renderer, task: iced::Task<T>) 
     message
 }
 
-/// Unlike the shared headless engine, this renderer can drive the window
-/// redraw requested when an asynchronous texture upload completes.
 pub fn with_redraw(text_size: f32) -> (iced::Renderer, tokio::sync::watch::Receiver<()>) {
     struct Redraw(tokio::sync::watch::Sender<()>);
     impl iced::advanced::graphics::shell::Notifier for Redraw {
@@ -107,9 +101,6 @@ pub fn screenshot(
     scale: f32,
     background: iced::Color,
 ) -> Vec<u8> {
-    // iced_wgpu's cloned triangle pipelines share resizeable MSAA targets. The
-    // internal per-operation locks do not protect a whole prepare/render pair:
-    // another fixture can resize the target between them (or overwrite pixels).
     let _capture = CAPTURE.lock().expect("render-test capture lock");
     iced::advanced::renderer::Headless::screenshot(renderer, size, scale, background)
 }
@@ -154,15 +145,12 @@ fn growing_the_glyph_atlas_keeps_earlier_and_later_uploads() {
         }
         screenshot(renderer, size, 1., Color::BLACK)
     };
-    // A row at a time fits the initial mask texture. The same distinct large
-    // glyphs in ONE frame force growth while earlier uploads are still pending.
     let mut reference = new(16.);
     let expected: Vec<_> = glyphs
         .chunks(columns)
         .flat_map(|row| render(&mut reference, row))
         .collect();
     assert!(expected.as_chunks::<4>().0.iter().any(|px| px[0] > 128));
-    // Same device, independent empty atlas regardless of test order.
     let mut cold = iced::Renderer::new(engine(Shell::headless()), Font::DEFAULT, 16.into());
     let actual = render(&mut cold, &glyphs);
     assert!(actual == expected, "atlas growth changed rendered glyphs");

@@ -1,11 +1,8 @@
-//! Static, self-contained SVGs for chat and file previews. Run on a decoder worker.
 use anyhow::{Context, Result};
 use iced::Size;
 use resvg::{tiny_skia, usvg};
 use std::sync::{Arc, LazyLock};
 
-/// Markdown destinations can be extensionless. Let usvg validate XML candidates,
-/// including documents with an XML declaration or leading comments.
 pub fn looks_like_xml(bytes: &[u8]) -> bool {
     bytes
         .strip_prefix(b"\xef\xbb\xbf")
@@ -25,10 +22,8 @@ pub fn parse(data: &[u8]) -> Result<usvg::Tree> {
     let options = usvg::Options {
         fontdb: FONTS.clone(),
         image_href_resolver: usvg::ImageHrefResolver {
-            resolve_string: Box::new(|_, _| None), // self-contained SVGs only
+            resolve_string: Box::new(|_, _| None),
             resolve_data: Box::new(move |mime, bytes, options| {
-                // resvg decodes embedded images at their own resolution. Apply the
-                // raster limits here and only accept uncompressed XML for nested SVGs.
                 if !looks_like_xml(&bytes) {
                     orbit_core::media::image_dimensions(&bytes).ok()?;
                 }
@@ -53,7 +48,6 @@ fn fit(tree: &usvg::Tree, bounds: Size, max_scale: f32) -> (f32, (u32, u32)) {
     (scale, (width, height))
 }
 
-/// The zoom animation must target the same size as the viewer's bounded raster.
 pub fn viewer_dimensions(tree: &usvg::Tree) -> (u32, u32) {
     fit(tree, VIEWER_BOUNDS, 1.).1
 }
@@ -67,7 +61,6 @@ pub fn render(tree: &usvg::Tree, bounds: Size, max_scale: f32) -> Result<image::
         tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    // tiny-skia is premultiplied; iced accepts straight RGBA.
     let mut rgba = pixmap.take();
     for p in rgba.as_chunks_mut::<4>().0 {
         let a = p[3];

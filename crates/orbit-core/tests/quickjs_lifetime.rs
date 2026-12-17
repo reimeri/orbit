@@ -1,5 +1,3 @@
-//! Run normally with Cargo and under Memcheck with `just test-quickjs-memory`.
-//! A successful process exit alone cannot detect the original use-after-free.
 use orbit_core::{
     CancellationToken,
     code_mode::{CodeMode, Event},
@@ -36,8 +34,6 @@ fn cancelled_code_mode_cell_finishes_teardown_and_allows_the_next_cell() {
             &cancel,
         )
         .unwrap();
-    // The queued microtask runs after module evaluation installs its reactions;
-    // unlike sleeping, this cannot cancel before the pending await is reached.
     ready.recv().unwrap();
     let result = mode
         .wait_output(

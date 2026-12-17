@@ -1,5 +1,3 @@
-//! UI-independent Orbit foundations. Never depend on iced in this crate.
-
 pub use anyhow::Error;
 pub use tokio_util::sync::CancellationToken;
 pub mod agent;
@@ -28,7 +26,6 @@ pub mod web_search;
 
 use std::path::{Path, PathBuf};
 
-/// Open a regular file for reading without blocking on pipes.
 pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     use std::{fs, io, os::unix::fs::OpenOptionsExt};
     let file = fs::File::options()
@@ -46,8 +43,6 @@ pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
 
 pub const APP_ID: &str = "orbit";
 
-/// Resolve the configuration directory without creating or modifying anything.
-/// Relative XDG paths are invalid according to the XDG Base Directory spec.
 pub fn config_dir(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     xdg_config_home
         .filter(|path| path.is_absolute())

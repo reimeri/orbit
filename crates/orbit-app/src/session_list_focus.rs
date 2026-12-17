@@ -1,4 +1,3 @@
-//! Keep a session list's handled press out of the composer's outside-click handler.
 use crate::ui::Message;
 use iced::{
     Element, Event, Length, Rectangle, Size, Vector,
@@ -25,7 +24,6 @@ impl SessionListFocus {
     }
 
     pub fn composer<'a>(&'a self, content: Element<'a, Message>) -> Element<'a, Message> {
-        // A preceding view may have had lists but no composer to consume their press.
         self.handled.set(false);
         Element::new(FocusBoundary {
             content,
@@ -95,7 +93,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for FocusBoundary<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        // Iced's Row dispatches to the sidebar before the composer, even after capture.
         let left_press = matches!(
             event,
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))

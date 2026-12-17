@@ -47,7 +47,6 @@ async fn stored_session(app: &mut App, path: PathBuf) {
 pub(super) async fn dispatch(app: &mut App, message: Message) {
     let task = app.update(message);
     drain(app, task).await;
-    // Simulate the display reaching idle for tests that interact with settled controls.
     settle_panel(app);
 }
 
@@ -181,7 +180,6 @@ async fn type_message(app: &mut App, message: &str) {
     .await;
 }
 
-// Exercise the real focus gate without waiting for a debounce timer.
 pub(super) async fn redraw_editors(app: &mut App, focus: Option<spellcheck::Field>) {
     use iced::futures::StreamExt;
     let mut messages = vec![];
@@ -348,8 +346,6 @@ impl UiBounds {
             .unwrap()
             .center()
     }
-    // Locate icon-only controls by their relationship to the visible layout,
-    // not by font glyphs or implementation-specific SVG paths.
     fn top_rail_control(&self, width: f32) -> iced::Rectangle {
         *self
             .containers

@@ -58,26 +58,21 @@
              text,
              &cosmic_text::Attrs::new(),
              cosmic_text::Shaping::Advanced,
-@@ -189,6 +214,12 @@
+@@ -189,6 +214,9 @@
  
                  Selection::Range(regions)
              }
-+            // An edit followed by a seek may leave the caret line unshaped.
-+            // Visible lines are laid out by the buffer; don't shape an offscreen
-+            // caret just to draw it. Retain geometry for already cached lines.
 +            _ if buffer.lines[cursor.line].layout_opt().is_none() => {
 +                Selection::Range(Vec::new())
 +            }
              _ => {
                  let line_height = buffer.metrics().line_height;
  
-@@ -575,40 +606,22 @@
+@@ -575,40 +603,20 @@
                  internal.topmost_line_changed = Some(0);
              }
  
 -            let metrics = buffer.metrics();
-+            // Apply metrics and viewport together. set_metrics alone shapes
-+            // using the previous size (unbounded on a new editor).
              let new_line_height = new_line_height.to_absolute(new_size);
 -
 -            if new_size.0 != metrics.font_size
@@ -121,7 +116,7 @@
              if let Some(topmost_line_changed) =
                  internal.topmost_line_changed.take()
              {
-@@ -630,35 +643,13 @@
+@@ -630,35 +638,13 @@
          highlighter: &mut H,
          format_highlight: impl Fn(&H::Highlight) -> highlighter::Format<Self::Font>,
      ) {
@@ -162,7 +157,7 @@
              return;
          }
  
-@@ -673,9 +664,9 @@
+@@ -673,9 +659,9 @@
  
          let attributes = text::to_attributes(font);
  

@@ -1,4 +1,3 @@
-//! Questionnaire composer replacement. Drafts live in the app, never in session storage.
 use crate::editor_history::{Direction, History};
 use crate::icons::{Icon, tip};
 use crate::scrollbar::scroll;
@@ -57,7 +56,6 @@ enum EditorChange {
 
 struct Answer {
     recheck: Option<Recheck>,
-    // Edits following each unresolved text paste, in keyboard order.
     after_paste: std::collections::VecDeque<Vec<EditorChange>>,
     attachment_epoch: u64,
     attachments: Vec<ChatAttachment>,
@@ -89,7 +87,6 @@ impl Answer {
         if change.is_some() {
             self.recheck = change;
         } else if let Some(pending) = &mut self.recheck {
-            // A cursor move replayed after queued typing finishes the word.
             pending.typing &= cursor == self.editor.cursor();
         }
     }
@@ -106,7 +103,6 @@ impl Answer {
 
 pub struct Draft {
     pub pending: Pending,
-    // Staged capture panels do not belong to a stored session.
     pub owner: Option<String>,
     answers: Vec<Answer>,
     pub current: usize,
@@ -168,8 +164,6 @@ impl Draft {
         for change in answer.after_paste.pop_front().expect("pending text paste") {
             answer.apply(change);
         }
-        // Replay can touch unrelated ranges. Discard old marks, but keep the
-        // typing exemption if the user started a word while awaiting the paste.
         if let Some(recheck) = &mut answer.recheck {
             recheck.local = None;
         }
@@ -422,7 +416,6 @@ impl Draft {
             }
             Action::Editor(action) => {
                 let a = &mut self.answers[self.current];
-                // A wheel over an inactive draft must not deselect a preset.
                 if !matches!(action, text_editor::Action::Scroll { .. }) {
                     a.selected = Some(count);
                 }
@@ -579,8 +572,6 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                             .style(theme::text_button),
                     ]
                     .align_y(iced::Center);
-                    // The row owns the background, including behind Edit. The nested
-                    // Edit button captures its clicks before the row can select.
                     body = body.push(
                         container(
                             theme::button(option_row)
@@ -596,7 +587,6 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                 }
             }
             let editor_height = (max_height * 0.3).clamp(80., 160.);
-            // Reserve room for the tallest answer row so the actions stay accessible.
             panel = panel.push(
                 container(scroll(body).id(self.scroll_id()).height(Length::Shrink))
                     .max_height((max_height - editor_height - 90.).max(60.)),
@@ -642,8 +632,6 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                             Some(text_editor::Binding::Custom(message(Action::DeleteWord)))
                         } else {
                             let binding = text_editor::Binding::from_key_press(event);
-                            // Cut reads the selection now but applies its deletion through
-                            // the edit queue. Never split it across a pending paste.
                             if !a.after_paste.is_empty()
                                 && matches!(
                                     binding,
@@ -740,7 +728,6 @@ pub fn word_delete(event: &text_editor::KeyPress) -> bool {
             }
         }
 }
-// Reveal the actual laid-out row rather than estimating heights of wrapped options.
 struct Reveal {
     scroll: iced::advanced::widget::Id,
     target: iced::advanced::widget::Id,
@@ -792,8 +779,6 @@ impl Operation<Message> for Reveal {
     }
 }
 
-// Widget-local focus avoids global keyboard handlers stealing input from chat,
-// search or another panel. Child text editors retain their standard mouse/IME behavior.
 struct Input<'a> {
     content: Element<'a, Message>,
     enabled: bool,
@@ -810,7 +795,6 @@ struct Focus {
     question: usize,
     focused: bool,
 }
-// Programmatic focus (not just a mouse press) can transfer shortcuts to Find.
 impl operation::Focusable for Focus {
     fn is_focused(&self) -> bool {
         self.focused
@@ -824,8 +808,6 @@ impl operation::Focusable for Focus {
 }
 
 impl Input<'_> {
-    // The active answer can remain custom after the native editor loses focus.
-    // Use native focus for both shortcut routing and the footer outline.
     fn sync_editor_focus(
         &mut self,
         tree: &mut Tree,
@@ -921,7 +903,6 @@ impl Widget<Message, Theme, iced::Renderer> for Input<'_> {
         viewport: &Rectangle,
     ) {
         let focus = tree.state.downcast_mut::<Focus>();
-        // Window deactivation is not a focus transfer to another Orbit widget.
         if let Event::Mouse(mouse::Event::ButtonPressed(_)) = event {
             focus.focused = cursor.is_over(layout.bounds());
         }
@@ -1149,8 +1130,6 @@ mod tests {
         let mut draft = draft();
         let mut renderer = crate::test_renderer::new(14.);
         let mut cache = user_interface::Cache::new();
-        // Replacing a backwards selection can leave the caret associated with
-        // the following glyph, even when there is none at the end of the line.
         paste(
             &mut draft,
             &"The answer should wrap in a narrow panel. ".repeat(6),
@@ -1251,9 +1230,6 @@ mod tests {
         let mut renderer = crate::test_renderer::new(14.);
         let mut cache = user_interface::Cache::new();
         let mut first_bounds = None;
-        // At a narrow width, the idle field must accept a first click directly.
-        // Focusing it changes the outline, not the layout or digit-key meaning
-        // outside it. Keep the actual native widget tree between these stages.
         for stage in 0..3 {
             let mut ui = UserInterface::build(
                 draft.view(None, 14., 360., true, true),
@@ -1272,10 +1248,8 @@ mod tests {
             assert_eq!(*first_bounds.get_or_insert(bounds), bounds);
             let mut messages = vec![];
             let point = if stage == 2 {
-                // Click the card padding to blur without changing the answer.
                 iced::Point::new(1., bounds.center_y())
             } else {
-                // Distinct click positions, not a word-selecting double-click.
                 iced::Point::new(bounds.center_x() + stage as f32 * 24., bounds.center_y())
             };
             ui.update(
@@ -1466,7 +1440,6 @@ mod tests {
 
     #[test]
     fn questionnaire_keyboard_routes_options_text_and_focus_without_double_advancing() {
-        // A newly arriving panel must not take typing from an open Settings field.
         let d = draft();
         let mut renderer = crate::test_renderer::new(14.);
         let mut ui = UserInterface::build(

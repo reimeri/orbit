@@ -1,4 +1,3 @@
-//! Geometry captured at activation, before scrolling coordinates are resolved at the root.
 use iced::{
     Element, Length, Point, Rectangle, Size, Vector,
     advanced::{
@@ -34,8 +33,6 @@ impl Source {
     }
 }
 
-/// Wrap a button whose single descendant chain ends in a contain-fitted image.
-/// Keeping the button preserves its normal press/release and touch behavior.
 pub fn preview<'a>(
     content: impl Into<Element<'a, Message>>,
     handle: image::Handle,
@@ -122,8 +119,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Preview<'_> {
                     ),
                     fitted,
                 );
-                // Scrollable translates both the cursor and viewport. Store relative
-                // geometry; PointerInput restores window coordinates at the root.
                 let mut origin = Source {
                     bounds,
                     clip: *viewport,

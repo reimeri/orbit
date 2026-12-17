@@ -1,0 +1,21 @@
+crates/orbit-core/src/web_search/commands.rs: //! Codex standalone web command contract (Apache-2.0 reference, revision
+crates/orbit-core/src/web_search/commands.rs: //! 65a5410f72dac1f4b40862c34ef0a8b71b12834a, codex-api/src/search.rs).
+crates/orbit-core/src/web_search/commands.rs: //! Adapted for Orbit: ten operations, strict input fields, boundary validation and
+crates/orbit-core/src/web_search/commands.rs: //! sports discriminator normalization. See docs/licenses/codex-{Apache-2.0,NOTICE}.txt.
+patches/iced-graphics/editor-history.patch: /// Native caret and selection, including affinity and word/line selection mode.
+patches/iced-graphics/editor-history.patch: /// Begin collecting native edits in a single reversible change.
+patches/iced-graphics/editor-history.patch: /// Finish collecting native edits.
+patches/iced-graphics/editor-history.patch: /// Replay a completed change and restore both ends of the selection.
+patches/iced-graphics/editor-performance.patch: /// Logical lines in the shaped viewport, including partially visible wrapped rows.
+patches/iced-graphics/editor-performance.patch: /// Scroll to a logical line and a fraction of its laid-out height, without
+patches/iced-graphics/editor-performance.patch: /// moving the caret or shaping intervening offscreen lines.
+patches/iced-graphics/editor-range-spans.patch: /// X position of a byte boundary within a nonempty shaped glyph cluster.
+patches/iced-runtime/notification-activation.patch: /// Submit an activation token for this window, or request attention if unsupported.
+patches/iced-runtime/notification-activation.patch: /// Asks the compositor to activate this existing window using a supplied token.
+patches/iced-widget/display-math.patch: /// A line-delimited display equation, with its original TeX delimiters.
+patches/iced-widget/display-math.patch: /// Displays a block equation. Viewers without math support preserve its source.
+patches/iced-widget/editor-access.patch: /// Reads the underlying renderer editor without changing its state.
+patches/iced-widget/editor-performance.patch: /// Updates the underlying renderer editor (for native scrollbar seeking).
+patches/iced-widget/markdown-items.patch: /// Returns the parsed items in each cell, in column order.
+patches/iced-widget/markdown-table-wrap.patch: /// Constrains horizontal content to the viewport, unless it is narrower
+patches/iced-widget/markdown-table-wrap.patch: /// than the minimum usable wrapping width (e.g. a many-column table).

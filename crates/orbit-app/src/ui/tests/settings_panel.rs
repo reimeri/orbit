@@ -198,8 +198,6 @@ async fn model_defaults_footer_fast_and_retired_session_recovery_persist() {
     assert_eq!(app.current().unwrap().effort, next_effort);
     assert!(!app.current().unwrap().fast);
 
-    // A previous Terra stays Terra, not the configured Astra default. Its
-    // session overrides are independent of both families' preferences.
     h.edit(&id, |s| {
         s.model = "gpt-5.6-terra".into();
         s.effort = "low".into();
@@ -296,7 +294,6 @@ async fn selected_reset_credit_cannot_return_from_an_old_poll() {
     dispatch(&mut app, Message::ToggleSettings).await;
     dispatch(&mut app, Message::UseReset(generation, "second".into())).await;
     assert!(matches!(&app.modal, Some(Modal::UseReset(id)) if id == "second"));
-    // Leave the network task unpolled and deliver its result as the service would.
     drop(app.update(Message::Confirm));
     assert_eq!(app.resets.pending.as_deref(), Some("second"));
     dispatch(

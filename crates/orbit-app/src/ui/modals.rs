@@ -1,4 +1,3 @@
-//! Modal dialogs, agents panel, attachment strip, and panel layout helpers.
 use super::*;
 use iced::widget::column;
 
@@ -9,7 +8,6 @@ impl App {
                 .on_press(Message::Press(Press::Resize(right)))
                 .interaction(mouse::Interaction::ResizingHorizontally)
         };
-        // Only the line occupies layout space. Its transparent grab area overlaps both neighbors.
         let mut handles = row![
             space().width(self.sidebar_width() - DIVIDER_OVERLAP),
             handle(false),

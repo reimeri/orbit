@@ -1,4 +1,3 @@
-//! Short-lived clipboard feedback, keyed by location rather than copied text.
 use super::*;
 use std::time::Instant;
 

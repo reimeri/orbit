@@ -54,14 +54,12 @@
      Exit,
      Crash(Error),
      CreateWindow {
-@@ -567,6 +575,19 @@
+@@ -567,6 +575,17 @@
  
          let Some(event) = event else {
              break;
 +        };
 +
-+        // A capture uses the normal UI update/layout/draw lifecycle, but must
-+        // not wait for a Wayland frame callback (e.g. an occluded window).
 +        let capture = matches!(event, Event::CaptureWindow(_));
 +        let event = match event {
 +            Event::CaptureWindow(window_id) => {
@@ -74,19 +72,17 @@
          };
  
          match event {
-@@ -784,6 +805,11 @@
+@@ -784,6 +803,9 @@
  
                          if physical_size.width == 0 || physical_size.height == 0
                          {
 +                            if capture {
-+                                // No image can be rendered at zero size. Dropping
-+                                // senders cancels requests, as closing does.
 +                                window.pending_screenshots.clear();
 +                            }
                              continue;
                          }
  
-@@ -802,14 +828,16 @@
+@@ -802,14 +824,16 @@
                              );
                              layout_span.finish();
  
@@ -111,7 +107,7 @@
                          }
  
                          let redraw_event = core::Event::Window(
-@@ -970,13 +998,36 @@
+@@ -970,13 +994,33 @@
                              window.update_mouse(mouse_interaction);
                          }
  
@@ -120,9 +116,6 @@
 -                            event: redraw_event,
 -                            status: core::event::Status::Ignored,
 -                        });
-+                        // Offscreen captures are not display frame events.
-+                        // Broadcasting them could recurse through window::frames
-+                        // subscribers that themselves request screenshots.
 +                        if !capture {
 +                            runtime.broadcast(subscription::Event::Interaction {
 +                                window: id,
@@ -153,7 +146,7 @@
  
                          let present_span = debug::present(id);
                          match current_compositor.present(
-@@ -1269,6 +1320,7 @@
+@@ -1269,6 +1313,7 @@
                      _ => {}
                  }
              }
@@ -161,7 +154,7 @@
              Event::Exit => break,
          }
      }
-@@ -1636,20 +1688,13 @@
+@@ -1636,20 +1681,13 @@
                  }
              }
              window::Action::Screenshot(id, channel) => {

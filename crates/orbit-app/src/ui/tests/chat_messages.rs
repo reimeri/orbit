@@ -11,7 +11,6 @@ async fn working_line_follows_quiet_turn_gaps_not_streaming_or_real_activity() {
         .unwrap();
     app.refresh();
 
-    // Exercise status-only updates without changing the source history.
     let has_working_tail = |app: &App| {
         let rows = &app.transcript.order;
         let mut working = rows
@@ -47,8 +46,6 @@ async fn working_line_follows_quiet_turn_gaps_not_streaming_or_real_activity() {
     assert!(!update(&mut app, writing));
     assert!(update(&mut app, ConversationStatus::Thinking));
 
-    // A real group replaces the tail even when the changed source starts
-    // *after* the entry that anchored the placeholder.
     h.edit(&id, |s| {
         s.entries
             .push(Entry::new(EntryKind::Reasoning, "Inspecting the fixture"))
@@ -139,7 +136,6 @@ async fn user_messages_render_and_copy_literally_after_newline_and_paste() {
         assert_eq!(text.0.concat(), expected_text);
     }
 
-    // Copy must match the literal display, even after its row is unmounted.
     app.transcript.viewport = 1.;
     app.transcript
         .measure(ActivityRole::Entry.at(assistant), 2000.);
@@ -190,7 +186,6 @@ async fn prompt_preview_counts_wrapped_lines_at_the_current_width() {
         let entry = &app.current().unwrap().entries[0];
         displayed_text(app.entry_view(entry, 0), Size::new(width, 800.))
     };
-    // A hard-line-only preview must not compress its text to the disclosure button.
     let other = &app.current().unwrap().entries[1];
     let bounds = ui_bounds(app.entry_view(other, 1), Size::new(360., 800.));
     assert!(bounds.label(step).height < 1.5 * bounds.label("Map").height);
@@ -343,7 +338,6 @@ async fn settings_and_find_can_open_in_either_order() {
     let enter = footer_key(keyboard::key::Named::Enter);
     let escape = footer_key(keyboard::key::Named::Escape);
 
-    // Opening Settings must not discard an existing query.
     dispatch(&mut app, ctrl_f()).await;
     dispatch(
         &mut app,
@@ -355,7 +349,6 @@ async fn settings_and_find_can_open_in_either_order() {
     dispatch(&mut app, escape.clone()).await;
     assert!(app.find.is_none() && app.right_panel == Some(RightPanel::Settings));
 
-    // Ctrl+F from Settings focuses Find, so Enter advances its match.
     drive_ui_messages(
         App::view,
         &mut app,

@@ -1,6 +1,6 @@
 --- a/src/buffer.rs
 +++ b/src/buffer.rs
-@@ -681,6 +681,19 @@
+@@ -681,6 +681,17 @@
          shaping: Shaping,
          alignment: Option<Align>,
      ) {
@@ -8,8 +8,6 @@
 +        self.shape_until_scroll(font_system, false);
 +    }
 +
-+    /// Replace text without shaping it. The caller must shape after supplying
-+    /// the intended metrics and viewport, before accessing layout runs.
 +    pub fn set_text_unshaped(
 +        &mut self,
 +        text: &str,
@@ -20,7 +18,7 @@
          self.lines.clear();
          for (range, ending) in LineIter::new(text) {
              self.lines.push(BufferLine::new(
-@@ -714,7 +727,7 @@
+@@ -714,7 +725,7 @@
          }
  
          self.scroll = Scroll::default();
@@ -31,31 +29,27 @@
      /// Set text of buffer, using an iterator of styled spans (pairs of text and attributes)
 --- a/src/edit/editor.rs
 +++ b/src/edit/editor.rs
-@@ -102,6 +102,12 @@
+@@ -102,6 +102,11 @@
              auto_indent: false,
              change: None,
          }
 +    }
 +
-+    /// Scroll independently of the caret, cancelling pending cursor reveal.
 +    pub fn set_scroll(&mut self, scroll: crate::Scroll) {
 +        self.cursor_moved = false;
 +        self.with_buffer_mut(|buffer| buffer.set_scroll(scroll));
      }
  
      /// Draw the editor
-@@ -441,6 +447,10 @@
+@@ -441,6 +446,7 @@
                      Shaping::Advanced,
                  ));
              }
-+            // Build the suffix backwards as before, but shift the existing
-+            // buffer only once. Inserting each line at the same Vec index
-+            // makes multiline paste quadratic in the number of new lines.
 +            let mut inserted = Vec::with_capacity(lines_iter.len());
              // Add last line
              if let Some((range, ending)) = lines_iter.next_back() {
                  let data_line = &data[range];
-@@ -452,7 +462,7 @@
+@@ -452,7 +458,7 @@
                      Shaping::Advanced,
                  );
                  tmp.append(&after);
@@ -64,7 +58,7 @@
                  cursor.line += 1;
              } else {
                  line.append(&after);
-@@ -467,9 +477,12 @@
+@@ -467,9 +473,12 @@
                      final_attrs.split_off(remaining_split_len),
                      Shaping::Advanced,
                  );
@@ -80,18 +74,16 @@
  
 --- a/src/font/fallback/mod.rs
 +++ b/src/font/fallback/mod.rs
-@@ -424,7 +424,9 @@
+@@ -424,7 +424,7 @@
              while self.script_i.1 < script_families.len() {
                  let script_family = script_families[self.script_i.1];
                  self.script_i.1 += 1;
 -                for m_key in font_match_keys_iter(false) {
-+                // Prefer the requested fallback family even when its nearest
-+                // weight is not exact (including variable font default weights).
 +                for m_key in self.font_match_keys.iter() {
                      if self.face_contains_family(m_key.id, script_family) {
                          if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
                              return Some(font);
-@@ -447,7 +449,7 @@
+@@ -447,7 +447,7 @@
          while self.common_i < common_families.len() {
              let common_family = common_families[self.common_i];
              self.common_i += 1;
@@ -123,16 +115,15 @@
          attrs_spans: Vec::new(),
 --- a/src/shape_run_cache.rs
 +++ b/src/shape_run_cache.rs
-@@ -7,6 +7,8 @@
+@@ -7,6 +7,7 @@
  /// Key for caching shape runs.
  #[derive(Clone, Debug, Hash, PartialEq, Eq)]
  pub struct ShapeRunKey {
-+    /// Direction is part of shaping, including mirrored punctuation.
 +    pub rtl: bool,
      pub text: String,
      pub default_attrs: AttrsOwned,
      pub attrs_spans: Vec<(Range<usize>, AttrsOwned)>,
-@@ -16,13 +18,14 @@
+@@ -16,13 +17,14 @@
  #[derive(Clone, Default)]
  pub struct ShapeRunCache {
      age: u64,
@@ -149,13 +140,11 @@
              *age = self.age;
              &*glyphs
          })
-@@ -30,13 +33,45 @@
+@@ -30,13 +32,43 @@
  
      /// Insert cache item with current age
      pub fn insert(&mut self, key: ShapeRunKey, glyphs: Vec<ShapeGlyph>) {
 -        self.cache.insert(key, (self.age, glyphs));
-+        // Bound both owned payload and map overhead. Oversized runs are still
-+        // shaped normally; only their optional memoization is skipped.
 +        const MAX_BYTES: usize = 4 * 1024 * 1024;
 +        const MAX_ENTRIES: usize = 4096;
 +        let attrs_bytes = |attrs: &AttrsOwned| {

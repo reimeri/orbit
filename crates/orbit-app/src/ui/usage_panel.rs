@@ -1,4 +1,3 @@
-//! Response activity on the project picker. Never query storage from layout or hover.
 use super::*;
 use iced::widget::column;
 use orbit_core::store::activity::{DAYS, Summary};
@@ -37,7 +36,6 @@ impl App {
     }
 
     pub(super) fn usage_subscription(&self) -> Subscription<Message> {
-        // Waiting for the first activity looks folded, but still needs updates.
         if let Some(harness) = &self.harness
             && self.account.is_some()
             && self.current().is_none()
@@ -68,7 +66,6 @@ fn summaries(data: &(Updates, WindowFocus)) -> iced::futures::stream::BoxStream<
             if output.send(Message::UsageSummary(result)).await.is_err() {
                 break;
             }
-            // Re-bucket visible activity even if there are no new responses.
             tokio::select! {
                 result = changes.changed() => if result.is_err() { break },
                 _ = focus.wait(Duration::from_secs(300), Duration::from_secs(900)) => {}

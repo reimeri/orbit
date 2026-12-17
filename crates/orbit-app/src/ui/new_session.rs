@@ -1,4 +1,3 @@
-//! New-session project picker and signed-out welcome card.
 use super::*;
 use iced::{
     Rectangle, Vector,
@@ -40,7 +39,6 @@ impl App {
                 )
                 .padding(iced::Padding::new(usage_panel::INSET).right(0.))
             });
-            // Keep the picker centered unless Activity needs some of its left margin.
             if size.width >= ACTIVITY_LANE + MAX_PICKER + gutter + usage_panel::INSET {
                 let mut left = (size.width - picker_width) / 2.;
                 if activity.is_some() {
@@ -48,7 +46,6 @@ impl App {
                 }
                 row![container(activity).width(left).align_bottom(Fill), picker].into()
             } else {
-                // In a narrow window, leave both lists independently scrollable.
                 column![
                     container(picker)
                         .center_x(Fill)
@@ -62,13 +59,11 @@ impl App {
     }
 
     fn welcome_card(&self) -> Element<'_, Message> {
-        // Fully expanded side panels can leave only enough room for icons.
         let width = self.center_dimensions().1;
         if width < 200. {
             return container(self.sign_in_controls(true)).center(Fill).into();
         }
 
-        // 128 px rendition of assets/icon/orbit.png for high-DPI displays.
         static LOGO: std::sync::LazyLock<widget::image::Handle> = std::sync::LazyLock::new(|| {
             widget::image::Handle::from_bytes(include_bytes!("../icons/orbit.png").as_slice())
         });
@@ -302,15 +297,11 @@ impl App {
         };
         let (badge, name) = if let Some(motion) = &self.project_motion {
             let remaining = (1. - motion.progress).powi(3);
-            // Float the actual title widgets over both views. Keep their final layout
-            // in place, so resizing and changes to composer height move the target.
             let fly = |element: Element<'static, Message>, from: Rectangle, ratio: f32| {
                 let scale = 1. - (1. - ratio) * remaining;
                 widget::float(element)
                     .scale(scale)
                     .translate(move |to, _| {
-                        // Float scales around the center. Anchor the left edge instead,
-                        // since the name in the picker fills its entire column.
                         Vector::new(
                             (from.x - to.x) * remaining - to.width * (1. - scale) / 2.,
                             (from.center_y() - to.center_y()) * remaining,
@@ -344,8 +335,6 @@ impl App {
     }
 
     pub(super) fn center(&self) -> Element<'_, Message> {
-        // Keep each footer with its view so both fade together. The session
-        // stays in the first layer to preserve focus as the picker disappears.
         let picker = || column![self.new_session(), self.picker_footer()];
         let Some(session) = self.current() else {
             return stack![space().width(Fill).height(Fill), picker()].into();
@@ -356,7 +345,6 @@ impl App {
         ]];
         if let Some(motion) = &self.project_motion {
             let background = self.preset().colors.background;
-            // Fade through the background, with the floating title above both views.
             const CROSSOVER: f32 = 1. / 3.;
             let opacity = if motion.progress < CROSSOVER {
                 layers = layers.push(
@@ -376,8 +364,6 @@ impl App {
     }
 }
 
-// Paint the outgoing picker with its existing scroll state, without letting
-// it receive input or participate in focus operations over the live composer.
 struct Outgoing<'a>(Element<'a, Message>);
 
 impl Widget<Message, Theme, iced::Renderer> for Outgoing<'_> {

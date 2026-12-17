@@ -1,5 +1,3 @@
-//! Lucide icons. Foreground is inherited from the entire enclosing control,
-//! not just the icon's own hover bounds. Asset provenance and license: icons/README.md.
 use iced::{
     Color, Element, Event, Length, Rectangle, Size,
     advanced::{
@@ -125,9 +123,6 @@ impl Icon {
             Self::Map => asset!("icons/map.svg"),
             Self::Bot => asset!("icons/bot.svg"),
             Self::Settings => asset!("icons/settings.svg"),
-            // Pad the 24-unit Lucide asset symmetrically *inside* its SVG.
-            // The gear and rings then rasterize into the same snapped rectangle,
-            // rather than rounding two independently centered image bounds.
             Self::SettingsInRings => asset!(bytes: concat!(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-10 -10 44 44">"#,
                 include_str!("icons/settings.svg"),
@@ -187,7 +182,6 @@ impl Icon {
         })
     }
 
-    /// Keep the idle icon until the deadline without polling or rebuilding the UI.
     pub fn loader_after<'a, Message: 'a>(
         self,
         size: f32,
@@ -222,7 +216,6 @@ impl Icon {
     }
 }
 
-/// Text descriptions for compact icon-only controls.
 pub fn tip<'a, Message: 'a>(
     control: impl Into<Element<'a, Message>>,
     label: &'a str,
@@ -343,7 +336,6 @@ impl Glyph {
     ) {
         match self {
             Self::Svg(handle) => {
-                // The SVG tint filter only applies RGB; pass alpha as draw opacity.
                 let svg = svg::Svg::new(handle.clone())
                     .color(Color { a: 1., ..tint })
                     .opacity(tint.a)
@@ -359,15 +351,12 @@ impl Glyph {
     }
 }
 
-/// Precomputed unit-size Lucide loader-circle geometry centered at the origin.
-/// Scaled and rotated with a single `sin_cos` per frame instead of 98 trig calls.
 fn loader_unit_geometry() -> &'static (Vec<[f32; 2]>, Vec<u32>) {
     static UNIT: std::sync::LazyLock<(Vec<[f32; 2]>, Vec<u32>)> = std::sync::LazyLock::new(|| {
         use std::f32::consts::{FRAC_PI_2, TAU};
         const ARC_SEGMENTS: u32 = 40;
         const CAP_SEGMENTS: u32 = 4;
         const SWEEP: f32 = TAU * 0.8;
-        // Radius 9 and stroke width 2 in the original 24-unit viewBox.
         let half_stroke = 1. / 24.;
         let radius = 9. * half_stroke;
         let sections = (ARC_SEGMENTS + 1 + 2 * CAP_SEGMENTS) as usize;
@@ -402,8 +391,6 @@ fn loader_unit_geometry() -> &'static (Vec<[f32; 2]>, Vec<u32>) {
     &UNIT
 }
 
-/// Tessellate Lucide's round-capped loader-circle directly at its current angle.
-/// The renderer multisamples the stroke edges instead of rotating cached texels.
 fn draw_loader_circle(
     renderer: &mut iced::Renderer,
     bounds: Rectangle,

@@ -1,5 +1,3 @@
-//! Built-in delegation. The coordinator serializes acceptance, stop, delivery and
-//! deletion; it is never held across an await or a wait for another agent.
 use super::*;
 use crate::store::{SubagentSettings, id, now};
 use rusqlite::params;
@@ -77,7 +75,6 @@ pub struct RunInfo {
     pub parent_id: String,
     pub request_id: String,
     pub profile: Profile,
-    /// Snapshot at acceptance; independent of later edits to this profile.
     pub configuration: SubagentSettings,
     pub title: String,
     pub status: RunStatus,
@@ -87,8 +84,6 @@ pub struct RunInfo {
     pub notified: bool,
     pub attention_acknowledged: bool,
 }
-// Use the same expressions in the indexes and their readers. Invalid JSON must
-// not prevent opening a database or preserving a damaged row for repair.
 pub(crate) const ORDINAL: &str =
     "CASE WHEN json_valid(metadata) THEN metadata ->> '$.assignment' END";
 pub(crate) const PENDING: &str = "CASE WHEN json_valid(metadata) THEN
@@ -154,7 +149,6 @@ struct Wait {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct List {}
-/// Sidebar/rail state uses only the latest assignment of each child.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct ChildStatus {
     pub running: usize,
@@ -164,11 +158,9 @@ pub struct ChildStatus {
 #[derive(Default)]
 struct Family {
     runs: HashMap<String, RunInfo>,
-    // Child session -> latest assignment ID. Historical results remain addressable.
     latest: HashMap<String, String>,
     running: usize,
     attention: usize,
-    // An inclusive acknowledgement cutoff per child with outstanding failures.
     unacknowledged: HashMap<String, usize>,
 }
 
@@ -193,7 +185,6 @@ impl Family {
             let (running, attention) = counts(&run);
             self.running = self.running - old_running + running;
             self.attention = self.attention - old_attention + attention;
-            // A notified result is already durable; unsaved results are never notified.
             if let Some(id) = self
                 .latest
                 .insert(run.session_id.clone(), run.run_id.clone())
@@ -219,7 +210,6 @@ impl Family {
 type AssignmentResult = (Option<String>, Option<String>);
 
 pub(super) struct Coordinator {
-    // Retain complete terminal text on storage failure, without rerunning work.
     unsaved: HashMap<String, AssignmentResult>,
     pub parent_stopped: bool,
 }
@@ -231,8 +221,6 @@ impl Coordinator {
         }
     }
 }
-/// Resident assignment metadata. Its lock never spans I/O or lifecycle operations:
-/// rendering the open conversation must not wait for a different session to load.
 #[derive(Default)]
 pub(super) struct RunIndex {
     families: HashMap<String, Family>,
@@ -349,7 +337,6 @@ impl RunIndex {
                 }
             }
         };
-        // Walk the ordinal index only until the newest readable assignment.
         let mut children = db.prepare(&format!(
             "SELECT id, EXISTS(
             SELECT 1 FROM subagent_runs WHERE session=sessions.id AND {UNACKNOWLEDGED})
@@ -389,7 +376,6 @@ impl RunIndex {
                 index.record(run);
             }
         }
-        // Updating indexed metadata while traversing the pending index can skip rows.
         let tx = db.unchecked_transaction()?;
         for (id, metadata) in interrupted {
             tx.execute("UPDATE subagent_runs SET metadata=?2,error=?3 WHERE id=?1", params![id, metadata, "Orbit exited before this assignment finished. Commands are not replayed; continue through the parent after inspecting the workspace."])?;
@@ -420,7 +406,6 @@ impl Harness {
     pub fn active_children(&self, parent: &str) -> usize {
         self.run_index().status(parent).running
     }
-    /// Memory-only path for rendering current activity.
     pub fn resident_subagent(&self, parent: &str, key: RunKey<'_>) -> Option<RunInfo> {
         self.run_index().resident(parent, key).cloned()
     }
@@ -484,7 +469,6 @@ impl Harness {
                 "Six subagents are already running. Wait for one to finish before spawning another."
             );
         }
-        // Read the committed preferences for this assignment, even within a long-running parent turn.
         let settings = self.store.load_catalog()?.settings;
         let existing = args
             .session_id
@@ -529,7 +513,6 @@ impl Harness {
                 crate::store::title_excerpt(&args.task, 80).expect("validated nonblank task")
             });
         session.title = title.clone();
-        // An interrupted/offline earlier task is history, not a second pending assignment.
         session.consume_pending();
         session.unanswered_submissions.clear();
         let run = RunInfo {
@@ -541,7 +524,6 @@ impl Harness {
             configuration: configuration.clone(),
             title,
             status: RunStatus::Running,
-            // Skipped, unreadable assignments still occupy their original positions.
             assignment: if existing.is_some() {
                 self.store
                     .read_connection()?
@@ -583,7 +565,6 @@ impl Harness {
             self.make_conversation(session, true);
         }
         self.record_run(run.clone());
-        // start_inner only schedules work; its worker cannot finish under this lock.
         self.start_inner(self.load(&run.session_id)?, settings)?;
         self.catalog_revision.fetch_add(1, Ordering::Release);
         self.changes.send_replace(());
@@ -652,8 +633,6 @@ impl Harness {
             .clone();
         let (_library, family) = self.admit(&parent);
         let mut coordinator = family.lock().expect("family lifecycle");
-        // Release the finishing reservation before another assignment can
-        // acquire this family lock, including when delivery fails.
         let _finishing = scopeguard::guard(&child.finishing, |flag| {
             flag.store(false, Ordering::Release)
         });
@@ -693,14 +672,12 @@ impl Harness {
             self.deliver_notices(&mut coordinator, &run.parent_id, Priority::Background)?;
             if !coordinator.parent_stopped {
                 let parent = self.load(&run.parent_id)?;
-                // Settings may have changed while the child ran.
                 let settings = self.store.load_catalog()?.settings;
                 self.start_inner(parent, settings)?;
             }
             Ok::<_, anyhow::Error>(())
         })();
         if let Err(error) = &delivered {
-            // Record on the child while its finishing reservation still protects it.
             let mut state = child.state.lock().expect("session lock");
             state.entries.push(Entry::new(EntryKind::Notice, format!("Could not save/deliver subagent completion: {error:#}. Result retained in memory; fix storage and retry saving before quitting.")));
             if child.turn_generation.load(Ordering::Acquire) == generation {
@@ -747,8 +724,6 @@ impl Harness {
         coordinator.unsaved.clear();
         Ok(())
     }
-    /// Explicit flush is global. A broken family must not stop another family's
-    /// results and notices from becoming durable.
     pub(super) fn flush_results(&self) -> Result<()> {
         let parents: Vec<_> = self.run_index().families.keys().cloned().collect();
         let mut failures = Vec::new();

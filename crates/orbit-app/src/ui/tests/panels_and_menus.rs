@@ -18,7 +18,6 @@ async fn launcher_opens_panels_independently_of_persistent_shortcuts() {
     let saved = app.harness.as_ref().unwrap().store.load().unwrap().0;
     assert_eq!(saved.pinned_panels, [PanelShortcut::Notes].into());
 
-    // Opening a different panel neither pins it nor replaces the Notes shortcut.
     let menu = ui_bounds(app.view(), size);
     let agents = menu.label("Agents").center();
     let [open] = click(&app, agents).try_into().unwrap();
@@ -258,7 +257,6 @@ async fn context_menu_outside_click_activates_controls_and_retargets_menu() {
         MenuTarget::Session("context-session".into()),
         MenuTarget::Project(project.clone()),
     ] {
-        // Keep the menu away from the project row and rail close button.
         app.context_menu = Some(ContextMenu::At(target, iced::Point::ORIGIN));
         app.right_panel = Some(RightPanel::Settings);
         let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);

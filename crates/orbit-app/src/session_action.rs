@@ -1,4 +1,3 @@
-//! Row-local age/action swapping. Pointer motion never enters the app update loop.
 use iced::{
     Element, Event, Length, Rectangle, Size, Vector,
     advanced::{
@@ -142,8 +141,6 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for SessionAction<'_,
             *previous = hovered;
             shell.request_redraw();
         }
-        // The action gets first refusal; its clicks must never select the row.
-        // Still send leave/release events when hidden to clear button/tooltip state.
         self.action.as_widget_mut().update(
             &mut tree.children[2],
             event,

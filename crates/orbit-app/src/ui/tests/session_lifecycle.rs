@@ -90,7 +90,6 @@ async fn escape_dismisses_ui_before_stopping_only_the_selected_running_agent() {
     selected.running.store(true, Ordering::Release);
     other.running.store(true, Ordering::Release);
 
-    // Dismissing transient UI layers never stops the running agent.
     app.context_menu = Some(ContextMenu::At(
         MenuTarget::Session(other.id.clone()),
         iced::Point::ORIGIN,
@@ -256,8 +255,6 @@ async fn change_stream_delivers_pre_subscription_and_coalesced_updates() {
         app.current().unwrap().title,
         "latest change while event queued"
     );
-    // A refresh may acknowledge the newer revision too. Permit either
-    // coalescing it away or delivering one already-queued notification.
     let queued = {
         let next = stream.next();
         tokio::pin!(next);
@@ -290,8 +287,6 @@ async fn send_bypasses_another_sessions_filing_wait() {
     let other = app.selected.clone().unwrap();
     stored_session(&mut app, root).await;
     type_message(&mut app, "Send while the other session drains").await;
-    // A controlled wait in the filing lane: exercise the real UI Send and
-    // keep the wait open until Send is acknowledged.
     let (started, blocked) = tokio::sync::oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
     let filing = app.io.run_in([Lane::Family(other)], move || {

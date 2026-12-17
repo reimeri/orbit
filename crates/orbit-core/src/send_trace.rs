@@ -1,5 +1,3 @@
-//! Opt-in timings for one synchronous send on the UI storage worker.
-//! Scope by thread so concurrent turn saves are never attributed to this send.
 use std::{
     cell::RefCell,
     io::{self, Write},
@@ -44,7 +42,6 @@ pub fn run<T, E>(queued: Option<Instant>, submit: impl FnOnce() -> Result<T, E>)
     if let Some(mut times) = times {
         let now = Instant::now();
         times.finish_phase(now);
-        // Emit after releasing DB/lifecycle guards, including on a failed acceptance.
         let status = if result.is_ok() { "ok" } else { "error" };
         let _ = writeln!(
             io::stderr().lock(),

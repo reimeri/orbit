@@ -1,8 +1,5 @@
-//! Acknowledging terminal notifications is separate from stopping work or changing outcomes.
 use super::*;
 
-/// The attention visible at one user action. Later failures must not be acknowledged
-/// by a storage job queued for an earlier view of the session.
 pub struct Attention {
     conversation: Option<(Arc<Conversation>, u64, Arc<()>)>,
     parent: String,
@@ -19,7 +16,6 @@ impl Harness {
                 && (state.needs_attention
                     || state.interrupted
                     || c.status() == ConversationStatus::NeedsAttention);
-            // Eviction checks this pin under the same state lock.
             needs_attention.then(|| (c.clone(), generation, c.attention_pin.clone()))
         });
         let parent = self.family_id(session);
@@ -31,14 +27,12 @@ impl Harness {
         })
     }
 
-    /// Ordered on the affected family’s storage lane, never on the UI thread.
     pub fn acknowledge_attention(&self, attention: Attention) -> Result<()> {
         use subagents::{ORDINAL, RUN_COLUMNS, RunInfo, UNACKNOWLEDGED};
         let (_library, family) = self.admit(&attention.parent);
         let mut coordinator = family.lock().expect("family lifecycle");
         let mut skipped = Vec::new();
         if !attention.ranges.is_empty() {
-            // Unsaved terminal results must become durable before this query.
             self.retry_results(&mut coordinator, &attention.parent, Priority::Background)?;
             let mut resident = Vec::new();
             {
@@ -54,8 +48,6 @@ impl Harness {
                         child,
                         i64::try_from(*through)?
                     ])?;
-                    // Validate before touching metadata. Keep only rowids for cold
-                    // history, and don't mutate the index while walking its cursor.
                     let mut rowids = Vec::new();
                     while let Some(row) = rows.next()? {
                         let rowid: i64 = row.get("rowid")?;
@@ -76,7 +68,6 @@ impl Harness {
                 tx.commit()?;
             }
             let mut index = self.run_index();
-            // Cold history only needed its stored flag; resident runs mirror it.
             for mut run in resident {
                 if index.run(&attention.parent, &run.run_id).is_some() {
                     run.attention_acknowledged = true;
@@ -99,7 +90,6 @@ impl Harness {
             let mut saved = c.persisted.background();
             {
                 let mut state = c.state.lock().expect("session lock");
-                // Selection, deletion and new work may overtake a queued action.
                 if c.turn_generation.load(Ordering::Acquire) != generation
                     || c.is_executing()
                     || c.deleted.load(Ordering::Acquire)
@@ -113,7 +103,6 @@ impl Harness {
                 self.catalog_revision.fetch_add(1, Ordering::Release);
                 c.changed();
             }
-            // As with edits, retain unsaved changes in memory if storage fails.
             return match (c.save_locked(&mut saved, Priority::Background), result) {
                 (Ok(()), result) => result,
                 (Err(error), Ok(())) => Err(error),
@@ -159,11 +148,9 @@ mod tests {
             }
             earlier = h.attention(&c.id);
         }
-        // Draft saves can already be queued when the user presses Escape. They
-        // must not invalidate acknowledgement of the same stopped turn.
         h.edit(&c.id, |s| s.draft = "Keep this unsent draft λ".into())
             .unwrap();
-        h.evict_idle(&c.id).unwrap(); // an already-queued acknowledgement must still apply
+        h.evict_idle(&c.id).unwrap();
         let before = c.snapshot();
         h.acknowledge_attention(earlier.unwrap()).unwrap();
         assert!(h.take_notifications().is_empty());

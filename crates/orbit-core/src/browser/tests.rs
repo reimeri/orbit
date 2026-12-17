@@ -88,7 +88,6 @@ async fn fixture() -> String {
                     l.to_ascii_lowercase().starts_with("cookie:") && l.contains("login=orbit")
                 });
                 let color = if seed || cookie { "#00ff00" } else { "#ff0000" };
-                // A router handles this link without requesting a new document.
                 let body = if req.starts_with("GET /mobile ") {
                     r#"<!DOCTYPE html><style>@media(min-width:500px){#menu{display:none}}</style>
                     <h1 id="metrics"></h1><button id="menu" onclick="document.getElementById('links').hidden=false;this.remove()">Menu</button>
@@ -146,8 +145,6 @@ async fn act(t: &AgentTab, v: Value) -> Result<(Value, Option<Vec<u8>>)> {
 }
 async fn see(t: &AgentTab, url: &str, rgb: [u8; 3]) {
     let mut last = None;
-    // Each screenshot requests a new compositor paint, including for hidden
-    // tabs (which do not broadcast unsolicited paint notifications).
     loop {
         let (v, png) = act(t, json!({"action":"screenshot"})).await.unwrap();
         let img = image::load_from_memory(&png.unwrap()).unwrap().to_rgb8();
@@ -182,13 +179,10 @@ async fn native_browser_spa_link_keeps_rendering() {
     act(&tab, json!({"action":"click","x":40,"y":30}))
         .await
         .unwrap();
-    // CEF #4234 crashes after the URL changes, when soft-navigation metrics arrive.
-    // The test page paints lime only after receiving the soft-navigation entry.
     see(&tab, &format!("{server}/terms"), [0, 255, 0]).await;
     tab.browser.shutdown().unwrap();
 }
 
-/// Exercise real sandboxed renderers; no user profiles, credentials or network dependency.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires packaged CEF helper and Linux renderer sandbox; run just browser-smoke"]
 async fn native_browser_session_lifecycle() {
@@ -407,7 +401,6 @@ async fn native_browser_responsive_accessibility_and_waits() -> Result<()> {
     .unwrap_err();
     assert!(timeout.to_string().contains("Not here"));
     act(&tab, json!({"action":"viewport","mode":"fit"})).await?;
-    // Fit uses the latest panel size/scale, not the size at the time of override.
     let (shot, _) = act(&tab, json!({"action":"screenshot"})).await?;
     assert_eq!(
         (shot["width"].as_u64(), shot["height"].as_u64()),
@@ -462,7 +455,6 @@ async fn native_browser_main_world_evaluation() -> Result<()> {
         v["value"],
         json!({"name":"main world", "data":["Ran 1",1,null,false]})
     );
-    // Use inspector data, not the page's JSON serializer or JS promise machinery.
     let v = act(
         &tab,
         eval("(()=>{JSON.stringify=()=>'{broken}';return {fraction:1.4000000000000001, negZero:-0}})()"),
@@ -471,7 +463,6 @@ async fn native_browser_main_world_evaluation() -> Result<()> {
     .0;
     assert_eq!(v["value"]["fraction"].as_f64(), Some(1.4000000000000001));
     assert_eq!(v["value"]["negZero"], json!(0));
-    // Negative coordinates must be rejected even when scaled.
     assert!(
         act(&tab, json!({"action":"click","x":-1,"y":10}))
             .await
@@ -526,8 +517,6 @@ async fn native_browser_main_world_evaluation() -> Result<()> {
     let mut busy = eval("(()=>{for (;;) {} })()");
     busy["timeout_ms"] = json!(30);
     assert!(act(&tab, busy).await.is_err());
-    // Observe dispatch before taking control, not just queuing the request.
-    // Handback must neither replay it nor close/reload the shared document.
     let pending = act(
         &tab,
         eval("new Promise(resolve=>{run.click();globalThis.resolveLate=resolve})"),

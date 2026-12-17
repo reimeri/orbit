@@ -45,9 +45,6 @@ impl fmt::Display for Info {
     }
 }
 
-// Counts are properties of a file version, not of a branch or a path. Device
-// and inode distinguish replacements; ctime also catches rewrites with a
-// restored mtime. No paths or file contents are retained.
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 struct FileVersion {
     dev: u64,
@@ -133,8 +130,6 @@ pub async fn capture(path: PathBuf, counts: Arc<LineCounts>, detailed: bool) -> 
 
 pub(crate) fn local_command(dir: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
-    // Launching Orbit from a hook or another checkout must not redirect
-    // mutations to that repository (or its index/object store).
     for key in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -168,7 +163,6 @@ async fn git(path: &Path, args: &[&str]) -> Result<Output, String> {
         format!("Could not run Git: {e}. Check that Git is installed; will retry automatically.")
     })
 }
-/// Sidebar rows need only refs, never a diff or an untracked-file scan.
 pub async fn sidebar_branch(path: &Path) -> Result<Option<String>, String> {
     let head = git(path, &["symbolic-ref", "--quiet", "HEAD"]).await?;
     if head.status.code() == Some(1) || head.stderr.starts_with(b"fatal: not a git repository") {
@@ -231,8 +225,6 @@ async fn read_info(
     detailed: bool,
 ) -> Result<Capture, String> {
     let root = git(path, &["rev-parse", "--show-toplevel"]).await?;
-    // Not being a repository is normal for a workspace. Keep other failures
-    // (permissions, unsafe ownership, missing Git, etc.) visible and retryable.
     if !root.status.success()
         && root
             .stderr
@@ -269,8 +261,6 @@ async fn read_info(
         let head = successful(git(root, &["rev-parse", "--short", "HEAD"]).await?)?;
         format!("{} (detached)", String::from_utf8_lossy(&head).trim_end())
     };
-    // An unborn branch is diffed against an empty tree. hash-object without -w
-    // computes its ID without changing the repository or assuming SHA-1.
     let base = if head.status.success() {
         head.stdout
     } else {
@@ -324,7 +314,7 @@ fn numstat(bytes: &[u8], mut files: Option<&mut changes::Files>) -> Result<(u64,
         let mut count = || -> Result<u64, String> {
             let value = fields.next().ok_or("Missing Git diff count")?;
             if value == b"-" {
-                return Ok(0); // Git reports binary files without line counts.
+                return Ok(0);
             }
             std::str::from_utf8(value)
                 .ok()
@@ -362,7 +352,7 @@ fn untracked_lines(
             let metadata = std::fs::symlink_metadata(&path)?;
             let version = FileVersion::from(&metadata);
             if metadata.file_type().is_symlink() {
-                return Ok((1, version)); // Git stores the link target as a single line.
+                return Ok((1, version));
             }
             if !metadata.is_file() {
                 return Ok((0, version));
@@ -378,13 +368,8 @@ fn untracked_lines(
             }
             let file = std::fs::File::open(&path)?;
             let lines = count_lines(&file, &expired)?;
-            // Never memoize a partial scan or a file replaced/edited while we
-            // read it. Check the open descriptor, not a new lookup by pathname.
             if FileVersion::from(&file.metadata()?) == version {
                 let mut cache = counts.untracked.lock().expect("line counts");
-                // Once even the oldest resident has been used during this scan,
-                // the working set fills the cache. Count overflow without
-                // displacing the entries the next poll is about to need.
                 if cache.len() < cache.cap().get()
                     || cache
                         .peek_lru()
@@ -408,7 +393,7 @@ fn untracked_lines(
                     files.add_untracked(relative, lines, Some(stamp));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // Removed during refresh.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 unreadable += 1;
                 if let Some(files) = files.as_mut() {
@@ -428,7 +413,6 @@ fn untracked_lines(
 
 fn count_lines(file: &std::fs::File, expired: impl Fn() -> bool) -> std::io::Result<u64> {
     let mut reader = std::io::BufReader::new(file);
-    // Match Git's binary-content heuristic (NUL in the first 8000 bytes).
     let first = reader.fill_buf()?;
     if first[..first.len().min(8000)].contains(&0) {
         return Ok(0);
@@ -506,7 +490,7 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::File::open(&locked).is_ok() {
             return;
-        } // root bypasses mode bits
+        }
         let (info, files) = capture(path.into(), Arc::default(), true).await;
         assert!(matches!(
             info,
@@ -553,8 +537,8 @@ mod tests {
                 unreadable: 0,
             }) => {
                 assert_eq!(branch, "main");
-                assert_eq!(added, 7); // net tracked +1, replacement +2, staged +2, untracked +2
-                assert_eq!(removed, 3); // deleted file -2, replacement -1
+                assert_eq!(added, 7);
+                assert_eq!(removed, 3);
             }
             other => panic!("Expected Git changes, got {other:?}"),
         }
@@ -605,7 +589,6 @@ mod tests {
         std::fs::remove_file(attributes).unwrap();
         assert_eq!(refresh().await, (2, 1));
 
-        // Same status, size and mtime, but no longer two lines.
         let modified = file.metadata().unwrap().modified().unwrap();
         std::fs::write(&file, "1234567\n").unwrap();
         std::fs::File::open(&file)
@@ -619,7 +602,6 @@ mod tests {
         command(root, &["switch", "-c", "older", "HEAD~"]);
         assert_eq!(refresh().await, (0, 0));
         command(root, &["rm", "--cached", "tracked"]);
-        // Staged deletion and its now-untracked replacement both contribute.
         assert_eq!(refresh().await, (1, 1));
     }
 
@@ -634,7 +616,6 @@ mod tests {
         std::fs::write(&binary, b"abc\0").unwrap();
         let modified = text.metadata().unwrap().modified().unwrap();
 
-        // Observe real reads, including the binary sniff, rather than cache internals.
         let mut watcher = inotify::Inotify::init().unwrap();
         let text_watch = watcher
             .watches()
@@ -673,7 +654,6 @@ mod tests {
             "a warm refresh should read neither file"
         );
 
-        // Same inode, size and mtime, different number of lines.
         std::fs::write(&text, "abcde").unwrap();
         std::fs::File::open(&text)
             .unwrap()
@@ -685,8 +665,6 @@ mod tests {
         ));
         assert_eq!(read_files(), [text_watch].into());
 
-        // An atomic same-size replacement changes binary classification; removing
-        // the other untracked file must remove its contribution, even if cached.
         let replacement = root.join("replacement");
         std::fs::write(&replacement, "x\ny\n").unwrap();
         std::fs::rename(&replacement, &binary).unwrap();

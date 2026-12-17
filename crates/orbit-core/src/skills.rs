@@ -1,5 +1,3 @@
-//! Discovery builds the same identifier index used by completion, highlighting
-//! and submission. Only accepted messages capture skill paths and instructions.
 use crate::file_tags;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -36,7 +34,6 @@ impl Skill {
 pub struct Catalog {
     pub skills: Vec<Skill>,
     pub warnings: Vec<String>,
-    // None marks an ambiguous shorthand, not a match for the first skill.
     identifiers: HashMap<String, Option<usize>>,
 }
 
@@ -54,8 +51,6 @@ impl Catalog {
         file_tags::encode_tag('$', id.as_bytes())
     }
 
-    /// Include unfinished tokens for completion, but not code samples or Markdown
-    /// links. A quoted identifier can span several Markdown escape events.
     pub fn tokens<'a>(
         &'a self,
         text: &'a str,
@@ -125,7 +120,6 @@ pub(crate) fn discover_with_home(cwd: &Path, home: Option<&Path>) -> Result<Cata
             Ok(false) => (),
             Err(e) => {
                 catalog.warnings.push(format!("{}: {e}", marker.display()));
-                // Do not cross an unknown repository boundary.
                 root = dir;
                 break;
             }
@@ -144,8 +138,6 @@ pub(crate) fn discover_with_home(cwd: &Path, home: Option<&Path>) -> Result<Cata
     if let Some(home) = home {
         roots.push((home.join(".agents/skills"), true));
     }
-    // Roots are visited nearest first. A parent cannot replace an identical
-    // project identifier, but the global scope remains separately addressable.
     let mut qualified = HashSet::new();
     let mut by_path = HashMap::new();
     for (root, personal) in roots {
@@ -171,7 +163,6 @@ pub(crate) fn discover_with_home(cwd: &Path, home: Option<&Path>) -> Result<Cata
                 };
                 let skill =
                     load(&path, file, personal).with_context(|| path.display().to_string())?;
-                // Keep the visible folder, even when it is a symlink.
                 let folder = path
                     .parent()
                     .and_then(Path::file_name)
@@ -194,8 +185,6 @@ pub(crate) fn discover_with_home(cwd: &Path, home: Option<&Path>) -> Result<Cata
             }
         }
     }
-    // One row per file. Include every symlink alias in both lookup and
-    // completion, preferring fewer qualifiers, then shorter spellings.
     catalog.skills = by_path.into_values().collect();
     catalog
         .skills
@@ -284,7 +273,6 @@ fn load(path: &Path, file: fs::File, personal: bool) -> Result<Skill> {
     })
 }
 
-/// Byte range in the editable/display text and the corresponding provider link.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
 pub struct Link {
     pub range: Range<usize>,

@@ -1,7 +1,3 @@
-//! Identity-preserving, viewport-sized columns with optional row transitions.
-//! Unlike iced's splice-based keyed column, equal-length sliding windows and
-//! reorders move the actual child trees. Unmounted state is dropped immediately.
-//! Animation stays widget-local, without app messages or an idle timer.
 use iced::{
     Element, Event, Length, Rectangle, Size, Vector,
     advanced::{
@@ -26,7 +22,6 @@ pub fn keyed_column<'a, Key: Clone + Eq + Hash + 'static, Message: 'a>(
     )
 }
 
-/// Only rows marked `true` move. Headings and virtualization spacers snap.
 pub fn animated_column<'a, Key: Clone + Eq + Hash + 'static, Message: 'a>(
     rows: Vec<(Key, bool, Element<'a, Message>)>,
 ) -> Element<'a, Message> {
@@ -85,8 +80,6 @@ impl<Key: Clone + Eq + Hash> State<Key> {
             self.animating = false;
             return node;
         }
-        // Keep only mounted rows: scrolling a large library must not accumulate
-        // widget state, nor make a newly appearing row fly in from a stale position.
         let mut previous = std::mem::take(&mut self.rows);
         self.animating = false;
         let children = keys
@@ -115,8 +108,6 @@ impl<Key: Clone + Eq + Hash> State<Key> {
                 child.clone().translate(Vector::new(0., y - target))
             })
             .collect();
-        // Natural extent stays at the final layout; only row positions move.
-        // Drawing, hit testing, sensors and operations all share this layout.
         layout::Node::with_children(node.size(), children)
     }
 }
@@ -139,8 +130,6 @@ impl<Key: Clone + Eq + Hash + 'static, Message> Widget<Message, iced::Theme, ice
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<State<Key>>();
         state.now = state.now.max(Instant::now());
-        // Steady-state fast path: identical key order avoids HashMap allocation
-        // and double key cloning on every frame.
         if state.keys.len() == self.keys.len()
             && state
                 .keys
@@ -232,8 +221,6 @@ impl<Key: Clone + Eq + Hash + 'static, Message> Widget<Message, iced::Theme, ice
         let state = tree.state.downcast_mut::<State<Key>>();
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             if state.animating {
-                // iced may repeat this event after relayout. Advance only once
-                // per timestamp so its layout-stabilization loop converges.
                 if *now > state.now {
                     shell.invalidate_layout();
                 }
@@ -245,8 +232,6 @@ impl<Key: Clone + Eq + Hash + 'static, Message> Widget<Message, iced::Theme, ice
         }
         let animating = state.animating;
         if animating {
-            // Rows can cross during reordering. Last drawn is topmost, so it
-            // receives pointer input first; hide the cursor from lower rows once captured.
             for ((child, tree), layout) in self
                 .children
                 .iter_mut()
@@ -341,9 +326,6 @@ impl<Key: Clone + Eq + Hash + 'static, Message> Widget<Message, iced::Theme, ice
                     .draw(tree, renderer, theme, style, layout, cursor, viewport);
             };
             if layered {
-                // A row can contain its own mesh/foreground layers. Isolate the
-                // entire row (including its button background) so crossing rows
-                // paint in the same order as reverse-order hit testing.
                 if let Some(clip) = layout.bounds().intersection(viewport) {
                     renderer.with_layer(clip, draw);
                 }
@@ -446,7 +428,6 @@ mod tests {
         assert!(!invalid);
         assert!(messages.is_empty());
 
-        // Filter out 11. The heading snaps; surviving sessions start from their old positions.
         let filtered = [
             (99, false, 8.),
             (0, false, 36.),
@@ -477,7 +458,6 @@ mod tests {
         assert!(halfway[2] > 44. && halfway[2] < 100.);
         assert!(halfway[3] > 124. && halfway[3] < 180.);
 
-        // Retarget without jumping. Returning 11 is new, not an animation from stale state.
         let reordered = [
             (99, false, 36.),
             (33, true, 64.),
@@ -534,7 +514,6 @@ mod tests {
         let limits = layout::Limits::new(Size::ZERO, size);
         let viewport = Rectangle::with_size(size);
 
-        // The top spacer changes but surviving rows' content coordinates do not.
         let mut content = column_rows(&[(0, false, 500.), (50, true, 60.), (51, true, 60.)]);
         let mut tree = Tree::new(&content);
         let node = content
@@ -554,7 +533,6 @@ mod tests {
         assert_eq!(request, window::RedrawRequest::Wait);
         assert!(!invalid);
 
-        // Unmounted row 50 must not fly in from its stale 500px position if remounted.
         content = column_rows(&[(0, false, 100.), (50, true, 60.)]);
         content.as_widget().diff(&mut tree);
         let node = content
@@ -614,8 +592,6 @@ mod tests {
             .layout(&mut tree, &renderer, &limits);
         content = buttons(&[(1, 60.), (2, 60.)]);
         content.as_widget().diff(&mut tree);
-        // Equal-sized rows keep the same slots. Set the frame clock before
-        // laying out the reorder so both samples use the same time origin.
         let start = Instant::now();
         redraw(&mut content, &mut tree, &node, &renderer, &viewport, start);
         let node = content
@@ -706,7 +682,6 @@ mod tests {
             row.y > 0. && row.y < 160.,
             "row moves toward its final position"
         );
-        // Input follows the row's current position, not its old/final layout.
         let cursor = mouse::Cursor::Available(row.center());
         let mut clicked = Vec::new();
         for event in [

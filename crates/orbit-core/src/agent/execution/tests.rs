@@ -165,7 +165,6 @@ async fn persistent_clock_wakes_for_steering_and_survives_compaction() -> Result
             .iter()
             .any(|item| item["content"] == "Check now")
     );
-    // The reminder alone must not trigger another compaction of the same context.
     resumed
         .reply
         .send(json!({"type":"error","error":{"code":"context_length_exceeded"}}).to_string())?;
@@ -261,7 +260,6 @@ async fn reasoning_drop_notices_survive_clean_continuation_and_full_replay() -> 
     chained.reply.send(completed(json!([])))?;
     f.settled().await;
 
-    // A new harness reads the durable session and has no parked socket.
     let store = f.h.store.clone();
     let reopened = Harness::with_provider(
         store.clone(),
@@ -365,7 +363,6 @@ async fn anonymous_reasoning_drops_only_reset_when_context_is_replaced() -> Resu
                 json!({"type":"response.failed","response":{"error":{"message":"fixture failure"}}})
                     .to_string()
             } else {
-                // A drop on the compaction request itself doesn't belong in chat.
                 completion(
                     json!([{"type":"reasoning","action":"removed","id":"compaction-only"}]),
                     json!([{"type":"compaction","encrypted_content":"opaque"}]),
@@ -725,8 +722,6 @@ async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
     let activity = f.h.store.subscribe_activity();
     f.finish().await;
     assert!(activity.has_changed().unwrap());
-    // Load a session from before its family upgrade, including a historical
-    // effort update that must not reach the new provider.
     f.h.edit(&id, |s| {
         s.model = "gpt-6.2-astra".into();
         s.effort = "low".into();
@@ -934,7 +929,6 @@ async fn missing_earlier_items_cannot_reverse_execution_order() {
     })
     .await;
     assert!(f.c.snapshot().entries.by_id("b").is_none());
-    // The final response supplies the missing earlier item.
     stream.reply.send(completed(json!([a, b]))).unwrap();
     let next = f.request().await;
     assert!(
@@ -1146,7 +1140,6 @@ async fn stream_failure_stop_and_invalid_completion_preserve_results_without_rep
             );
         }
 
-        // Reproduce an actual restart checkpoint, not just a gracefully failed turn.
         if failure == "disconnect" {
             f.h.store.save_session(&crash_checkpoint).unwrap();
         }

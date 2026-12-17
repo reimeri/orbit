@@ -138,7 +138,6 @@ fn error_details(body: &Value) -> (Option<String>, String) {
             crate::output::preserve_text(&text.replace(code, "…"), 500)
         }
         (_, Some(text)) => crate::output::preserve_text(text, 500),
-        // A raw JSON fallback would leak the diagnostic into the transcript.
         (Some(_), None) => "No error message was provided.".into(),
         (None, None) => crate::output::preserve_text(&body.to_string(), 500),
     };
@@ -215,7 +214,6 @@ impl Provider {
         )
         .await
     }
-    /// A separate, tools-disabled request: never add naming context to the conversation.
     pub(crate) async fn session_title(
         &self,
         session_id: &str,
@@ -319,12 +317,9 @@ fn valid_compaction(output: &[Value]) -> bool {
 fn developer_message(text: &str) -> Value {
     json!({"type":"message", "role":"developer", "content":[{"type":"input_text", "text":text}]})
 }
-// Keep a contiguous suffix: a tool result (including a late notification) cannot
-// be replayed without its call. Keep reasoning with the item it accompanied too.
 fn compaction_retry_starts(history: &History<Value>) -> Vec<usize> {
     let mut needed_calls = std::collections::HashSet::new();
     let mut boundaries = Vec::new();
-    // Do not accept a checkpoint of settings/guidance alone.
     for (i, item) in history.iter().enumerate().rev().skip_while(|(_, item)| {
         item["type"] == "configuration_update" || crate::project_guidance::is_fragment(item)
     }) {
@@ -345,8 +340,6 @@ fn compaction_retry_starts(history: &History<Value>) -> Vec<usize> {
         return Vec::new();
     };
     boundaries.reverse();
-    // Drop tenths of the original item count, not tenths of each new suffix.
-    // Round cuts forward to a replayable boundary; never compact an empty history.
     let mut starts: Vec<_> = (1..=10)
         .map(|tenth| {
             let cut = (history.len() * tenth).div_ceil(10);
@@ -380,8 +373,6 @@ struct ResponseStream<'a> {
     completed_items: std::collections::BTreeMap<usize, Value>,
     completed_call_ids: std::collections::HashSet<String>,
 }
-/// Output items may omit the (implicit assistant) role. Progress messages
-/// belong in the transcript, never in a final result, title or checkpoint.
 pub(crate) fn is_answer(item: &Value) -> bool {
     item["type"] == "message"
         && (item["role"].is_null() || item["role"] == "assistant")
@@ -403,7 +394,6 @@ pub(crate) fn final_text(output: &[Value]) -> String {
         .join("\n")
 }
 
-// Refusals are answers to the user, but are not usable generated titles.
 fn generated_text(output: &[Value]) -> Result<String> {
     for item in output.iter().filter(|item| is_answer(item)) {
         if let Some(refusal) = item["content"]
@@ -441,7 +431,6 @@ pub(crate) fn is_tool_call(item: &Value) -> bool {
     )
 }
 
-/// Return the validated call ID for tools, and None for non-executable output.
 fn validate_output_item(item: &Value) -> Result<Option<&str>> {
     item["type"].as_str().context("Output item missing type")?;
     if item["type"] == "message" {
@@ -534,8 +523,6 @@ impl ResponseStream<'_> {
         Ok(())
     }
 
-    /// The terminal event can supply items whose individual done events never arrived.
-    /// Check the entire batch before releasing any more executable calls.
     fn reconcile_output(
         &self,
         output: &[Value],
@@ -578,8 +565,6 @@ impl ResponseStream<'_> {
         emit: &(dyn Fn(Delta) + Send + Sync),
         now: Instant,
     ) -> Result<Option<Response>> {
-        // Tool-call arguments and reasoning are generated output too. Metadata
-        // events do not start the clock, nor does waiting for the first token.
         if matches!(
             event["type"].as_str(),
             Some(
@@ -621,8 +606,6 @@ impl ResponseStream<'_> {
                     let index = event["summary_index"]
                         .as_u64()
                         .context("Reasoning summary delta missing summary index")?;
-                    // Deltas within a part concatenate verbatim; distinct parts
-                    // need the same separator used by completed-text reconciliation.
                     if let Some(previous) = self.summary_indices.get_mut(&id) {
                         if *previous != index {
                             *previous = index;
@@ -653,7 +636,6 @@ impl ResponseStream<'_> {
                     bail!("Completed response missing output");
                 };
                 self.reconcile_output(&output, emit)?;
-                // Optional diagnostics must never turn a valid completion into a retry.
                 let reasoning_drops = response["input_transformations"]
                     .as_array()
                     .into_iter()
@@ -703,7 +685,6 @@ impl ResponseStream<'_> {
                 let transient = event_status(&event).is_some_and(|s| retryable_status(s, code.as_deref()))
                     || match code.as_deref() {
                         Some("server_overloaded" | "overloaded" | "server_error" | "internal_server_error") => true,
-                        // Some Responses failures give only a message and a request ID.
                         None => error_message(body).is_some_and(|text| {
                             let text = text.trim();
                             text.eq_ignore_ascii_case("Our servers are currently overloaded. Please try again later.")
@@ -716,8 +697,6 @@ impl ResponseStream<'_> {
                 } else if self.before_output() {
                     FailureKind::Transient
                 } else {
-                    // Only the agent can settle running calls and commit completed
-                    // items before asking for a new response from repaired history.
                     FailureKind::Interrupted
                 };
                 let message = if code.as_deref() == Some("audio_too_large") {
@@ -914,8 +893,6 @@ mod tests {
         let mut history: Vec<Value> = (0..20)
             .map(|n| json!({"role":"user","content":format!("message {n}")}))
             .collect();
-        // The 20% boundary bisects two parallel calls. Keep their results
-        // together with the calls rather than submitting orphaned outputs.
         history[3] =
             json!({"type":"custom_tool_call","call_id":"c","name":"exec","input":"text(1)"});
         history[4] = json!({"type":"function_call","call_id":"f","name":"wait","arguments":"{}"});
@@ -926,7 +903,6 @@ mod tests {
             .compact(&session, "fixture", &CancellationToken::new(), &|_| {})
             .await
             .unwrap();
-        // The 20% and 30% cuts round to the same usable suffix; send it only once.
         assert_eq!(omitted, 8);
         assert_eq!(output, [compact]);
         server.await.unwrap();
@@ -992,7 +968,6 @@ mod tests {
             ("first", 0, "**Checking known UI"),
             ("first", 0, " cases**"),
             ("first", 1, "**Testing Uni"),
-            // A separate item must not inherit the previous item's index.
             ("second", 0, "**Independent λ**"),
             ("first", 1, "code shaping**"),
             ("first", 2, "**Final check**"),
@@ -1087,7 +1062,6 @@ mod tests {
         let call = json!({"type":"function_call","id":"wait-item","call_id":"wait",
             "name":"wait","arguments":"{\"cell_id\":\"cell\"}","status":"completed"});
         let mut stream = ResponseStream::new(Instant::now());
-        // Even complete-looking arguments are inert until the output item is done.
         stream
             .event(
                 json!({"type":"response.output_item.added","output_index":0,"item":call}),
@@ -1121,8 +1095,6 @@ mod tests {
         fallback["id"] = json!("next-item");
         fallback["call_id"] = json!("next");
 
-        // A disagreement, or a duplicate later in the batch, must not release
-        // even a valid fallback call at an earlier index.
         stream.previous_calls.insert("historical");
         let mut reused = fallback.clone();
         reused["call_id"] = json!("historical");

@@ -1,4 +1,3 @@
-//! Ephemeral Markdown image sources, resolved against the conversation workspace.
 use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use std::{
@@ -38,8 +37,6 @@ impl Source {
             ),
         }
     }
-    /// Notify as soon as a bounded header probe finds display dimensions. The
-    /// source is read only once; no extra HTTP requests or full pixel decoding.
     pub async fn read_with_dimensions(
         self,
         dimensions: impl Fn((u32, u32)) + Send + Sync + 'static,
@@ -134,8 +131,6 @@ impl Source {
                         .await?;
                     }
                 }
-                // Some formats put orientation metadata at the end. Wait for it
-                // rather than reserving a rectangle with the wrong orientation.
                 tokio::task::spawn_blocking(move || {
                     if !probe.found {
                         probe.inspect(&bytes, &*dimensions);
@@ -171,8 +166,6 @@ impl Probe {
             self.found = true;
             notify(dimensions);
         }
-        // Failed prefix probes are expected while metadata is incomplete.
-        // Exponential backoff bounds repeated parsing and prefix copies.
         self.next = bytes.len().max(self.next).saturating_mul(2);
     }
 }
@@ -245,7 +238,6 @@ mod tests {
                 request.push(socket.read_u8().await.unwrap());
             }
             socket.write_all(headers.as_bytes()).await.unwrap();
-            // An over-limit client closes its connection without consuming the body.
             let _ = socket.write_all(&body).await;
         });
         (url, job)

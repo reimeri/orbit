@@ -13,7 +13,6 @@ async fn streaming_reparse_invalidates_even_a_zero_length_selection_anchor() {
     })
     .unwrap();
     dispatch(&mut app, Message::Changed).await;
-    // Press between the literal '*' and 'é', before the first drag motion.
     let at = Position {
         entry: 0,
         block: 0,
@@ -44,8 +43,6 @@ async fn streaming_reparse_invalidates_even_a_zero_length_selection_anchor() {
     );
     h.edit(&id, |s| s.entries[0].text.push('*')).unwrap();
     dispatch(&mut app, Message::Changed).await;
-    // The closing '*' reparses the block to just 'é'. Byte 1 is now inside
-    // its UTF-8 encoding, so retaining that anchor would panic on Copy.
     assert!(app.chat_selection.borrow().anchor.is_none());
     assert!(!app.chat_selection.borrow().dragging);
 }
@@ -128,7 +125,6 @@ async fn transcript_shows_current_rows_across_scroll_resize_and_identity_changes
     assert!(switched.iter().all(|(text, _)| text.contains("in second:")));
 }
 
-// Drive real redraw feedback and scroll operations, without wheel input.
 async fn settle_chat(
     app: &mut App,
     mut cache: iced_runtime::user_interface::Cache,
@@ -284,7 +280,6 @@ async fn fitting_chat_expansions_keep_prose_mounted_with_real_viewport_feedback(
         let _ = app.update_inner(Message::ToggleGroup(group.clone()));
         cache = settle_chat(&mut app, cache, &mut renderer, tall).await;
     }
-    // Session changes reset the index but can retain equal-sized widget trees.
     app.transcript = crate::virtual_list::List::with_overscan(CHAT_OVERSCAN);
     app.view_epoch += 1;
     let id = orbit_core::store::id();
@@ -310,7 +305,6 @@ async fn cold_open_at_bottom_does_not_mount_a_long_historical_prompt() {
     session
         .entries
         .push(Entry::new(EntryKind::Reasoning, "Inspecting the project"));
-    // Even with the activity folded, this response fills more than a viewport.
     session.entries.push(Entry::new(
         EntryKind::Reply { final_at: None },
         "A detailed finding with supporting context. ".repeat(300),
@@ -356,7 +350,6 @@ async fn opening_child_at_bottom_measures_offscreen_mounted_rows_without_scrolli
     });
     let overscan = 256.;
     let size = iced::Size::new(900., 600.);
-    // Keep enough earlier entries above viewport + overscan to stay virtualized.
     for i in 0..20 {
         session.entries.push(Entry::new(
             EntryKind::Reply { final_at: None },
@@ -387,7 +380,6 @@ async fn opening_child_at_bottom_measures_offscreen_mounted_rows_without_scrolli
             .position(ActivityRole::Entry.at(final_entry))
             .is_some()
     );
-    // Simulate unmeasured geometry: both tall replies were estimated too short.
     app.transcript
         .measure(ActivityRole::Entry.at(final_entry), 1.);
     app.transcript
@@ -403,8 +395,6 @@ async fn opening_child_at_bottom_measures_offscreen_mounted_rows_without_scrolli
     let estimate = app.transcript.height(earlier_pos);
     let mut renderer = header_renderer();
     let mut ui = UserInterface::build(app.center(), size, Cache::new(), &mut renderer);
-    // Opening a child snaps the actual scrollable to the bottom before its
-    // first redraw. The earlier tall reply is mounted but above the viewport.
     ui.operate(
         &renderer,
         &mut iced::advanced::widget::operation::scrollable::snap_to::<()>(
@@ -450,8 +440,6 @@ async fn chat_measurements_prepare_newly_exposed_rows_without_a_scroll() {
     .await;
     assert_eq!(app.transcript.visible(), 0..1);
     assert_eq!(entry_text(&app, 0), "Row 0 with λ");
-    // Shrinking an entry at the viewport start does not move the anchor,
-    // but must still prepare Markdown for the rows that just became visible.
     dispatch(
         &mut app,
         Message::RowSize(epoch, ActivityRole::Entry.at(0), 20.),
@@ -464,8 +452,6 @@ async fn chat_measurements_prepare_newly_exposed_rows_without_a_scroll() {
         let i = row.source();
         assert_eq!(entry_text(&app, i), format!("Row {i} with λ"));
     }
-    // A scrollbar jump refreshes the narrow window in one update, and end
-    // anchoring uses the actual small viewport rather than the fallback.
     let total = app.transcript.total();
     let jump = (total - viewport).max(0.) * 0.6;
     dispatch(
@@ -612,8 +598,6 @@ async fn popup_transitions_preserve_sidebar_and_chat_scroll() {
         vec![("sessions".into(), 370.), ("chat".into(), 810.)]
     );
     let mut cache = ui.into_cache();
-    // Keep the real widget cache across every transition. Application-level
-    // viewport offsets alone cannot detect scrollable state being discarded.
     for (message, expected_popups) in [
         (
             Message::SessionMenu("scroll-session-0".into(), iced::Point::new(120., 230.)),

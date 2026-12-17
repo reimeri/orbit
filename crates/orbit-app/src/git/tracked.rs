@@ -1,5 +1,3 @@
-//! Cache the last tracked diff, not working-tree contents. Git remains the
-//! authority on file membership, attributes and the actual line counts.
 use super::{FileVersion, git, local_command, successful};
 use std::{
     ffi::OsStr,
@@ -33,7 +31,6 @@ struct TrackedState {
     diff_config: Vec<u8>,
 }
 
-/// Pass paths over stdin (`--stdin -z`) so large dirty sets never hit `ARG_MAX`.
 async fn check_attributes(root: &Path, paths: &[PathBuf]) -> Option<Vec<u8>> {
     let mut cmd = local_command(root);
     cmd.args(["check-attr", "--stdin", "-z", "--all"])
@@ -57,9 +54,6 @@ async fn check_attributes(root: &Path, paths: &[PathBuf]) -> Option<Vec<u8>> {
     successful(out.ok()?).ok()
 }
 
-/// diff-index compares HEAD/index/worktree without computing line counts. An
-/// unstaged file's raw record normally has an all-zero object ID, so raw bytes
-/// alone cannot distinguish consecutive edits to the same already-dirty file.
 async fn tracked_state(root: &Path, base: &str) -> Option<TrackedState> {
     let output = git(
         root,
@@ -108,11 +102,6 @@ async fn tracked_state(root: &Path, base: &str) -> Option<TrackedState> {
         paths.push(PathBuf::from(OsStr::from_bytes(records.next()?)));
     }
 
-    // Ask Git for the effective attributes, including untracked .gitattributes,
-    // info/attributes and global settings. External clean filters can depend on
-    // arbitrary state, so don't try to cache their output.
-    // text=auto conversion can depend on the staged blob, even when diff-index
-    // reports an all-zero worktree OID and the file itself hasn't changed.
     let index_args = [
         "diff-index",
         "--cached",
@@ -133,8 +122,6 @@ async fn tracked_state(root: &Path, base: &str) -> Option<TrackedState> {
     );
     state.index = successful(index.ok()?).ok()?;
     state.attributes = attrs?;
-    // `check-attr -z` emits `path\0attr\0value\0` triples. Only an active
-    // clean/smudge filter disables caching (`-filter`/`!filter` report unset/unspecified).
     let fields: Vec<_> = state
         .attributes
         .strip_suffix(&[0])
@@ -230,7 +217,6 @@ impl Cache {
         if before.as_ref().is_some_and(|s| s.raw.is_empty()) {
             return Ok(Arc::default());
         }
-        // Periodic full refresh in addition to the per-poll validation.
         if let Some(key) = &before
             && let Some(cache) = self.0.lock().expect("tracked diff").as_ref()
             && cache.detailed == detailed
@@ -252,9 +238,6 @@ impl Cache {
         }
         args.extend([base, "--"]);
         let output: Arc<[u8]> = successful(git(root, &args).await?)?.into();
-        // Verify both path membership in the diff output and file stamps before
-        // caching so a file dirtied during `git diff` is never cached under an
-        // earlier key.
         if let Some(key) = before
             && output_matches_paths(&output, detailed, &key.paths)
             && versions_unchanged(key.root.clone(), key.paths.clone(), key.versions.clone()).await

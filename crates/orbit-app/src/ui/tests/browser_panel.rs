@@ -53,7 +53,6 @@ async fn outside_mouse_presses_blur_browser_controls() {
     ui.operate(&renderer, &mut bounds);
     assert_ne!(bounds.focused.as_ref(), Some(&address));
 
-    // Window unfocus must clear page focus even while a menu disables the surface.
     ui.operate(
         &renderer,
         &mut iced::advanced::widget::operation::focusable::focus::<()>("browser-page".into()),
@@ -125,8 +124,6 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
     dispatch(&mut app, Message::Browser(Action::Toggle)).await;
     dispatch(&mut app, Message::Browser(Action::Location(url))).await;
     dispatch(&mut app, Message::Browser(Action::Go)).await;
-    // Keep the same iced tree and bounds across switches. Each remounted CEF
-    // surface needs its own resize, not just the first one measured by iced.
     let mut switched = false;
     let mut clicked = false;
     let mut fit_bounds = None;
@@ -196,8 +193,6 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
                 && !preview_clicked
                 && page != fit_bounds.unwrap()
             {
-                // The device is taller than the panel. Hit the off-center page
-                // control through the scaled image, not through the letterbox.
                 let fit = fit_bounds.unwrap();
                 assert!(page.height < fit.height || page.width < fit.width);
                 assert!((page.width / page.height - 900. / 1100.).abs() < 0.002);
@@ -356,8 +351,6 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
     http.abort();
 }
 
-// Drive the toolbar through the rendered UI; menu overlays and inline Find must
-// not displace the page, even when a narrow panel hides the driver's label.
 #[tokio::test]
 #[ignore = "requires packaged CEF; run just browser-smoke"]
 async fn native_browser_toolbar_preserves_page_until_close() {
@@ -420,8 +413,6 @@ async fn native_browser_toolbar_preserves_page_until_close() {
     let find = probe(&app, None).0;
     assert_eq!(find.browser_page, Some(page));
     assert!((find.browser_field.unwrap().center_y() - field.center_y()).abs() < 1.);
-    // An unwritten surface is not an input target. Wait for the blank tab's
-    // first real frame, as the UI's browser subscription does in production.
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut changes = browser.subscribe();
         while browser.frame(&id, None).unwrap().is_none() {

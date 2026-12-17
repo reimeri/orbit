@@ -9,13 +9,11 @@
              if let Some(font) = self
                  .font_system
                  .get_font(fallback_info.id, self.ideal_weight)
-@@ -310,12 +310,17 @@
+@@ -310,12 +310,15 @@
  
              macro_rules! mk_mono_fallback_info {
                  ($m_key:expr) => {{
 -                    let supported_cp_count_opt =
-+                    // Without coverage indexing every face has the same zero
-+                    // coverage. Rank IDs now; only open a face when yielding it.
 +                    let supported_cp_count_opt = if cfg!(feature = "monospace_fallback") {
                          self.font_system.get_font_supported_codepoints_in_word(
                              $m_key.id,
@@ -29,7 +27,7 @@
  
                      supported_cp_count_opt.map(|supported_cp_count| {
                          let codepoint_non_matches = word_chars_count - supported_cp_count;
-@@ -381,22 +386,7 @@
+@@ -381,22 +384,7 @@
                      };
  
                      if is_mono_id {
@@ -53,7 +51,7 @@
                              assert!(self
                                  .font_system
                                  .monospace_fallbacks_buffer
-@@ -406,7 +396,7 @@
+@@ -406,7 +394,7 @@
                  }
              }
              // If default family is Monospace fallback to first monospaced font

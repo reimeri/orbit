@@ -1,4 +1,3 @@
-//! Transient, read-only local file previews. The chat transcript owns no preview data.
 mod file;
 mod highlight;
 mod numbers;
@@ -133,7 +132,6 @@ impl App {
             && let Some(panel) = &mut self.preview
             && panel.current.loaded.is_some()
         {
-            // Leave the displayed widget tree (including scroll and selection) alone.
             if panel.current.highlight.is_some() {
                 panel.current.task.abort();
             }
@@ -171,8 +169,6 @@ impl App {
                     } = &file.content
                 {
                     preview.editor = text_editor::Content::with_text(source);
-                    // A trailing newline gives the editor an empty row. In a prefix, the
-                    // file bytes of that next line have not actually been displayed.
                     preview.visible_lines = preview.editor.line_count()
                         - usize::from(*partial && source.ends_with(['\n', '\r']));
                     if let Mode::Line(line) = preview.mode {
@@ -353,7 +349,6 @@ impl App {
                 };
             }
             Action::Reload => {
-                // Anchors apply when following a link, not each time its file is reread.
                 let mode = match preview.mode {
                     Mode::Line(_) => Mode::Source,
                     mode => mode,
@@ -387,7 +382,6 @@ impl App {
         let Some(next) = panel.opening.as_mut().filter(|p| p.id == id) else {
             return Task::none();
         };
-        // A decoded handle is not necessarily drawable in the next frame.
         let image = match next
             .loaded
             .as_ref()
@@ -779,7 +773,6 @@ impl Preview {
             .to_str()
             .map(std::borrow::Cow::Borrowed)
             .unwrap_or_else(|| {
-                // The text clipboard cannot represent arbitrary Unix filename bytes.
                 url::Url::from_file_path(&self.path)
                     .expect("absolute preview path")
                     .to_string()

@@ -1,4 +1,3 @@
-//! Layout lane geometry and bottom status footer.
 use super::*;
 use iced::widget::column;
 
@@ -29,7 +28,6 @@ impl App {
         content: impl Into<Element<'a, Message>>,
         reserved_right: f32,
     ) -> Element<'a, Message> {
-        // The transcript's scroll wrapper has already supplied part of the right inset.
         let inset = self.chat_inset();
         container(
             container(content)
@@ -91,7 +89,6 @@ impl App {
                 }
                 style
             })
-            // The dismiss layer handles a second press; don't reopen on release.
             .on_press_maybe(
                 (!self.footer_menu_open && !running).then_some(Message::ToggleFooterMenu),
             )
@@ -260,8 +257,6 @@ impl App {
             (width, measured_label, label, counts, pill, git)
         });
 
-        // Reserve from most to least important. Once an item doesn't fit, no
-        // lower-priority item may reappear in the remaining gap.
         let mut remaining = width;
         let mut reserve = |cost| {
             remaining -= cost;
@@ -467,8 +462,6 @@ impl App {
                         choices(FooterControl::Effort, "Reasoning")
                             .width(iced::Length::FillPortion(2)),
                     ]
-                    // The fill-height divider must not make this shrink-sized popup
-                    // absorb the overlay's spare height on tall windows.
                     .height(heading_height + column_spacing + list_height)
                     .spacing(6),
                     widget::rule::horizontal(1),

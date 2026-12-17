@@ -1,4 +1,3 @@
-//! Viewport-loaded, ephemeral Markdown previews. Never writes to session media storage.
 use crate::{recent_previews::RecentPreviews, theme};
 use iced::{
     Element, Length, Size, Task,
@@ -20,7 +19,6 @@ const MAX_QUEUED_DECODE_KIB: usize = 64 * 1024;
 static DECODE_QUEUE_KIB: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_DECODE_KIB)));
 
-// Ordered by transcript entry, top-level Markdown item, then nested leaf.
 pub type LinkPosition = (usize, (usize, usize));
 
 #[derive(Debug)]
@@ -64,7 +62,6 @@ pub struct Cache {
     session: Option<String>,
     generation: u64,
     slots: HashMap<String, Slot>,
-    // Only small geometry records survive session switches.
     dimensions: VecDeque<(orbit_core::markdown_image::Source, (u32, u32))>,
 }
 impl Cache {
@@ -90,8 +87,6 @@ impl Cache {
         };
         let mut tasks = Vec::new();
         for (url, link) in urls {
-            // All occurrences share this slot. Only a later link should replace
-            // it; layouts and scrolling back to an earlier link reuse it.
             if self.slots.get(&url).is_some_and(|slot| slot.link >= link) {
                 continue;
             }
@@ -135,7 +130,6 @@ impl Cache {
             let loading = Task::perform(
                 async move {
                     let result = load(destination.clone(), link, source, move |dimensions| {
-                        // A dropped receiver means the preview left the viewport.
                         let _ = sender.unbounded_send(Message::Dimensions {
                             url: notify_url.clone(),
                             generation,
@@ -236,8 +230,6 @@ impl Cache {
         let dimensions = slot.and_then(|s| s.dimensions).unwrap_or((640, 440));
         let result = slot.and_then(|s| s.result.clone());
         let url = url.to_owned();
-        // Resolve the same box in every state and at every chat width. Pixel
-        // upload, decoding, errors and retry never control the widget's size.
         responsive(move |available| {
             let (width, height) = (dimensions.0 as f32, dimensions.1 as f32);
             let scale = (available.width.min(MAX_PREVIEW_WIDTH) / width)
@@ -260,9 +252,6 @@ impl Cache {
                     .style(theme::text_button),
                     loaded.preview.clone(),
                 ),
-                // The whole rectangle retries, even if the aspect ratio leaves
-                // too little room for a separate padded button. Details live in
-                // an overlay, not in the chat flow.
                 Some(Err(error)) => tooltip(
                     theme::button(
                         text("Image unavailable · Retry image")
@@ -308,7 +297,6 @@ async fn load(
     dimensions: impl Fn((u32, u32)) + Clone + Send + Sync + 'static,
 ) -> Result<Arc<Loaded>, String> {
     let source = source?;
-    // Slow HTTP requests must not occupy the modal/tool decoder workers.
     let loading = LOADERS
         .clone()
         .acquire_owned()
@@ -318,7 +306,6 @@ async fn load(
         .read_with_dimensions(dimensions.clone())
         .await
         .map_err(|e| format!("{e:#}"))?;
-    // Bound resident encoded bytes waiting to decode before releasing the loader slot.
     let queued_kib = bytes.len().div_ceil(1024).clamp(1, MAX_QUEUED_DECODE_KIB) as u32;
     let queued = DECODE_QUEUE_KIB
         .clone()
@@ -364,7 +351,6 @@ async fn load(
     .map_err(|e| format!("{e:#}"))
 }
 
-/// Traverse the rendered items, not Content::images (which retains stale streaming URLs).
 pub fn urls(
     items: &[iced::widget::markdown::Item],
     first_item: usize,
@@ -418,7 +404,6 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(&*loaded.bytes, include_bytes!("fixtures/media.gif"));
-        // GIF logical-screen header: width 0x0060, height 0x0040.
         assert_eq!((loaded.width, loaded.height), (96, 64));
         let task = cache.prepare(&mut recent, Some(("first", dir.path())), one_url());
         if let Some(mut stream) = iced_runtime::task::into_stream(task) {
@@ -427,8 +412,6 @@ mod tests {
                 "visible images must not refetch on every layout"
             );
         }
-        // A same-session scroll back must keep the actual decoded preview, even
-        // if the source disappears. Switching sessions must instead reload it.
         let _ = cache.prepare(&mut recent, Some(("first", dir.path())), HashMap::new());
         std::fs::remove_file(&path).unwrap();
         let hit = cache.prepare(&mut recent, Some(("first", dir.path())), one_url());
@@ -451,7 +434,6 @@ mod tests {
         assert!(cache.slots["image.gif"].result.as_ref().unwrap().is_ok());
         let _ = cache.prepare(&mut recent, None, HashMap::new());
         assert!(cache.slots.is_empty());
-        // Evict an in-flight request as well; it must never restore its slot.
         let task = cache.prepare(&mut recent, Some(("second", dir.path())), one_url());
         let _ = cache.prepare(&mut recent, None, HashMap::new());
         finish(&mut cache, task).await;
@@ -491,8 +473,6 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         {
             let bytes = include_bytes!("fixtures/media.gif");
-            // Hold the trailer: dimensions are readable, but the complete image
-            // bytes cannot have arrived regardless of decoder concurrency.
             let split = bytes.len() - 1;
             assert_eq!(
                 orbit_core::media::image_dimensions(&bytes[..split]).unwrap(),
@@ -565,7 +545,6 @@ mod tests {
             &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(width, f32::INFINITY)),
         );
-        // The responsive wrapper fills the row; its child is the actual image rectangle.
         (
             node.children()[0].children()[0].bounds(),
             node.children()[1].bounds().y,
@@ -635,8 +614,6 @@ mod tests {
                 [layout(&cache, 700.), layout(&cache, narrow_width)],
                 loading
             );
-            // Even a very short failed panorama remains clickable;
-            // error details must not force a taller in-flow layout.
             let mut renderer = crate::test_renderer::new(16.);
             let mut ui = iced_runtime::UserInterface::build(
                 cache.view("image.gif"),
@@ -747,7 +724,6 @@ mod tests {
             Some(("session", Path::new("/workspace"))),
             urls.clone(),
         );
-        // Three entries fit the total animation cache budget, while four exceed it.
         let per_image = orbit_core::media::MAX_ANIMATION_BYTES / 3;
         let bytes = Arc::new(Vec::new());
         let loaded = |url: &str| {
@@ -818,7 +794,6 @@ mod tests {
         assert!(recent.take_saved(Path::new("old")).is_none());
         let hit = recent.take_markdown("large").unwrap();
         recent.store_saved("new".into(), handle.clone());
-        // Taking the oldest offscreen entry out for display releases its budget.
         assert_eq!(
             recent.take_saved(Path::new("new")).unwrap().id(),
             handle.id()

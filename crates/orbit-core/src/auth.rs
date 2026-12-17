@@ -37,7 +37,6 @@ struct LoginState {
 pub struct Auth {
     store: Store,
     credentials: Arc<StdMutex<LoginState>>,
-    /// Serializes token refreshes, persistence, and logout without blocking `status()`.
     refresh: Arc<Mutex<()>>,
     client: Client,
     issuer: String,
@@ -78,13 +77,11 @@ impl Auth {
             .map(|c| c.email.clone().unwrap_or_else(|| "ChatGPT account".into()))
     }
     pub async fn token(self: &Arc<Self>, rejected: Option<&str>) -> Result<Credentials> {
-        // A caller cancelling its request must not abandon a rotating refresh token.
         let auth = self.clone();
         let rejected = rejected.map(str::to_owned);
         tokio::spawn(async move { auth.token_inner(rejected.as_deref()).await }).await?
     }
     async fn token_inner(&self, rejected: Option<&str>) -> Result<Credentials> {
-        // One refresh per account, including concurrent conversations receiving a 401.
         let _refresh = self.refresh.lock().await;
         let (current, needs_save) = {
             let state = self.credentials.lock().expect("credentials lock");
@@ -168,7 +165,6 @@ impl Auth {
     }
     pub async fn logout(&self) -> Result<()> {
         let _refresh = self.refresh.lock().await;
-        // Clear in-memory credentials even if deleting auth.json fails so logout always takes effect.
         *self.credentials.lock().expect("credentials lock") = LoginState::default();
         let path = self.store.root().join("auth.json");
         tokio::task::spawn_blocking(move || {
@@ -340,7 +336,6 @@ impl Auth {
             guard.needs_save = true;
         }
         self.save_credentials(credentials).await?;
-        // Login remains successful even if the browser closes the callback socket.
         write_http_response(
             &mut socket,
             "200 OK",
@@ -402,7 +397,6 @@ fn parse_tokens(body: Value, old: Option<&Credentials>) -> Result<Credentials> {
     {
         bail!("Unsupported login token type");
     }
-    // JWT claims are display/routing hints, never treated as verification of identity.
     let id_claims = body["id_token"].as_str().and_then(claims);
     let access_claims = claims(&access_token);
     let account_id = id_claims

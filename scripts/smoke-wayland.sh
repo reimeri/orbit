@@ -23,8 +23,6 @@ export WAYLAND_DISPLAY=orbit-smoke
 export ICED_BACKEND=wgpu
 unset DISPLAY WAYLAND_SOCKET
 
-# Weston 16 runs the client when ready, in its own session. Record the
-# client's status explicitly: Weston's exit status is not the client's.
 if ! timeout --kill-after=5s 90s weston --backend=headless --renderer=pixman --shell=kiosk "${output_args[@]}" \
     --socket="$WAYLAND_DISPLAY" --idle-time=0 --no-config --log="$runtime/weston.log" \
     -- bash -c 'timeout --kill-after=5s 60s "$@"; echo "$?" >"$XDG_RUNTIME_DIR/client.status"' bash \
@@ -34,7 +32,6 @@ if ! timeout --kill-after=5s 90s weston --backend=headless --renderer=pixman --s
     exit 1
 fi
 cat "$runtime/app.log"
-# Closing the window without producing a frame is not a successful smoke test.
 if [[ ${app_args[0]} == --smoke-test ]] && ! grep -q '^SMOKE_OK:' "$runtime/app.log"; then
     echo "No rendered-frame confirmation received." >&2
     exit 1

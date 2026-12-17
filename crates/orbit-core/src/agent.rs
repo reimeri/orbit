@@ -28,7 +28,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Actionable error context that the UI can show without the diagnostic chain.
 #[derive(Debug)]
 pub struct RecoveryHint(&'static str);
 
@@ -38,15 +37,12 @@ impl std::fmt::Display for RecoveryHint {
     }
 }
 
-/// Runtime activity for presentation and attention decisions. Not a persistence
-/// or execution guard: terminal persistence can still be in progress.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ConversationStatus {
     #[default]
     Ready,
     Connecting,
     Thinking,
-    /// Transcript row receiving assistant prose.
     Writing(String),
     RunningTool(String),
     Retrying(crate::provider::RetryStatus),
@@ -129,15 +125,12 @@ pub struct Conversation {
     store: Store,
 }
 impl Conversation {
-    // The guard is owned by the spawned future (including before its first poll).
-    // An obsolete task must never release a newer generation's reservation.
     fn activity_guard(
         self: &Arc<Self>,
         generation: u64,
     ) -> scopeguard::ScopeGuard<Arc<Self>, impl FnOnce(Arc<Self>) + use<>> {
         scopeguard::guard(self.clone(), move |c| {
             let Ok(mut state) = c.state.lock() else {
-                // A poisoned session cannot safely be admitted for another turn.
                 eprintln!(
                     "Session {} panicked under its state lock; restart for recovery",
                     c.id
@@ -164,8 +157,6 @@ impl Conversation {
     }
     fn set_status(&self, status: ConversationStatus) {
         let mut current = self.status.lock().expect("status lock");
-        // A provider callback already in flight can publish progress after Stop.
-        // Keep its output, but only allow terminal bookkeeping to leave Stopping.
         if *current == ConversationStatus::Stopping
             && !matches!(
                 status,
@@ -187,8 +178,6 @@ impl Conversation {
         self.changes.send_replace(());
     }
 
-    // Publish only after the transaction commits; streaming may edit unrelated
-    // state during disk I/O, so apply the same narrow edit to the live session.
     fn commit_change(
         &self,
         saved: &mut Option<Session>,
@@ -251,7 +240,6 @@ impl Conversation {
     pub fn snapshot(&self) -> Session {
         self.state.lock().expect("session lock").clone()
     }
-    // Lock ordering: persistence -> state. Disk I/O never holds the state lock.
     fn save_locked(&self, saved: &mut Option<Session>, priority: Priority) -> Result<()> {
         self.save_locked_with(saved, priority, &[])
     }
@@ -282,7 +270,6 @@ impl Conversation {
             self.store
                 .save_session_transaction(saved.as_ref(), &snapshot, checkpoint, priority)
         {
-            // A normal save or flush retries the measurements as well as the transcript.
             self.pending_activity
                 .lock()
                 .expect("activity lock")
@@ -302,9 +289,6 @@ impl Conversation {
         let conversation = self.clone();
         tokio::task::spawn_blocking(move || conversation.save()).await?
     }
-    /// Serialize the final checkpoint with admission of steering, child notices
-    /// and tool notifications. Each takes the persistence lock before publishing
-    /// pending input, so it either continues this turn or follows its idle transition.
     fn finish_turn(
         &self,
         result: Result<(String, Option<String>)>,
@@ -370,21 +354,17 @@ impl Conversation {
         Some((text, checkpoint))
     }
 
-    /// Scheduling hint only. In particular, do not acquire shell/process locks
-    /// on the UI thread to decide whether to enqueue housekeeping.
     pub fn idle_body(&self) -> bool {
         self.loaded.load(Ordering::Acquire)
             && !self.naming.load(Ordering::Acquire)
             && !self.is_turn_active()
     }
-    /// The main turn includes terminal persistence, not just model/tool execution.
     pub fn is_turn_active(&self) -> bool {
         self.is_running() || self.finishing.load(Ordering::Acquire)
     }
     pub fn is_executing(&self) -> bool {
         self.is_turn_active() || self.code.is_executing()
     }
-    /// None for historical entries; otherwise whether Stop is still available.
     pub fn tool_stop_state(&self, entry: &str) -> Option<crate::code_mode::ToolStop> {
         self.live_calls.state(entry)
     }
@@ -412,8 +392,6 @@ impl Conversation {
         self.manual_compaction.load(Ordering::Acquire)
     }
 }
-/// Usage and request time from completed model responses in the current turn.
-/// Keeping these together prevents TPS from changing during tools or idle time.
 #[derive(Clone, Copy, Default)]
 pub struct TurnUsage {
     pub output: u64,
@@ -429,8 +407,6 @@ impl TurnUsage {
 #[derive(Default)]
 struct FamilyRegistry {
     gates: HashMap<String, Arc<Mutex<subagents::Coordinator>>>,
-    // After Stop All, only an explicit start may reopen a family, including
-    // one that wasn't resident when shutdown began.
     stopped_by_default: bool,
 }
 
@@ -447,7 +423,6 @@ pub struct Harness {
     home: Option<std::path::PathBuf>,
     notifications: Arc<notifications::Notifications>,
     changes: tokio::sync::watch::Sender<()>,
-    /// Assignment status changes only: waiters must not wake for every streamed token.
     run_changes: tokio::sync::watch::Sender<()>,
     pub store: Store,
     pub auth: Arc<Auth>,
@@ -456,17 +431,12 @@ pub struct Harness {
     web_client: reqwest::Client,
     runtime: Option<tokio::runtime::Runtime>,
     conversations: Mutex<HashMap<String, Arc<Conversation>>>,
-    // Preserve SQLite's recency order for the UI's adaptive sort. Replacing
-    // resident metadata in place leaves the cold part of the library ordered.
     summaries: Mutex<indexmap::IndexMap<String, Arc<SessionSummary>>>,
     catalog_revision: AtomicU64,
-    // Lock order: library (shared except global barriers), family lifecycle,
-    // per-ID hydration, conversation persistence, then the short-lived state lock.
     library: RwLock<()>,
     families: Mutex<FamilyRegistry>,
     loading: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     run_index: Mutex<subagents::RunIndex>,
-    /// Recoverable problems opening individual records, for the startup UI.
     pub startup_warnings: Vec<String>,
     weak: std::sync::Weak<Self>,
 }
@@ -585,8 +555,6 @@ impl Harness {
                                 .context("Questionnaire not posted. Fix storage and try again")
                         })();
                         if let Err(error) = result {
-                            // Preserve the failed call for the next checkpoint without
-                            // retrying a failed database write or publishing the request.
                             conversation
                                 .state
                                 .lock()
@@ -623,8 +591,6 @@ impl Harness {
                             unreachable!("execution status belongs to a tool entry");
                         };
                         *command_status = Some(status);
-                        // The invocation checkpoints its current status with its
-                        // result. After a yield, exits need their own checkpoint.
                         if matches!(name.as_str(), "exec" | "exec_command") && !*complete {
                             drop(session);
                             conversation.changed();
@@ -786,8 +752,6 @@ impl Harness {
         self.changes.send_replace(());
         conversation
     }
-    /// Children share admission with their parent (including stop and deletion).
-    /// Only consult in-memory metadata here; the registry lock never spans I/O.
     pub fn family_id(&self, id: &str) -> String {
         if let Some(s) = self.summaries.lock().expect("summary lock").get(id) {
             return s
@@ -795,7 +759,6 @@ impl Harness {
                 .as_ref()
                 .map_or_else(|| id.to_owned(), |child| child.parent_id.clone());
         }
-        // Recovery can skip a damaged child summary but retain its assignment.
         self.run_index().parent_of(id).unwrap_or(id).to_owned()
     }
     fn family(&self, id: &str) -> Arc<Mutex<subagents::Coordinator>> {
@@ -813,16 +776,11 @@ impl Harness {
         (library, self.family(id))
     }
 
-    // Key by session ID, not summary metadata: even a child whose summary was
-    // damaged must not republish a cold WAL snapshot across family deletion.
-    // Weak slots keep the gate stable for all waiters without retaining every
-    // cold session (or invalid lookup) for the lifetime of the library.
     fn load_gate(&self, id: &str) -> Arc<Mutex<()>> {
         let mut gates = self.loading.lock().expect("load registry");
         if let Some(gate) = gates.get(id).and_then(Weak::upgrade) {
             return gate;
         }
-        // Reap on growth, not once per ID while deleting a large project.
         if gates.len() == gates.capacity() {
             gates.retain(|_, gate| gate.strong_count() != 0);
         }
@@ -849,8 +807,6 @@ impl Harness {
         }
         let session = self.store.load_session(id)?;
         let session = if let Some(repaired) = recover_after_restart(&session) {
-            // Publish only after every repair is durable. On failure the next load
-            // starts from the unchanged on-disk checkpoint, not a cached half-repair.
             self.store.save_changes(Some(&session), &repaired)
                 .context("Could not save session recovery. Check disk space and permissions, then reopen the session to retry")?;
             repaired
@@ -869,8 +825,6 @@ impl Harness {
             .contains_key(id)
     }
 
-    /// Cold sessions share immutable metadata with the UI; only resident
-    /// conversations need a fresh snapshot.
     pub fn summaries(&self) -> Vec<Arc<SessionSummary>> {
         let updates: Vec<_> = self
             .all()
@@ -882,9 +836,6 @@ impl Harness {
             .collect();
         let mut summaries = self.summaries.lock().expect("summary lock");
         for (conversation, summary) in updates {
-            // Deletion marks the conversation before removing its cached summary.
-            // Check under this lock so a refresh collected before deletion cannot
-            // reinsert a stale sidebar row after the delete commits.
             if !conversation.deleted.load(Ordering::Acquire) {
                 summaries.insert(summary.id.clone(), Arc::new(summary));
             }
@@ -904,8 +855,6 @@ impl Harness {
         self.evict_idle_if(id, &AtomicBool::new(false))
     }
     pub fn evict_idle_if(&self, id: &str, cancel: &AtomicBool) -> Result<()> {
-        // Flush any dirty metadata before taking family/load gates so a slow write
-        // cannot block reopening, sending to, or stopping this family.
         if let Some(c) = self.get(id) {
             if cancel.load(Ordering::Acquire)
                 || !c.idle_body()
@@ -931,9 +880,6 @@ impl Harness {
         {
             return Ok(());
         }
-        // The coordinator/loading guards exclude new starts and eviction.
-        // Skip running/finalizing work before waiting on its storage lock,
-        // otherwise a slow save would delay Stop and new turns.
         let mut saved = c.persisted.background();
         c.save_locked(&mut saved, Priority::Background)?;
         let mut state = c.state.lock().expect("session lock");
@@ -944,13 +890,11 @@ impl Harness {
             .lock()
             .expect("summary lock")
             .insert(c.id.clone(), Arc::new(SessionSummary::from(&*state)));
-        // Keep runtime IDs, unread results and JS store values, not the full transcript.
         state.points = Default::default();
         state.entries = Default::default();
         state.input = Default::default();
         c.loaded.store(false, Ordering::Release);
         drop(state);
-        // Free the last saved history outside the lock used by UI summary reads.
         *saved = None;
         if !c.code.has_work() {
             self.conversations
@@ -962,7 +906,6 @@ impl Harness {
     }
     pub fn flush(&self) -> Result<()> {
         let _library = self.library.write().expect("library lock");
-        // One failing session must not keep the others (or the WAL checkpoint) from being saved.
         let mut errors = Vec::new();
         errors.extend(self.flush_results().err());
         for c in self.all() {
@@ -1059,7 +1002,6 @@ impl Harness {
             }
             before != SessionSummary::from(&*state)
         };
-        // Failed writes retain unsaved changes in memory for retry, never discard user work.
         let result = conversation.save_locked(&mut saved, priority);
         if metadata_changed {
             self.catalog_revision.fetch_add(1, Ordering::Release);
@@ -1067,7 +1009,6 @@ impl Harness {
         conversation.changed();
         result
     }
-    /// Serialize filing with submissions, turn starts, child starts and eviction.
     pub fn file_session(&self, id: &str, action: FilingAction) -> Result<FilingOutcome> {
         let (_library, family) = self.admit(id);
         let mut coordinator = family.lock().expect("family lifecycle");
@@ -1109,8 +1050,6 @@ impl Harness {
                     if action == FilingAction::File(kind) {
                         return Ok(FilingOutcome::RunningCommands(kind));
                     }
-                    // Signal under the start guard, then release it before waiting for
-                    // exit/pipe EOF. Recheck all guards before filing.
                     let stopped: Vec<_> = running
                         .into_iter()
                         .map(Shell::stop_running_commands)
@@ -1132,8 +1071,6 @@ impl Harness {
                         })?;
                     return self.file_session(id, FilingAction::File(kind));
                 }
-                // Finish outstanding durable delivery before filing. Stopped turns may
-                // retain queued input/notices; filing preserves them without resuming.
                 if self.run_index().runs(id).any(|r| !r.notified) {
                     self.retry_results(&mut coordinator, id, Priority::Foreground)
                         .and_then(|()| self.deliver_notices(&mut coordinator, id, Priority::Foreground))
@@ -1149,8 +1086,6 @@ impl Harness {
         }).context("Could not save the filing change. It is retained in memory for the next save attempt; check available disk space and permissions, then retry")?;
         Ok(FilingOutcome::Applied)
     }
-    /// Forking publishes a new, idle main conversation only after the complete
-    /// independently restorable session has committed.
     pub fn fork(&self, source: &str, entry: &str, settings: &Settings) -> Result<String> {
         let (_library, family) = self.admit(source);
         let _coordinator = family.lock().expect("family lifecycle");
@@ -1335,11 +1270,6 @@ impl Harness {
                     .iter()
                     .any(|id| id == submission)
             } else {
-                // Publish acceptance only after its transaction commits. Streaming can
-                // continue while writing: merge this new message into the current state,
-                // not by replacing it with the pre-write snapshot.
-                // Capture intent before starting a new turn: ordinary sends also
-                // briefly occupy the pending queue while the agent is running.
                 let steering = conversation.is_running()
                     && !conversation
                         .cancel
@@ -1404,8 +1334,6 @@ impl Harness {
     }
     pub fn stop_all(&self) {
         let _library = self.library.write().expect("library lock");
-        // A failed shutdown can be resumed per parent. An explicit send to B
-        // must not allow a late child completion to restart stopped parent A.
         let families: Vec<_> = {
             let mut registry = self.families.lock().expect("family registry");
             registry.stopped_by_default = true;
@@ -1419,7 +1347,6 @@ impl Harness {
         }
     }
 }
-/// Only cold loads need restart recovery. An evicted runtime stub is still live.
 fn recover_after_restart(before: &Session) -> Option<Session> {
     use crate::shell::CommandStatus;
     let mut repaired = before.clone();
@@ -1502,8 +1429,6 @@ fn recover_after_restart(before: &Session) -> Option<Session> {
 }
 
 fn commit_progress(session: &mut Session) {
-    // Completed response items survive stream failure/restart even if response.completed
-    // never arrived. Preserve successful results before repairing uncertain executions.
     if let Some(progress) = &mut session.in_progress_response {
         let output: Vec<_> = std::mem::take(&mut progress.items)
             .into_iter()
@@ -1538,8 +1463,6 @@ fn repair_calls(session: &mut Session) {
         .filter(|v| is_tool_call(v) && v["call_id"].as_str().is_some_and(|id| !completed.contains(id)))
         .map(|call| json!({"type":if call["type"]=="custom_tool_call" {"custom_tool_call_output"}else{"function_call_output"},"call_id":call["call_id"],"output":"Execution interrupted. It may have performed side effects. Inspect the workspace before deciding whether to retry; do not assume it did nothing. Runtime cell IDs are no longer valid after restart."})).collect();
     for output in missing {
-        // Only a missing top-level result belongs to this failed response.
-        // Yielded cells can still be servicing nested tools in a later turn.
         if let Some(entry) = session
             .entries
             .by_id_mut(output["call_id"].as_str().expect("call ID"))

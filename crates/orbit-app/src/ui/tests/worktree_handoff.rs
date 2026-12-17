@@ -102,7 +102,6 @@ async fn pending_picker_stays_hidden_and_escape_cancels_the_open() {
     let dir = repo_fixture();
     dispatch(&mut app, Message::Create(dir.path().into())).await;
 
-    // Hold the request so rendering and dismissal don't depend on Git's speed.
     let load = app.update(Message::Worktree(Action::Popup(0.)));
     assert!(app.worktrees.popup.is_some());
     assert!(app.worktree_popup(240.).is_none());
@@ -191,7 +190,6 @@ async fn footer_selects_without_git_changes_and_quick_create_can_retry_only_the_
         Some(&path)
     );
 
-    // Reopen from a different project using only the persisted association.
     app.catalog = store.load().unwrap().0;
     assert_eq!(app.catalog.project_origin(&path), ext.as_path());
     dispatch(&mut app, Message::Create(main.into())).await;

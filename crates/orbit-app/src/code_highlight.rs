@@ -1,4 +1,3 @@
-//! Color mounted Markdown code without ever running a syntax grammar on the UI thread.
 use crate::message_window::{Window, visit_leaves};
 use iced::{
     Color, Pixels, Task,
@@ -39,8 +38,6 @@ struct Source {
     code: Code<'static>,
     count: usize,
     offsets: OnceLock<Vec<Range<usize>>>,
-    // Accessed only by the blocking worker. Iced keeps parser checkpoints so
-    // jumping backwards doesn't require reparsing the entire prefix.
     parser: Mutex<Option<Highlighter>>,
     not_before: Option<Instant>,
 }
@@ -90,8 +87,6 @@ impl Source {
             let line = self.line(i);
             let tokens = parser.highlight_line(line);
             if i < start {
-                // Carry multiline grammar state up to the viewport, without
-                // allocating any presentation spans for the skipped prefix.
                 tokens.for_each(drop);
                 continue;
             }
@@ -123,8 +118,6 @@ impl Source {
 
 struct Pages {
     wanted: Range<usize>,
-    // Keep a few recently visited pages as well as the viewport. Jumping
-    // back to a colored page need not rewind the grammar checkpoints.
     entries: LruCache<usize, Page>,
 }
 
@@ -162,7 +155,6 @@ struct Fence {
 
 #[derive(Default)]
 pub struct Fences {
-    // Absolute copy ordinals include untagged and empty fences as well.
     mounted: BTreeMap<usize, (usize, Rc<Fence>)>,
     indexed: Option<(Range<usize>, Color)>,
 }
@@ -227,8 +219,6 @@ impl Fences {
                     let key = (entry.to_owned(), at);
                     let previous = old.get(&at).map(|(_, f)| f);
                     let cached = previous.or_else(|| cache.recent.get(&key));
-                    // Use the parser's actual logical lines if a Markdown event
-                    // boundary split a source line (e.g. nested Markdown).
                     let input = if window.is_some_and(|w| w.is_windowed_fence(i))
                         || code.lines().count() == lines.len()
                     {
@@ -282,8 +272,6 @@ fn bind(
     {
         return f.clone();
     }
-    // A growing fence can change on every provider delta. Wait for a quiet
-    // interval before spending CPU on an intermediate revision, not on opens.
     let not_before = cached
         .filter(|f| f.source.surface == surface)
         .map(|_| Instant::now() + Duration::from_millis(150));
@@ -335,8 +323,6 @@ impl Cache {
         }
     }
 
-    /// Just one job; choose from the latest viewport when it finishes rather
-    /// than queuing pages that the reader may already have scrolled past.
     pub fn schedule<'a>(&mut self, visible: impl Iterator<Item = &'a Fences>) -> Task<Event> {
         let mut visible = visible.flat_map(|v| v.mounted.values().map(|(_, f)| f));
         if let Some((active, cancelled)) = &self.active {
@@ -372,8 +358,6 @@ impl Cache {
                 Event::Colored
             });
         }
-        // A debounce wake is not a worker job: newly visible stable code can
-        // start immediately, and continued streaming coalesces onto one timer.
         if let Some(t) = earliest
             && self.wake.is_none_or(|old| t < old)
         {
@@ -418,8 +402,6 @@ mod tests {
         finish(pending, &mut cache).await;
         assert!(fences.line(1, 0).is_none());
         let wake = cache.schedule([&fences].into_iter());
-        // A debounce wake is pending for the edited fence. Scrolling another
-        // reply into view must be able to color it without awaiting that wake.
         let other_md = markdown::Content::parse("```js title=demo\nconst x = 1;\n```");
         let mut other = Fences::default();
         other.prepare(&mut cache, "other", other_md.items(), view());

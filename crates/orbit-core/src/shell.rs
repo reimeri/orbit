@@ -1,4 +1,3 @@
-//! Codex-style command sessions, scoped to one conversation. No approval/sandbox layer.
 use crate::output::{OutputBuffer, character_budget};
 use anyhow::{Context, Result, bail};
 use async_io::Async;
@@ -54,7 +53,6 @@ pub struct StdinArgs {
     pub yield_time_ms: u64,
     pub max_output_tokens: Option<usize>,
 }
-/// Process lifetime, independent of whether an exec_command invocation has returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandStatus {
     Running,
@@ -132,12 +130,9 @@ impl Process {
                     biased;
                     _ = self.wait_for_exit() => return,
                     _ = cancel.cancelled() => { self.stop(); }
-                    // The process observer owns this signal, even after yield.
                     _ = panel_stop.cancelled() => {}
                     _ = deadline => return,
                 }
-                // An escaped descendant can keep a pipe open. Return the session ID
-                // rather than blocking the invocation or losing the remaining bytes.
                 let _ = tokio::time::timeout(Duration::from_secs(3), self.wait_for_exit()).await;
             } else {
                 tokio::select! {
@@ -193,7 +188,6 @@ impl Process {
     }
 }
 type SharedOutput = Arc<(Mutex<Output>, tokio::sync::Notify)>;
-/// Output past the in-memory limit is spooled to /tmp; keep that disk I/O off async workers.
 async fn append(output: &SharedOutput, bytes: &[u8]) {
     {
         let mut state = output.0.lock().expect("output lock");
@@ -224,8 +218,6 @@ async fn finish_reader(output: &SharedOutput, error: Option<std::io::Error>) {
     output.0.lock().expect("output lock").readers -= 1;
     output.1.notify_waiters();
 }
-/// Keep the leader (even as an unreaped zombie) pinned while any descendant still
-/// holds its output: its process-group ID is what `Process::stop` signals.
 async fn wait_for_readers(output: &SharedOutput) {
     loop {
         let notified = output.1.notified();
@@ -253,7 +245,6 @@ async fn pipe_reader(mut source: impl tokio::io::AsyncRead + Unpin, output: Shar
 async fn pty_reader(source: Arc<Async<FileDescriptor>>, output: SharedOutput) {
     let mut buffer = [0; 8192];
     let error = loop {
-        // A continuously readable PTY must still yield to other Tokio tasks.
         tokio::task::consume_budget().await;
         match source
             .read_with(|fd| Ok(rustix::io::read(fd, &mut buffer[..])?))
@@ -282,8 +273,6 @@ fn shared_runtime() -> tokio::runtime::Handle {
         .clone()
 }
 
-// Keep the conversation resident until its final process status has been saved,
-// even if a concurrent poll already removed the process from the session map.
 struct PendingStatus(Arc<AtomicUsize>);
 impl Drop for PendingStatus {
     fn drop(&mut self) {
@@ -333,7 +322,6 @@ impl Shell {
         if cancel.is_cancelled() || stop.is_cancelled() {
             bail!("Execution cancelled");
         }
-        // Reserve a session slot before spawning so admission never rejects a command that ran.
         let slot = self.slots.clone().try_acquire_owned().map_err(|_| {
             anyhow::anyhow!(
                 "{SESSION_LIMIT} command sessions are open. Poll existing sessions to collect their results before starting more."
@@ -369,7 +357,6 @@ impl Shell {
             cmd.args([flag, &args.cmd]);
             cmd.cwd(cwd);
             cmd.env("TERM", "xterm-256color");
-            // Register one owned duplicate of the master, shared by the reader and writer.
             let master_fd = pair
                 .master
                 .as_raw_fd()
@@ -400,7 +387,6 @@ impl Shell {
             });
             Arc::new(Process {
                 output,
-                // The reader owns the PTY; keeping unread output must not pin its descriptor.
                 stdin: Some(tokio::sync::Mutex::new(Arc::downgrade(&pty))),
                 runtime: self.runtime.clone(),
                 pid,
@@ -498,7 +484,6 @@ impl Shell {
                         CommandStatus::Succeeded
                     }
                 };
-                // Recording the exit is a synchronous SQLite write.
                 match tokio::task::spawn_blocking(move || observer(status)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => eprintln!("Could not record command exit: {error:#}"),
@@ -514,8 +499,6 @@ impl Shell {
             cancel,
             Read::Start(stop),
         );
-        // This is the handoff from the starting cell to the yielded process.
-        // Honour cancellation even if preserving the output failed.
         let cancelled = cancel.is_cancelled();
         if cancelled {
             process.stop();
@@ -618,7 +601,6 @@ impl Shell {
             .values()
             .any(|(p, _)| p.is_running())
     }
-    /// Signal only live groups. Keep the session handles and their unread output.
     pub(crate) fn stop_running_commands(&self) -> impl Future<Output = Result<()>> + use<> {
         let running: Vec<_> = self
             .processes

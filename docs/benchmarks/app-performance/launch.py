@@ -107,8 +107,6 @@ def compositor(name):
         finally:
             weston.terminate()
 
-# Isolate GL compositor lifetimes because
-# clients are terminated without draining their outstanding presentation events.
 runs = [(cases[(i + j) % len(cases)], i) for i in range(4) for j in range(len(cases))]
 if args.hardware_icd:
     for case, sample in runs:

@@ -13,7 +13,6 @@ pub(super) enum RightPanel {
     Worktrees,
 }
 
-// Render-only state; logical close still releases the browser and flushes notes immediately.
 pub(super) struct ClosingPanel {
     pub panel: RightPanel,
     pub browser: Option<Box<browser::State>>,
@@ -42,7 +41,6 @@ impl Motion {
     }
 
     fn advance(&mut self, now: Instant, target: f32) -> bool {
-        // Exact critically damped spring step; independent of the display's refresh rate.
         const RATE: f32 = 30.;
         let t = now.saturating_duration_since(self.last).as_secs_f32();
         self.last = self.last.max(now);
@@ -148,7 +146,7 @@ impl App {
         } else if modifiers.is_empty() {
             match key {
                 Named(ArrowDown | ArrowUp) => {
-                    let last = self.panel_buttons().count() - 1; // Settings is always available.
+                    let last = self.panel_buttons().count() - 1;
                     let next = if key == Named(ArrowDown) {
                         cursor.map_or(0, |i| (i + 1).min(last))
                     } else {
@@ -232,9 +230,6 @@ impl App {
             let moving = previous.is_none() || self.panel_motion.is_some();
             self.finish_panel_motion(previous);
             self.panel_mount = self.panel_mount.wrapping_add(1);
-            // If the outgoing strip already covers the new panel (e.g. an
-            // expanded browser), it is fully revealed. Don't carry an exit
-            // velocity past that endpoint and briefly pull it closed again.
             if moving && width < self.panel_width() + DIVIDER_LINE_WIDTH {
                 self.panel_motion = Some(Motion::new(width, velocity, None));
             }
@@ -282,8 +277,6 @@ impl App {
         )
     }
 
-    // A direct switch releases the old panel immediately. An animated exit
-    // releases the same resources on its last frame or when interrupted.
     fn finish_panel_motion(&mut self, replaced: Option<RightPanel>) {
         let outgoing =
             if let Some(closing) = self.panel_motion.take().and_then(|motion| motion.closing) {

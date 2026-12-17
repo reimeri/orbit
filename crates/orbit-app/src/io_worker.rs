@@ -1,4 +1,3 @@
-//! FIFO per resource. Independent session families may make progress concurrently.
 use crate::ui::Message;
 use iced::Task;
 use iced::futures::{StreamExt, channel::mpsc, future::BoxFuture};
@@ -10,7 +9,6 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 
-/// Immediate controls are independent of the preferences submitted by Save.
 pub fn with_live_controls(staged: &Settings, live: &Settings) -> Settings {
     Settings {
         theme: live.theme.clone(),
@@ -24,8 +22,6 @@ pub fn with_live_controls(staged: &Settings, live: &Settings) -> Settings {
     }
 }
 
-/// An autosave may already be queued before the UI learns whether Apply succeeded.
-/// Compose it with the worker's last successful preferences, never a stale UI snapshot.
 pub struct CatalogWriter {
     committed: Catalog,
 }
@@ -107,7 +103,6 @@ impl Worker {
         self.schedule(Some(lanes.into_iter().collect()), job)
     }
 
-    /// Library-wide barrier, including all jobs submitted before the UI starts polling results.
     pub fn run(&self, job: impl FnOnce() -> Message + Send + 'static) -> Task<Message> {
         self.schedule(None, job)
     }
@@ -135,8 +130,6 @@ impl Worker {
         lanes: Option<HashSet<Lane>>,
         job: impl FnOnce() -> Message + Send + 'static,
     ) -> Task<Message> {
-        // Register dependencies synchronously in UI submission order. The last
-        // sender drops on job completion, not when iced processes its result.
         let (done, tail) = watch::channel(());
         let mut order = self.order.borrow_mut();
         order.lanes.retain(|_, r| r.has_changed().is_ok());

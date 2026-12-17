@@ -1,4 +1,3 @@
-//! A growing editor with native viewport measurements and estimated offscreen heights.
 use crate::{
     scrollbar,
     spellcheck::{self, Mark},
@@ -68,7 +67,6 @@ fn editor_padding() -> iced::Padding {
     iced::Padding::new(PADDING).right(scrollbar::GUTTER + theme::SCROLLBAR_EDGE_INSET)
 }
 
-// Drawing and right-click targeting use the same shaped cluster geometry.
 fn marked_spans(
     row: &LayoutRun<'_>,
     marks: &[Mark],
@@ -83,9 +81,6 @@ fn marked_spans(
         return;
     }
 
-    // A word-wrapped row can extend far past the viewport. Visit its
-    // clusters once, and only look up marks for visible ones. Byte
-    // indices need not increase in visual order (bidirectional text).
     for cluster in row
         .glyphs
         .chunk_by(|a, b| a.start == b.start && a.end == b.end)
@@ -163,8 +158,6 @@ fn underline_spans(
     }
 }
 
-/// An absolute native scroll request, applied in message order alongside edits
-/// and wheel actions. Seeking never moves the caret or selection.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScrollTo {
     line: usize,
@@ -179,7 +172,6 @@ impl ScrollTo {
 
 #[derive(Default)]
 struct State {
-    // Estimated cumulative row counts, not cloned/shaped offscreen text.
     row_ends: Vec<f32>,
     line_height: f32,
     content_height: f32,
@@ -208,9 +200,6 @@ impl State {
                 if i == buffer.scroll().line {
                     offset_rows = rows;
                 }
-                // Reading an existing layout is cheap. Never shape text just
-                // for a thumb: long offscreen lines use a rough width estimate.
-                // Native layout invalidates these measurements on reflow/edit.
                 let count = line.layout_opt().as_ref().map_or_else(
                     || {
                         (line.text().len() as f32 * metrics.font_size * 0.5
@@ -237,7 +226,6 @@ impl State {
             height: (bounds.height - 2. * PADDING).max(0.),
         };
         let max_offset = self.content_height - track.height;
-        // Ignore subpixel rounding.
         if max_offset < 0.5 || track.height == 0. {
             return None;
         }
@@ -394,10 +382,6 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
                     0.
                 };
                 if target != state.offset {
-                    // A relative pixel scroll would shape all intervening
-                    // lines. Seek by logical line instead; native layout then
-                    // measures/clamps only the destination viewport. Endpoints
-                    // remain exact even when intermediate heights are estimates.
                     let request = if top <= bar.track.y {
                         ScrollTo {
                             line: 0,
@@ -429,8 +413,6 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
                         }
                     };
                     shell.publish((self.on_scroll)(request));
-                    // Suppress duplicate batched motion. The next layout uses
-                    // the actual native position, including any end clamping.
                     state.offset = target;
                 }
                 shell.capture_event();
@@ -454,8 +436,6 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
         );
         let pending_lines = std::cell::Cell::new(0);
         shell.merge(child_shell, |message| {
-            // Native wheel actions may precede a track click in this same
-            // event batch, before Content has applied the queued messages.
             if let Some(lines) = (self.scroll_lines)(&message) {
                 pending_lines.set(pending_lines.get() + lines);
             }
@@ -855,8 +835,6 @@ mod tests {
         use iced::advanced::text::Editor as _;
         let near = |a: Point, b: Point| (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5;
 
-        // Monotonic caret progression and reversibility across LTR ligatures,
-        // combining marks, and RTL ligatures.
         for (value, start, middle, end, forward, backward) in [
             (
                 "Let's implement the fix",
@@ -922,7 +900,6 @@ mod tests {
             }
         }
 
-        // An LTR prefix before a marked RTL ligature must not collapse internal carets.
         let mut editor = shaped_editor("x لَا", 200., 100.);
         editor.perform(Action::Move(Motion::DocumentEnd));
         let p_end = caret(&editor);
@@ -938,8 +915,6 @@ mod tests {
         editor.perform(Action::Move(Motion::Right));
         assert!(near(caret(&editor), p_end));
 
-        // Wrapped and scrolled ligature carets stay monotonic in viewport coordinates,
-        // and wheeling away shifts the caret offscreen.
         let value = "prefix line one\nprefix line two\nLet's implement the fix";
         let full_w = shaped_editor("Let's implement the fix", 400., 100.)
             .buffer()
@@ -952,11 +927,11 @@ mod tests {
         let mut editor = shaped_editor(value, wrap_w, viewport_h);
         editor.perform(Action::Move(Motion::DocumentEnd));
         layout_shaped_editor(&mut editor, wrap_w, viewport_h);
-        editor.perform(Action::Move(Motion::Left)); // after i
+        editor.perform(Action::Move(Motion::Left));
         let after = caret(&editor);
-        editor.perform(Action::Move(Motion::Left)); // between f and i
+        editor.perform(Action::Move(Motion::Left));
         let middle = caret(&editor);
-        editor.perform(Action::Move(Motion::Left)); // before f
+        editor.perform(Action::Move(Motion::Left));
         let before = caret(&editor);
         assert!(before.x < middle.x && middle.x < after.x);
         assert!((before.y - middle.y).abs() < 0.5 && (middle.y - after.y).abs() < 0.5);
@@ -967,7 +942,6 @@ mod tests {
         assert!((caret(&editor).x - before.x).abs() < 0.5);
         assert!(caret(&editor).y >= viewport_h);
 
-        // Forced glyph wrap has distinct visual positions at the same logical boundary.
         let fi_w = shaped_editor("fi", 200., 100.)
             .buffer()
             .layout_runs()
@@ -995,7 +969,6 @@ mod tests {
         assert!(previous_row_end.x > next_row_start.x);
         assert!(next_row_start.y > previous_row_end.y);
 
-        // Bidi boundary has distinct visual sides for the same logical column.
         let mut editor = shaped_editor("fi אב fi", 200., 100.);
         for _ in 0..3 {
             editor.perform(Action::Move(Motion::Right));
@@ -1008,7 +981,6 @@ mod tests {
         let rtl_side = caret(&editor);
         assert!(ltr_side.x < rtl_side.x);
 
-        // Omitted trailing spaces stay at the row end until the next visible row begins.
         let fi_space_w = shaped_editor("fi ", 200., 100.)
             .buffer()
             .layout_runs()
@@ -1036,7 +1008,6 @@ mod tests {
         editor.perform(Action::Move(Motion::Right));
         let row_start = caret(&editor);
         assert!(row_start.y > row_end.y && row_start.x < row_end.x);
-        // With only one row visible, reveal must agree with the drawn caret.
         layout_shaped_editor(&mut editor, fi_space_w + 0.5, LINE_HEIGHT);
         assert!((0.0..LINE_HEIGHT).contains(&caret(&editor).y));
         layout_shaped_editor(&mut editor, fi_space_w + 0.5, 100.);
@@ -1132,7 +1103,6 @@ mod tests {
             }
         }
 
-        // Disjoint bidi selection yields separate rectangles without bridging unselected text.
         let mut editor = shaped_editor("fi אב fi", 200., 100.);
         editor.move_to(Cursor {
             position: Position { line: 0, column: 5 },
@@ -1147,7 +1117,6 @@ mod tests {
         );
         assert!(rectangles[0].x + rectangles[0].width < rectangles[1].x);
 
-        // Multi-row ligature selection preserves visual row separation and shifts uniformly on scroll.
         let fi_space_w = shaped_editor("fi ", 200., 100.)
             .buffer()
             .layout_runs()
@@ -1255,7 +1224,6 @@ mod tests {
             assert_eq!(editor.content.text(), value);
         }
 
-        // Opening a persisted draft must also defer shaping until layout.
         let content: Content = Content::with_text(&value);
         content.with_editor(|editor| {
             assert!(
@@ -1281,8 +1249,6 @@ mod tests {
                 (release(), Point::new(35., 20.)),
             ],
         );
-        // Editing invalidates the caret line. A following seek in the same
-        // batch cancels cursor reveal before the next layout.
         editor.content.perform(Action::Edit(Edit::Insert('x')));
         let cursor = editor.content.cursor();
         ScrollTo {
@@ -1320,7 +1286,6 @@ mod tests {
                 "drawing must not shape the offscreen caret line"
             );
         });
-        // Offscreen paint geometry must not disable input-method composition.
         {
             let mut messages = Vec::new();
             let mut shell = Shell::new(&mut messages);
@@ -1400,8 +1365,6 @@ mod tests {
                     inserted.into(),
                 ))));
             editor.layout(400.);
-            // The original first line's LF ending still terminates the suffix;
-            // inserted interior lines retain their CRLF/LF endings.
             let expected = format!("prefix-{inserted}-tail\nuntouched λ");
             assert_eq!(editor.content.text(), expected);
             assert!(editor.content.cursor().selection.is_none());
@@ -1431,8 +1394,8 @@ mod tests {
         for (width, parent_height, expected_height) in [
             (100., 500., max_height),
             (100., parent_cap, parent_cap),
-            (100., 10., 10.), // not even enough space for the padding
-            (3000., 500., LINE_HEIGHT + padding.y()), // reflows to one row
+            (100., 10., 10.),
+            (3000., 500., LINE_HEIGHT + padding.y()),
         ] {
             let node = view.as_widget_mut().layout(
                 &mut tree,
@@ -1494,7 +1457,6 @@ mod tests {
         assert_eq!(editor.interaction(&node, text), mouse::Interaction::Text);
 
         editor.events(&node, &[(press(), bar.thumb.center())]);
-        // Keep the arrow even when a drag leaves the scrollbar's hit area.
         assert_eq!(editor.interaction(&node, text), mouse::Interaction::None);
         editor.events(&node, &[(release(), text)]);
         assert_eq!(editor.interaction(&node, text), mouse::Interaction::Text);
@@ -1513,7 +1475,6 @@ mod tests {
         assert!(bar.thumb.height > 0. && bar.thumb.height < bar.track.height);
         assert!((bar.thumb.y - bar.track.y).abs() < 1.);
 
-        // Focus the real editor before grabbing its scrollbar.
         editor.events(
             &node,
             &[
@@ -1534,7 +1495,6 @@ mod tests {
                     Event::Mouse(mouse::Event::CursorMoved { position: end }),
                     end,
                 ),
-                // Repeated motion in one event batch must not compound relative scroll.
                 (
                     Event::Mouse(mouse::Event::CursorMoved { position: end }),
                     end,
@@ -1631,7 +1591,6 @@ mod tests {
 
     #[test]
     fn wheeling_at_the_end_of_a_wrapped_draft_keeps_the_viewport_stable() {
-        // Most rows belong to the first logical line, even at the bottom.
         let last_line = "Plan the skill.";
         let draft = format!(
             "{}\n\n{last_line}",

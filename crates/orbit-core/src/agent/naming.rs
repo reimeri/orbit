@@ -1,4 +1,3 @@
-//! Best-effort naming runs independently of the main turn, once at first acceptance.
 use super::*;
 use crate::store::UserMessage;
 
@@ -11,7 +10,6 @@ impl Harness {
         message.tagged_files.clear();
         message.skills.clear();
         message.skill_links.clear();
-        // Set before spawning so an idle session cannot be evicted underneath the result.
         conversation.naming.store(true, Ordering::Release);
         let harness = self.clone();
         let conversation = scopeguard::guard(conversation.clone(), |c| {
@@ -47,8 +45,6 @@ impl Harness {
                     }).await.expect("session naming worker");
                 }
                 Err(error) => {
-                    // The first-message fallback is already durable. Naming must not
-                    // fail the main turn or put an otherwise healthy session in error.
                     if !conversation.naming_cancel.is_cancelled() {
                         eprintln!("Automatic session naming failed; keeping the first-message title: {error:#}");
                     }
@@ -112,7 +108,6 @@ mod tests {
             }
             let c = h.get(&id).unwrap();
             let mut naming_reply = None;
-            // Requests may arrive in either order. Hold naming while the main turn finishes.
             for _ in 0..2 {
                 let (request, reply) = requests.recv().await.unwrap();
                 let body: Value =

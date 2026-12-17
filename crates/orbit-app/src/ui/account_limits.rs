@@ -1,4 +1,3 @@
-//! The outer Settings ring is the five-hour window; the inner ring is the week.
 use super::*;
 use iced::widget::{column, progress_bar, svg};
 use orbit_core::auth::limits::Window;
@@ -79,7 +78,6 @@ pub(super) struct Resets {
     pub list: Option<Result<Vec<ResetCredit>, String>>,
     pub pending: Option<String>,
     pub feedback: Option<String>,
-    // An ambiguous network failure may already have spent this specific credit.
     request_ids: HashMap<String, String>,
 }
 
@@ -186,7 +184,6 @@ impl App {
                 "Could not confirm the reset: {error}. Check the refreshed list before retrying."
             )),
         };
-        // Restart both polls. Responses started before redemption must not restore a spent credit.
         self.account_generation += 1;
         self.resets.list = None;
     }

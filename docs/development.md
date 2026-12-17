@@ -26,6 +26,35 @@ profile. See the patch notes for the pin, rationale and regression checks:
   [iced-graphics: layer merging, caret and selection](../patches/iced-graphics/README.md)
 - [QuickJS: pending-module lifetime](../patches/quickjs/README.md)
 
+## Comment policy
+
+Keep source code free of comments, including doc, inline and block comments. Express
+intent through names and structure. Delete tautologies and stale explanations.
+File an issue for a workaround rather than defending it in the source. Record
+non-obvious choices, their constraints and consequences in [ADRs](adr/README.md).
+
+Run `just lint-comments` for the ratchet, also part of `just lint` and
+`just verify`. It checks tracked and non-ignored new source files, including
+tests and standalone scripts. Comments are welcome in build recipes and
+configuration files, including the `justfile`, Nix, TOML, YAML workflows,
+Git configuration and AppArmor profiles.
+
+For dependency patches, the parser sees only the resulting text of each hunk
+and reports additions. Include both delimiters when editing a multiline literal
+or block comment so the parser can distinguish them.
+
+Upstream context, literal data, interpreter directives, generated locks,
+assets and prose aren't code comments.
+
+[The baseline](../scripts/comment-baseline.txt) preserves the Apache adaptation
+notice and public API docs in iced patches whose crates deny missing docs.
+Each entry covers one occurrence in one path, independent of line number.
+When removing an exception, delete its baseline entry in the same change.
+After initial seeding, the baseline can only shrink. Local lint compares with
+HEAD; the pull request check compares with the base commit. Reproduce it with
+`nix develop .#lint --command just lint-comments <base-sha>`. This smaller
+shell needs neither Cargo nor CEF.
+
 ## Choose the cheapest useful check
 
 Run these from the repository root inside `nix develop`:

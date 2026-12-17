@@ -1,5 +1,3 @@
-//! Native screenshot-ordering regression, shown only at the start of --smoke-test.
-//! Explicit fixture geometry/colors are independent of the application's styling.
 use iced::{
     Color, Element, Fill, Rectangle,
     widget::{column, container, row, space, text},
@@ -97,8 +95,6 @@ impl Check {
             return Err("screenshot omitted the fixture's text".into());
         }
         let updated = matches!(self, Self::Updated { .. });
-        // Inspect both positions: the new marker must appear and the old one
-        // must disappear. Nonblank pixels alone would accept a stale scene.
         for (position, color) in [(false, INITIAL_COLOR), (true, UPDATED_COLOR)] {
             let sample = crop(Rectangle {
                 x: PADDING + if position { SHIFT } else { 0. } + MARKER_WIDTH / 2.,

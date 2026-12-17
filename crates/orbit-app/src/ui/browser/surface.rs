@@ -1,5 +1,3 @@
-//! A focusable native input target. iced coordinates and CEF input use DIPs;
-//! the pixel buffer drawn by wgpu may be larger at fractional scale.
 use super::{Action, Message, gpu::Pixels};
 use iced::{
     Element, Event, Length, Point, Rectangle, Size,
@@ -38,8 +36,6 @@ pub(super) struct Surface<'a> {
     pub fixed: Option<(u32, u32)>,
 }
 impl Surface<'_> {
-    // Both drawing and hit-testing use this centered content rectangle. The
-    // outer sensor continues reporting the panel size, including letterboxing.
     fn preview(&self, bounds: Rectangle) -> Rectangle {
         let Some((w, h)) = self.fixed else {
             return bounds;
@@ -67,7 +63,6 @@ struct Input {
     point: Point,
     suppressed_keys: Vec<i32>,
 }
-/// Linux XKB keycode (evdev scancode + 8) so CEF populates `KeyboardEvent.code`.
 fn native_keycode(physical: keyboard::key::Physical) -> i32 {
     use keyboard::key::{Code, Physical};
     let Physical::Code(code) = physical else {
@@ -193,7 +188,6 @@ fn char_text(m: keyboard::Modifiers, text: Option<&str>) -> String {
 }
 fn keycode(k: &keyboard::Key, physical: keyboard::key::Physical) -> i32 {
     use keyboard::key::{Code, Physical};
-    // Windows VK constants are not ASCII punctuation (e.g. '.' is not Delete).
     if let Physical::Code(c) = physical {
         let vk = match c {
             Code::Digit0 => 48,
@@ -289,7 +283,6 @@ fn modifiers(m: keyboard::Modifiers) -> i32 {
         + 8 * i32::from(m.alt())
         + 128 * i32::from(m.logo())
 }
-// cef_event_flags_t uses the same bits in click, move and wheel events.
 fn button_flag(button: mouse::Button) -> Option<i32> {
     match button {
         mouse::Button::Left => Some(16),
@@ -362,7 +355,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Surface<'_> {
         }
         let bounds = self.preview(layout.bounds());
         let pos = cursor.position_in(bounds);
-        // CEF owns the drag until release, even over clipped-out content.
         let tracking = if state.buttons != 0 {
             cursor.land()
         } else {
@@ -385,7 +377,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Surface<'_> {
         };
         if matches!(event, Event::Window(iced::window::Event::Unfocused)) {
             if state.buttons != 0 {
-                // Losing the drag target is not a click: cancel CEF's capture.
                 let _ = self.service.user(self.id, Cmd::CaptureLost);
                 state.buttons = 0;
             }

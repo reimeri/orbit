@@ -1,5 +1,3 @@
-//! Fixed-height visual rows: only the visible slice is handed to text shaping.
-//! The complete source remains available to scrolling and selection-copy.
 use crate::scrollbar::scroll;
 use crate::{
     chat_selection::{self, Position},
@@ -38,8 +36,6 @@ pub struct Output {
     columns: usize,
     offset: f32,
 }
-/// One logical selection document, with semantic heading ranges independent of wrapping.
-/// This same projection is used by clipboard reconstruction after viewport eviction.
 fn document(name: &str, input: &str, output: &str, raw: bool) -> (String, Vec<Range<usize>>) {
     let mut text = String::new();
     let mut headings = Vec::new();
@@ -53,7 +49,6 @@ fn document(name: &str, input: &str, output: &str, raw: bool) -> (String, Vec<Ra
         text.push('\n');
         text.push_str(body);
     };
-    // Keep raw first when disclosed, so even a huge command cannot hide it.
     if raw {
         section("Raw input", input);
     }
@@ -121,8 +116,6 @@ impl Output {
         if self.input == input && self.output == output {
             return;
         }
-        // Incremental append fast path for streaming tool output: avoid re-parsing
-        // input JSON and avoid reflowing unchanged leading rows from byte 0.
         if self.input == input
             && !self.output.is_empty()
             && let Some(delta) = output.strip_prefix(&self.output)
@@ -136,9 +129,6 @@ impl Output {
             };
             self.output.push_str(delta);
             let mut resume = self.rows.pop().map_or(0, |r| r.start);
-            // If the previous row ended directly at `resume` (a soft wrap rather than a hard
-            // newline), revisit it so a grapheme whose display width shrinks across chunks
-            // (e.g. `♈` + U+FE0E) can fit back onto that row. Also revisit `\r` before `\n`.
             let rewind_prev = self.rows.last().is_some_and(|prev| prev.end == resume)
                 || (delta.starts_with('\n')
                     && prev_len > 0
@@ -181,7 +171,6 @@ impl Output {
         let mut width = 0;
         for (rel, cluster) in slice.grapheme_indices(true) {
             let offset = base + rel;
-            // Keep exact separator bytes between (not in) shaped rows.
             if matches!(
                 cluster,
                 "\r\n"
@@ -215,7 +204,6 @@ impl Output {
     pub fn update(&mut self, event: Event) {
         match event {
             Event::Resize(width) => {
-                // Conservative cell width for the 12px monospace font, including wide Unicode glyphs.
                 let columns = ((width - crate::scrollbar::GUTTER - 4.).max(8.) / 8.) as usize;
                 if columns != self.columns {
                     self.columns = columns;
@@ -243,8 +231,6 @@ impl Output {
             space().height(visible.start as f32 * LINE_HEIGHT).into(),
         )];
         for range in &self.rows[visible.clone()] {
-            // Byte starts survive scrolling. Changed content/wrap bounds are
-            // compared by the text widget, not hidden behind a generation key.
             rows.push((
                 Row::Text(range.start),
                 chat_selection::tool_row(
@@ -324,7 +310,6 @@ mod tests {
         assert!(other.contains("done"));
         assert!(other.lines().count() > 4);
 
-        // Streaming/incomplete JSON is readable as-is, never dropped or replaced.
         let partial = display("exec_command", "{\"cmd\":", "", false);
         assert!(partial.contains("{\"cmd\":"));
         assert!(partial.len() > "{\"cmd\":".len());
@@ -375,7 +360,6 @@ mod tests {
         let initial = mounted(&output, 700.);
         assert!(initial.len() > 2 && initial.len() < source.lines().count());
         assert!(initial.iter().any(|s| s.starts_with("row 000")));
-        // Equal-length windows must not retain stale text at the same position.
         output.update(Event::Scroll(LINE_HEIGHT * 2.));
         let scrolled = mounted(&output, 700.);
         assert_eq!(&initial[2..], &scrolled[..initial.len() - 2]);
@@ -422,8 +406,6 @@ mod tests {
                 .contains("last λ界e\u{301}")
         );
 
-        // Streaming a width-shrinking variation selector after a wrapped emoji must
-        // match a fresh rebuild.
         let mut streamed = Output::new("test", "cmd", "x", false);
         streamed.update(Event::Resize(160.));
         let prefix = format!("{}\u{2648}", "a".repeat(streamed.columns - 1));

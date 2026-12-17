@@ -118,7 +118,6 @@ async fn defer_confirmation_uses_clicked_row_not_selected_session() {
     );
     dispatch(&mut app, Message::Dismiss).await;
     assert!(h.load(&clicked).unwrap().snapshot().filing.is_none());
-    // The command may already be gone by the time the user confirms.
     dispatch(
         &mut app,
         Message::RunningCommandsAtFile(clicked.clone(), FilingKind::Deferred),

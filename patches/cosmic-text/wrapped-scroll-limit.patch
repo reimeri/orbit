@@ -10,7 +10,7 @@
  
              let mut total_height = 0.0;
              for line_i in 0..self.lines.len() {
-@@ -473,13 +474,16 @@
+@@ -473,13 +474,14 @@
                  }
              }
  
@@ -23,25 +23,19 @@
                  break;
              }
 +            if self.scroll.line == 0 {
-+                // Even the first logical line can scroll vertically when it wraps.
 +                self.scroll.vertical = (total_height - viewport_height).max(0.0);
 +                break;
 +            }
-+            // Move back through preceding lines until the viewport is filled.
 +            self.scroll.vertical -= scroll_end - total_height;
          }
  
          if old_scroll != self.scroll {
-@@ -514,9 +518,24 @@
+@@ -514,9 +516,20 @@
              }
          }
  
 -        // Fall back to start of line
 -        //TODO: should this be the end of the line?
-+        // After replacing a selection the cursor may retain After affinity
-+        // at the end of the paragraph, where there is no following glyph.
-+        // Omitted wrap spaces and positions inside a ligature also have no
-+        // exact edge. Prefer a glyph starting here, then the preceding text.
 +        for (layout_i, row) in layout.iter().enumerate().rev() {
 +            if let Some((glyph_i, glyph)) = row
 +                .glyphs

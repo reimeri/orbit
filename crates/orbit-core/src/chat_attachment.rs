@@ -1,4 +1,3 @@
-//! Preserve imported images, recordings and ordinary files as durable snapshots.
 use crate::media::{MAX_BYTES, Media, MediaStore};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -75,7 +74,6 @@ impl ChatAttachment {
     }
 }
 
-/// Check the open descriptor, not the pathname (which could now point elsewhere).
 fn verify_copy(before: &fs::Metadata, source: &File, copied: u64) -> Result<()> {
     let after = source.metadata()?;
     ensure!(
@@ -89,15 +87,12 @@ fn verify_copy(before: &fs::Metadata, source: &File, copied: u64) -> Result<()> 
 }
 
 impl AttachedFile {
-    /// Called under the store's exclusive instance lock, before workers can stage files.
     pub(crate) fn initialize(root: &Path) -> Result<()> {
         for directory in [root, root.join("files").as_path()] {
             match fs::DirBuilder::new().mode(0o700).create(directory) {
                 Ok(()) => {
                     let parent = directory.parent().expect("store directory");
                     if let Err(error) = File::open(parent).and_then(|d| d.sync_all()) {
-                        // An initialization retry must not mistake this newly created,
-                        // unsynced directory for an existing durable entry.
                         fs::remove_dir(directory).with_context(|| {
                             format!(
                                 "Sync failed ({error}); could not roll back empty {}",
@@ -114,7 +109,6 @@ impl AttachedFile {
         Ok(())
     }
 
-    /// Stage inside the initialized store, on the same filesystem as the final snapshot.
     pub fn stage(root: &Path, extension: Option<&str>) -> Result<NamedTempFile> {
         let suffix = extension
             .filter(|s| {

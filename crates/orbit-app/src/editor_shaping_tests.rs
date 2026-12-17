@@ -1,4 +1,3 @@
-//! Regression coverage for the pinned editor/font patches, using real shaping.
 use iced::advanced::graphics::text::{self, cosmic_text as cosmic};
 
 fn font_fixture() -> (cosmic::FontSystem, cosmic::fontdb::ID, cosmic::fontdb::ID) {
@@ -13,8 +12,6 @@ fn font_fixture() -> (cosmic::FontSystem, cosmic::fontdb::ID, cosmic::fontdb::ID
     let sans = db.face(sans).unwrap().clone();
     drop(global);
     let mut db = cosmic::fontdb::Database::new();
-    // The default face intentionally lacks Arabic. No host CJK installation is
-    // needed to reproduce the non-exact fallback-weight regression.
     db.load_font_data(
         include_bytes!("../../../.build-deps/iced-graphics/fonts/Iced-Icons.ttf").to_vec(),
     );
@@ -50,7 +47,7 @@ fn shape(fonts: &mut cosmic::FontSystem, value: &str) -> cosmic::Buffer {
 #[test]
 fn preferred_fallback_accepts_nearby_weight_and_font_changes_invalidate_shaping() {
     let (mut fonts, preferred, decoy) = font_fixture();
-    let value = "لَا"; // Lam-alef with a combining mark: preserve clustered RTL shaping.
+    let value = "لَا";
     let buffer = shape(&mut fonts, value);
     let glyphs: Vec<_> = buffer.layout_runs().flat_map(|run| run.glyphs).collect();
     assert!(!glyphs.is_empty());
@@ -178,8 +175,6 @@ fn cached_shaping_matches_fresh_for_bidi_clusters_attributes_and_wraps() {
     }
 }
 
-// Compare the complete paragraph, not just the currently visible viewport.
-// Fresh construction plus an empty run cache is the independent reference.
 fn assert_matches_fresh_line(fonts: &mut cosmic::FontSystem, line: &mut cosmic::BufferLine) {
     for width in [113., 347.] {
         line.reset_layout();
@@ -232,8 +227,6 @@ fn retained_words_match_fresh_across_grapheme_bidi_and_tab_changes() {
             assert_eq!(line.text(), expected);
             assert_matches_fresh_line(&mut fonts, &mut line);
         }
-        // Remove the tail, then append before shaping: the earliest unchanged
-        // prefix must survive both mutations, not just the most recent append.
         expected.pop();
         let _removed = line.split_off(expected.len());
         line.append(&cosmic::BufferLine::new(
@@ -246,8 +239,6 @@ fn retained_words_match_fresh_across_grapheme_bidi_and_tab_changes() {
         assert_eq!(line.text(), expected);
         assert_matches_fresh_line(&mut fonts, &mut line);
     }
-    // The replacement occupies the same byte range as the old word. Advancing
-    // the reusable prefix on the second append would paint "old" as "new".
     let mut line = cosmic::BufferLine::new(
         "keep old tail ",
         cosmic::LineEnding::None,
@@ -308,8 +299,6 @@ fn retained_words_invalidate_on_attribute_reset_and_preserve_split_join_attribut
     line.append(&suffix);
     assert_matches_fresh_line(&mut fonts, &mut line);
 
-    // reset_new must not preserve a pending text-only reuse allowance, even
-    // when the new words happen to have the same byte ranges as the old ones.
     line.append(&suffix);
     line.reset_new(
         "xxxxxx yy لَا ",
@@ -324,8 +313,6 @@ fn retained_words_invalidate_on_attribute_reset_and_preserve_split_join_attribut
         attrs,
         cosmic::Shaping::Advanced,
     ));
-    // Buffer owners must invalidate shaping when fonts change (iced does this
-    // on its font-system revision). That reset also revokes prefix reuse.
     fonts.db_mut().remove_face(preferred);
     line.reset_shaping();
     assert_matches_fresh_line(&mut fonts, &mut line);

@@ -102,15 +102,11 @@
                  Selection::Caret(Point::new(
                      offset,
                      (visual_lines_offset + visual_line as i32) as f32
-@@ -777,52 +770,133 @@
+@@ -777,52 +770,121 @@
          }
      }
  }
  
-+// Like cosmic-text's cursor_glyph_opt, distribute a ligature's advance over
-+// its graphemes. Keep iced's float coordinates and affinity-aware row choice:
-+// cosmic-text's cursor_position rounds to integers and searches visible runs
-+// without considering affinity at a wrap boundary.
 +fn caret_x(
 +    line: &cosmic_text::LayoutLine,
 +    text: &str,
@@ -120,7 +116,6 @@
 +        return 0.0;
 +    };
 +    let end = line.glyphs.iter().map(|glyph| glyph.end).max().unwrap();
-+    // A wrapped-away space belongs visually to the preceding row's end.
 +    let index = cursor.index.clamp(start, end);
 +    let clusters = || {
 +        line.glyphs
@@ -149,17 +144,12 @@
 +    cluster_x(cluster, text, index)
 +}
 +
-+// Shared by the caret and selection endpoints, so both use the same grapheme
-+// boundaries even when a shaping cluster contains several glyphs.
 +fn cluster_x(
 +    cluster: &[cosmic_text::LayoutGlyph],
 +    text: &str,
 +    index: usize,
 +) -> f32 {
 +    let glyph = &cluster[0];
-+    // A shaping cluster can contain several glyphs (for example, a ligature
-+    // plus a combining mark). Use the whole cluster's advance, not whichever
-+    // glyph happened to be found first.
 +    let (left, right) = cluster.iter().fold(
 +        (glyph.x, glyph.x + glyph.w),
 +        |(left, right), other| {
@@ -198,8 +188,6 @@
 +) -> impl Iterator<Item = Vec<(f32, f32)>> + '_ {
      let layout = line.layout_opt().map(Vec::as_slice).unwrap_or_default();
  
-+    // Keep one item per visual row, including empty/unselected rows. A logical
-+    // selection can cover multiple disjoint spans on a bidirectional row.
      layout.iter().map(move |visual_line| {
 -        let start = visual_line
 +        let mut spans = Vec::new();

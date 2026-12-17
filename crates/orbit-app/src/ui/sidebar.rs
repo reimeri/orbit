@@ -1,4 +1,3 @@
-//! Session sidebar: row preparation, rendering, and visible-checkout branch polling.
 use super::*;
 use crate::session_wave;
 use iced::widget::column;
@@ -37,8 +36,6 @@ impl Section {
     }
 }
 
-/// All indices refer to the current catalog snapshot. Search only filters
-/// these ordered groups, never reclassifies sessions or touches the harness.
 #[derive(Default)]
 pub(super) struct Index {
     main: [Vec<(usize, SessionStatus)>; 3],
@@ -153,7 +150,6 @@ impl App {
             .map(|c| (c.id.clone(), c))
             .collect();
         let mut index = Index::default();
-        // The vectors use catalog positions, but child sessions never own a row.
         index.keys.resize(self.sessions.len(), 0);
         for (i, s) in self.sessions.iter().enumerate() {
             if s.child.is_some() {
@@ -267,8 +263,6 @@ impl App {
                 SidebarRow::Heading(kind, _) => (*kind as usize, 36.),
                 SidebarRow::Session(i, _) => (index.keys[*i], 53.),
             }));
-        // Reset normally preserves the visible row, but at the top new rows
-        // and sections should remain visible instead of pushing us down.
         if self.sidebar_follow_top {
             self.sidebar_list.offset = 0.;
         }
@@ -394,7 +388,6 @@ impl App {
                         project.push_str(" · ");
                         project.push_str(branch);
                     }
-                    // Age restarts on accepted input and successful completion, not streaming.
                     let status = *status;
                     let age = age(session.updated);
                     let project_line = |leading, trailing: Element<'static, Message>| {
@@ -407,7 +400,6 @@ impl App {
                         .align_y(iced::Center)
                     };
                     let metadata: Element<'_, Message> = if status == SessionStatus::Idle {
-                        // The row-local hover widget paints the rest of this line.
                         container(badge)
                             .center_y(crate::session_action::HEIGHT)
                             .into()
@@ -452,8 +444,6 @@ impl App {
                     )
                     .on_right_press(Message::Press(Press::SessionMenu(session.id.clone())));
                     if status == SessionStatus::Idle {
-                        // Fit the project label separately beside the age and the controls.
-                        // Switching between the two layouts needs only a redraw.
                         let line =
                             |trailing| project_line(space().width(BADGE_SIZE).into(), trailing);
                         let actions = row![
@@ -494,8 +484,6 @@ impl App {
                 }
             };
             let key = self.sidebar_list.order[index];
-            // Measurements need a fresh epoch; animation/widget identity must
-            // follow the session across filtering and section changes instead.
             let sensor = widget::sensor(content)
                 .key((epoch, key))
                 .on_show(move |size| Message::SidebarSize(epoch, key, size.height))
@@ -563,8 +551,6 @@ impl App {
     }
 
     pub(super) fn collapsed_list_height(&self, kind: CollapsedSection) -> f32 {
-        // Each list gets the same cap whether or not siblings are expanded.
-        // Unused space belongs to the main list, not to a sibling section.
         let cap = self.window_height * 0.45 / self.collapsed_sections().len() as f32;
         self.collapsed[kind as usize]
             .list
@@ -582,7 +568,6 @@ impl App {
         let collapsed = &self.collapsed[kind as usize];
         let expanded = self.collapsed_expanded(kind);
         let visible = self.collapsed_list_visible(kind);
-        // Keep adjacent headers close without moving the hit target of a section below.
         let header_padding = iced::Padding::from([8., SIDEBAR_CONTENT_PADDING])
             .top(if first { 8. } else { SIDEBAR_VERTICAL_INSET })
             .bottom(if last || visible {

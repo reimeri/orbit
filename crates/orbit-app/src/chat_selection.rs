@@ -1,5 +1,3 @@
-//! Logical transcript positions survive virtualized widgets being unmounted.
-//! Only mounted text is shaped; copy reconstructs the selected entries on demand.
 use crate::conversation_find::Paint;
 use crate::scrollbar::horizontal;
 use crate::theme;
@@ -62,8 +60,6 @@ enum Granularity {
     Paragraph,
 }
 
-/// Logical boundaries, independent of visual wrapping. Tool rows share one index
-/// for the complete document, so even unmounted portions of a unit are selected.
 #[derive(Default)]
 pub struct TextUnits {
     words: Vec<Range<usize>>,
@@ -142,7 +138,6 @@ impl TextUnits {
             Granularity::Word => &self.words,
             Granularity::Paragraph => &self.paragraphs,
         };
-        // A caret at the end of a line belongs to that line, not the next one.
         let index = ranges.partition_point(|range| range.start <= byte);
         index
             .checked_sub(1)
@@ -154,8 +149,6 @@ impl Selection {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
-    /// A new press clears the highlight, but only a text hit may continue the
-    /// previous click sequence. Real drags break the sequence as well.
     pub fn begin_press(&mut self) {
         let previous = self.last_click;
         self.clear();
@@ -241,9 +234,6 @@ impl Selection {
             }
             let changed = previous != (self.anchor, self.focus);
             if changed {
-                // Extending the selected range ends a click sequence. Caret jitter
-                // inside the initial word/paragraph does not, though `moved` still
-                // suppresses link activation just as it does for character drags.
                 self.last_click = None;
             }
             changed
@@ -292,7 +282,6 @@ pub struct Block {
     pub separator: &'static str,
 }
 
-/// Extract using the very same viewer traversal as rendering (including table cells).
 pub fn copy_blocks(
     selection: &Selection,
     entries: impl IntoIterator<Item = (usize, Vec<Block>)>,
@@ -448,7 +437,6 @@ impl<'a> Viewer<'a> {
         line: &markdown::Text,
         i: usize,
     ) -> Element<'static, Message> {
-        // The span font takes precedence over the paragraph font.
         let style = markdown::Style {
             font: settings.style.code_block_font,
             ..settings.style
@@ -507,7 +495,6 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         )
     }
     fn display_math(&self, settings: markdown::Settings, source: &'a str) -> Element<'a, Message> {
-        // The source occupies exactly one selection/copy block in every state.
         let block = self.next.get();
         let literal = self.block(
             Arc::from([Span::new(source.to_owned())]),
@@ -573,8 +560,6 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
         title: &'a str,
         alt: &markdown::Text,
     ) -> Element<'a, Message> {
-        // Keep the alt-text block in the same logical position for selection/copy,
-        // regardless of whether the image is loading, failed, or ready.
         let caption = self.block(
             alt.spans(settings.style),
             settings.text_size,
@@ -586,7 +571,6 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             body = body.push(images.view(url));
         }
         body = body.push(caption);
-        // Let the surrounding Markdown or message footer supply the gap after the caption.
         let content = container(body)
             .max_width(640)
             .padding(iced::Padding::new(settings.spacing.0).bottom(0.));
@@ -679,8 +663,6 @@ pub fn prompt_find(
     )
 }
 
-// Chunk widgets use the original message for multi-click/drag granularity:
-// a blank-line-delimited paragraph can extend beyond the viewport.
 pub struct PromptText {
     source: Arc<orbit_core::store::Entry>,
     units: std::cell::OnceCell<TextUnits>,
@@ -723,8 +705,6 @@ impl PromptText {
     }
 }
 
-/// Shared tool-output buffer whose word/line segmentation is built lazily on
-/// double- or triple-click instead of on every streamed chunk.
 #[derive(Default)]
 pub struct ToolText {
     pub display: String,
@@ -806,7 +786,6 @@ fn selectable(
         SelectableText::Row { .. } | SelectableText::Prompt(_, Length::Shrink) => {
             text::Wrapping::None
         }
-        // Prefer word breaks, but keep unbroken log lines and paths inside the card.
         _ => text::Wrapping::WordOrGlyph,
     };
     Element::new(Selectable {
@@ -840,7 +819,6 @@ struct State {
     paragraph: Paragraph,
     spans: Arc<[Span<'static, String>]>,
     index: TextIndex,
-    // Paragraph-local, unpadded bounds; translation and styling stay draw-time inputs.
     decorations: Vec<(usize, Vec<Rectangle>)>,
     content: String,
     units: Option<Arc<TextUnits>>,
@@ -848,8 +826,6 @@ struct State {
     pressed_link: Option<String>,
 }
 
-/// Batch equivalent of iced's Paragraph::span_bounds for the decorated spans.
-/// Glyph metadata is the source span index; layout runs are in visual order.
 fn decoration_bounds(
     paragraph: &Paragraph,
     span_count: usize,
@@ -860,8 +836,6 @@ fn decoration_bounds(
         return result;
     }
 
-    // Keep all visual runs for a decorated span, including spans split by bidi
-    // reordering, without merging across intervening glyphs.
     let mut slots: Vec<Option<usize>> = vec![None; span_count];
     for (slot, (index, _)) in result.iter().enumerate() {
         slots[*index] = Some(slot);
@@ -890,8 +864,6 @@ fn decoration_bounds(
     result
 }
 
-/// Byte indexes belong to the shaped paragraph, not to a transient widget/view.
-/// Build from the renderer's logical lines; visual wrapping does not change them.
 #[derive(Default)]
 struct TextIndex {
     graphemes: Vec<usize>,
@@ -904,8 +876,6 @@ impl TextIndex {
             .map(|(byte, _)| byte)
             .chain([content.len()])
             .collect();
-        // Rich text lines use bidi paragraph separators, but their stored
-        // LineEnding is always LF. Take offsets from the original string.
         let mut lines: Vec<_> = cosmic_text::BidiParagraphs::new(content)
             .map(|line| {
                 let start = line.as_ptr() as usize - content.as_ptr() as usize;
@@ -923,7 +893,6 @@ impl TextIndex {
             .graphemes
             .partition_point(|&boundary| boundary < byte)
             .min(self.graphemes.len() - 1);
-        // Match the original scan: the earlier boundary wins an equal-distance tie.
         if index > 0
             && byte.abs_diff(self.graphemes[index - 1]) <= byte.abs_diff(self.graphemes[index])
         {
@@ -975,15 +944,11 @@ impl Selectable {
         }
     }
     fn hit(&self, state: &State, point: Point) -> Option<Hit> {
-        // Iced's generic hit_test drops the hard-line index. Use the renderer's
-        // shaped buffer so hard breaks, wrapping, bidi and Unicode agree with paint.
         let buffer = state.paragraph.buffer();
         let hit = buffer.hit(point.x, point.y)?;
         let offset = state.index.lines[hit.line].start;
         let boundary = state.index.nearest(offset + hit.index);
         let byte = state.index.graphemes[boundary];
-        // The trailing half of a glyph hits the caret *after* it. Unit selection
-        // must still select that glyph's word (also for RTL text and ligatures).
         let unit_byte = if hit.affinity == cosmic_text::Affinity::Before && byte > offset {
             state.index.graphemes[boundary - 1]
         } else {
@@ -1032,8 +997,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
         _renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        // Match iced Rich's sizing, but own the only shaped paragraph. Paint,
-        // hits, links and selection must all use the same bounds and glyphs.
         layout::sized(limits, self.size().width, self.height, |limits| {
             let state = tree.state.downcast_mut::<State>();
             let spans_replaced = !Arc::ptr_eq(&state.spans, &self.spans);
@@ -1075,10 +1038,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
                         .then_some(index)
                 })
             };
-            // Iced's Span equality compares shaping attributes, not decoration
-            // flags. Changing which spans are decorated needs geometry even if
-            // the shaped paragraph is unchanged. Paint-only changes to an already
-            // decorated span (padding/colors/underline style) reuse the bounds.
             if geometry_changed
                 || (spans_replaced
                     && !decorated_spans().eq(state.decorations.iter().map(|(index, _)| *index)))
@@ -1142,7 +1101,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
             if let Some(token) = self.find.reveal
                 && let Some(hit) = self.find.active.filter(|h| h.block == self.at.block)
             {
-                // Reveal the first visual line of the match, not the paragraph's origin.
                 let target = state
                     .paragraph
                     .buffer()
@@ -1175,19 +1133,14 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
                 }
             }
         }
-        // Re-hit after a wheel scroll/reflow even if the pointer is stationary,
-        // and once more on release before the root ends the drag.
         if self.selection.borrow().dragging
             && selection_motion(event)
             && let Some(p) = cursor.position().filter(|p| viewport.contains(*p))
         {
-            // Nearest mounted text wins, including whitespace between
-            // paragraphs and the empty area after a short line.
             let x = p.x.clamp(bounds.x, bounds.x + bounds.width);
             let y = p.y.clamp(bounds.y, bounds.y + bounds.height);
             let distance = (p.x - x).powi(2) + (p.y - y).powi(2);
             let mut selection = self.selection.borrow_mut();
-            // The first candidate wins ties.
             if selection
                 .candidate
                 .as_ref()
@@ -1271,8 +1224,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
         };
         let state = tree.state.downcast_ref::<State>();
         let paragraph = &state.paragraph;
-        // Preserve Rich's span decorations (not just the glyphs). Default/top
-        // alignment anchors both the paragraph and these regions at layout.position().
         let translation = layout.position() - Point::ORIGIN;
         for (index, regions) in &state.decorations {
             let span = &self.spans[*index];
@@ -1338,8 +1289,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
                         break;
                     }
                     let line = self.at.byte + state.index.lines[run.line_i].start;
-                    // Glyphs are in visual order (including bidi). Never rescan
-                    // the paragraph for each individual occurrence.
                     let mut area: Option<(bool, Rectangle)> = None;
                     let mut fill = |(active, bounds)| {
                         renderer.fill_quad(
@@ -1651,14 +1600,12 @@ mod tests {
                 send(&mut ui, &mut renderer, release(), at);
                 assert!(selection.borrow().range().is_none());
             } else if value == original {
-                // Double-clicking the first grapheme keeps combining marks intact.
                 let start = Point::new(rect.x + 1., rect.y + 4.);
                 clicks(&mut ui, &mut renderer, start, 2, false);
                 let (a, b) = selection.borrow().range().expect("word selection");
                 assert!(value.is_char_boundary(a.byte) && value.is_char_boundary(b.byte));
                 assert!(copy().starts_with("a\u{301}"));
 
-                // Dragging from start to end selects all lines, even when wrapped.
                 selection.borrow_mut().clear();
                 let end = Point::new(rect.x + rect.width, rect.y + rect.height - 4.);
                 send(
@@ -1671,7 +1618,6 @@ mod tests {
                 send(&mut ui, &mut renderer, release(), end);
                 assert_eq!(copy(), value);
             } else {
-                // After an edit to RTL + accented lines, hits follow the new text.
                 clicks(
                     &mut ui,
                     &mut renderer,
@@ -1690,7 +1636,6 @@ mod tests {
                 assert_eq!(copy(), "café\nend");
             }
 
-            // Exercise drawing a full selection across every Unicode/reflow/edit state.
             selection.borrow_mut().start(Position {
                 entry: 0,
                 block: 0,
@@ -1722,7 +1667,6 @@ mod tests {
         let mut renderer = renderer();
         let selection = Shared::default();
         let mut cache = user_interface::Cache::new();
-        // Same-length edits change word boundaries; offsets and paragraph semantics must refresh.
         let original = "café cat\n\nlast";
         let edited = "ab cd cat\n\nlast";
         let block = Paragraphs::Block;
@@ -1800,8 +1744,6 @@ mod tests {
         let mut renderer = renderer();
         let selection = Shared::default();
         let mut cache = user_interface::Cache::new();
-        // Identical visible text, different unseen suffix and logical line extent.
-        // Row-local indexes or reuse based only on the visible spans are incorrect.
         for (source, end) in [
             ("prefix café tail", 17),
             ("prefix café much longer tail", 29),
@@ -1874,8 +1816,6 @@ mod tests {
         let fifth = bounds.0[5].1;
         let first_point = Point::new(first.x + 1., first.center_y());
         send(&mut ui, &mut renderer, press(), first_point);
-        // A nearer block encountered later must replace the first candidate;
-        // changing direction must not retain the previous event's winner.
         for (point, entry) in [
             (Point::new(second.x + 1., second.center_y()), 1),
             (Point::new(fifth.x + 1., fifth.center_y()), 5),
@@ -1957,8 +1897,6 @@ mod tests {
                 expected
             );
         }
-        // Cross a glyph midpoint while holding the second press: its nearest
-        // caret changes, but the word does not. The next click is still a triple.
         selection.borrow_mut().clear();
         let at = Point::new(bounds.x + 2.49 * cell, bounds.center_y());
         let jitter = Point::new(bounds.x + 2.51 * cell, bounds.center_y());
@@ -2082,7 +2020,6 @@ mod tests {
             assert_eq!(copied(&selection, &viewer), expected);
         }
         send(&mut ui, &mut renderer, release(), at);
-        // A completed drag must not count as the first click of a new sequence.
         clicks(&mut ui, &mut renderer, at, 1, false);
         assert!(selection.borrow().range().is_none());
         selection.borrow_mut().clear();
@@ -2109,8 +2046,6 @@ mod tests {
             at,
         );
         assert!(matches!(messages.as_slice(), [Message::CopySelection]));
-        // Clicking outside text breaks the sequence, even if the next text click
-        // returns immediately to the same coordinates.
         clicks(&mut ui, &mut renderer, Point::new(205., 590.), 1, false);
         clicks(&mut ui, &mut renderer, at, 1, false);
         assert!(selection.borrow().range().is_none());
@@ -2224,12 +2159,8 @@ mod tests {
                 .collect();
             assert!(iced_bounds[2].1.is_empty());
             assert!(iced_bounds[3].1.len() >= 2);
-            // Non-bidi spans (empty and wrapped multi-line) match iced exactly.
             assert_eq!(actual[2], iced_bounds[2]);
             assert_eq!(actual[3], iced_bounds[3]);
-            // Bidi-split spans 0 and 1 each split into two non-adjacent visual runs on the
-            // first line; unlike iced's span_bounds (which drops the second run), both runs
-            // must be returned and together tile the line continuously from x = 0.
             for idx in [0, 1] {
                 assert_eq!(actual[idx].0, idx);
                 assert_eq!(actual[idx].1.len(), 2);
@@ -2347,8 +2278,6 @@ mod tests {
             assert!(cell.y + cell.height <= narrow.0[4].1.y);
         }
 
-        // At phone-like widths the table may extend beyond the pane rather
-        // than squeezing the text into a column only a few glyphs wide.
         ui = ui.relayout(Size::new(160., 1000.), &mut renderer);
         let mut squeezed = TextBounds::default();
         ui.operate(&renderer, &mut squeezed);
@@ -2421,7 +2350,6 @@ mod tests {
                 },
                 mouse::Cursor::Available(end),
             );
-            // Holding Control must not clear the selection before C arrives.
             send(
                 &mut ui,
                 &mut renderer,
@@ -2471,7 +2399,6 @@ mod tests {
                 "Heading\n\nA bold café界.\nHard break.\n\nfirst\n\nlast\n\nQuoted\n\nLeft\n\nRight\n\nuno\n\ndos\n\nFinal e\u{301}👩‍💻"
             );
         }
-        // Clicking the composer returns clipboard ownership to the editor.
         send(
             &mut ui,
             &mut renderer,
@@ -2516,7 +2443,6 @@ mod tests {
         send(&mut ui, &mut renderer, motion(end), end);
         assert!(send(&mut ui, &mut renderer, release(), end).is_empty());
         assert!(selection.borrow().range().is_some());
-        // Text below the scrollable viewport is not an interactive hit target.
         send(&mut ui, &mut renderer, press(), Point::new(4., 80.));
         assert!(selection.borrow().range().is_none());
     }
@@ -2612,12 +2538,9 @@ mod tests {
             user_interface::Cache::new(),
             &mut renderer,
         );
-        // Start on the second hard line, not offset zero in the first line.
         send(&mut ui, &mut renderer, press(), Point::new(0., 30.));
         assert_eq!(selection.borrow().anchor.unwrap().byte, "αβ\n".len());
         drop(ui);
-        // Rebuild with only a later virtual row mounted. The earlier endpoint and
-        // the intervening unmounted text still participate in Copy.
         let source = "Input\ncmd\n\nOutput\nrow one\nrow two 界\nlast";
         let offset = source.find("last").unwrap();
         let view = pointer_input(
@@ -2708,7 +2631,6 @@ mod tests {
             .find(|(text, _)| text.ends_with("END"))
             .unwrap()
             .1;
-        // A tab-heavy row's final glyph must actually fit and be pointer-selectable.
         send(
             &mut ui,
             &mut renderer,
@@ -2730,8 +2652,6 @@ mod tests {
                 byte: expected.len(),
             });
         }
-        // Previously the trailing CR was stripped by shaping but included in the
-        // highlight range, causing drawing a cross-line selection to panic.
         ui.draw(
             &mut renderer,
             &crate::theme::app(),

@@ -1,4 +1,3 @@
-//! Images decode off the UI thread. Chat uses static thumbnails; only the modal animates.
 use crate::gif;
 use crate::icons::{Icon, tip as icon_tip};
 use crate::ui::ImageTarget;
@@ -121,7 +120,6 @@ const INFO_DETAIL_SIZE: f32 = 12.;
 const INFO_LINE_SPACING: f32 = 2.;
 pub(crate) const ATTACHMENT_SIDE: f32 = 72.;
 
-/// File drops have a basename; a raw clipboard attachment may only identify its MIME type.
 fn file_icon(name: &str, mime: Option<&str>) -> Icon {
     let mime = mime
         .unwrap_or("")
@@ -332,8 +330,6 @@ impl Viewer {
                 let icon = file_icon(&file.name, file.mime.as_deref());
                 let label =
                     crate::ellipsized_text::shrinking_ellipsized_text(&file.name, 11., None);
-                // Limit the filename tooltip to its label; the top-right remove
-                // control must be able to show its own overlay independently.
                 let label = iced::widget::tooltip(
                     label,
                     text(recording_caption(
@@ -500,7 +496,6 @@ impl Viewer {
             self.playback = None;
             self.cancel.store(true, Ordering::Relaxed);
         }
-        // An immediate dismissal before the first animation frame needs no timer.
         transition.motion.is_some()
     }
     pub fn invalidate_return(&mut self) {
@@ -508,8 +503,6 @@ impl Viewer {
             && transition.return_to_source
         {
             if transition.closing {
-                // A live transcript can move even during the return flight.
-                // Freeze this frame, not the geometry from the start of closing.
                 transition.close_from = transition.amount;
             }
             transition.return_to_source = false;
@@ -565,7 +558,6 @@ impl Viewer {
                     && let Some(transition) = &mut self.transition
                 {
                     let controls = if frame.animated() { 1. } else { 0. };
-                    // A GIF may turn out to be a still. Retarget the control space smoothly.
                     if transition.controls != controls {
                         transition.controls_motion = Some(Motion {
                             started: Instant::now(),
@@ -585,7 +577,6 @@ impl Viewer {
             }
             Message::Toggle if !self.cancel.load(Ordering::Relaxed) => {
                 if self.playback.take().is_some() {
-                    // A completion may already be queued when pause aborts the upload.
                     self.generation = self.generation.wrapping_add(1);
                 } else if let Some(frame) = &self.picture
                     && frame.animated()
@@ -624,8 +615,6 @@ impl Viewer {
                 window,
                 transition.controls * GIF_CONTROLS_HEIGHT,
             );
-            // A resized/reflowed chat no longer has the captured source geometry.
-            // Fade out in place rather than fly to an unrelated position.
             let fade = transition.closing && !transition.return_to_source;
             let position = if fade {
                 transition.close_from
@@ -665,8 +654,6 @@ impl Viewer {
             None => text(self.error.as_deref().unwrap_or("Loading image…")).into(),
             Some(loaded) => {
                 let animated = loaded.animated();
-                // Shrink sizing preserves natural dimensions, with no empty hit area
-                // around images that need to scale down to the available space.
                 let picture = container(image(loaded.allocation.handle().clone()))
                     .max_width(available_width)
                     .max_height(
@@ -713,8 +700,6 @@ impl Viewer {
                 body.into()
             }
         };
-        // The play/pause button captures its own click; all other modal content
-        // dismisses just like the surrounding dark overlay.
         mouse_area(body)
             .on_press(crate::ui::Message::Dismiss)
             .into()
@@ -763,8 +748,6 @@ mod tests {
         else {
             panic!("decoded images must request a GPU allocation before presentation")
         };
-        // Hold back the renderer completion past the entire zoom. No timer or
-        // decode completion is a substitute for actual GPU readiness.
         let _ = viewer.update(Message::Tick(Instant::now() + ZOOM_DURATION));
         assert!(stream.next().now_or_never().is_none());
         let renderer = crate::test_renderer::new(16.);
@@ -780,8 +763,6 @@ mod tests {
                 )
                 .bounds()
         };
-        // The flight overlay must still cover the window, not switch to a
-        // loading label or drop the preview while waiting for the renderer.
         assert!(footprint(&viewer).contains(iced::Point::new(750., 550.)));
         let allocation = renderer.load_image(&handle).unwrap();
         let pin = allocation.downgrade();
@@ -795,7 +776,6 @@ mod tests {
             viewer.picture.as_ref().unwrap().allocation.handle().id(),
             handle.id()
         );
-        // A ready image replaces the flight with its natural-size hit area.
         let settled = footprint(&viewer);
         assert!(settled.contains(iced::Point::new(natural.width * 0.9, natural.height * 0.9)));
         assert!(!settled.contains(iced::Point::new(natural.width * 1.1, natural.height * 1.1)));
@@ -1004,7 +984,7 @@ mod tests {
         );
         for (point, toggle) in [
             (playback.center(), true),
-            (Point::new(4., 4.), false), // Includes clicks over the metadata.
+            (Point::new(4., 4.), false),
             (
                 iced::Point::new(picture.center_x(), picture.y + picture.height - 1.),
                 false,
@@ -1057,7 +1037,6 @@ mod tests {
             Some(Ok(handle.clone())),
         ));
         assert!(viewer.thumbnails.is_empty());
-        // A skipped decode that arrives after reopening must not poison the cache.
         let dir = tempfile::tempdir().unwrap();
         let media = orbit_core::media::MediaStore::new(dir.path().into())
             .image(include_bytes!("fixtures/media.png"))
@@ -1096,7 +1075,6 @@ mod tests {
             iced_runtime::futures::subscription::into_recipes(viewer.subscription()).is_empty()
         );
 
-        // The second frame is ready but the UI receives it 150 ms late.
         let second = upload(&renderer, next).await;
         advance(Duration::from_millis(150)).await;
         let next = viewer.update(second);
@@ -1104,7 +1082,6 @@ mod tests {
         assert_ne!(first, other);
         let start = Instant::now();
         let queued = upload(&renderer, next).await;
-        // The fixture's second frame lasts 230 ms, so only 80 ms remain.
         assert!(start.elapsed().abs_diff(Duration::from_millis(80)) <= Duration::from_millis(1));
 
         let _ = viewer.update(Message::Toggle);
@@ -1117,8 +1094,6 @@ mod tests {
         assert!(start.elapsed().abs_diff(Duration::from_millis(230)) <= Duration::from_millis(1));
         assert_eq!(displayed(&viewer), first);
 
-        // Skip two whole cycles and 25 ms into the second frame. Do not
-        // upload the same frame again or restart its full 230 ms delay.
         let second = upload(&renderer, next).await;
         advance(Duration::from_millis(625)).await;
         let next = viewer.update(second);
@@ -1127,8 +1102,6 @@ mod tests {
         assert!(start.elapsed().abs_diff(Duration::from_millis(205)) <= Duration::from_millis(1));
         assert_eq!(displayed(&viewer), first);
 
-        // A queued frame that has already expired must never replace the
-        // still-correct picture. The first frame has 60 ms left to display.
         let expired = upload(&renderer, next).await;
         advance(Duration::from_millis(240)).await;
         let next = viewer.update(expired);

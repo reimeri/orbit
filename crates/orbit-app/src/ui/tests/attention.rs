@@ -131,7 +131,6 @@ async fn stopped_attention_clears_on_escape_or_revisit_not_on_refresh() {
     let id = app.selected.clone().unwrap();
     let h = app.harness.as_ref().unwrap().clone();
     let fail = async || {
-        // The isolated store has no login: exercise a real terminal transition.
         let mut changes = h.subscribe();
         h.start(&id, Settings::default()).unwrap();
         let c = h.get(&id).unwrap();

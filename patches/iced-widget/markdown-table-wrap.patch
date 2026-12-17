@@ -8,11 +8,10 @@
              .align_x(match column.alignment {
                  pulldown_cmark::Alignment::None
                  | pulldown_cmark::Alignment::Left => {
-@@ -1534,6 +1535,11 @@
+@@ -1534,6 +1535,10 @@
          .direction(scrollable::Direction::Horizontal(
              scrollable::Scrollbar::default(),
          ))
-+        // Keep roughly eight ems for text per column before allowing overflow.
 +        .wrap_at_viewport(
 +            columns.len() as f32
 +                * (8.0 * settings.text_size.0 + 2.0 * settings.spacing.0),

@@ -1,4 +1,3 @@
-//! Two-tier priority mutex (foreground ahead of background, FIFO within each tier).
 use std::{
     collections::VecDeque,
     fmt,
@@ -7,7 +6,6 @@ use std::{
     thread,
 };
 
-/// After this many consecutive foreground grants, a queued background waiter goes first.
 const MAX_FOREGROUND_STREAK: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +68,6 @@ impl<T> PriorityMutex<T> {
                 queue.granted = None;
             }
         }
-        // `locked` stays set until this guard drops, so a failure here must poison the queue.
         let Ok(guard) = self.value.lock() else {
             self.queue.lock().expect("priority queue lock").poison();
             self.changed.notify_all();
@@ -118,7 +115,6 @@ impl<T> DerefMut for PriorityGuard<'_, T> {
 impl<T> Drop for PriorityGuard<'_, T> {
     fn drop(&mut self) {
         let panicking = thread::panicking();
-        // Release (and poison on panic) `value` before waking any waiter.
         drop(self.guard.take());
         let mut queue = self.mutex.queue.lock().expect("priority queue lock");
         if panicking {
@@ -137,7 +133,6 @@ impl<T> Drop for PriorityGuard<'_, T> {
                 }
                 next
             };
-            // Keep `locked = true` for strict handoff so new arrivals cannot barge.
             match next {
                 Some(ticket) => queue.granted = Some(ticket),
                 None => {
@@ -254,7 +249,6 @@ mod tests {
         panic_tx.send(()).unwrap();
         assert!(holder.join().is_err());
         assert!(waiter.join().is_err());
-        // Later callers must observe the poison rather than hang on a stuck lock.
         for _ in 0..2 {
             let later = Arc::clone(&mutex);
             assert!(

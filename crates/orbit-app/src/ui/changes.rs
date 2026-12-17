@@ -34,7 +34,7 @@ struct Detail {
 impl State {
     pub(super) fn stop_loading(&mut self) {
         for detail in self.expanded.values_mut() {
-            detail.task = None; // abort_on_drop
+            detail.task = None;
         }
     }
 
@@ -320,8 +320,6 @@ impl App {
         .padding(inset)
         .spacing(7)
         .align_y(iced::Center);
-        // Hover the entire header, not just the badge. Swapping the badge glyph
-        // does not change measurement or the single expand/collapse hit target.
         let indicator = container(badge(chevron.view(12.)))
             .padding(iced::Padding::ZERO.left(inset))
             .center_y(Fill);
@@ -495,8 +493,6 @@ impl App {
         block.into()
     }
 }
-/// The horizontal scroll extent belongs to the whole page. Paint row bands
-/// using that extent, not the intrinsic width of each individual line.
 struct PatchBody<'a> {
     rows: widget::Column<'a, Message>,
     backgrounds: Vec<Option<Color>>,

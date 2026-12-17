@@ -14,12 +14,10 @@
          if let Some((n, fence_ch)) = scan_code_fence(&bytes[ix..]) {
              self.finish_list(start_ix);
              return self.parse_fenced_code_block(ix, indent, fence_ch, n);
-@@ -1388,6 +1395,49 @@
+@@ -1388,6 +1395,47 @@
          ix
      }
  
-+    // Like fenced code, math is opaque to inline Markdown and respects containers.
-+    // Keep unfinished blocks verbatim so incremental reparsing can finish them.
 +    fn parse_display_block(&mut self, start: usize, close: &str) -> usize {
 +        let bytes = self.text.as_bytes();
 +        let mut ix = start + 2;
@@ -64,7 +62,7 @@
      fn parse_fenced_code_block(
          &mut self,
          start_ix: usize,
-@@ -2003,6 +2053,9 @@
+@@ -2003,6 +2051,9 @@
  
      /// Checks whether we should break a paragraph on the given input.
      fn scan_paragraph_interrupt(&self, bytes: &[u8], current_container: bool) -> bool {
@@ -74,7 +72,7 @@
          if scan_paragraph_interrupt_no_table(
              bytes,
              current_container,
-@@ -2157,6 +2210,16 @@
+@@ -2157,6 +2208,16 @@
      }
  }
  
@@ -93,11 +91,10 @@
  /// Use `FirstPass::scan_paragraph_interrupt` in any context that allows
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -584,6 +584,8 @@
+@@ -584,6 +584,7 @@
          /// With this feature enabled, two events `Event::InlineMath` and `Event::DisplayMath`
          /// are emitted that conventionally contain TeX formulas.
          const ENABLE_MATH = 1 << 10;
-+        /// Line-delimited display equations, without enabling inline dollar math.
 +        const ENABLE_DISPLAY_BLOCKS = 1 << 13;
          /// Misc GitHub Flavored Markdown features not supported in CommonMark.
          /// The following features are currently behind this tag:

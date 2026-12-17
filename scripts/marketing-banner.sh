@@ -13,7 +13,6 @@ if [[ ! -f "$shot" ]]; then
     exit 1
 fi
 
-# Round the resized window before making its shadow, so the shadow follows its outline.
 round_window='roundrectangle 0,0 %[fx:w-1],%[fx:h-1] 18,18'
 magick -respect-parentheses "$art/marketing-bg.png" \
     -resize '1672x1041^' -gravity center -extent 1672x1041 +repage \

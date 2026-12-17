@@ -91,7 +91,6 @@ use crate::questionnaire;
 use orbit_core::store::Filing;
 use unicode_segmentation::UnicodeSegmentation;
 
-// Measurement epochs reject stale sensor messages; they are not widget identity.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum TranscriptKey {
     ForkPoint,
@@ -114,7 +113,6 @@ struct Disclosures {
     raw_tool_inputs: HashSet<String>,
 }
 
-// Only keep geometry for the row being read, not an inactive transcript.
 struct ChatPosition {
     row: ActivityRow,
     inside: f32,
@@ -185,7 +183,6 @@ struct Markdown {
     fences: crate::code_highlight::Fences,
     images: HashMap<String, (usize, usize)>,
     window: Option<crate::message_window::Window>,
-    // Small eager replies can cross the threshold mid-stream while being read.
     eager_heights: std::cell::RefCell<Vec<f32>>,
 }
 
@@ -221,8 +218,6 @@ impl Markdown {
                 move |layout, _| {
                     let mut heights = self.eager_heights.borrow_mut();
                     heights.clear();
-                    // Include the trailing gap: on handover, the old tail is now
-                    // followed by more content.
                     heights.extend(
                         layout
                             .children()
@@ -277,10 +272,7 @@ pub struct App {
     sidebar_keys: HashMap<String, usize>,
     next_sidebar_key: usize,
     io: crate::io_worker::Worker,
-    // One pending cleanup per body; `recheck` records a sweep requested since enqueue.
     evictions: HashMap<String, Eviction>,
-    // Present until project deletion is acknowledged: newer snapshots must
-    // incorporate its outcome instead of writing the old project list.
     catalog_save_after_delete: Option<bool>,
     catalog_save_serial: Arc<std::sync::atomic::AtomicU64>,
     draft_retry_secs: u64,
@@ -289,7 +281,7 @@ pub struct App {
     pending_selection: Option<Selection>,
     switching_session: bool,
     sending_message: bool,
-    send_after_import: Option<String>, // Session ID, including the provisional new-session ID.
+    send_after_import: Option<String>,
     closing: bool,
     close_requested: bool,
     submissions: HashMap<String, (UserMessage, String)>,
@@ -861,7 +853,6 @@ impl App {
     fn git_info(&self) -> Option<&crate::git::Info> {
         self.git.get(&self.current()?.project)
     }
-    // Only run after deletion: don't scan the library on a scroll or timer tick.
     fn prune_deleted_views(&mut self) {
         let ids: HashSet<_> = self.sessions.iter().map(|s| &s.id).collect();
         self.sidebar_keys.retain(|id, _| ids.contains(id));
@@ -888,8 +879,6 @@ impl App {
             return Task::none();
         };
         let path = session.project.clone();
-        // A slow capture must not overlap another for the same project, but
-        // must not delay a newly selected project's initial refresh either.
         if !self.git_pending.insert(path.clone()) {
             return Task::none();
         }
@@ -970,7 +959,6 @@ impl App {
                 );
             }
             self.active_questionnaire = active;
-            // The composer and questionnaire share one visible draft at a time.
             self.spellcheck.draft.clear();
         }
     }
@@ -990,7 +978,6 @@ impl App {
         self.catalog_revision = revision;
         self.child_statuses = h.child_statuses();
         self.sessions = h.summaries();
-        // Sort the shared handles outside the harness lock.
         self.sessions
             .sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
         if !self.questionnaires.is_empty() {
@@ -1012,15 +999,12 @@ impl App {
     }
 
     fn refresh(&mut self) -> bool {
-        // Harness changes and committed session switches both pass through here.
         self.sync_notifications();
         let Some(h) = self.harness.clone() else {
             return false;
         };
         self.refresh_catalog(&h);
-        // Resolve the active editor after catalog refresh prunes closed requests.
         self.sync_questionnaires();
-        // Keep the outgoing view mounted until Selected commits the destination.
         if self.switching_session {
             return false;
         }
@@ -1065,19 +1049,14 @@ impl App {
             self.message_heights.clear();
             self.chat_selection.borrow_mut().clear();
             self.view_epoch = self.view_epoch.wrapping_add(1);
-            // Size the first inner text window for the actual pane, not the
-            // default viewport used before the first redraw.
             let viewport = self.transcript.viewport;
             self.transcript = crate::virtual_list::List::with_overscan(CHAT_OVERSCAN);
             self.transcript.viewport = viewport;
             self.activity = activity::Projection::default();
         }
-        // The history diff skips shared subtrees.
         let empty = orbit_core::history::History::default();
         let old = previous.map_or(&empty, |session| &session.entries);
         for (index, entry) in old.changes(&snapshot.entries) {
-            // Markdown can reparse earlier blocks while streaming. Do not keep
-            // stale byte/block positions when a selected entry changes.
             self.chat_selection.borrow_mut().invalidate_entry(index);
             let Some(entry) = entry else {
                 continue;
@@ -1134,8 +1113,6 @@ impl App {
         if let Some(bookmark) = bookmark
             && let Some(pos) = self.transcript.position(bookmark.row)
         {
-            // The rest of the rebuilt index uses estimates. Seed the actual
-            // row height before seeking, so even a deep offset stays in its row.
             self.transcript.measure(bookmark.row, bookmark.height);
             self.transcript.offset = self.transcript.prefix(pos) + bookmark.inside;
             if let Some((id, heights)) = bookmark.message {
@@ -1241,8 +1218,6 @@ impl App {
         self.find = None;
         self.file_completion.dismiss();
         let settings = self.catalog.settings.clone();
-        // A queued autosave can still fail. Keep the current draft until selection
-        // succeeds, cancel any superseded autosave, and flush once at foreground priority.
         let draft = self
             .selected
             .as_ref()
@@ -1317,11 +1292,9 @@ impl App {
                         }
                         mark("shared draft");
                         if let (Some(source), Some(entry)) = (id, fork_entry) {
-                            // Create last: a failed switch must never leave a hidden duplicate fork.
                             let fork = h.fork(source, &entry, &settings)?;
                             return Ok((Selection::Session(fork), None));
                         }
-                        // Reconcile last so a later selection error cannot suppress the notice after recovery.
                         let replaced = match id {
                             Some(id) => h.reconcile_model(id, &settings)?,
                             None => None,
@@ -1402,7 +1375,6 @@ impl App {
     }
     fn stop_agent(&mut self, id: String) {
         if let Some(h) = self.harness.clone() {
-            // Queue behind earlier actions on this family, never an unrelated filing wait.
             self.tasks
                 .push(self.io.run_in([Lane::Family(h.family_id(&id))], move || {
                     h.stop(&id);
@@ -1428,7 +1400,6 @@ impl App {
         }
     }
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        // Frame delivery does not change session, panel or import ownership.
         if matches!(
             message,
             Message::Tick
@@ -1539,7 +1510,6 @@ impl App {
                     "Pending send cancelled. Review the draft and press Enter to send.",
                 );
             } else if !self.composer_importing() {
-                // Dispatch before another edit or selection can overtake the import.
                 let owner = self.send_after_import.take().expect("waiting send");
                 self.send(owner);
             }
@@ -1917,8 +1887,6 @@ impl App {
                             }
                         }
                         self.new_draft_dirty = false;
-                        // Cleanup may wait for other turns. Queue it only once the
-                        // destination is ready; failed loads keep the old chat resident.
                         self.release_inactive_sessions();
                         #[cfg(any(test, feature = "staged-capture"))]
                         {
@@ -2068,8 +2036,6 @@ impl App {
                             }
                             self.file_completion.edited(&self.editor);
                             self.attachments.clear();
-                            // A local action did not pass through submission acceptance,
-                            // which normally clears the persisted draft.
                             self.draft_dirty = text.text == crate::file_completion::COMPACT;
                             if self.draft_dirty {
                                 self.save_draft();
@@ -2338,7 +2304,6 @@ impl App {
                     }
                     if let Some(resolution) = update.resolution {
                         let Some(session) = draft.owner.clone() else {
-                            // A staged panel has no stored request to resolve.
                             #[cfg(any(test, feature = "staged-capture"))]
                             {
                                 self.staged_questionnaire = None;
@@ -2474,8 +2439,6 @@ impl App {
                         if !self.histories.active.replay(&mut self.editor, direction) {
                             return Task::none();
                         }
-                        // The edit may be far from the current caret, and may span
-                        // multiple ranges (e.g. indent). Recheck the restored text.
                         Some(spellcheck::Recheck::default())
                     }
                     _ => unreachable!("editor message"),
@@ -2491,8 +2454,6 @@ impl App {
                 }
             }
             Message::ComposerEnter(owner) => {
-                // Widget events may be batched: resolve the intent against the
-                // draft *after* processing earlier edits, not against the last view.
                 if self.current().is_some_and(|s| s.id == owner)
                     && self.composer_available()
                     && let Some(action) = self.file_completion.enter()
@@ -2834,7 +2795,6 @@ impl App {
                     self.historical_runs.insert(id, run);
                     self.view_epoch = self.view_epoch.wrapping_add(1);
                 }
-                // Re-evaluate the current viewport, not the viewport that requested the read.
                 self.prepare_visible();
             }
             Message::TogglePrompt(id) => {
@@ -2843,8 +2803,6 @@ impl App {
                     find.reveal = None;
                 }
                 if self.details.prompts.remove(&id) {
-                    // If the top of the prompt is offscreen, keep the collapsed
-                    // preview in view rather than jumping into later messages.
                     if let Some(index) = self.current().and_then(|s| s.entries.index_of(&id))
                         && let Some(pos) = self.transcript.position(ActivityRole::Entry.at(index))
                         && self.transcript.prefix(pos) < self.transcript.offset
@@ -2852,7 +2810,6 @@ impl App {
                         return self.jump_to_prompt(&id);
                     }
                 } else {
-                    // Read on from the preview instead of following the new bottom.
                     self.auto_scroll = false;
                     self.details.prompts.insert(id);
                 }
@@ -2932,11 +2889,6 @@ impl App {
                 if epoch != self.view_epoch {
                     return Task::none();
                 }
-                // Shrinking content (for example, removing the Working row) can move
-                // the bottom toward a paused reader. Only resume following if
-                // the reader moved toward it, not just because it got closer.
-                // Bookmark restoration and row measurements already set the
-                // indexed offset before asking the widget to correct its scroll.
                 let offset = (view.offset - CHAT_VERTICAL_PADDING).max(0.);
                 let toward_tail = self.chat_scroll.is_none_or(|(last_epoch, old)| {
                     last_epoch == epoch
@@ -2951,12 +2903,8 @@ impl App {
                 self.chat_scroll = Some((epoch, view));
                 let at_bottom =
                     view.offset + view.height >= view.content_height - CHAT_FOLLOW_DISTANCE;
-                // Composer growth can leave the old absolute offset above the
-                // new bottom without the reader having scrolled away.
                 let follow_resize =
                     self.auto_scroll && (view.height < self.transcript.viewport || grew_below);
-                // A jump to a recent prompt can be clamped to the bottom. That
-                // geometry report isn't a request to follow a growing reply.
                 self.hold_prompt_at_bottom &= at_bottom && !self.auto_scroll;
                 self.auto_scroll = follow_resize
                     || (at_bottom
@@ -2978,9 +2926,6 @@ impl App {
                 {
                     return Task::none();
                 }
-                // Scroll is delivered before the row's measurement. A jump past
-                // the old estimated extent can already have evicted this body;
-                // its actual outer height and sampled item heights still count.
                 let inner = if let Some(markdown) = self.markdown.get_mut(&source.id)
                     && let Some(window) = &mut markdown.window
                 {
@@ -3303,7 +3248,6 @@ impl App {
             }
             Message::Evicted(id, result) => {
                 let recheck = self.evictions.remove(&id).is_some_and(|e| e.recheck);
-                // It may have been reloaded and left again before this acknowledgement.
                 if recheck
                     && result.is_ok()
                     && !self.io_busy
@@ -3553,7 +3497,6 @@ impl App {
         if let Some(h) = &self.harness {
             let h = h.clone();
             return self.io.barrier_catalog(move |writer| {
-                // Ordered after earlier jobs: no queued Send can start behind this barrier.
                 h.stop_all();
                 let result = (|| {
                     let rt = tokio::runtime::Handle::current();
@@ -3580,8 +3523,6 @@ impl App {
                             else {
                                 break;
                             };
-                            // Recheck periodically in case a command finished and dropped its
-                            // pending-status guard after its last notification was emitted.
                             match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
                                 Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                                     continue;
@@ -3665,7 +3606,6 @@ impl App {
                 .push(iced::time::every(Duration::from_secs(60)).map(|_| Message::AgeTick));
             subscriptions
                 .push(iced::time::every(Duration::from_secs(3600)).map(|_| Message::PruneActivity));
-            // Only the selected turn and mounted Working rows use the activity clock.
             if running
                 || mounted_rows
                     .iter()
@@ -3694,8 +3634,6 @@ impl App {
             } else {
                 GIT_POLL_INTERVAL
             };
-            // Short turns can change the interval repeatedly. Anchor the deadline
-            // to the last capture so a mode change never restarts the countdown.
             subscriptions.push(Subscription::run_with(
                 self.last_git_poll + interval,
                 |&due| {
@@ -3825,7 +3763,6 @@ impl App {
         if let Some(view) = geometry
             && view.content_height > view.height
         {
-            // Leave the panel divider's overlapping resize handle fully usable.
             let inset = if self.right_panel.is_some() {
                 DIVIDER_OVERLAP
             } else {
@@ -3912,10 +3849,6 @@ impl App {
         .height(Fill)
         .width(RAIL_WIDTH)
         .style(surface);
-        // Keep the main UI at the same tree position when popups open/close,
-        // otherwise iced discards its scroll offsets and other widget state.
-        // The rail also needs a stable tree position: an exit may finish between
-        // pressing and releasing a shortcut to reopen the panel.
         let layers = stack![row![body, rail], self.resize_handles()];
         if let Some(modal) = &self.modal {
             let shade = mouse_area(container(space().width(Fill).height(Fill)).style(move |_| {
@@ -4066,7 +3999,6 @@ impl App {
             let inset = self.chat_inset();
             let width = (center - 2. * inset).min(self.catalog.settings.chat_width);
             let menu_width = 480_f32.min(self.window_width - 16.);
-            // Follow the toolbar chip, shifting left only if needed to keep all choices on screen.
             let x = (left + (center - width) / 2. + TOOLBAR_INSET)
                 .min(self.window_width - menu_width - 8.);
             let positioned = column![
@@ -4123,7 +4055,6 @@ impl App {
                 |index| Message::RemoveAttachment(index, self.attachment_epoch),
             )
         };
-        // Float the tiles over history, but let the final message scroll fully above them.
         let clearance = if strip.is_some() {
             crate::image_view::ATTACHMENT_SIDE + ATTACHMENT_GAP
         } else {
@@ -4153,8 +4084,6 @@ impl App {
                 TranscriptKey::Top,
                 space().height(self.transcript.prefix(range.start)).into(),
             )];
-            // Attach the marker to the last projected inherited row. The same
-            // resize sensor accounts for it when groups expand or rows reflow.
             let boundary = session.origin.as_ref().map(|o| {
                 self.transcript
                     .order
@@ -4167,9 +4096,6 @@ impl App {
             }
             for (position, &projected) in range.clone().zip(&self.transcript.order[range.clone()]) {
                 let entry = &session.entries[projected.source()];
-                // Resize-only sensors measure every mounted row, even outside the
-                // viewport. Adding on_show would gate measurements on visibility,
-                // mixing real scroll offsets with stale height estimates.
                 let content = self.message_row(session, entry, projected);
                 let content: Element<'_, Message> = match (&session.origin, boundary) {
                     (Some(o), Some(0)) if position == 0 => {
@@ -4254,7 +4180,6 @@ impl App {
                 .height(Fill)
                 .into()
         };
-        // Stable layers preserve transcript scroll and Find focus as attachments change.
         let attachments = container(self.chat_lane(column(strip), 0.)).align_bottom(Fill);
         let mut chat = stack![chat, attachments].width(Fill).height(Fill);
         if let Some(find) = &self.find {
@@ -4335,7 +4260,6 @@ impl App {
                     tooltip::Position::Bottom,
                 )
                 .style(card);
-                // Equal side widths keep the title at the actual header center.
                 let side_width = if compact { 60. } else { 170. };
                 row![
                     container(back).width(side_width),
@@ -4482,7 +4406,6 @@ impl Drop for App {
         }
     }
 }
-/// Format token counts with at most three digits, rounding half up.
 fn compact_tokens(tokens: u64) -> String {
     const SUFFIXES: [&str; 7] = ["", "k", "M", "B", "T", "Q", "Qi"];
     if tokens < 1000 {
@@ -4500,7 +4423,6 @@ fn compact_tokens(tokens: u64) -> String {
         10..=99 => 1,
         _ => 0,
     };
-    // Integer arithmetic preserves exact rounding even for large u64 counts.
     let step = scale / 10_u64.pow(decimals);
     let mut rounded = tokens / step + u64::from(tokens % step >= step / 2);
     if rounded == 1000 {
@@ -4523,7 +4445,6 @@ fn compact_tokens(tokens: u64) -> String {
         )
     }
 }
-// Match ellipsized_text, including font fallback for non-ASCII labels.
 fn text_width(value: &str, size: f32) -> f32 {
     use iced::advanced::text::{Paragraph, Renderer};
     <iced::Renderer as Renderer>::Paragraph::with_text(iced::advanced::Text {
@@ -4661,7 +4582,6 @@ fn project_initials(name: &str) -> String {
 }
 
 fn project_color(path: &Path) -> Color {
-    // Fixed FNV-1a keeps the same path's color stable across runs.
     let hash = path
         .as_os_str()
         .as_encoded_bytes()
@@ -4690,7 +4610,6 @@ enum LinkDestination {
     File(PathBuf, preview::Mode),
 }
 
-/// Resolve Markdown destinations without letting arbitrary URI schemes reach xdg-open.
 fn link_destination(
     destination: &str,
     workspace: Option<&Path>,
@@ -4757,8 +4676,6 @@ async fn open_external(destination: OsString) -> Result<(), String> {
         "Open {} manually, or check its default application with xdg-open.",
         destination.to_string_lossy()
     );
-    // Some desktop openers stay alive until the document is closed. Wait
-    // asynchronously so exiting Orbit drops the wait, not the external app.
     let status = tokio::process::Command::new("xdg-open")
         .arg(destination)
         .status()
@@ -4784,8 +4701,6 @@ fn effort_name(effort: &str) -> &'static str {
     }
 }
 
-// Keep in-flight requests and the time of the last poll across focus changes.
-// Recreating subscriptions on every switch would issue extra Git/API requests.
 #[derive(Clone)]
 struct WindowFocus(Arc<tokio::sync::watch::Sender<bool>>);
 
@@ -4825,7 +4740,7 @@ impl std::hash::Hash for Updates {
 }
 fn updates(data: &Updates) -> iced::futures::stream::BoxStream<'static, Message> {
     let mut changes = data.0.subscribe();
-    changes.mark_changed(); // Covers mutations before the subscription was installed.
+    changes.mark_changed();
     Box::pin(iced::stream::channel(
         1,
         async move |mut output: iced::futures::channel::mpsc::Sender<Message>| {
@@ -4834,8 +4749,6 @@ fn updates(data: &Updates) -> iced::futures::stream::BoxStream<'static, Message>
                 if output.send(Message::Changed).await.is_err() {
                     break;
                 }
-                // Coalesce rapid streaming bursts after emitting the leading update
-                // so the first change has zero artificial delay.
                 tokio::time::sleep(Duration::from_millis(32)).await;
             }
         },
@@ -4941,7 +4854,6 @@ fn tool_reference(id: &str, parent: Option<&str>) -> String {
     }
 }
 
-// Filter before producing application messages: even a no-op update rebuilds the UI.
 fn window_events() -> Subscription<Message> {
     iced::event::listen_with(|event, _, _| match event {
         iced::Event::Keyboard(keyboard::Event::KeyPressed { .. })

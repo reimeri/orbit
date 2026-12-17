@@ -1,10 +1,9 @@
 --- a/src/text/editor.rs
 +++ b/src/text/editor.rs
-@@ -136,6 +136,71 @@
+@@ -136,6 +136,68 @@
      }
  }
  
-+// Soft tabs are fixed-width edits, independent of the display width of a literal tab.
 +fn indent(editor: &mut cosmic_text::Editor<'_>, increase: bool) {
 +    use cosmic_text::{Cursor, Selection};
 +
@@ -18,8 +17,6 @@
 +        return;
 +    }
 +
-+    // A range ending at the next line's start does not touch its text.
-+    // A native line selection, however, includes the entire final line even if empty.
 +    let exclude_end = end.line > start.line && end.index == 0
 +        && !matches!(selection, Selection::Line(_));
 +    for line in start.line..=end.line - usize::from(exclude_end) {
@@ -72,7 +69,7 @@
  impl editor::Editor for Editor {
      type Font = Font;
  
-@@ -472,18 +537,8 @@
+@@ -472,18 +534,8 @@
                          Edit::Paste(text) => {
                              editor.insert_string(&text, None);
                          }

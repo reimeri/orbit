@@ -138,7 +138,6 @@ impl App {
     }
     pub(super) fn composer_edited(&mut self, change: spellcheck::Recheck) {
         self.imports.selection_epoch += 1;
-        // A pending clipboard import can complete behind a questionnaire.
         if self.active_questionnaire.is_none() {
             self.spellcheck.draft.update(&self.editor, Some(change));
         }
@@ -262,8 +261,6 @@ impl App {
         }
         let submission = submission.1.clone();
         let queued = orbit_core::send_trace::queued();
-        // Cancel any superseded draft autosave queued on this lane so Send
-        // does not pay for a throwaway draft write it immediately clears.
         if let Some(save) = self.saving_session_drafts.get(&id) {
             save.cancel.store(true, Ordering::Release);
         }
@@ -317,8 +314,6 @@ impl App {
                     && self.file_completion.is_open()
                     && event.key == keyboard::Key::Named(keyboard::key::Named::Escape)
                 {
-                    // Let the central handler dismiss the picker without the
-                    // native Unfocus binding taking focus away from the composer.
                     return None;
                 }
                 self.file_completion_enabled()

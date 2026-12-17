@@ -1,4 +1,3 @@
-//! Resolve click positions and track active drags at the root, in window coordinates.
 use crate::ui::Message;
 use iced::{
     Element, Event, Length, Rectangle, Size, Vector,
@@ -10,8 +9,6 @@ use iced::{
 };
 use std::cell::Cell;
 
-/// Place below a popup in a stack to dismiss it without consuming outside input.
-/// The popup must block input within its own bounds (for example with `opaque`).
 pub fn dismiss_layer(message: Message) -> Element<'static, Message> {
     Element::new(DismissLayer(message))
 }
@@ -69,7 +66,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for DismissLayer {
     }
 }
 
-/// Requests from widgets, resolved at the root before reaching the application.
 #[derive(Clone, Debug)]
 pub enum Press {
     Resize(bool),
@@ -87,8 +83,6 @@ pub struct ProjectSource {
     pub name: Option<Rectangle>,
 }
 
-// Resolve the two anchors in the very layout that produced the click, before
-// async draft selection can replace the picker or change its scroll offset.
 struct ProjectBounds {
     badge: Id,
     name: Id,
@@ -117,8 +111,6 @@ impl Operation for ProjectBounds {
     }
 
     fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
-        // Leave clipped items in the fading picker: lifting them into the
-        // overlay would abruptly reveal the part outside the scroll viewport.
         let visible = || {
             let rect = bounds - self.scroll;
             rect.is_within(&self.viewport).then_some(rect)
@@ -219,8 +211,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerInput<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        // An open footer picker blocks typing/submission in the editor underneath.
-        // The window subscription handles Escape; other picker keystrokes are ignored.
         if self.capture_keyboard
             && matches!(
                 event,
@@ -232,8 +222,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerInput<'_> {
             shell.capture_event();
             return;
         }
-        // Chat selection owns Copy ahead of the composer, which can still have
-        // keyboard focus. Any new click/keyboard navigation returns ownership.
         if let Event::Keyboard(keyboard::Event::KeyPressed {
             key,
             physical_key,
@@ -303,7 +291,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerInput<'_> {
             &mut child_shell,
             viewport,
         );
-        // Shell::merge takes an Fn, but a layout query needs mutable widget access.
         let root = std::cell::RefCell::new((&mut self.content, &mut tree.children[0]));
         shell.merge(child_shell, |message| match message {
             Message::OpenImage(target, Some(mut source)) => {
@@ -312,8 +299,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerInput<'_> {
                 Message::OpenImage(target, Some(source))
             }
             Message::Press(press) => {
-                // MouseArea only emits press requests while the pointer is over it.
-                // Read the root cursor: descendants of Scrollable see translated coordinates.
                 let position = match event {
                     Event::Touch(touch::Event::FingerPressed { position, .. }) => *position,
                     _ => cursor.position().expect("press has a cursor position"),
@@ -367,8 +352,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerInput<'_> {
         ) {
             self.selection.borrow_mut().dragging = false;
         }
-        // Widget-local state changes during the press event, before the next event
-        // in the same batch. No subscription installation race or idle motion messages.
         if let Some(drag) = state.dragging.get() {
             match (drag, event) {
                 (_, Event::Window(iced::window::Event::Unfocused)) => state.dragging.set(None),
@@ -566,8 +549,6 @@ mod tests {
             }
         ));
 
-        // No app update/subscription refresh between press and motion. This
-        // exercises event forwarding; Iced supplies one cursor snapshot per batch.
         ui.update(
             &[
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
@@ -585,7 +566,6 @@ mod tests {
         );
         messages.clear();
 
-        // A normal application rebuild must preserve the widget's active drag.
         let mut ui = UserInterface::build(divider(), bounds, ui.into_cache(), &mut renderer);
         ui.update(
             &[
@@ -612,7 +592,6 @@ mod tests {
         );
         messages.clear();
 
-        // Touch resize must track only the initiating finger and stop after FingerLifted.
         let finger = touch::Finger(1);
         let other = touch::Finger(2);
         ui.update(

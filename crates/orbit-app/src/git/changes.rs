@@ -1,4 +1,3 @@
-//! The optional per-file projection of the same HEAD-to-working-tree scan as the footer.
 use super::{FileVersion, local_command};
 use std::{
     collections::BTreeMap,
@@ -59,8 +58,6 @@ impl Files {
             entries: BTreeMap::new(),
         }
     }
-    // With --no-renames, each NUL-delimited raw header has exactly one path.
-    // The numstat records follow the raw records in the same Git invocation.
     pub(super) fn read_status<'a>(&mut self, mut bytes: &'a [u8]) -> Result<&'a [u8], String> {
         while bytes.starts_with(b":") {
             let (header, rest) = cut(bytes)?;
@@ -83,7 +80,6 @@ impl Files {
                     status,
                     added: 0,
                     removed: 0,
-                    // Only a live submodule needs polling without a changed file stamp.
                     gitlink: header.get(8..14) == Some(b"160000"),
                     stamp,
                 },
@@ -190,8 +186,6 @@ pub async fn patch(root: &Path, base: &str, path: &Path, file: &File) -> anyhow:
         .prefix("orbit-diff-")
         .suffix(".patch")
         .tempfile_in("/tmp")?;
-    // Recreated means Git lists both a tracked deletion and an untracked
-    // addition for this path. Append both to the same review.
     let parts: &[bool] = match file.status {
         Status::Untracked => &[true],
         Status::Recreated => &[false, true],
@@ -232,8 +226,6 @@ pub async fn patch(root: &Path, base: &str, path: &Path, file: &File) -> anyhow:
             cmd.args(["--no-index", "--", "/dev/null", "-"])
                 .stdin(input);
         } else {
-            // Literal pathspecs also match descendants. With a file/directory
-            // replacement those are additions when this row is a deletion, or vice versa.
             match file.status {
                 Status::Deleted | Status::Recreated => {
                     cmd.arg("--diff-filter=D").arg(base);
@@ -413,8 +405,6 @@ fn parse(diff: &str) -> anyhow::Result<Patch> {
             meta.push(line.to_owned())
         }
     }
-    // Pair removed/added lines sequentially within each contiguous change block
-    // so multi-line replacements highlight every corresponding line.
     let mut i = 0;
     while i < rows.len() {
         let rem_start = i;

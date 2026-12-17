@@ -21,7 +21,12 @@ test-quickjs-memory:
 fmt:
     cargo fmt --all
 
-lint:
+# Check source comments against the ratchet.
+lint-comments base="HEAD":
+    python3 -B scripts/test_lint_comments.py
+    python3 scripts/lint_comments.py "{{base}}"
+
+lint: lint-comments
     cargo fmt --all --check
     cargo clippy --locked --workspace --all-targets -- -D warnings
 

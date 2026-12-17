@@ -1,4 +1,3 @@
-//! Find indexes logical display blocks, never widget trees or provider context.
 use crate::{chat_selection::Position, message_window::visit_leaves};
 use iced::widget::markdown::{self, Item};
 use im::Vector;
@@ -17,8 +16,6 @@ pub struct Hit {
     pub end: usize,
 }
 
-// Immutable match arrays per matching block: a growing reply can share every
-// completed block, even if a common query matched millions of times.
 #[derive(Clone, Debug)]
 struct Block {
     ordinal: usize,
@@ -71,7 +68,6 @@ impl Matches {
 #[derive(Default, Debug, Clone)]
 struct Row {
     hits: Arc<Matches>,
-    // Exclusive cumulative ordinal, for logarithmic navigation.
     end: usize,
 }
 
@@ -99,8 +95,6 @@ impl Results {
             hit,
         )
     }
-    /// First visible occurrence, otherwise the closest in transcript order.
-    /// Compare only the two neighbors; never wrap around the ends of history.
     pub fn nearest(&self, first: Position, last: Position) -> Option<usize> {
         if self.len() == 0 {
             return None;
@@ -124,8 +118,6 @@ impl Results {
             return Some(next - 1);
         }
         let after = self.at(next).0;
-        // Logical distances: compare messages, then blocks within one message,
-        // then bytes within one block. Prefer forward on an equal distance.
         let gap = |a: Position, b: Position| {
             if a.entry != b.entry {
                 (a.entry.abs_diff(b.entry), 0, 0)
@@ -149,8 +141,6 @@ impl Results {
     }
 }
 
-// Historical replies keep only plain logical blocks. The streaming tail also
-// retains one incremental parser and its top-level item -> block offsets.
 #[derive(Default)]
 pub struct Index {
     blocks: HashMap<usize, (Arc<Entry>, Vec<String>)>,
@@ -158,7 +148,6 @@ pub struct Index {
     matcher: Option<(String, Regex)>,
 }
 
-// Prefix block offsets in the parser's top-level item order.
 struct Tail {
     index: usize,
     parsed: markdown::Content,
@@ -266,8 +255,6 @@ impl Index {
         let mut rows = previous.map_or_else(Vector::new, |p| p.rows.clone());
         let empty = History::default();
         let old = previous.map_or(&empty, |p| &p.source);
-        // The persistent history diff skips shared subtrees. Most streaming
-        // frames only replace the tail row and its cumulative count.
         let mut first = rows.len();
         for (i, entry) in old.changes(&source) {
             if cancel.is_cancelled() {
@@ -493,7 +480,6 @@ mod tests {
         assert_eq!(resolved.len(), 3);
         assert_eq!((resolved.at(1).1.block, resolved.at(1).1.start), (1, 0));
 
-        // Passing previous results from an older query must not retain stale hits.
         let changed_query = index
             .search(entries, Some(&resolved), "first", &cancel)
             .unwrap()

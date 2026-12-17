@@ -68,7 +68,6 @@ async fn formatted_tool_copy_and_raw_disclosure_survive_viewport_eviction() {
             );
         }
         assert_eq!(entry_text(&app, 0).contains("outer-call"), raw);
-        // Evict the rendered tool cache: Copy must reconstruct the same document.
         app.transcript.viewport = 1.;
         app.transcript.measure(ActivityRole::Entry.at(1), 2000.);
         app.transcript.end();
@@ -259,7 +258,6 @@ async fn reasoning_drop_details_are_visible_and_copyable_only_when_expanded() {
         .unwrap();
     dispatch(&mut app, Message::Changed).await;
 
-    // Select across the entire notice: hidden detail must not leak into a copy.
     for expanded in [false, true, false] {
         let visible = chat_text(&app);
         assert!(visible.contains(summary));

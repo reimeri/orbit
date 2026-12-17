@@ -1,6 +1,6 @@
 --- a/src/text_editor.rs
 +++ b/src/text_editor.rs
-@@ -656,33 +656,38 @@
+@@ -656,33 +656,36 @@
          let limits = limits
              .width(self.width)
              .height(self.height)
@@ -52,8 +52,6 @@
 +            return layout::Node::new(limits.max());
 +        }
 +
-+        // Include padding before resolving the outer height. Measuring a
-+        // partially visible row can yield more than the viewport height.
 +        let height = internal.editor.min_bounds().height.max(self.min_height)
 +            + self.padding.y();
 +        let limits = limits.height(height);

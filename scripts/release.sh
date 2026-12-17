@@ -19,7 +19,6 @@ if [[ -n $remote_tag ]] || git show-ref --verify --quiet "refs/tags/$tag"; then
     exit 1
 fi
 
-# Use the exact requested SemVer; don't inherit build metadata from the old release.
 nix develop --command cargo set-version --workspace --metadata '' -- "$version"
 git diff HEAD -- Cargo.toml Cargo.lock
 nix develop --command just verify

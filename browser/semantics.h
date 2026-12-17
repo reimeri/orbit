@@ -1,5 +1,3 @@
-// Private, per-tab CDP client. There is no debugging port or caller-supplied
-// protocol method. Every continuation rechecks the request's control lease.
 class Semantics final : public CefDevToolsMessageObserver {
   using Ticket = uint64_t;
   using Clock = std::chrono::steady_clock;
@@ -18,7 +16,7 @@ class Semantics final : public CefDevToolsMessageObserver {
   struct Call {
     Ticket ticket;
     std::function<void(const Json &)> next;
-    uint64_t ax_doc = 0; // nonzero => offload full AX tree parsing off TID_UI
+    uint64_t ax_doc = 0;
   };
   B browser;
   CefRefPtr<CefRegistration> observer;
@@ -36,7 +34,6 @@ class Semantics final : public CefDevToolsMessageObserver {
 
   void call(Ticket t, const char *method, Json params,
             std::function<void(const Json &)> next = {}, uint64_t ax_doc = 0) {
-    // Count submitted calls until Chromium replies, even after cancellation.
     if (calls.size() >= 16)
       throw std::runtime_error(
           "Browser inspection busy; retry after pending calls finish");
@@ -59,7 +56,6 @@ class Semantics final : public CefDevToolsMessageObserver {
     bool objects = it->second.objects;
     requests.erase(it);
     if (objects && attached) {
-      // Release transient DOM handles even if a later step was cancelled.
       auto wire = Json{{"id", ++serial},
                        {"method", "Runtime.releaseObjectGroup"},
                        {"params", {{"objectGroup", std::to_string(t)}}}}
@@ -99,8 +95,6 @@ class Semantics final : public CefDevToolsMessageObserver {
     }
     return true;
   }
-  // One timer per tab, not a timeout task per (possibly already cancelled)
-  // wait.
   void schedule() {
     if (ticking)
       return;
@@ -154,9 +148,6 @@ class Semantics final : public CefDevToolsMessageObserver {
         std::make_shared<Evaluation>(r.args.at("file").get<std::string>());
     r.objects = true;
     r.dispatched = true;
-    // CDP defaults to the inspected main frame's page world. No console API,
-    // user activation, CSP bypass, caller-selected CDP method, or debugger
-    // port.
     call(t, "Runtime.evaluate",
          {{"expression",
            "(\n" + r.args.at("expression").get<std::string>() + "\n)"},
@@ -190,9 +181,6 @@ class Semantics final : public CefDevToolsMessageObserver {
   }
   void evaluation_response(Ticket t, int id, bool success, const char *p,
                            size_t size) {
-    // CEF owns p only during the callback. Copy once; keep this call counted
-    // while decoding and spooling, even if cancelled. Only one step per
-    // request is in flight, so the decoder is never accessed concurrently.
     if (size > Evaluation::budget) {
       finish(t, {{"error", "Inspector response exceeds the evaluation byte budget; return a smaller projection"}});
       return;
@@ -235,8 +223,6 @@ class Semantics final : public CefDevToolsMessageObserver {
     AxOutcome out;
     try {
       Json tree = Json::parse(bytes);
-      // getFullAXTree defaults to the main frame. Walk child IDs (not wire
-      // order) to preserve hierarchy and exclude editable values/iframe trees.
       const auto &nodes = tree.at("nodes");
       std::map<std::string, const Json *> index;
       std::vector<std::pair<const Json *, int>> stack;
@@ -245,9 +231,6 @@ class Semantics final : public CefDevToolsMessageObserver {
         if (!node.contains("parentId"))
           stack.emplace_back(&node, 0);
       }
-      // Chromium can compute a control's name from another field's value.
-      // Mark label containers that enclose fields. A normal wrapping label
-      // for the field itself remains usable; an embedded *other* value is not.
       std::map<int, int> fields;
       std::set<int> known;
       for (const auto &n : nodes) {
@@ -460,8 +443,6 @@ class Semantics final : public CefDevToolsMessageObserver {
         [this, t](const Json &resolved) {
           auto &r = requests.at(t);
           bool fill = r.args.at("op") == "fill";
-          // Both checks and effects run synchronously on the resolved node,
-          // never on a CSS selector, screen coordinate, or subsequently focused field.
           static constexpr auto act = R"JS(function(fill,text) {
             if (!(this instanceof Element) || !this.isConnected || this.ownerDocument !== document)
               return "Stale element reference; inspect again";

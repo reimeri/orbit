@@ -1,4 +1,3 @@
-//! The track spans the window; its thumb represents the smaller transcript viewport.
 use super::Message;
 use crate::{scrollbar, theme, transcript_viewport::Geometry};
 use iced::{
@@ -57,7 +56,6 @@ impl Rail {
 
 #[derive(Default)]
 struct State {
-    // Mouse (None) or owning finger, and fraction down the thumb.
     grab: Option<(Option<touch::Finger>, f32)>,
     shift: bool,
     hovered: bool,
@@ -150,8 +148,6 @@ impl Widget<Message, Theme, iced::Renderer> for Rail {
                     !(self.view.top..self.view.top + self.view.height).contains(&p.y)
                 }) =>
             {
-                // Let iced handle the wheel over the transcript. In the extension,
-                // match its line speed and Shift-axis handling; pixels are unscaled.
                 let dy = match delta {
                     mouse::ScrollDelta::Lines { x, y } => -60. * if state.shift { x } else { y },
                     mouse::ScrollDelta::Pixels { y, .. } => -y,

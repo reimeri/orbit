@@ -1,4 +1,3 @@
-//! Codex Persistent uses a local turn budget and interruptible clock, not a hosted tool.
 use super::*;
 use crate::{media::Output, models::PERSISTENT, project_guidance::Fragment};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -21,8 +20,6 @@ impl Session {
         if self.effort != PERSISTENT {
             self.persistent_deadline = None;
         } else if !self.pending_submissions.is_empty() || self.persistent_deadline.is_none() {
-            // A new user turn or child assignment gets a fresh budget. Steering,
-            // retries, compaction and automatic wakeups do not.
             self.persistent_deadline = Some(now + TimeDelta::hours(24));
         }
     }

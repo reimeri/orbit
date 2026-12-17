@@ -1,5 +1,3 @@
-//! A virtual prompt navigator. Hover requests a redraw, not an application
-//! update: no transcript layout or per-prompt widgets are needed.
 use super::Message;
 use crate::theme;
 use iced::{
@@ -42,7 +40,6 @@ struct Rail<'a> {
 
 struct State {
     session: String,
-    // Fractional slots accumulate high-resolution trackpad input.
     offset: f64,
     slots: usize,
     pane_height: f32,
@@ -59,7 +56,6 @@ struct Preview {
 
 impl Preview {
     fn new(source: Arc<Entry>, renderer: &iced::Renderer) -> Self {
-        // Bound both copying and shaping, even for a very large single-line prompt.
         let mut chars = source.text.chars();
         let mut label: String = chars
             .by_ref()
@@ -131,8 +127,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Rail<'_> {
         _: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        // Keep the strip centered on the window. Leave symmetric clearance
-        // for notices or the child-session header instead of covering their controls.
         let pane = limits.max();
         let state = tree.state.downcast_mut::<State>();
         state.pane_height = (pane.height - 2. * self.chat_top).max(0.);

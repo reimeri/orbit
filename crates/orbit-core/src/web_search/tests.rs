@@ -188,7 +188,6 @@ async fn http_and_malformed_failures_preserve_details_without_replay() {
     assert!(failure.metadata.details.contains("metadata-only-marker"));
     server.await.unwrap();
 
-    // Truncated responses also keep received bytes only in UI diagnostics.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     web.endpoint = format!("http://{}", listener.local_addr().unwrap());
     let partial = r#"{"output":"incomplete","results":[{"private":"partial-ui-only"}"#;

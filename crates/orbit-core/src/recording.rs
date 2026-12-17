@@ -1,5 +1,3 @@
-//! Inspect immutable local recordings once, off the UI thread. Only the provider
-//! decides whether the destination model receives bytes or a file reference.
 use crate::media::Media;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -9,7 +7,6 @@ use std::{
     process::Command,
 };
 
-// All supported data URL prefixes are 22–23 bytes; base64 comes in groups of four.
 const MAX_AUDIO_BYTES: u64 = ((50 * 1024 * 1024 - 23) / 4) * 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -55,8 +52,6 @@ pub(crate) fn probe_audio(path: &Path, bytes: u64) -> Result<&'static str> {
         bytes <= MAX_AUDIO_BYTES,
         "Audio exceeds the 50 MiB encoded limit. Use a shorter or more compressed clip."
     );
-    // Ogg and WebM can contain video. Do not send an entire video as an
-    // audio data URL; embedded album covers, however, are not video tracks.
     let output = Command::new(executable("timeout"))
         .args(["-s", "KILL", "5s"])
         .arg(executable("ffprobe"))

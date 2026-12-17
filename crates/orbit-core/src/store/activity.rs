@@ -1,4 +1,3 @@
-//! Local response measurements. Deliberately independent of session and project lifetimes.
 use super::{Connection, Session, Store, now};
 use crate::provider::Response;
 use anyhow::Result;
@@ -8,7 +7,6 @@ use std::collections::BTreeMap;
 
 const DAY: u64 = 86_400;
 pub const DAYS: usize = 30;
-// A fall-back clock change can make 30 local dates span more than 30 × 24 hours.
 const RETENTION: u64 = (DAYS as u64 + 1) * DAY;
 
 pub(super) fn initialize(db: &Connection) -> Result<()> {
@@ -51,7 +49,6 @@ impl Sample {
             input: response.usage.input,
             output: response.usage.output,
             cached: response.usage.cached,
-            // Store the request duration in two parts so latency remains separately reportable.
             stream_seconds: (response.request_time
                 - response.first_output_latency.unwrap_or_default())
             .as_secs_f64(),
@@ -103,7 +100,6 @@ pub struct Day {
 pub struct Generation {
     pub model: String,
     pub fast: bool,
-    /// Output tokens from the responses included in the speed median.
     pub generated_tokens: u64,
     pub tokens_per_second: Option<f64>,
     pub latency_seconds: Option<f64>,
@@ -111,9 +107,7 @@ pub struct Generation {
 
 #[derive(Debug)]
 pub struct Summary {
-    /// Rolling 1-, 7-, and 30-day windows, in that order.
     pub tokens: [Tokens; 3],
-    /// Local calendar dates, oldest first and ending today.
     pub days: [Day; DAYS],
     pub generation: Vec<Generation>,
 }
@@ -151,7 +145,6 @@ impl Store {
     }
 
     fn prune_activity_at(&self, at: u64) -> Result<()> {
-        // Most ticks have nothing to delete. Do not claim the single writer.
         if self.read_connection()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM response_activity WHERE completed <= ?1)",
             [at as i64 - RETENTION as i64],
@@ -257,7 +250,6 @@ mod tests {
             .insert(&store.db.foreground())
             .unwrap();
         };
-        // Reads exclude expired rows even before the periodic deletion.
         add(0, "alpha", false, 90, 18, 45, 2., Some(1.));
         add(1, "beta", false, 5, 7, 0, 0., None);
         add(DAY, "alpha", true, 71, 20, 40, 0.5, Some(0.125));
@@ -303,7 +295,6 @@ mod tests {
             ]
         );
         store.prune_activity_at(at).unwrap();
-        // Move the reporting clock back: a filtered-but-not-deleted row would reappear.
         assert!(
             !store
                 .activity_at(at - 2 * DAY, local_date)

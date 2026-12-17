@@ -1,10 +1,8 @@
-//! Offline scene for the marketing screenshot. Commands are transcript data only.
 use super::*;
 
 impl App {
     pub(super) fn stage_marketing_session(&mut self) {
         let workspace = Path::new("/workspace");
-        // The favorite badges spell CO · SM · OS in catalog order.
         for name in ["celestial-observatory", "star-map", "orbital-sketch"] {
             self.catalog.projects.push(Project {
                 path: workspace.join(name),

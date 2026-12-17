@@ -37,7 +37,7 @@
 +        let texture = device.create_texture(&TextureDescriptor {
              label: Some("glyphon atlas"),
              size: Extent3d {
-@@ -138,44 +134,22 @@
+@@ -138,44 +134,18 @@
              dimension: TextureDimension::D2,
              format: self.kind.texture_format(),
 -            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
@@ -81,10 +81,6 @@
 -                },
 -            );
 -        }
-+        // grow() preserves the existing packer coordinates. Copy their pixels
-+        // verbatim, including color glyphs, rather than rasterizing them again.
-+        // Submit now: writes to reused slots in the new atlas must follow this
-+        // copy, not precede it as they could with the caller's pending encoder.
 +        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
 +            label: Some("glyph atlas growth"),
 +        });
@@ -97,7 +93,7 @@
 +        self.texture = texture;
  
          self.texture_view = self.texture.create_view(&TextureViewDescriptor::default());
-@@ -302,11 +276,9 @@
+@@ -302,11 +272,9 @@
          device: &wgpu::Device,
          queue: &wgpu::Queue,
 -        font_system: &mut FontSystem,

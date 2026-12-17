@@ -1,4 +1,3 @@
-//! Diagnostics for reasoning that OpenAI removed from the request, not from local history.
 use super::{Entry, EntryKind, Session};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -9,12 +8,9 @@ pub struct ReasoningDrop {
     pub reason: Option<String>,
 }
 
-/// Scoped to the provider context. Replaying full input may report old drops again.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ReportedDrops {
     ids: im::OrdSet<String>,
-    /// Without IDs we can only recognize increases in the count for a reason.
-    /// The empty key represents an omitted reason.
     anonymous: im::OrdMap<String, usize>,
 }
 

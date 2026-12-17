@@ -1,4 +1,3 @@
-//! Snapshot the Wayland offer at paste time; prepare and publish off the UI thread.
 use anyhow::{Context, Result, ensure};
 use orbit_core::{
     chat_attachment::{AttachedFile, ChatAttachment},
@@ -50,7 +49,6 @@ enum Format {
     File(&'static str),
 }
 
-/// Known clipboard file payloads and their safe on-disk suffixes.
 pub(crate) fn file_extension(essence: &str) -> Option<&'static str> {
     Some(match essence {
         "video/mp4" => "mp4",
@@ -102,8 +100,6 @@ pub(crate) fn file_extension(essence: &str) -> Option<&'static str> {
     })
 }
 
-// Only negotiate representations we can interpret. Arbitrary local files are
-// supported through URI lists; private clipboard protocol tokens aren't files.
 fn preferred(mimes: &[String], files: bool, allow_text: bool) -> Option<(&str, Format)> {
     mimes
         .iter()
@@ -137,8 +133,6 @@ fn preferred(mimes: &[String], files: bool, allow_text: bool) -> Option<(&str, F
 }
 
 impl Clipboard {
-    /// Capture the primary pipe at keypress. Keep the identity of the same offer
-    /// for URI fallback, but do not ask its owner to write a second payload yet.
     pub fn capture(root: Option<PathBuf>, allow_text: bool) -> std::io::Result<Self> {
         use winit::platform::wayland::clipboard_offer;
         let selection = clipboard_offer().and_then(|offer| {
@@ -273,7 +267,6 @@ async fn receive(
     let mut output = tokio::fs::File::from_std(output);
     let mut buffer = vec![0; 64 * 1024];
     loop {
-        // Bound stalls, not the total duration or size of a large video.
         let n = tokio::time::timeout(Duration::from_secs(10), pipe.read(&mut buffer)).await??;
         if n == 0 {
             break;

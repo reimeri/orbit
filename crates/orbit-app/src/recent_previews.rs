@@ -1,4 +1,3 @@
-//! Shared offscreen cache. An entry lives here or in its visible cache, never both.
 use crate::markdown_images::Loaded;
 use iced::widget::image::Handle;
 use std::{
@@ -24,7 +23,6 @@ impl Preview {
 
 #[derive(Default)]
 pub struct RecentPreviews {
-    // Bound metadata and the linear lookup cost even for tiny images.
     entries: VecDeque<Preview>,
     bytes: usize,
 }

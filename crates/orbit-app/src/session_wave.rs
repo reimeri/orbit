@@ -1,4 +1,3 @@
-//! A low-contrast row background. Widget-local motion advances on existing app redraws.
 use std::{
     cell::{Cell, RefCell},
     time::Duration,
@@ -44,7 +43,6 @@ pub fn wave<'a, Message: 'a>(
         Status::Error => colors.danger,
         Status::Unchecked | Status::Idle => return content.into(),
     };
-    // Only the foreground determines the row size and handles input.
     Stack::with_capacity(2)
         .push(content)
         .push_under(Element::new(Wave {
@@ -98,7 +96,6 @@ impl Motion {
         }
     }
 
-    // Only painted time counts when the row freezes or resumes.
     fn present(&self) -> Duration {
         self.displayed.set(self.elapsed);
         self.elapsed
@@ -142,7 +139,6 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Wave {
         _shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        // Reuse existing activity redraws, never drive the window at display rate.
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             tree.state
                 .downcast_mut::<Motion>()
@@ -187,8 +183,6 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Wave {
 }
 
 fn wave_mesh(bounds: Rectangle, color: Color, elapsed: f32) -> mesh::Mesh {
-    // V1's small untextured grid: each horizontal slice follows the rounded
-    // outline; vertex alpha gives two broad, counter-moving Gaussian crests.
     const COLUMNS: usize = 24;
     const ROWS: usize = 16;
     static INDICES: std::sync::LazyLock<Vec<u32>> = std::sync::LazyLock::new(|| {
@@ -208,8 +202,6 @@ fn wave_mesh(bounds: Rectangle, color: Color, elapsed: f32) -> mesh::Mesh {
         .min(bounds.width / 2.)
         .min(bounds.height / 2.);
     let slow = elapsed * std::f32::consts::TAU / PERIOD;
-    // Interior rows share the same horizontal coordinates, so precompute their
-    // column waves once instead of repeating trig for every row.
     let crests = |u: f32| {
         (
             0.45 + 0.38 * (u * 5.2 - slow).sin(),
@@ -268,7 +260,7 @@ mod tests {
         let moving = motion.present();
         assert!(moving > first);
 
-        motion.frame(at(2), true); // Superseded before draw.
+        motion.frame(at(2), true);
         motion.set_working(false);
         motion.frame(at(4), true);
         assert_eq!(motion.present(), moving);

@@ -1,5 +1,3 @@
-//! Window long messages inside the existing transcript scrollable.
-//! Top-level code fences also window their unwrapped lines inside one horizontal scrollable.
 use crate::{
     chat_selection::{self, Viewer},
     conversation_find::Paint,
@@ -28,8 +26,6 @@ pub const PROMPT_PREVIEW_LINES: usize = 10;
 const MIN_ITEMS: usize = 64;
 const OVERSCAN: f32 = 160.;
 
-// Walk in the same order as markdown::item: table headers first, then cells
-// in row-major order. Never build offscreen widgets to find URLs or ordinals.
 pub fn visit_leaves(items: &[Item], f: &mut impl FnMut(&Item)) {
     for item in items {
         match item {
@@ -56,10 +52,6 @@ pub fn visit_leaves(items: &[Item], f: &mut impl FnMut(&Item)) {
     }
 }
 
-/// For printable monospaced text, only the longest line at each leading-tab
-/// indent can determine width. Other tabs and fallback glyphs need real layout.
-/// If that would pin many extra lines, or a logical line can itself contain a
-/// paragraph break, keep the ordinary Markdown renderer rather than guessing.
 fn fence_width_lines(code: &str, count: usize) -> Option<Vec<usize>> {
     let mut widths = Vec::new();
     let mut widest = BTreeMap::<usize, (usize, usize)>::new();
@@ -85,8 +77,6 @@ fn fence_width_lines(code: &str, count: usize) -> Option<Vec<usize>> {
             return None;
         }
     }
-    // The parser builds styled lines per Markdown event; only use source line
-    // ordinals when they correspond to the same rendered lines.
     if n != count {
         return None;
     }
@@ -97,16 +87,10 @@ fn fence_width_lines(code: &str, count: usize) -> Option<Vec<usize>> {
 pub type Heights = HashMap<usize, f32>;
 pub struct Window {
     list: List,
-    // Logical starts: Markdown block ordinals or literal prompt byte offsets.
     starts: Vec<usize>,
-    // Code ordinals also count empty fences, which have no selectable lines.
     code_starts: Vec<usize>,
     pub known: Heights,
-    // Keep width-defining lines mounted so vertical scrolling never moves the
-    // horizontal scrollbar. Keys here and in the height index are item ordinals.
     fences: BTreeMap<usize, Vec<usize>>,
-    // The inner and outer probes sample the SAME redraw, inside-out. Publish
-    // their measurements together, so only one layer corrects the scroll.
     pending: Cell<Option<Geometry>>,
 }
 
@@ -176,8 +160,6 @@ impl Window {
                     Item::Table { rows, .. } => 1 + rows.len(),
                     _ => (next - start).max(1),
                 };
-                // About one line of spacing per top-level item. Measurements
-                // replace these estimates at the actual font size and width.
                 let line = iced::widget::text::LineHeight::default()
                     .to_absolute(size.into())
                     .0;
@@ -200,9 +182,6 @@ impl Window {
         self.known = known;
         self.list.viewport = outer.viewport;
         self.list.offset = if follow_end {
-            // Markdown source (URLs in particular) can be far taller or shorter
-            // by our outer estimate than the rendered items. Anchor the bottom
-            // with the inner index, accounting for any transcript rows below it.
             let below = outer.total() - outer.prefix(position + 1);
             (self.list.total() + below - outer.viewport_height()).max(0.)
         } else {
@@ -366,17 +345,13 @@ impl Window {
     }
 }
 
-/// Index whole hard lines, never artificial line breaks: each line can be
-/// independently wrapped and shaped without changing the literal source.
 pub struct Prompt {
     pub window: Window,
     text: Rc<chat_selection::PromptText>,
     plain: bool,
     attachment_rows: BTreeMap<usize, usize>,
     preview: RefCell<Option<PromptPreview>>,
-    // The source is immutable: keep only the last fit per question, not its text.
     question_previews: RefCell<HashMap<usize, QuestionPreview>>,
-    // First hard line of each questionnaire cell, mapped to its role and byte end.
     cells: BTreeMap<usize, (CellRole, usize)>,
 }
 
@@ -395,7 +370,6 @@ struct PromptPreview {
     cut: Option<Rc<PromptCut>>,
 }
 
-// The final visible row, and its visual runs if it is only partially shown.
 struct PromptCut {
     row: usize,
     runs: Vec<Range<usize>>,
@@ -501,8 +475,6 @@ impl Prompt {
         list.reset(heights.into_iter().enumerate());
         starts.push(source.text.len());
         Self {
-            // Small LF-only prompts can use a single shrink-wrapped paragraph. Other
-            // separators need the same hard-line interpretation folded and expanded.
             plain: questionnaire.is_none()
                 && source.text.len() < Self::MIN_BYTES
                 && !source
@@ -557,7 +529,6 @@ impl Prompt {
         let line_height = iced::widget::text::LineHeight::default().to_absolute(size.into());
         let question = &self.text.entry().text[bytes.clone()];
         let start = bytes.start;
-        // Find must still reveal and highlight matches in the hidden suffix.
         let label = if paint.active.is_some_and(|hit| bytes.contains(&hit.start)) {
             self.text
                 .chunk(bytes, entry, (size, muted), Length::Fill, selection, paint)
@@ -667,8 +638,6 @@ impl Prompt {
             }
             self.question_label(bytes, entry, size, muted, selection.clone(), paint)
         } else if let Some(cut) = folded.filter(|cut| cut.row == i && !cut.runs.is_empty()) {
-            // Keep the original breaks: rewrapping a shortened word can move
-            // part of it onto the previous line.
             iced::widget::Column::with_children(cut.runs.iter().map(|run| {
                 self.text.chunk(
                     start + run.start..start + run.end,
@@ -720,8 +689,6 @@ impl Prompt {
             let row = |i| self.row(i, folded, &attachment_view, &view);
             let body = if let Some(cut) = folded {
                 let preview = iced::widget::Column::with_children((0..=cut.row).map(row));
-                // Keep the fade off questionnaire attachments, even when a
-                // single question follows the last tile before the cut.
                 let fade_lines = self
                     .attachment_rows
                     .range(..=cut.row)
@@ -772,7 +739,6 @@ impl Prompt {
             .style(theme::prompt_disclosure)
             .on_press(Message::TogglePrompt(self.text.entry().id.clone()));
             iced::widget::column![body, disclosure]
-                // Lay out the rows at the same width used to count their visual lines.
                 .width(available.width)
                 .into()
         })
@@ -813,7 +779,6 @@ impl Prompt {
             let start = starts[0];
             let cell = self.cells.range(..=row).next_back();
             let end = cell.map_or(starts[1], |(_, (_, limit))| starts[1].min(*limit));
-            // Questions are single-line labels; attachment tiles occupy a row of their own.
             if self.attachment_rows.contains_key(&row)
                 || matches!(cell, Some((_, (CellRole::Question, _))))
             {
@@ -836,7 +801,6 @@ impl Prompt {
     }
 }
 
-/// Charge the visual lines used by a hard line; return the visible runs if it overflows.
 fn wrapped_prefix(
     line: &str,
     width: f32,
@@ -847,8 +811,6 @@ fn wrapped_prefix(
     use unicode_segmentation::UnicodeSegmentation;
     type Paragraph = <iced::Renderer as Renderer>::Paragraph;
 
-    // A paste may contain one very long unbroken line. Only shape a prefix, extending
-    // it if necessary; the paragraph layout, not the probe size, decides the cutoff.
     let mut count = 256;
     loop {
         let end = line

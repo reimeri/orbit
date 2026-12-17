@@ -1,4 +1,3 @@
-//! In-memory undo for multiline editors. Only native text deltas are retained.
 use crate::spellcheck::{BeforeEdit, Mark, Recheck};
 use iced::{
     advanced::graphics::text::cosmic_text::{Change, ChangeItem, Cursor, Selection},
@@ -112,7 +111,6 @@ impl History {
         Recheck::local(self.transaction(content, |editor| mark.replace(editor, word)))
     }
 
-    /// Capture a compound edit including any preparatory selection changes.
     pub fn transaction<T>(
         &mut self,
         content: &mut Content,
@@ -164,7 +162,6 @@ impl History {
             });
         }
         self.group = group.map(|kind| (kind, now));
-        // An oversized edit is a barrier: never replay older positions through it.
         while self.undo.len() > MAX_STEPS || self.undo_bytes > MAX_BYTES {
             self.undo_bytes -= self.undo.pop_front().expect("over budget").bytes;
         }
@@ -197,7 +194,6 @@ impl History {
     }
 }
 
-/// Delete the selection or the preceding word using logical Unicode word boundaries.
 fn delete_previous_word(editor: &mut text_editor::Content) {
     let cursor = editor.cursor();
     if cursor.selection.is_none() {
@@ -246,8 +242,6 @@ struct ParkedDraft {
     history: History,
 }
 
-// Native offsets refer to logical lines, not a flattened string. Verify them
-// once on draft switches, never by serializing the buffer on each keystroke.
 fn fingerprint(content: &Content) -> u64 {
     content.with_editor(|e| {
         let mut hash = DefaultHasher::new();
@@ -341,7 +335,6 @@ mod tests {
         assert!(!h.replay(&mut c, Redo));
         assert_eq!(c.text(), "λ界!?");
 
-        // A typing pause starts a new undo group.
         now += TYPING_PAUSE;
         h.perform_at(&mut c, Action::Edit(Edit::Insert('!')), now);
         assert_eq!(c.text(), "λ界!?!");

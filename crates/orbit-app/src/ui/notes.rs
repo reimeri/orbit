@@ -50,7 +50,6 @@ pub(super) struct State {
     generation: u64,
     paste_id: u64,
     pub(super) copied_images: HashMap<NoteImage, Instant>,
-    // Keep inactive editors only until outstanding I/O completes or a failed save is retried.
     notes: HashMap<PathBuf, Note>,
 }
 
@@ -127,7 +126,6 @@ impl App {
         if change.is_some() {
             note.status = Status::Dirty(Instant::now() + Duration::from_millis(500));
         }
-        // A delayed clipboard read can finish after a project switch.
         if self.notes.active.as_deref() == Some(path) {
             self.spellcheck.notes.update(&note.content, change);
         }
@@ -235,7 +233,6 @@ impl App {
     }
 
     fn save_note(&mut self, path: &Path) {
-        // Project deletion owns the next storage barrier. Don't enqueue writes behind it.
         if self.catalog_save_after_delete.is_some() || self.closing || self.close_requested {
             return;
         }

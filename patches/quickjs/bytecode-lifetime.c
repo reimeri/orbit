@@ -1,5 +1,3 @@
-/* Exercise JS_ReadModule's failure path through the C API, without violating
-   rquickjs::Module::load's valid-bytecode precondition. Run under Memcheck. */
 #include <assert.h>
 #include <string.h>
 #include "quickjs.h"
@@ -19,8 +17,6 @@ int main(void)
     assert(bytes && len > 1);
     JS_FreeValue(ctx, mod);
 
-    /* 0.11.0 has no bytecode checksum: preserving the header and truncating
-       the final function byte reaches JS_ReadModule's cleanup after allocation. */
     JSValue broken = JS_ReadObject(ctx, bytes, len - 1, JS_READ_OBJ_BYTECODE);
     assert(JS_IsException(broken));
     JS_FreeValue(ctx, JS_GetException(ctx));
@@ -29,7 +25,7 @@ int main(void)
     js_free(ctx, bytes);
     assert(!JS_IsException(mod));
     JSModuleDef *definition = JS_VALUE_GET_PTR(mod);
-    JSValue promise = JS_EvalFunction(ctx, mod); /* consumes mod */
+    JSValue promise = JS_EvalFunction(ctx, mod);
     assert(!JS_IsException(promise));
     assert(JS_PromiseState(ctx, promise) == JS_PROMISE_FULFILLED);
     JSValue ns = JS_GetModuleNamespace(ctx, definition);

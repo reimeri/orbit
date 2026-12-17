@@ -1,5 +1,3 @@
-//! Versioned workspace context belongs to provider history, not the stable base
-//! prompt. Local item types distinguish our snapshots from conversation text.
 use crate::history::History;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};

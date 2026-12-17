@@ -1,7 +1,5 @@
-//! Native window capture workflow for smoke checks and marketing screenshots.
 use super::*;
 
-/// Stage the durable state of a posted questionnaire without invoking the agent.
 pub(super) fn post_fixture_question(session: &mut Session, id: &str, args: &str) {
     session.entries.push(Entry {
         id: id.into(),
@@ -36,8 +34,6 @@ impl App {
                 next_capture()
             }
             crate::Launch::Smoke => {
-                // Change the view and request capture in the same update;
-                // no timer can hide an ordering bug in the screenshot API.
                 self.screenshot_check = Some(Default::default());
                 window::screenshot(id).map(Message::CheckScreenshot)
             }
@@ -88,8 +84,6 @@ impl App {
     pub(super) fn capture_frame(&self) -> Task<Message> {
         if let Some(id) = self.window_id {
             if self.io_busy {
-                // A frame requested before Selected was applied cannot count,
-                // even if the storage job completes before it is delivered.
                 window::screenshot(id).map(|_| Message::Capture)
             } else {
                 window::screenshot(id).map(Message::Screenshot)
@@ -120,7 +114,6 @@ impl App {
     }
 
     pub(super) fn staged_frame(&mut self, screenshot: window::Screenshot) -> Task<Message> {
-        // Capture the settled layout. Only real display frames advance a panel slide.
         if self.io_busy || self.panel_motion.is_some() {
             return next_capture();
         }
@@ -209,7 +202,6 @@ impl App {
                 let id = s.id.clone();
                 h.insert(s);
                 self.select(Selection::Session(id.clone()));
-                // Deliver Selected (which projects the transcript) before opening the tool.
                 Task::batch(self.tasks.drain(..)).chain(Task::done(Message::SmokeOpenTool(id)))
             }
             2 => {

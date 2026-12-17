@@ -1,5 +1,3 @@
-//! Local draft and note spelling. Dictionary discovery, parsing and checking never
-//! run on the iced thread, and only the current draft revision can paint.
 use iced::{
     Task,
     advanced::{Shell, graphics::text::cosmic_text::LineIter},
@@ -56,7 +54,6 @@ pub struct Revision {
     id: u64,
 }
 
-/// A visible word in one particular editor revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub revision: Revision,
@@ -104,8 +101,6 @@ enum Pending {
     OnFocus(Instant),
 }
 
-// A dropped handle cancels queued work. The counter also invalidates a
-// blocking check already running or a result waiting in the UI queue.
 #[derive(Default)]
 struct Job {
     revision: Arc<AtomicU64>,
@@ -123,8 +118,6 @@ impl Job {
     }
 }
 
-// Notes and a chat draft can be visible and edited simultaneously. They
-// share a dictionary but must not cancel each other's work or share marks.
 pub struct Document {
     field: Field,
     job: Job,
@@ -151,7 +144,6 @@ impl Document {
         }
     }
 
-    // A redraw observes the real editor focus, including programmatic changes.
     pub fn on_redraw<M>(
         &self,
         editor: &Content,
@@ -182,7 +174,6 @@ impl Document {
             return;
         };
         self.job.cancel();
-        // Edits before the first visible frame belong in that initial check.
         if !matches!(self.pending.get(), Some(Pending::OnShow)) {
             let deadline = Instant::now() + Duration::from_millis(180);
             self.pending.set(Some(Pending::OnFocus(deadline)));
@@ -260,7 +251,6 @@ impl State {
     }
 
     pub fn settings_changed(&mut self) {
-        // The first visible check under a new dictionary works like a fresh view.
         self.draft.clear();
         self.notes.clear();
         self.discovery.cancel();
@@ -281,7 +271,6 @@ impl State {
                 return None;
             }
             let choices = tokio::task::spawn_blocking(move || {
-                // Only a successful check with the current dictionary can publish marks.
                 let (_, dictionary) = backend
                     .loaded
                     .as_ref()
@@ -331,8 +320,6 @@ impl State {
         };
         let current = job.revision.clone();
         let (task, handle) = Task::future(async move {
-            // Hold the lock through blocking work, even if this UI task is
-            // superseded. Only the most recent queued request can start next.
             let mut backend = backend.lock_owned().await;
             let result = tokio::task::spawn_blocking(move || {
                 let latest = || current.load(Relaxed) == check.id;
@@ -384,8 +371,6 @@ impl State {
     }
 }
 
-// Only for the checker: serializing the original line endings can collapse
-// two editor rows (e.g. an inserted LF adjacent to an existing CR).
 fn snapshot(editor: &Content) -> String {
     editor.with_editor(|editor| {
         let mut text = String::new();
@@ -399,7 +384,6 @@ fn snapshot(editor: &Content) -> String {
     })
 }
 
-/// A full recheck unless one local edit can preserve untouched underlines.
 #[derive(Default)]
 pub struct Recheck {
     pub local: Option<BeforeEdit>,
@@ -423,7 +407,6 @@ impl Recheck {
     }
 }
 
-/// Ends of the selection (or caret) and size of the document before a local edit.
 pub struct BeforeEdit {
     cursor: Cursor,
     lines: usize,
@@ -450,8 +433,6 @@ impl BeforeEdit {
         }
     }
 
-    /// For a contiguous replacement the new caret is at the end of the
-    /// inserted bytes, and everything after it is unchanged.
     pub fn replacement(editor: &Content, inserted: usize) -> Self {
         let mut before = Self::capture(editor);
         let len =
@@ -466,8 +447,6 @@ impl BeforeEdit {
         let position = editor.cursor().position;
         let after = position.line;
         let new_lines = editor.line_count();
-        // Account for both selection replacement and Delete/Backspace joining
-        // adjacent lines. Only the unchanged suffix needs its indices shifted.
         let prefix = caret.min(anchor).min(after);
         let suffix = (self.lines - 1 - caret.max(anchor)).min(new_lines - 1 - after);
         let first = marks.partition_point(|m| m.line < prefix);
@@ -488,8 +467,6 @@ impl BeforeEdit {
                     return;
                 }
 
-                // Expand to whole words: inserting at a word's edge may
-                // extend it, and deleting a separator can join two words.
                 let left = crossing_word(line, start).start;
                 let right = old_end + (crossing_word(line, position.column).end - position.column);
                 let row = &mut marks[first..end];
@@ -512,8 +489,6 @@ impl BeforeEdit {
     }
 }
 
-/// Unicode word span straddling a byte offset, or an empty range at a boundary.
-/// Only the adjacent non-whitespace token needs segmenting, not the entire line.
 fn crossing_word(line: &str, at: usize) -> Range<usize> {
     let (left, right) = line.split_at(at);
     let token_char = |c: char| !c.is_whitespace();
@@ -630,9 +605,6 @@ fn load(
 }
 
 fn check_words(text: &str, latest: impl Fn() -> bool, correct: impl Fn(&str) -> bool) -> Vec<Mark> {
-    // Keep source byte offsets and line breaks, but blank markup and other
-    // non-prose. In particular a link label is Text; its destination isn't.
-    // Mask first so a quoted @reference can still span emphasis or escapes.
     let mut prose = text.as_bytes().to_vec();
     let blank = |bytes: &mut [u8]| {
         for byte in bytes {
@@ -713,7 +685,7 @@ fn code_like(word: &str) -> bool {
     for c in letters {
         several = true;
         if seen_lower && c.is_uppercase() {
-            return true; // camelCase, PascalCase
+            return true;
         }
         seen_lower |= c.is_lowercase();
         all_upper &= c.is_uppercase();
@@ -721,8 +693,6 @@ fn code_like(word: &str) -> bool {
     (several && all_upper) || word.chars().any(|c| c.is_numeric() || c == '_')
 }
 
-/// URLs can contain punctuation, but ordinary adjacent prose (e.g.
-/// "typo,src/file.rs") should not inherit a neighbour's path classification.
 fn prose_words(token: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut offset = 0;
     token
@@ -739,8 +709,6 @@ fn prose_words(token: &str) -> impl Iterator<Item = (usize, &str)> {
                 piece
                     .split_word_bound_indices()
                     .filter_map(move |(at, word)| {
-                        // Unicode word boundaries keep internal dots in "file.ext", but
-                        // split prose around a run of dots (an ASCII ellipsis).
                         (!technical && !word.contains('.')).then_some((start + at, word))
                     }),
             )
@@ -799,8 +767,6 @@ pub(crate) mod tests {
         use iced::widget::text_editor::Action;
 
         for (text, column, anchor, edit, expected) in [
-            // Insert several bytes inside one word. Its punctuation-separated
-            // neighbour and the word after it must still have exact byte spans.
             (
                 "wrng,mispelt othr",
                 7,
@@ -808,9 +774,7 @@ pub(crate) mod tests {
                 Edit::Insert('界'),
                 &["wrng", "othr"][..],
             ),
-            // Deleting only the separator changes both neighbouring words.
             ("wrng café othr", 4, None, Edit::Delete, &["othr"]),
-            // Splitting a word must not leave either half underlined.
             (
                 "wrng café othr",
                 7,
@@ -818,9 +782,7 @@ pub(crate) mod tests {
                 Edit::Insert(' '),
                 &["wrng", "othr"],
             ),
-            // A separator after a marked word does not change it.
             ("wrng othr", 4, None, Edit::Insert(' '), &["wrng", "othr"]),
-            // Replace a backward selection, leaving a shorter UTF-8 line.
             (
                 "wrng café othr",
                 5,
@@ -864,8 +826,6 @@ pub(crate) mod tests {
         assert_eq!(marks, rechecked[1..]);
         assert_eq!((marks[0].line, marks[1].line), (2, 3));
 
-        // Replacing a backwards selection changes the number of rows: the
-        // first and last untouched rows must stay marked during debounce.
         marks = rechecked;
         editor.move_to(Cursor {
             position: Position { line: 1, column: 0 },

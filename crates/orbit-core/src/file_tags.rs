@@ -1,4 +1,3 @@
-//! Lossless file-mention syntax and immutable submission snapshots.
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,7 +17,6 @@ pub const INLINE_MESSAGE_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
-    /// Losslessly escaped workspace-relative name, not a lossy filesystem conversion.
     pub name: String,
     pub bytes: u64,
     pub snapshot: PathBuf,
@@ -48,7 +46,6 @@ impl From<&fs::Metadata> for SourceVersion {
     }
 }
 impl Attachment {
-    /// Original basename, without the mention syntax or display escaping.
     pub fn filename(&self) -> std::ffi::OsString {
         let bytes = decode(
             self.name.strip_prefix('@').expect("captured file tag"),
@@ -114,7 +111,6 @@ impl Attachment {
             }
             Err(error) => return Err(error.into()),
         }
-        // Never overwrite a published snapshot or remove OS-owned temporary files.
         if let Ok(metadata) = fs::symlink_metadata(&self.spill) {
             anyhow::ensure!(
                 metadata.is_file() && metadata.len() == self.bytes,
@@ -155,7 +151,6 @@ pub(crate) fn encode_tag(marker: char, bytes: &[u8]) -> String {
     format!("{marker}\"{}\"", escaped_path_bytes(bytes))
 }
 
-/// Lossless filename text, without file-tag syntax or quote delimiters.
 pub(crate) fn escaped_path_bytes(bytes: &[u8]) -> String {
     let mut out = String::new();
     let mut at = 0;
@@ -168,7 +163,6 @@ pub(crate) fn escaped_path_bytes(bytes: &[u8]) -> String {
             b'\t' => out.push_str("\\t"),
             byte if byte < 0x20 || byte == 0x7f => out.push_str(&format!("\\x{byte:02x}")),
             _ => {
-                // Decode just one scalar; later quotes/backslashes still need escaping.
                 let width = match bytes[at] {
                     0..=0x7f => 1,
                     0xc2..=0xdf => 2,
@@ -196,7 +190,6 @@ pub(crate) fn escaped_path_bytes(bytes: &[u8]) -> String {
 pub struct Token {
     pub range: Range<usize>,
     pub query: Vec<u8>,
-    /// Decoded whole path, independent of where the caret splits the query.
     pub full_path: Option<Vec<u8>>,
 }
 fn boundary(text: &str, at: usize) -> bool {
@@ -260,7 +253,6 @@ pub(crate) fn decode(text: &str, unfinished: bool) -> Result<Vec<u8>> {
 fn end(text: &str, start: usize) -> usize {
     if text.as_bytes().get(start + 1) == Some(&b'"') {
         let mut escaped = false;
-        // An unfinished skill quote must not swallow a later attachment.
         let skill = text.as_bytes()[start] == b'$';
         let mut next_tag = None;
         for (i, ch) in text[start + 2..].char_indices() {
@@ -289,7 +281,6 @@ fn end(text: &str, start: usize) -> usize {
             .map_or(text.len(), |i| start + 1 + i)
     }
 }
-/// Called with only the caret's logical line, not the whole composer document.
 pub fn active(text: &str, cursor: usize) -> Option<Token> {
     if !text.is_char_boundary(cursor) {
         return None;
@@ -303,8 +294,6 @@ pub fn active(text: &str, cursor: usize) -> Option<Token> {
         range,
     })
 }
-/// File and skill tags share quoting so a marker inside either quoted tag
-/// never starts another one. Include unfinished spans for the composer.
 pub fn mention_ranges(
     text: &str,
     include: impl Fn(usize) -> bool,
@@ -317,8 +306,6 @@ pub fn mention_ranges(
             if boundary(text, i) && include(i) {
                 let start = i;
                 i = end(text, start);
-                // Skills end in a restricted name (or closing quote), unlike
-                // filenames, so trailing prose punctuation isn't part of a skill.
                 let stop = if byte == b'$' {
                     start
                         + text[start..i]
@@ -343,7 +330,6 @@ pub fn mentions(text: &str) -> Vec<PathBuf> {
         .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)))
         .collect()
 }
-/// An unresolvable or inaccessible path is just literal text.
 fn resolve_path(
     result: rustix::io::Result<rustix::fd::OwnedFd>,
 ) -> rustix::io::Result<Option<File>> {
@@ -364,7 +350,6 @@ fn resolve_path(
         Err(error) => Err(error),
     }
 }
-/// Nonblocking open prevents FIFO hangs while preserving legitimate symlinks and `../` paths.
 fn open_file(root: &Path, relative: &Path) -> Result<Option<File>> {
     let target = root.join(relative);
     let Some(file) = resolve_path(rustix::fs::open(
@@ -440,8 +425,6 @@ pub(crate) fn capture_reusing(
     Ok(attachments)
 }
 
-/// Publish only a complete snapshot of the opened version; inline limits never
-/// limit the bytes copied to the durable file.
 fn snapshot_file(
     mut source: File,
     version: SourceVersion,
@@ -513,7 +496,6 @@ fn snapshot_file(
         *remaining -= text.len();
     }
     let snapshot_path = if let Some(media) = &image {
-        // MediaStore already persisted the original image; drop the duplicate raw file.
         let _ = fs::remove_file(&snapshot);
         media.path.clone()
     } else {
@@ -691,7 +673,6 @@ $"unfinished
         fs::write(&external, "outside content").unwrap();
         std::os::unix::fs::symlink(&external, workspace.join("linked.txt")).unwrap();
         let files = capture(&workspace, store.path(), "@linked.txt @../shared.txt").unwrap();
-        // Both resolve to the same underlying file, so deduplication keeps one.
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].inline.as_deref(), Some("outside content"));
     }

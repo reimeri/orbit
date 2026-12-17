@@ -1,4 +1,3 @@
-//! Prepare a bounded display sample on a worker; never modify the original.
 use crate::gif;
 use anyhow::{Context, Result, bail};
 use iced::{Size, widget::image::Handle};
@@ -48,7 +47,6 @@ pub enum View {
     Svg(Result<(Handle, Size), String>),
 }
 
-// Sniff and prepare ordinary documents without queueing behind image decodes.
 enum Prepared {
     Pdf(PathBuf, u64),
     Ready(File),
@@ -104,8 +102,6 @@ pub async fn load(path: PathBuf, name: Option<OsString>) -> Result<File> {
             bytes,
             svg: vector,
         } => {
-            // Aborting a load cannot interrupt spawn_blocking. Let the GIF worker
-            // release its decoder permit between frames when the panel moves on.
             let guard = CancelDecode::default();
             let cancel = guard.0.clone();
             decode(move || {
@@ -159,7 +155,6 @@ fn raster_signature(data: &[u8]) -> bool {
 }
 
 fn svg_document(mut reader: impl Read, bytes: u64) -> Result<Content> {
-    // The sample remains useful even when the complete file cannot be rendered.
     let mut prefix = Vec::new();
     reader
         .by_ref()
@@ -169,10 +164,7 @@ fn svg_document(mut reader: impl Read, bytes: u64) -> Result<Content> {
         return Ok(Content::Unsupported);
     };
     let image = image_bytes(prefix.as_slice().chain(reader), bytes)
-        .and_then(|data| {
-            // Allow HiDPI rendering at natural size without rasterizing tiny icons to panel size.
-            svg(&data, IMAGE_SIDE, 2.)
-        })
+        .and_then(|data| svg(&data, IMAGE_SIDE, 2.))
         .map_err(|e| format!("{e:#}"));
     Ok(Content::Document {
         source: source.into(),
@@ -228,7 +220,6 @@ fn fitted_handle(image: image::DynamicImage, side: u32) -> Handle {
     Handle::from_rgba(image.width(), image.height(), image.into_raw())
 }
 
-/// External editors may save in place. Never hand them an immutable chat snapshot.
 pub fn external_copy(path: &Path, name: &OsStr, parent: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let mut source = orbit_core::open_regular(path)?;
@@ -260,7 +251,6 @@ fn image_bytes(reader: impl Read, bytes: u64) -> Result<Vec<u8>> {
 
 fn text_sample(data: &[u8], limit: usize) -> Option<&str> {
     let partial = data.len() > limit;
-    // Do not split a CRLF into a spurious standalone carriage return.
     let end = limit.min(data.len());
     let end = if partial && data[..end].ends_with(b"\r") && data[end] == b'\n' {
         end - 1
@@ -296,7 +286,6 @@ fn document(data: &[u8], ext: &str, limit: usize) -> Result<Content> {
             let mut rows = Vec::new();
             let mut sampled = partial;
             while reader.read_record(&mut record)? {
-                // A byte-limited sample can end inside a quoted field (even after a newline).
                 if rows.len() == TABLE_ROWS
                     || (partial && reader.position().byte() == source.len() as u64)
                 {

@@ -1,4 +1,3 @@
-//! Durable media is separate from text budgets, JavaScript values and wire payloads.
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ImageDecoder, ImageFormat, ImageReader};
@@ -63,7 +62,6 @@ pub enum Part {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Output {
-    /// Execution outcome for the transcript, never sent as model output.
     pub failed: bool,
     pub cell_id: Option<String>,
     pub parts: Vec<Part>,
@@ -122,7 +120,6 @@ impl MediaStore {
     pub fn root(&self) -> &Path {
         &self.root
     }
-    /// Family deletion holds this lease across its SQL commit; publication uses the same lock.
     pub(crate) fn lifecycle(&self) -> std::sync::MutexGuard<'_, bool> {
         self.live.lock().expect("media lifecycle")
     }
@@ -159,7 +156,6 @@ impl MediaStore {
             let _decoder = DECODER.lock().expect("image decoder lock");
             let (mut decoded, format) = validated_image(bytes)?;
             let (width, height) = (decoded.width(), decoded.height());
-            // Codex unified budget: original detail, at most 6000px/10000 32px patches.
             let scale = (6000. / width.max(height) as f64)
                 .min((MAX_PIXELS as f64 / (width as f64 * height as f64)).sqrt())
                 .min(1.);
@@ -177,8 +173,6 @@ impl MediaStore {
             (decoded, format, width, height, thumbnail_img)
         };
         let path = self.save(bytes, extension(format))?;
-        // Always re-encode from decoded pixels so private PNG EXIF/text metadata
-        // is never transmitted to the provider (see docs/images.md).
         let mut png = Cursor::new(Vec::new());
         decoded.write_to(&mut png, ImageFormat::Png)?;
         let prepared = self.save(png.get_ref(), "png")?;
@@ -275,9 +269,6 @@ fn image_decoder(bytes: &[u8]) -> Result<(impl ImageDecoder + '_, ImageFormat)> 
         bail!("Unsupported image format; use PNG, JPEG, WebP or GIF");
     }
     let bytes = if format == ImageFormat::WebP {
-        // The upstream WebP EXIF reader allocates the declared chunk length
-        // before checking for EOF, without honoring image::Limits. Validate
-        // RIFF ranges first, also when probing an incomplete download.
         let size = u32::from_le_bytes(bytes[4..8].try_into().expect("WebP signature"));
         let end = u64::from(size) + 8;
         if end > bytes.len() as u64 {
@@ -314,8 +305,6 @@ fn image_decoder(bytes: &[u8]) -> Result<(impl ImageDecoder + '_, ImageFormat)> 
     }
     Ok((decoder, format))
 }
-/// Read display dimensions, including EXIF rotation, without decoding pixels.
-/// Incomplete input may fail; callers probing a download can retry with more bytes.
 pub fn image_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
     use image::metadata::Orientation;
     let (mut decoder, _) = image_decoder(bytes)?;
@@ -328,7 +317,6 @@ pub fn image_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
         _ => (width, height),
     })
 }
-/// Distinguishes unusable image bytes from a failure to publish a valid image.
 #[derive(Debug)]
 pub(crate) struct InvalidImage;
 impl std::fmt::Display for InvalidImage {
@@ -343,10 +331,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<(image::DynamicImage, ImageFormat)> 
     img.apply_orientation(orientation);
     Ok((img, format))
 }
-// Serialize imports through preparation so full decoded images do not accumulate.
 pub(crate) static DECODER: Mutex<()> = Mutex::new(());
 
-/// Validate the entire animation before accepting an immutable image snapshot.
 pub(crate) fn validated_image(bytes: &[u8]) -> Result<(image::DynamicImage, ImageFormat)> {
     if bytes.len() <= MAX_BYTES && image::guess_format(bytes).ok() == Some(ImageFormat::Gif) {
         return validate_gif_first_frame(bytes)
@@ -366,7 +352,6 @@ fn extension(format: ImageFormat) -> &'static str {
     }
 }
 
-/// Only the provider boundary materializes media bytes, never SQLite or text budgeting.
 pub fn project(value: &mut Value, audio_supported: bool) -> Result<()> {
     match value {
         Value::Object(map) if map.get("type").and_then(Value::as_str) == Some("orbit_skill") => {
@@ -388,7 +373,6 @@ pub fn project(value: &mut Value, audio_supported: bool) -> Result<()> {
                     }
                 }
             } else {
-                // A later turn may replay a capable model's tool output on a text/image model.
                 json!({"type":"input_text", "text":format!("Audio ({}); not sent to this model: {}", media.mime, media.description())})
             };
         }
@@ -407,7 +391,6 @@ pub fn project(value: &mut Value, audio_supported: bool) -> Result<()> {
     Ok(())
 }
 
-/// Select only images that were actually emitted into this conversation's current context.
 pub fn recent(history: impl DoubleEndedIterator<Item = Value>, count: usize) -> Result<Vec<Media>> {
     let mut images = Vec::new();
     for item in history.rev() {
@@ -444,7 +427,6 @@ pub struct Frame {
     pub rgba: Vec<u8>,
     pub delay: std::time::Duration,
 }
-/// Decoding is called on worker threads. Bound animation allocations cumulatively.
 pub fn frames(path: &Path) -> Result<Vec<Frame>> {
     frames_cancellable(path, &std::sync::atomic::AtomicBool::new(false))
 }
@@ -457,7 +439,6 @@ pub fn frames_cancellable(
     }
     frames_from_bytes(&read(path)?, cancel)
 }
-/// Decode an ephemeral image without creating a durable media artifact.
 pub fn frames_from_bytes(
     bytes: &[u8],
     cancel: &std::sync::atomic::AtomicBool,
@@ -517,7 +498,6 @@ pub fn frames_from_bytes(
     }])
 }
 
-// Validate every frame in a single pass and return frame 0 without decoding twice.
 fn validate_gif_first_frame(bytes: &[u8]) -> Result<image::DynamicImage> {
     use image::AnimationDecoder;
     let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
@@ -608,7 +588,6 @@ pub(crate) mod tests {
         assert_eq!(image_dimensions(webp.get_ref()).unwrap(), (11, 5));
         let mut jpeg = Cursor::new(Vec::new());
         rgb.write_to(&mut jpeg, ImageFormat::Jpeg).unwrap();
-        // APP1: Exif + little-endian TIFF, one SHORT Orientation=6 (90° CW).
         let exif = b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
         let mut oriented = vec![0xff, 0xd8, 0xff, 0xe1];
         oriented.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
@@ -621,8 +600,6 @@ pub(crate) mod tests {
 
     #[test]
     fn webp_metadata_rejects_declared_chunk_sizes_before_decoder_allocation() {
-        // A 1×1 extended WebP with a minimal VP8L header and a malicious EXIF
-        // chunk declaring 2 GiB, despite the entire RIFF being only 52 bytes.
         let mut body =
             b"WEBPVP8X\x0a\0\0\0\x08\0\0\0\0\0\0\0\0\0VP8L\x05\0\0\0\x2f\0\0\0\0\0EXIF".to_vec();
         body.extend_from_slice(&(1u32 << 31).to_le_bytes());

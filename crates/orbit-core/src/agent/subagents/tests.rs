@@ -351,7 +351,6 @@ async fn both_child_profiles_have_web_search_and_workspace_skill_metadata() {
 #[tokio::test]
 async fn parallel_children_isolate_context_wake_parent_and_resume_with_stable_results() {
     let mut f = Fixture::new().await;
-    // Exercise the real QuickJS bridge. A completed spawning cell must not cancel its child.
     let c = f.h.get(&f.parent).unwrap();
     let script = "text(await tools.spawn_subagent({type:'explore',task:'\\nTrace the sapphire invariant\\nReview boundaries'}));";
     let out = tokio::task::spawn_blocking(move || {
@@ -735,7 +734,6 @@ async fn project_deletion_is_atomic_includes_children_and_preserves_other_projec
     f.h.store.save_session(&second).unwrap();
     f.h.insert(second);
     let other = Session::new(project.join("other-project"), &Settings::default());
-    // A checkout registered as its own project is not owned by the original project.
     catalog.projects.push(crate::store::Project {
         path: other.project.clone(),
         display_name: None,
@@ -790,7 +788,6 @@ async fn project_deletion_is_atomic_includes_children_and_preserves_other_projec
     background.code.shell().settled().await;
     assert!(!background.is_executing());
     crate::test_support::fifo(&checkout.join("release-shell"));
-    // A yielded shell can outlive both its JavaScript cell and the model turn.
     let execution = background.clone();
     let output = tokio::task::spawn_blocking(move || execution.code.exec(
         r#"text(await tools.exec_command({cmd:"cat release-shell >/dev/null; printf done", login:false, yield_time_ms:0}));"#,
@@ -877,7 +874,7 @@ fn older_assignments_do_not_change_latest_child_status() {
         ..old.clone()
     };
     coordinator.record(latest.clone());
-    coordinator.record(old.clone()); // Startup query is unordered.
+    coordinator.record(old.clone());
     assert_eq!(
         coordinator.status("parent"),
         ChildStatus {
@@ -892,7 +889,7 @@ fn older_assignments_do_not_change_latest_child_status() {
     };
     coordinator.record(sibling);
     old.attention_acknowledged = true;
-    coordinator.record(old); // A late acknowledgement for a historical run.
+    coordinator.record(old);
     coordinator.record(RunInfo {
         status: RunStatus::Completed,
         ..latest
@@ -1092,10 +1089,9 @@ fn restart_keeps_history_cold_but_addressable_and_acknowledgeable() {
     for session in [&parent, &child] {
         store.save_session(session).unwrap();
     }
-    // Insert in reverse order: neither rowid nor timestamps identify the latest.
     for n in (1..=32).rev() {
         let status = match n {
-            2 => RunStatus::Running, // recovery is required even though superseded
+            2 => RunStatus::Running,
             3 => RunStatus::Failed,
             _ => RunStatus::Completed,
         };
@@ -1172,8 +1168,6 @@ fn restart_keeps_history_cold_but_addressable_and_acknowledgeable() {
         assert!(h.resident_subagent(&parent.id, key).is_none());
     }
     let seen = h.attention(&child.id).unwrap();
-    // A failure from a subsequent assignment of the *same* child commits
-    // while that acknowledgement is queued on the UI storage worker.
     let later = RunInfo {
         run_id: "later".into(),
         request_id: "later".into(),
@@ -1219,8 +1213,6 @@ async fn restart_retains_results_and_interrupts_unfinished_work_without_waking_p
     })
     .await;
     f.h.store.save_session(&parent_before_stop).unwrap();
-    // Leave the durable record exactly as an interrupted process would have
-    // left it, with the original accepted task and no terminal result.
     f.h.store
         .db
         .foreground()

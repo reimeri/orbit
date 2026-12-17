@@ -1,4 +1,3 @@
-//! Durable Orbit state. Provider context and the complete visible transcript are separate.
 pub mod activity;
 mod forks;
 mod note_images;
@@ -123,7 +122,6 @@ pub struct Settings {
     pub images: crate::image_tools::Settings,
     pub spellcheck: SpellcheckSettings,
     pub model: String,
-    /// Preferences keyed by stable catalog family, not a versioned provider ID.
     pub models: BTreeMap<String, ModelDefaults>,
     pub subagents: BTreeMap<Profile, SubagentSettings>,
     pub context_limit: u64,
@@ -157,8 +155,6 @@ impl Default for Settings {
 }
 impl Settings {
     fn refresh_models(&mut self) {
-        // Family keys are stable. Import version-keyed preferences from existing
-        // installations before filling defaults. An explicit family entry wins.
         let mut stored = std::mem::take(&mut self.models);
         for m in MODELS {
             let mut defaults = stored
@@ -246,7 +242,6 @@ impl Settings {
         Ok(())
     }
 }
-/// Stable identifiers for the user's pinned right-sidebar shortcuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelShortcut {
@@ -262,11 +257,9 @@ pub enum PanelShortcut {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Catalog {
     pub projects: Vec<Project>,
-    /// Display identity for Orbit-created checkouts, independent of their working directory.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub worktree_origins: BTreeMap<PathBuf, PathBuf>,
     pub selected: Option<String>,
-    /// None keeps Activity folded until the first nonempty summary.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_collapsed: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -274,7 +267,6 @@ pub struct Catalog {
     pub settings: Settings,
 }
 impl Catalog {
-    /// An explicitly registered project owns its own sessions and notes.
     pub fn project_origin<'a>(&'a self, checkout: &'a Path) -> &'a Path {
         self.worktree_origins
             .get(checkout)
@@ -283,13 +275,11 @@ impl Catalog {
     }
 }
 
-/// A composer draft or accepted user submission. Media bytes stay out of SQLite.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserMessage {
     pub text: String,
     pub attachments: Vec<crate::chat_attachment::ChatAttachment>,
     pub tagged_files: Vec<crate::file_tags::Attachment>,
-    /// Explicit skill bodies captured at submission, never developer instructions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -365,7 +355,6 @@ impl From<&str> for UserMessage {
         text.to_owned().into()
     }
 }
-/// Unsent first message, shared across projects and separate from session history.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NewSessionDraft {
     pub project: Option<PathBuf>,
@@ -377,7 +366,6 @@ pub enum EntryKind {
     User {
         #[serde(skip_serializing_if = "Option::is_none")]
         questionnaire: Option<crate::questionnaire::Reply>,
-        /// Unix time in seconds when this submission was accepted.
         sent_at: u64,
         attachments: Vec<crate::chat_attachment::ChatAttachment>,
         tagged_files: Vec<crate::file_tags::Attachment>,
@@ -385,16 +373,13 @@ pub enum EntryKind {
         skills: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skill_links: Vec<crate::skills::Link>,
-        /// Submitted during an active turn and not yet consumed at a model boundary.
         steering: bool,
     },
     Reply {
-        /// Set on the last answer when a response completes without needing more work.
         final_at: Option<u64>,
     },
     Reasoning,
     Notice,
-    /// Diagnostic metadata only. The visible notice is Entry::text.
     ProviderError {
         code: String,
     },
@@ -406,7 +391,6 @@ pub enum EntryKind {
         input: String,
         output: String,
         complete: bool,
-        /// Actual cell/process lifetime, independent of the invocation result.
         #[serde(skip_serializing_if = "Option::is_none")]
         command_status: Option<crate::shell::CommandStatus>,
         failed: bool,
@@ -482,8 +466,6 @@ impl Usage {
         self.total_cached = total_cached;
     }
 }
-/// A response may execute tools before its final output arrives. Keep the raw
-/// completed items and results durable until they can be committed in model order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InProgressResponse {
     pub(crate) text_rows: im::HashMap<String, String>,
@@ -491,7 +473,6 @@ pub struct InProgressResponse {
     pub results: im::OrdMap<usize, Value>,
 }
 
-/// Request-level effort for this model's context. Later changes live in ordered input.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct EffortBaseline {
     model: String,
@@ -529,14 +510,11 @@ pub struct Session {
     pub subagent_notices: Vec<String>,
     pub project: PathBuf,
     pub title: String,
-    /// Explicit renames win even if the chosen text equals the automatic fallback.
     pub title_manually_set: bool,
-    /// Sidebar age/order: last accepted message, answer, or successful completion.
     pub updated: u64,
     pub model: String,
     pub effort: String,
     pub(crate) effort_baseline: Option<EffortBaseline>,
-    /// Retained for automatic child-completion wakeups, including after reload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) persistent_deadline: Option<chrono::DateTime<chrono::Utc>>,
     pub fast: bool,
@@ -548,10 +526,8 @@ pub struct Session {
     pub draft: String,
     pub draft_attachments: Vec<crate::chat_attachment::ChatAttachment>,
     pub pending_submissions: Vec<String>,
-    /// Already in provider input, but not yet handled by a model response.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) unanswered_submissions: Vec<String>,
-    /// Hydrated from the original nested tool inputs after the transcript is loaded.
     #[serde(
         rename = "async_question_ids",
         serialize_with = "serialize_question_ids",
@@ -563,9 +539,7 @@ pub struct Session {
     pub in_progress_response: Option<InProgressResponse>,
     pub interrupted: bool,
     pub needs_attention: bool,
-    /// A successful main turn completed since the session was last opened.
     pub unchecked_completion: bool,
-    /// Sidebar category and filing time; absent for active sessions.
     pub filing: Option<Filing>,
     pub context_account: Option<String>,
     #[serde(default)]
@@ -631,7 +605,6 @@ impl Session {
             .find(|item| item["type"] == "configuration_update")
     }
 
-    /// Run at the turn boundary, before appending project guidance or the user's message.
     pub(crate) fn prepare_effort(&mut self) {
         let effort = provider_effort(&self.effort);
         let Some(base) = self
@@ -639,8 +612,6 @@ impl Session {
             .as_ref()
             .filter(|base| base.model == self.model)
         else {
-            // Switching models already starts a full request. Don't replay settings from a
-            // different model (e.g. Luna's "none"); leave all conversational items in order.
             if self.latest_effort_update().is_some() {
                 self.input = self
                     .input
@@ -681,8 +652,6 @@ impl Session {
         })
     }
 
-    /// Reconcile a saved selection without treating a family upgrade as a user
-    /// switching models. Session overrides are independent of family defaults.
     pub(crate) fn reconcile_model(
         &mut self,
         settings: &Settings,
@@ -695,8 +664,6 @@ impl Session {
             self.select_model(&settings.model, settings);
             return model(&settings.model);
         };
-        // Old configuration_update items may reference efforts no longer supported.
-        // prepare_effort drops them when the baseline doesn't match.
         self.effort_baseline = None;
         self.model = m.id.into();
         m.reconcile_options(
@@ -816,9 +783,7 @@ pub struct SessionSummary {
     pub origin: Option<ForkOrigin>,
     pub child: Option<crate::agent::subagents::Child>,
     pub needs_attention: bool,
-    /// A successful main turn completed since the session was last opened.
     pub unchecked_completion: bool,
-    /// Sidebar category and filing time; absent for active sessions.
     pub filing: Option<Filing>,
     pub id: String,
     pub project: PathBuf,
@@ -877,8 +842,6 @@ impl DerefMut for WriterGuard<'_> {
 }
 impl Drop for WriterGuard<'_> {
     fn drop(&mut self) {
-        // Release the SQLite writer before advancing the generation so a concurrent
-        // checkpointer that observes it sees the committed WAL frames.
         drop(self.guard.take());
         self.written.fetch_add(1, Ordering::Release);
     }
@@ -983,8 +946,6 @@ impl Store {
         }
         Ok((catalog, summaries, warnings))
     }
-    /// Independent WAL reader: statistics and historical lookups neither take
-    /// the writer mutex nor serialize unrelated transcript hydration.
     pub(crate) fn read_connection(&self) -> Result<Connection> {
         Self::open_reader(&self.root)
     }
@@ -1010,7 +971,6 @@ impl Store {
             #[serde(default)]
             async_question_ids: Vec<String>,
         }
-        // Read one committed WAL snapshot without serializing with turn saves.
         let mut reader = self.read_connection()?;
         let db = reader.transaction()?;
         let metadata: String = db
@@ -1073,7 +1033,6 @@ impl Store {
         catalog.settings.validate()?;
         self.write("settings.json", catalog)
     }
-    /// Private UI notes are keyed by project, independent of conversation history.
     pub fn load_project_note(&self, project: &Path) -> Result<String> {
         let db = self.read_connection()?;
         let note = db
@@ -1140,8 +1099,6 @@ impl Store {
         )?;
         Ok(())
     }
-    /// Passively fold WAL frames into the main database on a separate connection
-    /// so checkpoints never block interactive writers on `Store.db`.
     pub fn checkpoint_wal(&self) -> Result<()> {
         let mut checkpointed = self.wal.checkpointed.lock().expect("wal checkpoint lock");
         let target = self.wal.written.load(Ordering::Acquire);
@@ -1177,7 +1134,6 @@ impl Store {
         }
         Ok(())
     }
-    /// Commit the first message and consume its shared draft in one transaction.
     pub fn commit_new_session(&self, session: &Session) -> Result<()> {
         self.save_session_transaction(
             None,
@@ -1200,7 +1156,6 @@ impl Store {
         priority: Priority,
     ) -> Result<()> {
         Uuid::parse_str(&session.id)?;
-        // Serialize all JSON and compute tree/fork diffs before claiming the single writer.
         let summary_json = serde_json::to_string(&SessionSummary::from(session))?;
         let metadata_json = serde_json::to_string(session)?;
         let entries = prepare_history(before.map(|s| &s.entries), &session.entries)?;
@@ -1254,8 +1209,6 @@ impl Store {
         }
         Ok(())
     }
-    /// Media paths are embedded in immutable tool/context records (including
-    /// compacted context). Keep ancestor directories until their last user goes.
     pub(crate) fn delete_sessions(
         &self,
         ids: &std::collections::HashSet<String>,
@@ -1307,8 +1260,6 @@ fn read_history<T: Record + serde::de::DeserializeOwned + Send>(
     table: &str,
     id: &str,
 ) -> Result<History<T>> {
-    // Bound temporary JSON by one batch (plus its last row). Decode large batches
-    // concurrently, then build the immutable row and ID indexes in source order.
     const BATCH: usize = 4 * 1024 * 1024;
     const BYTES_PER_WORKER: usize = 256 * 1024;
     const MAX_ROWS: usize = 4096;
@@ -1363,7 +1314,6 @@ fn read_history<T: Record + serde::de::DeserializeOwned + Send>(
                 for (chunk, handle) in chunks.zip(handles) {
                     let values = match handle {
                         Ok(worker) => worker.join().expect("history decoder"),
-                        // Thread limits should not prevent opening a valid transcript.
                         Err(_) => decode(chunk),
                     };
                     history.extend(values?);
@@ -1428,7 +1378,6 @@ fn write_prepared_history(
     }
     Ok(())
 }
-/// The new file is visible to readers, but its rename may not survive a crash.
 #[derive(Debug)]
 pub struct PublishedButNotSynced;
 impl std::fmt::Display for PublishedButNotSynced {
@@ -1468,7 +1417,6 @@ mod tests {
         let root = tempfile::tempdir()?;
         let store = Store::open(root.path().into())?;
         let mut session = Session::new(root.path().into(), &Settings::default());
-        // Vary row sizes and cross multiple decode batches.
         for i in 1..=96 {
             session.entries.push(Entry::new(
                 EntryKind::Notice,
@@ -1519,7 +1467,6 @@ mod tests {
                 })();
                 let _ = read.send(snapshot);
             });
-            // Release the writer on failure too: a regression should fail, not deadlock.
             let snapshot = result.recv();
             writer.rollback().unwrap();
             drop(db);
@@ -1565,7 +1512,6 @@ mod tests {
                     .unwrap()
         };
 
-        // Writer commits must not trigger inline auto-checkpoints.
         let autocheckpoint: i64 = store
             .db
             .foreground()
@@ -1574,7 +1520,6 @@ mod tests {
         assert_eq!(autocheckpoint, 0);
         assert!(!main_db_contains(&first.id));
 
-        // Passive checkpoints must complete while the writer mutex and transaction are held.
         std::thread::scope(|scope| {
             let mut db = store.db.foreground();
             let writer = db.transaction().unwrap();
@@ -1595,8 +1540,6 @@ mod tests {
         });
         assert!(main_db_contains(&first.id));
 
-        // If a reader snapshot blocks folding a later write, a subsequent checkpoint retries
-        // once the reader finishes even without another write.
         let mut reader = store.read_connection().unwrap();
         let read_tx = reader.transaction().unwrap();
         let count: i64 = read_tx
@@ -1717,7 +1660,6 @@ mod tests {
             preferences.effort = model.efforts.last().unwrap().to_string();
             preferences.fast = index % 2 == 0;
         }
-        // Terra can turn reasoning off without losing that choice on the next launch.
         catalog
             .settings
             .models
@@ -1752,7 +1694,6 @@ mod tests {
                 .unwrap()
                 .effort = expected[model.family].effort.clone();
         }
-        // Import on-disk version keys; retain supported choices and repair invalid efforts.
         use crate::models::{ASTRA, SOL};
         let previous_astra = "gpt-6.2-astra";
         let prefs = ModelDefaults {

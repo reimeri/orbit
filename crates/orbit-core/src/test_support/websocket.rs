@@ -1,5 +1,3 @@
-//! Local Responses fixture. Script strings contain one JSON event per line;
-//! each event is sent as its own text message over a real WebSocket.
 use super::*;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
@@ -12,7 +10,7 @@ use tokio_tungstenite::{
 };
 
 type Socket = WebSocketStream<TcpStream>;
-#[allow(clippy::result_large_err)] // Callback error type is fixed by tungstenite.
+#[allow(clippy::result_large_err)]
 async fn upgrade(stream: TcpStream) -> (Socket, String) {
     let mut headers = String::new();
     let socket = accept_hdr_async(stream, |req: &Request, resp: Response| {

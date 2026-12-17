@@ -1,4 +1,3 @@
-//! Desktop delivery only. No notification history, settings, or platform code in core.
 use iced::futures::{SinkExt, StreamExt};
 use orbit_core::agent::{
     Harness,
@@ -90,7 +89,6 @@ struct Shown {
 
 impl Shown {
     fn matches(&self, id: u32, signal: &zbus::Message) -> bool {
-        // A queued click or close may predate Notify's replacement of the same ID.
         self.id == id && signal.recv_position() > self.notified_at
     }
 }
@@ -133,8 +131,6 @@ impl Desktop {
             }
             Err(error) => return Err(error.into()),
         };
-        // Pin calls/signals to this unique owner, so an ID from a replacement
-        // daemon can never be mistaken for an old conversation's notification.
         let proxy = Proxy::new_owned(
             connection,
             owner.clone(),
@@ -147,7 +143,6 @@ impl Desktop {
             delivery.shown.clear();
             delivery.owner = Some(owner);
         } else {
-            // Positions are connection-local. Don't pair signals across a disconnect.
             for shown in delivery.shown.values_mut() {
                 shown.notified_at = Default::default();
                 shown.token = None;
@@ -168,8 +163,6 @@ impl Desktop {
             .collect();
         for session in obsolete {
             let shown = delivery.shown.get_mut(&session).unwrap();
-            // The spec doesn't prescribe an error name for an expired ID.
-            // Retry an ambiguous daemon rejection once, but not forever.
             match self
                 .proxy
                 .call::<_, _, ()>("CloseNotification", &(shown.id,))
@@ -230,8 +223,6 @@ impl Desktop {
     }
 }
 
-// The notification protocol sends the optional token *before* the action.
-// Keep it on that live delivery, never in a process-wide "last token" slot.
 impl Delivery {
     fn signal(&mut self, signal: zbus::Message) -> zbus::Result<Option<Open>> {
         match signal.header().member().map(|m| m.as_str()) {
@@ -243,7 +234,6 @@ impl Delivery {
             }
             Some("ActionInvoked") => {
                 let (id, action): (u32, String) = signal.body().deserialize()?;
-                // Orbit posts non-resident notifications: invoking an action consumes it.
                 if let Some((_, shown)) =
                     self.shown.extract_if(|_, s| s.matches(id, &signal)).next()
                     && action == "default"
@@ -317,8 +307,6 @@ fn run(client: &Client) -> iced::futures::stream::BoxStream<'static, Message> {
                                 return;
                             }
                         }
-                        // Keep the latest live events, but never replay successfully delivered ones.
-                        // The view can withdraw an answered/stopped/deleted event during this delay.
                         tokio::time::sleep(Duration::from_secs(3)).await;
                     }
                 }
@@ -403,7 +391,7 @@ mod tests {
     }
     #[zbus::interface(name = "org.freedesktop.Notifications")]
     impl Fake {
-        #[allow(clippy::too_many_arguments)] // The standard D-Bus method signature.
+        #[allow(clippy::too_many_arguments)]
         fn notify(
             &self,
             app: &str,
@@ -447,8 +435,6 @@ mod tests {
         use std::io::BufRead;
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("bus.conf");
-        // Do not depend on /etc/dbus-1/session.conf, user services or a machine ID
-        // in sandboxed package checks. The socket lives in this private directory.
         std::fs::write(
             &config,
             format!(
@@ -527,7 +513,6 @@ mod tests {
             assert_eq!(calls[0].actions.len(), 2);
             assert_eq!(calls[0].desktop_entry, "orbit");
         }
-        // A transient error must retain native IDs when the daemon is unchanged.
         fail_close.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(desktop.sync(&HashMap::new(), &mut delivery).await.is_err());
         drop(desktop);
@@ -543,8 +528,6 @@ mod tests {
             1,
             "reconnect must not duplicate delivery"
         );
-        // Queue signals for the old event, but process them only after Notify
-        // reuses its native ID. Neither the click nor the close belongs to the replacement.
         macro_rules! emit {
             ($name:literal, $body:expr) => {
                 server
@@ -582,7 +565,6 @@ mod tests {
         };
         desired.insert(other.session_id.clone(), other.clone());
         desktop.sync(&desired, &mut delivery).await.unwrap();
-        // A token must neither open a window by itself nor bleed into a different click.
         emit!("ActivationToken", (43_u32, "other-window-token"));
         assert!(next(&mut desktop, &mut delivery).await.is_none());
         emit!("ActionInvoked", (41_u32, "default"));

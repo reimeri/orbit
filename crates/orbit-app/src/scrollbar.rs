@@ -1,12 +1,9 @@
-//! Shared, quiet scrollbars with a wider hit area than their visible thumb.
 use crate::theme;
 use iced::{
     Element, Padding, Theme, border,
     widget::{Scrollable, container, scrollable},
 };
 
-/// Always reserve the rail and its gap, even when content fits. Iced's embedded
-/// scrollbar spacing only reserves space while overflowing, which causes reflow.
 pub const GUTTER: f32 = theme::SCROLLBAR_WIDTH + theme::SCROLLBAR_GAP;
 
 pub fn scroll<'a, Message: 'a>(

@@ -1,5 +1,3 @@
-//! The app's fixed OpenAI catalog. User preferences live in Settings, not here.
-//! Capability sources and refresh procedure: .agents/skills/update-openai-models/SKILL.md.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Model {
     pub id: &'static str,
@@ -33,10 +31,8 @@ impl std::fmt::Display for Model {
     }
 }
 
-/// A reasoning selection, not a value for the provider's reasoning.effort field.
 pub const PERSISTENT: &str = "persistent";
 
-/// Codex subscription inference uses "disabled", including in configuration updates.
 pub(crate) fn provider_effort(selection: &str) -> &str {
     match selection {
         PERSISTENT => "disabled",
@@ -88,8 +84,6 @@ pub fn model(id: &str) -> Option<&'static Model> {
     MODELS.iter().find(|model| model.id == id)
 }
 
-/// Resolve a persisted provider ID, never a request ID. Only general-purpose
-/// gpt-<version>-<family> IDs follow the family across catalog updates.
 pub(crate) fn saved_model(id: &str) -> Option<&'static Model> {
     model(id).or_else(|| {
         let (version, family) = id.strip_prefix("gpt-")?.split_once('-')?;

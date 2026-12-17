@@ -1,4 +1,3 @@
-//! Account-wide ChatGPT limits, independent of per-session token accounting.
 use super::Auth;
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
@@ -116,7 +115,6 @@ impl Auth {
             .credits;
         let now = Utc::now();
         credits.retain(|credit| credit.available_at(now));
-        // Show the earliest expiry first, and non-expiring credits last.
         credits.sort_by_key(|credit| (credit.expires_at.is_none(), credit.expires_at));
         Ok(credits)
     }

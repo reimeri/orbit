@@ -1,9 +1,3 @@
-//! Observe the actual scroll viewport, even when its content does not overflow.
-//!
-//! Place directly inside the chat scrollable: iced supplies its viewport in
-//! content coordinates, including the effective (clamped) scroll translation.
-//! Unlike `Scrollable::on_scroll`, this also reports fitting content. Epochs
-//! ensure a new transcript/reflow receives geometry even if its size is unchanged.
 use iced::{
     Element, Event, Length, Rectangle, Size, Vector,
     advanced::{
@@ -34,8 +28,6 @@ pub fn observe<'a, Message: 'a>(
     })
 }
 
-// Unlike the outer extent, individual child heights can change while their sum
-// remains constant. Let the window compare the laid-out rows with its index.
 pub fn observe_layout<'a, Message: 'a>(
     content: Element<'a, Message>,
     probe: impl Fn(Layout<'_>, &Rectangle) -> Option<Message> + 'a,
@@ -124,14 +116,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Viewport<'_, Mess
             let state = tree.state.downcast_mut::<State>();
             if state.last != Some(geometry) {
                 state.last = Some(geometry);
-                // Publish before row measurements so bottom-following uses the
-                // actual viewport height from the very first frame.
                 shell.publish(on_change(Geometry {
                     top: bounds.y,
                     offset: viewport.y - bounds.y,
                     height: viewport.height,
-                    // The gutter container may be taller than fitting content;
-                    // scroll extent still includes at least the whole viewport.
                     content_height: bounds.height.max(viewport.height),
                 }));
             }
@@ -243,7 +231,6 @@ mod tests {
                 None,
                 |view| (view.offset, view.height, view.content_height),
             );
-            // Nonzero origin ensures offsets are content-relative, not window Y.
             let view = container(crate::scrollbar::scroll(content).height(height)).padding(17);
             let mut ui = UserInterface::build(
                 view,
@@ -271,7 +258,6 @@ mod tests {
             cache = ui.into_cache();
             messages
         };
-        // Iced gives the content a minimum height equal to the viewport.
         assert_eq!(frame(0, 800., 1200., None), [(0., 1200., 1200.)]);
         assert!(frame(0, 800., 1200., None).is_empty());
         assert!(frame(0, 800., 1200., Some(-90.)).is_empty());
@@ -279,7 +265,6 @@ mod tests {
         assert_eq!(frame(1, 800., 300., None), [(0., 300., 800.)]);
         assert_eq!(frame(1, 800., 300., Some(-90.)), [(90., 300., 800.)]);
         assert!(frame(1, 800., 300., None).is_empty());
-        // No wheel event: layout alone clamps an old scroll offset when content fits.
         assert_eq!(frame(1, 200., 300., None), [(0., 300., 300.)]);
         assert_eq!(frame(1, 200., 1200., None), [(0., 1200., 1200.)]);
         assert!(frame(1, 200., 1200., None).is_empty());

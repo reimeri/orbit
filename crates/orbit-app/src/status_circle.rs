@@ -1,4 +1,3 @@
-//! Shared status circle, animated by the foreground activity clock.
 use iced::{
     Element,
     widget::{container, text},

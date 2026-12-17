@@ -1,5 +1,3 @@
-//! Isolated release benchmark; no credentials, network, or user state.
-//! cargo run --locked --release -p orbit-core --example performance
 use anyhow::Result;
 use orbit_core::{
     agent::{
@@ -92,7 +90,6 @@ fn main() -> Result<()> {
         session.entries[19999].text.push('x');
         store.save_changes(Some(&before), &session)
     })?;
-    // Build metadata fixture in one transaction: setup durability is not measured.
     let mut db = rusqlite::Connection::open(store.root().join("sessions.sqlite3"))?;
     let tx = db.transaction()?;
     {
@@ -116,8 +113,6 @@ fn main() -> Result<()> {
         Ok(())
     })?;
     let (_, summaries, _) = store.load()?;
-    // Time the actual sidebar status path on a library with repeated assignments.
-    // Fixture construction and cold-start recovery are outside the timed section.
     let parents: Vec<_> = summaries.into_iter().map(|s| s.id).collect();
     let tx = db.transaction()?;
     {
@@ -170,7 +165,6 @@ fn main() -> Result<()> {
         }
     }
     tx.commit()?;
-    // Optional, synthetic-only startup fixture for the Wayland launch probe.
     if let Some(path) = std::env::var_os("ORBIT_BENCH_DB_COPY") {
         let path = path
             .into_string()
@@ -220,7 +214,6 @@ fn main() -> Result<()> {
         list.push(i, 123.);
         Ok(())
     })?;
-    // Pending timers should not cause periodic 2ms polling CPU work.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

@@ -1,8 +1,3 @@
-//! Shared visual language for the native UI. Keep colors and widget styling here.
-//!
-//! Controls/rows use 8 px corners; cards, editors and floating surfaces use 12 px.
-//! Tiny decorations use 4 px. Edge-to-edge panels, dividers, selection rectangles,
-//! and icon geometry intentionally do not use the surface radius.
 use iced::theme::{
     Base,
     palette::{Pair, mix},
@@ -57,7 +52,6 @@ impl TonalPalette {
     }
 }
 
-/// Derived once per preset; view construction and draw callbacks share these roles.
 pub struct Colors {
     pub background: Color,
     pub text: Color,
@@ -83,8 +77,6 @@ pub struct Colors {
     danger_tonal: TonalPalette,
 }
 
-/// Keep the hue of a foreground (notably project badges and status text) as
-/// close to its original color as the surface allows.
 pub fn contrasting_ink(ink: Color, surface: Color) -> Color {
     with_contrast(ink, surface, 4.5)
 }
@@ -120,7 +112,6 @@ impl Colors {
     fn from_iced(theme: &Theme) -> Self {
         let p = theme.palette();
         let bg = theme.extended_palette().background;
-        // Semantic text is also used on cards and controls, not just the window.
         let ink = |color| contrasting_ink(color, bg.weak.color);
         let muted = ink(mix(p.text, p.background, 0.26));
         let (button_idle, button_hover) = if matches!(theme, Theme::Moonfly) {
@@ -128,7 +119,6 @@ impl Colors {
         } else {
             (muted, bg.base.text)
         };
-        // The highlight is the only selection cue in a native pick-list row.
         let highlight = with_contrast(mix(bg.strong.color, p.primary, 0.18), bg.weaker.color, 3.);
         let danger = ink(p.danger);
         let accent = ink(p.primary);
@@ -148,7 +138,6 @@ impl Colors {
             panel_inset: bg.weakest.color,
             border,
             secondary: bg.weak.color,
-            // Keep the specified foreground and adjust the hover fill if necessary.
             secondary_hover: contrasting_ink(bg.strong.color, button_hover),
             popover: bg.weaker.color,
             menu_highlight: Pair {
@@ -218,14 +207,12 @@ pub fn default_colors() -> &'static Colors {
     &preset(DEFAULT_THEME).colors
 }
 
-/// A neutral control by default. Reserve the accent treatment for the main action.
 pub fn button<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> widget::Button<'a, Message> {
     widget::button(content).style(secondary)
 }
 
-/// Shared sizing for labeled form and dialog actions (not icon buttons or menu rows).
 pub fn action<'a, Message: 'a>(label: impl Into<widget::Text<'a>>) -> widget::Button<'a, Message> {
     button(label.into().size(14)).padding([8, 16])
 }
@@ -303,7 +290,6 @@ pub fn completion_item(
     style
 }
 
-/// Destructive menu action without a filled button background.
 pub fn danger_text(theme: &Theme, status: button_widget::Status) -> button_widget::Style {
     let mut style = text_button(theme, status);
     if !matches!(status, button_widget::Status::Disabled) {
@@ -577,7 +563,6 @@ pub fn secondary(theme: &Theme, status: button_widget::Status) -> button_widget:
 
 pub fn prompt_fade(theme: &Theme) -> container::Style {
     let panel = colors(theme).panel;
-    // In linear RGB, fading light text into a dark panel takes more opacity.
     let midpoint = if theme.extended_palette().is_dark {
         0.8
     } else {
@@ -714,7 +699,6 @@ pub const PROJECT_COLORS: [Color; 8] = [
     Color::from_rgb8(199, 181, 137),
 ];
 
-/// Quiet inset for tool code; the enclosing detail panel owns the only border.
 pub fn tool_code(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(colors(theme).background.into()),

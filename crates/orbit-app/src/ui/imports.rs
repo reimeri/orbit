@@ -1,5 +1,3 @@
-//! Only the front request prepares or publishes. A multi-file drop queues paths,
-//! not open files, decoded pixels, blocking threads, or storage-worker jobs.
 use super::*;
 use crate::attachments::{Input, Prepared, Source};
 use crate::image_view::PendingAttachment;
@@ -31,7 +29,6 @@ struct Import {
     can_insert_text: bool,
     paste_epoch: Option<u64>,
     left_composer: bool,
-    // None while the front request is running on a worker.
     next: Option<Step>,
 }
 
@@ -136,7 +133,6 @@ impl App {
         let (source, tile, can_insert_text) = match path {
             Some(path) => (Source::File(path), Tile::Visible, false),
             None => {
-                // Snapshot the current selection even if an earlier import is still running.
                 if self.imports.queue.iter().filter(|p| p.clipboard).count() >= 2 {
                     self.error = Some("Paste in progress. Try again shortly.".into());
                     return;
@@ -194,8 +190,6 @@ impl App {
     }
 
     pub(super) fn import_paths(&mut self, paths: Vec<PathBuf>) {
-        // Expand in place, preserving the original draft and paste order. Each file
-        // then has normal drop semantics (including independent errors and retries).
         let request = self.imports.queue.pop_front().expect("clipboard import");
         if let Owner::Answer(id, question) = &request.owner {
             let Some(draft) = self.questionnaires.get_mut(id) else {
@@ -298,8 +292,6 @@ impl App {
     }
 
     pub(super) fn advance_imports(&mut self) {
-        // Selection/deletion may have snapshotted the old composer. Decide where
-        // to publish only after their UI commit; do not put a wait on storage.
         while !self.io_busy && !self.imports.retry_on_save {
             let Some(p) = self.imports.queue.front_mut() else {
                 break;
@@ -321,7 +313,6 @@ impl App {
                 && let Owner::Composer(DraftKey::Session(id)) = &p.owner
                 && !self.sessions.iter().any(|s| &s.id == id)
             {
-                // Owner explicitly deleted. Skip even the read for queued files.
                 self.imports.queue.pop_front();
                 continue;
             }
@@ -359,8 +350,6 @@ impl App {
                     } else {
                         None
                     };
-                    // A switch back can restore the saved thumbnail before the
-                    // publication acknowledgement arrives. Do not render both.
                     p.tile = Tile::PublishingOffscreen;
                     let id = id.clone();
                     let h = h.clone();
@@ -370,8 +359,6 @@ impl App {
                                 append(input, &mut s.draft, &mut s.draft_attachments);
                             }
                         });
-                        // On a failed load we still own the input. A failed save
-                        // retains the edited session in memory: retry only its write.
                         match saved {
                             Ok(()) if current => Message::AttachmentPublished(Ok(())),
                             Ok(()) => Message::AttachmentPublished(h.evict_idle(&id)
@@ -398,8 +385,6 @@ impl App {
                     self.editor
                         .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
                 } else if !original_selection && self.editor.cursor().selection.is_some() {
-                    // Like Notes: delayed text goes at the live caret, never over a
-                    // new selection made while a file or clipboard transfer was busy.
                     self.editor
                         .perform(text_editor::Action::Move(text_editor::Motion::Right));
                 }
@@ -427,7 +412,7 @@ mod tests {
         let root = app.smoke_dir.clone().unwrap();
         dispatch(&mut app, Message::Create(root)).await;
 
-        let _ = app.update(Message::Paste); // empty/text clipboard: no tile
+        let _ = app.update(Message::Paste);
         let tiles = |app: &App| {
             app.imports
                 .tiles(app.draft_key().map(Owner::Composer))

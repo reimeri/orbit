@@ -1,6 +1,6 @@
 --- a/src/edit/editor.rs
 +++ b/src/edit/editor.rs
-@@ -294,81 +294,51 @@
+@@ -294,81 +294,47 @@
      }
  
      fn delete_range(&mut self, start: Cursor, end: Cursor) {
@@ -74,8 +74,6 @@
 -                text,
 -                insert: false,
 -            }
-+        // Store logical ranges separately when adjacent CR and LF endings
-+        // would be parsed as a single line break on replay.
 +        if self.change.is_some() {
 +            let items = self.with_buffer(|buffer| {
 +                let mut items = Vec::new();
@@ -105,11 +103,9 @@
 +                items.push(ChangeItem { start: from, end, text, insert: false });
 +                items
 +            });
-+            // Delete right-to-left so each item still addresses its original range.
 +            self.change.as_mut().unwrap().items.extend(items.into_iter().rev());
 +        }
 +
-+        // Keep the surviving suffix, moving the rest of the buffer only once.
 +        self.with_buffer_mut(|buffer| {
 +            let after = buffer.lines[end.line].split_off(end.index);
 +            if end.line != start.line {

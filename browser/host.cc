@@ -1,5 +1,3 @@
-// CEF and all browser objects live on its UI thread. Only Orbit's private
-// stdio pipes carry commands/events; there is no remote debugging endpoint.
 #include "include/cef_app.h"
 #include "include/cef_client.h"
 #include "include/cef_cookie.h"
@@ -51,7 +49,6 @@ class Tab;
 static std::map<uint64_t, CefRefPtr<Tab>> tabs;
 static bool quitting = false;
 static bool quit_requested = false;
-// TID_UI owns admission; drain all TID_FILE_USER_BLOCKING workers before CefShutdown().
 static int encoders = 0;
 static int eval_workers = 0;
 static void maybe_quit() {
@@ -198,7 +195,7 @@ public:
         popup_w = 0;
         popup_h = 0;
       }
-      b->GetHost()->Invalidate(PET_VIEW); // restore the old popup footprint
+      b->GetHost()->Invalidate(PET_VIEW);
     }
     popup = r;
   }
@@ -251,7 +248,6 @@ public:
       b->GetHost()->Invalidate(PET_VIEW);
       return;
     }
-    // Compositor callbacks may still describe the old surface after WasResized.
     if ((type == PET_VIEW && (std::abs(width - w * scale) >= 1 ||
                               std::abs(height - h * scale) >= 1)) ||
         (type == PET_POPUP && (!base_ready || !popup_open)))
@@ -353,8 +349,6 @@ public:
         img.width = cw;
         img.height = ch;
         img.format = PNG_FORMAT_BGRA;
-        // Rust owns the private temporary file. Never recreate it if a
-        // cancellation unlinks it before this job runs.
         int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
         FILE *out = fd < 0 ? nullptr : fdopen(fd, "wb");
         if (!out) {
@@ -373,7 +367,7 @@ public:
       }
       CefPostTask(TID_UI, new Work([tab, results = std::move(results)] {
         for (const auto &[req, result] : results)
-          if (tab->captures.erase(req)) // cancel/handoff/close may have won
+          if (tab->captures.erase(req))
             emit(result);
         tab->encoding = false;
         --encoders;
@@ -498,7 +492,6 @@ static void command(Json j) {
     op = j.at("op").get<std::string>();
     if (op == "quit") {
       quitting = true;
-      // OnBeforeClose may erase the tab synchronously.
       auto active = tabs;
       for (auto &[key, t] : active)
         if (t->browser)
@@ -736,14 +729,12 @@ static void command(Json j) {
   }
 }
 
-// Chromium resets the stack canary in forked children that return through main (CEF #3912).
 NO_STACK_PROTECTOR
 int main(int argc, char **argv) {
   CefMainArgs args(argc, argv);
   int sub = CefExecuteProcess(args, nullptr, nullptr);
   if (sub >= 0)
     return sub;
-  // Keep protocol output separate from CEF and native-library diagnostics.
   events = fdopen(fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3), "w");
   if (!events || dup2(STDERR_FILENO, STDOUT_FILENO) == -1)
     return 2;

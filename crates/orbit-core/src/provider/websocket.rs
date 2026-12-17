@@ -1,4 +1,3 @@
-//! A continuation belongs to a live socket, not to a persisted conversation ID.
 use super::*;
 use crate::history::History;
 use futures_util::{SinkExt, StreamExt};
@@ -41,8 +40,6 @@ struct Checkpoint {
     access_token: String,
 }
 
-// Idle sockets must keep answering pings between turns. A checkout transfers
-// exclusive ownership back to the request; dropping that request drops its chain.
 type Checkout = tokio::sync::oneshot::Sender<Checkpoint>;
 #[derive(Default)]
 pub(super) struct Sockets(Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Checkout>>>>);
@@ -91,7 +88,6 @@ struct Attempts {
     refreshed: bool,
 }
 impl Attempts {
-    // Both a refused upgrade and an in-band error can carry an HTTP status.
     async fn rejected(
         &mut self,
         status: StatusCode,
@@ -128,9 +124,6 @@ impl Provider {
             .remove(session_id);
     }
 
-    /// Use the normal TLS/proxy client for the *upgrade only*. Never POST a
-    /// Responses payload. A rejected upgrade may carry a diagnostic larger than
-    /// the initial TCP read; consume it before applying the inline error budget.
     async fn connect(
         &self,
         session_id: &str,
@@ -190,7 +183,6 @@ impl Provider {
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse().ok());
-                // A failed diagnostic read must not block recovery from the status.
                 let bytes = response.bytes().await;
                 let body = bytes
                     .as_ref()
@@ -280,8 +272,6 @@ impl Provider {
             frame["type"] = json!("response.create");
             let checkpoint = cached.take();
             if let Some(history) = history {
-                // The base request carries the stable developer prefix. It participates
-                // in the properties comparison above, but is inherited on a continuation.
                 let mut start = 0;
                 if let Some(c) = &checkpoint
                     && history.starts_with(&c.input_and_output)
@@ -308,8 +298,6 @@ impl Provider {
                 self.connect(session_id, &hint, &mut credentials, &mut attempts, emit)
                     .await?
             };
-            // Connecting, projecting media or waiting for retry backoff can
-            // cross the deadline. Don't dispatch another inference after it.
             check_deadline()?;
             let sent_at = Instant::now();
             let sent = timeout(Duration::from_secs(90), send_create(&mut socket, frame))
@@ -439,8 +427,6 @@ impl Provider {
     }
 }
 
-// A single text message can contain many images. Fragment it with backpressure
-// so the first full upload is not limited by a gateway's per-frame limit.
 async fn send_create(socket: &mut Socket, frame: String) -> Result<(), Error> {
     use tokio_tungstenite::tungstenite::{
         Bytes,
@@ -576,7 +562,7 @@ mod tests {
                 if prior == "R3" {
                     reply.send((200,json!({"type":"error","error":{"code":"websocket_connection_limit_reached"}}).to_string())).unwrap();
                 } else {
-                    drop(reply); // transport closes after checkout, before output
+                    drop(reply);
                 }
                 let (fresh, reply) = requests.recv().await.unwrap();
                 assert_ne!(
@@ -595,7 +581,6 @@ mod tests {
                 .unwrap();
             session.input.extend(response.output);
             session.input.push(result.clone());
-            // If the client projects before slicing history, this fails locally.
             std::fs::rename(&image_path, &parked).unwrap();
             provider
                 .respond(&session, "fixture", &cancel, &|_| {})

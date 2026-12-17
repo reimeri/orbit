@@ -184,7 +184,6 @@ async fn sidebar_follows_top_but_preserves_browsing_anchor() {
     let (mut cache, widget_y) = sync_scroll(&mut app, Task::none(), Cache::new()).await;
     assert_eq!(widget_y, 0.);
 
-    // Inserting an attention section while at the top keeps the top visible.
     let mut new = (*app.sessions[0]).clone();
     new.id = "new-session".into();
     new.needs_attention = true;
@@ -195,7 +194,6 @@ async fn sidebar_follows_top_but_preserves_browsing_anchor() {
     assert!(app.sidebar_follow_top);
     assert_eq!(widget_y, 0.);
 
-    // Scrolling down anchors the viewed row when items are inserted or resized above it.
     let offset = app.sidebar_list.prefix(12) + 7.;
     let anchor = app.sidebar_list.order[12];
     let epoch = app.sidebar_epoch;
@@ -221,7 +219,6 @@ async fn sidebar_follows_top_but_preserves_browsing_anchor() {
     assert!(moved_y > offset);
     assert!((moved_y - (app.sidebar_list.prefix(anchor_index) + 7.)).abs() < 1.);
 
-    // Stale scroll notifications must not resume following; taller rows above advance the anchor.
     let _ = app.update(Message::SidebarScroll(epoch, 0., 300.));
     assert!(!app.sidebar_follow_top);
     let previous_height = app.sidebar_list.prefix(1) - app.sidebar_list.prefix(0);
@@ -234,7 +231,6 @@ async fn sidebar_follows_top_but_preserves_browsing_anchor() {
     cache = next;
     assert!(measured_y > moved_y);
 
-    // Returning to the top resumes following across section changes.
     let _ = app.update(Message::SidebarScroll(app.sidebar_epoch, 0., 300.));
     assert!(app.sidebar_follow_top);
     for session in &mut app.sessions {
@@ -315,8 +311,6 @@ async fn sidebar_search_focuses_filters_and_clears_on_close() {
     }
     assert_eq!(visible_titles(&app), ["Zulu notes"]);
 
-    // A background catalog change can both reorder rows and change membership
-    // while the query is still open. Further typing must use the new titles.
     let h = app.harness.clone().unwrap();
     let beta = app.selected.clone().unwrap();
     h.edit(&beta, |s| s.title = "Zoë".into()).unwrap();
@@ -410,7 +404,6 @@ async fn assert_activity_clock(app: &App, expected: bool) {
     let mut ticks = messages.filter(|m| std::future::ready(matches!(m, Message::Tick)));
     let next = ticks.next();
     tokio::pin!(next);
-    // Poll once to install the subscription before advancing its virtual timer.
     assert!(iced::futures::poll!(&mut next).is_pending());
     tokio::time::advance(ACTIVITY_INTERVAL * 3).await;
     assert_eq!(iced::futures::poll!(&mut next).is_ready(), expected);

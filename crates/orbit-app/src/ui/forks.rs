@@ -1,4 +1,3 @@
-//! Message actions and the family panel are separate from subagent navigation.
 use super::*;
 use iced::widget::column;
 
@@ -52,11 +51,7 @@ impl Index {
                 family.push(i);
             }
         }
-        // Cache the preorder together with the summaries; streaming and scrolling
-        // should not rebuild a tree or scan unrelated sessions on each frame.
         for (family, mut members) in members {
-            // Order siblings by fork point, not by sidebar activity. A new reply
-            // in a background branch must not move cards under the pointer.
             members.sort_unstable_by_key(|&i| {
                 (
                     sessions[i].origin.as_ref().map(|o| o.inherited),
@@ -216,8 +211,6 @@ impl App {
                 .height(CONTROLS_HEIGHT)
                 .into()
         } else {
-            // Shrink-wrap the date and Copy together, but reserve the button's
-            // width first so a narrow lane ellipsizes the date, not the button.
             stack![
                 container(metadata)
                     .padding(iced::Padding::ZERO.right(CONTROLS_HEIGHT))
@@ -227,8 +220,6 @@ impl App {
             .into()
         };
 
-        // Reserve the controls' band so the pointer can move from text to button
-        // without hiding the actions, reflowing the row, or covering selectable text.
         let message = widget::hover(
             column![content, space().height(CONTROLS_HEIGHT)]
                 .width(Fill)
@@ -240,9 +231,7 @@ impl App {
         if !user {
             return message;
         }
-        // Size against the actual transcript lane, including after a panel resize.
         use iced::Length::FillPortion;
-        // A preceding message footer already provides the prompt's leading space.
         let previous_has_footer = i > 0
             && matches!(
                 session.entries[i - 1].kind,
@@ -310,7 +299,6 @@ impl App {
         .into()
     }
     pub(super) fn forks_panel<'a>(&'a self, panel: &'a Panel) -> Element<'a, Message> {
-        // The family may disappear while its outgoing drawer is still visible.
         let rows = self
             .forks
             .families

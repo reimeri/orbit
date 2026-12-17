@@ -14,7 +14,7 @@ const SPINNER_DELAY: Duration = Duration::from_millis(250);
 pub enum Action {
     Open,
     Query(String),
-    Step(bool), // backwards
+    Step(bool),
     Close,
     Finished(u64, Result<Option<Arc<Results>>, String>),
     Located {
@@ -49,8 +49,6 @@ impl Drop for Find {
 }
 
 impl Find {
-    // Keep the displayed count distinct from navigable results: a replacement
-    // query invalidates the old hits immediately, but not the last count.
     fn select_match(&mut self, active: Option<usize>, total: usize) {
         self.active = active;
         self.count = active.map_or_else(
@@ -210,8 +208,6 @@ impl App {
                 if query.is_empty() {
                     find.count.clear();
                 }
-                // Arm the reveal now so jumping to latest can cancel it even
-                // while the search worker is still finding the first match.
                 self.find_serial += 1;
                 find.reveal = (!query.is_empty()).then_some(self.find_serial);
                 find.query = query;
@@ -253,8 +249,6 @@ impl App {
                             find.select_match(results.nearest(first, last), results.len());
                             find.results = Some(results);
                             if find.active.is_none() || (!initial && old != find.position()) {
-                                // A streaming reparse may remove the current occurrence.
-                                // Update the counter, but do not take over scrolling.
                                 find.reveal = None;
                             }
                             find.expand_prompt(&mut self.details);
@@ -305,9 +299,6 @@ impl App {
                 let y = delta(target.y, target.height, chat.y, chat.height);
                 let x = delta(target.x, target.width, inner.x, inner.width);
                 if y == 0. && x == 0. {
-                    // Measurements from this redraw can still replace spacers
-                    // above the hit. Confirm against the next laid-out frame
-                    // before releasing the reveal and its scroll anchor.
                     let sample = (token, target, chat, inner);
                     if find.confirmation.replace(sample) == Some(sample) {
                         find.reveal = None;
@@ -318,8 +309,6 @@ impl App {
                 } else {
                     find.confirmation = None;
                     if y != 0. {
-                        // Let the reveal move the viewport before row measurements
-                        // can snap it back. Scroll reports whether we land at the end.
                         self.auto_scroll = false;
                     }
                     return iced_runtime::task::effect(iced_runtime::Action::widget(Reveal {
@@ -384,7 +373,6 @@ impl Find {
         .padding([4, 6])
         .max_width(370)
         .style(card);
-        // Only the popup captures pointer events; its alignment space is transparent.
         container(opaque(popup))
             .padding(iced::Padding::new(8.).right(crate::scrollbar::GUTTER + 8.))
             .align_right(Fill)
@@ -392,8 +380,6 @@ impl Find {
     }
 }
 
-// Nested code fences and wide tables have anonymous horizontal scrollables.
-// The widget supplies its immediate viewport in content coordinates on redraw.
 struct Reveal {
     chat: Rectangle,
     inner: Rectangle,
@@ -413,8 +399,6 @@ impl Operation for Reveal {
         state: &mut dyn Scrollable,
     ) {
         let viewport = bounds + translation;
-        // Find measures visibility above floating attachments, but scrolling uses
-        // the full viewport. Its origin still identifies the sampled scroll position.
         if self.y != 0. && id == Some(&"chat".into()) && viewport.position() == self.chat.position()
         {
             state.scroll_by(

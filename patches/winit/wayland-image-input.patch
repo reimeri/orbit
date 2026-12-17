@@ -32,7 +32,7 @@ diff --git a/src/platform/wayland.rs b/src/platform/wayland.rs
 index 9c1a8e4..ab7e7cd 100644
 --- a/src/platform/wayland.rs
 +++ b/src/platform/wayland.rs
-@@ -129,3 +129,12 @@ impl MonitorHandleExtWayland for MonitorHandle {
+@@ -129,3 +129,11 @@ impl MonitorHandleExtWayland for MonitorHandle {
          self.inner.native_identifier()
      }
  }
@@ -40,7 +40,6 @@ index 9c1a8e4..ab7e7cd 100644
 +#[cfg(wayland_platform)]
 +pub use crate::platform_impl::wayland::data_device::{clipboard_offer, local_file_paths, ClipboardOffer};
 +
-+/// Set the selection now; the immutable open file can be unlinked after this call.
 +#[cfg(wayland_platform)]
 +pub fn copy_clipboard_file(mime: &'static str, file: std::fs::File) -> std::io::Result<()> {
 +    crate::platform_impl::wayland::data_device::copy_clipboard_file(mime, file)
@@ -50,9 +49,7 @@ new file mode 100644
 index 0000000..69eaaaa
 --- /dev/null
 +++ b/src/platform_impl/linux/wayland/data_device.rs
-@@ -0,0 +1,469 @@
-+//! Ordinary wl_data_device offers for file drops and image paste. Own dropped
-+//! offers until their transfers finish, independently of the next drag/selection.
+@@ -0,0 +1,455 @@
 +mod uri_list;
 +use super::{make_wid, state::WinitState, WindowId};
 +use crate::event::WindowEvent;
@@ -113,8 +110,6 @@ index 0000000..69eaaaa
 +    if focus.as_ref().is_some_and(|f| &f.seat == seat) { *focus = None; }
 +}
 +
-+/// The identity and MIME names of a selection at paste time. A fallback can
-+/// request this offer while it remains valid, never a later selection.
 +#[derive(Debug)]
 +pub struct ClipboardOffer {
 +    source: std::sync::Weak<Offer>,
@@ -122,10 +117,8 @@ index 0000000..69eaaaa
 +}
 +
 +impl ClipboardOffer {
-+    /// MIME names as advertised by the source, including parameters.
 +    pub fn mime_types(&self) -> &[String] { &self.mimes }
 +
-+    /// Accept plain text with a UTF-8 compatible charset.
 +    pub fn is_text(mime: &str) -> bool {
 +        let mut parts = mime.split(';');
 +        let essence = parts.next().unwrap().trim();
@@ -136,10 +129,8 @@ index 0000000..69eaaaa
 +                    "utf-8" | "utf8" | "us-ascii"))
 +    }
 +
-+    /// Iced needs text synchronously. Bound the wait and only return complete transfers.
 +    pub fn read_text(&self) -> Option<String> {
 +        use rustix::event::{poll, PollFd, PollFlags};
-+        // Preserve iced's UTF-8 preference and plain-text fallback.
 +        let mime = self.mimes.iter().filter(|m| Self::is_text(m))
 +            .min_by_key(|m| match m.as_str() {
 +                "text/plain;charset=utf-8" | "UTF8_STRING" => 0,
@@ -168,8 +159,6 @@ index 0000000..69eaaaa
 +        }
 +    }
 +
-+    /// Request a representation. Flush explicitly: a deferred receive may run
-+    /// on a worker while the Wayland event loop is asleep.
 +    pub fn receive(&self, mime: &str) -> io::Result<std::os::fd::OwnedFd> {
 +        let source = self.source.upgrade()
 +            .ok_or_else(|| io::Error::other("Clipboard selection expired; copy and paste again"))?;
@@ -181,7 +170,6 @@ index 0000000..69eaaaa
 +    }
 +}
 +
-+/// Snapshot the input seat's current selection without opening any transfer pipes.
 +pub fn clipboard_offer() -> Option<ClipboardOffer> {
 +    let source = FOCUS.lock().unwrap().as_ref()?.selection.clone()?;
 +    let mimes = source.0.data::<Mutex<OfferInfo>>().unwrap().lock().unwrap().mimes.clone();
@@ -443,7 +431,6 @@ index 0000000..69eaaaa
 +                                }
 +                                Err(e) => tracing::warn!("Could not receive dropped files: {e}"),
 +                            }
-+                            // Ownership ends here, not at the next enter/leave event.
 +                            drop(offer);
 +                        }),
 +                        Err(e) => tracing::warn!("Could not receive dropped files: {e}"),
@@ -467,8 +454,6 @@ index 0000000..69eaaaa
 +        match event {
 +            wl_data_source::Event::Cancelled => source.destroy(),
 +            wl_data_source::Event::Send { mime_type, fd } if mime_type == image.mime => {
-+                // A clipboard manager and paste targets may read concurrently. Never
-+                // stall the event loop or retain unlimited stalled readers per offer.
 +                if Arc::strong_count(&image.file) > 4 {
 +                    return;
 +                }
@@ -525,10 +510,9 @@ new file mode 100644
 index 0000000..de66cb3
 --- /dev/null
 +++ b/src/platform_impl/linux/wayland/data_device/uri_list.rs
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,32 @@
 +use std::{io, path::PathBuf};
 +
-+/// Decode a text/uri-list of local files in source order. Never fetch remote URLs.
 +pub fn paths(bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
 +    std::str::from_utf8(bytes)
 +        .map_err(io::Error::other)?

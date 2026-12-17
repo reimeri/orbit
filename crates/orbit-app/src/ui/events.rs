@@ -1,4 +1,3 @@
-//! Window, pointer, and global keyboard event handling for `App`.
 use super::*;
 
 impl App {
@@ -109,7 +108,6 @@ impl App {
                 if self.close_requested {
                     return Task::none();
                 }
-                // Holding Escape must not dismiss the next request or stop the agent.
                 if repeat && key == keyboard::Key::Named(keyboard::key::Named::Escape) {
                     return Task::none();
                 }
@@ -134,7 +132,6 @@ impl App {
                 {
                     return Task::none();
                 }
-                // Keep confirmation and navigation on the same ordered event stream.
                 if matches!(self.modal, Some(Modal::AddProject))
                     && modifiers.is_empty()
                     && let keyboard::Key::Named(key) = &key
@@ -159,8 +156,6 @@ impl App {
                 }
                 if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
                     self.histories.active.separate();
-                    // One central Escape handler preserves modal/search shortcuts
-                    // even when their native text inputs capture the key.
                     let close_search = if self.find.is_some() {
                         Some(Message::Find(find::Action::Close))
                     } else {
@@ -168,8 +163,6 @@ impl App {
                     };
                     if self.file_completion_enabled() && self.file_completion.is_open() {
                         if let Some(close_search) = close_search {
-                            // Both controls are visible. The composer keeps focus on
-                            // Escape, whereas a native search input releases it.
                             return widget::operation::is_focused("composer").map(move |focused| {
                                 if focused {
                                     Message::FileCompletion(

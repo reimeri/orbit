@@ -1,4 +1,3 @@
-//! Turn orchestration, context preparation, and automatic/manual compaction.
 use super::*;
 
 impl Harness {
@@ -44,8 +43,6 @@ impl Harness {
         let (cancel, after_stop, is_child, generation) = {
             let mut state = conversation.state.lock().expect("session lock");
             if conversation.is_running() {
-                // A stopping tool may itself need family admission to settle.
-                // Record a restart instead of waiting here with admission held.
                 if conversation
                     .cancel
                     .lock()
@@ -69,14 +66,10 @@ impl Harness {
             .is_cancelled();
             *conversation.turn_usage.lock().expect("turn usage lock") = TurnUsage::default();
             conversation.set_status(ConversationStatus::Connecting);
-            // cancel() takes the same state lock: it cannot cancel an obsolete
-            // token between publishing a running turn and installing its token.
             let generation = conversation.turn_generation.fetch_add(1, Ordering::AcqRel) + 1;
             state.reconcile_model(&settings);
             state.start_budget(chrono::Utc::now());
             state.unchecked_completion = false;
-            // All starts, including automatic child-completion wakeups, return
-            // the conversation to the main list before publishing active work.
             state.filing = None;
             conversation.running.store(true, Ordering::Release);
             conversation.notifications.clear_terminal(&conversation.id);
@@ -91,8 +84,6 @@ impl Harness {
             .expect("live runtime")
             .spawn(async move {
                 if after_stop {
-                    // Don't take the next request snapshot ahead of a stopped shell read
-                    // that has consumed its bytes but not yet published their recovery.
                     tokio::select! {
                         _ = conversation.code.settle_stopped_calls() => {}
                         _ = cancel.cancelled() => {}
@@ -142,8 +133,6 @@ impl Harness {
                                     } else if state.async_questions.is_empty()
                                         && harness.active_children(&conversation.id) == 0
                                     {
-                                        // This sidebar hint uses ordinary session saves (eviction,
-                                        // edits, shutdown), not a separate completion transaction.
                                         state.unchecked_completion = true;
                                         state.updated = crate::store::now();
                                         conversation
@@ -151,8 +140,6 @@ impl Harness {
                                             .publish(&state, notifications::Kind::Finished);
                                     }
                                 }
-                                // A newer turn may already be finishing. An old task must
-                                // not clear its eviction/deletion guard after releasing this lock.
                                 conversation.finishing.store(false, Ordering::Release);
                                 drop(state);
                                 if conversation
@@ -174,7 +161,6 @@ impl Harness {
                         let finish_harness = harness.clone();
                         let child = conversation.clone();
                         let cancelled = cancel.is_cancelled();
-                        // A delivery failure is recorded on the child inside finish_assignment.
                         tokio::task::spawn_blocking(move || {
                             finish_harness.finish_assignment(&child, result, cancelled, generation)
                         })
@@ -190,7 +176,6 @@ impl Harness {
             });
     }
 
-    /// Compact the current context without accepting a submission or starting an agent turn.
     pub fn compact(self: &Arc<Self>, id: &str, settings: &Settings) -> Result<()> {
         let (_library, family) = self.admit(id);
         let _coordinator = family.lock().expect("family lifecycle");
@@ -229,7 +214,6 @@ impl Harness {
             let result = async {
                 let instructions = harness.prepare_context(&conversation, &cancel).await?;
                 let mut snapshot = conversation.snapshot();
-                // This user-requested operation is outside the previous turn's budget.
                 snapshot.persistent_deadline = None;
                 harness
                     .compact_context(&conversation, &snapshot, &instructions, &cancel)
@@ -382,16 +366,12 @@ impl Harness {
                 s.clone()
             };
             conversation.save_async().await?;
-            // A fresh time reminder after compaction isn't new work. If the
-            // shortened context still fails, don't compact it in a loop.
             let can_compact = compacted_size.is_none_or(|size| {
                 snapshot
                     .input
                     .range(size)
                     .any(|item| !crate::project_guidance::is_fragment(item))
             });
-            // Serialized provider context includes opaque encrypted payloads, whose byte
-            // size does not represent model tokens. Use the provider's reported usage.
             if snapshot.usage.input
                 > settings.context_limit * u64::from(settings.compact_percent) / 100
                 && can_compact

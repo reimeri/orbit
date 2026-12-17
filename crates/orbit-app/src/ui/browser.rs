@@ -385,7 +385,6 @@ impl App {
                 .push(Icon::ChevronDown.view(12.));
         }
 
-        // Keep the field at the same child index so resizing preserves its focus and selection.
         let mut prefix =
             row![container(widget::rule::vertical(1)).height(16)].align_y(iced::Center);
         if let Some((w, h)) = state.viewport {
@@ -505,9 +504,6 @@ impl App {
                 .frame
                 .as_ref()
                 .is_some_and(|f| f.view == target_view && (f.scale - target_scale).abs() < 1e-4);
-            // Keep the previous fit-mode frame visible while dragging the panel
-            // border to avoid blank flashing, but wait for a matching frame on
-            // fixed-viewport transitions and defer pointer input until the layout matches.
             let frame = s
                 .frame
                 .as_ref()
@@ -601,7 +597,6 @@ impl App {
                 .width(MENU_WIDTH)
                 .style(card),
         );
-        // Align the menu's right edge with its trigger; stay inside the browser panel.
         let inset = TOOL_INSET
             + if menu == Menu::Driver {
                 tool_width(self.panel_width()) + 2.

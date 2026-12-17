@@ -1,4 +1,3 @@
-//! A display-only projection. Source entries, parent links and full text stay intact.
 use orbit_core::{
     history::History,
     shell::CommandStatus,
@@ -20,8 +19,6 @@ pub enum Role {
     Working,
 }
 
-/// One machine word per key in the transcript's order and position indexes.
-/// Source indices address actual entries; three low bits distinguish their rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Row(usize);
 impl Role {
@@ -57,8 +54,6 @@ impl Row {
         match self.role() {
             Role::Entry if !is_activity(&entries[self.source()]) => {
                 let text = &entries[self.source()].text;
-                // Coarse wrapping and hard breaks are enough to avoid mounting
-                // screens of unrelated prose. Bound work even for a growing reply.
                 let columns = (width / (font_size * 0.5)).max(1.);
                 let (sample, rest) = text.as_bytes().split_at(text.len().min(4096));
                 let lines = sample
@@ -146,13 +141,11 @@ pub struct Block {
 #[derive(Default)]
 pub struct Projection {
     source: History<Entry>,
-    /// Chronological prompt ordinals map directly to stable source rows.
     pub prompts: Vec<usize>,
     pub blocks: BTreeMap<usize, Block>,
     children: HashMap<String, usize>,
     cells: HashMap<String, String>,
 }
-/// Command state wins over invocation completion: a yielded tool can still be running.
 pub fn tool_status(complete: bool, failed: bool, command: Option<CommandStatus>) -> CommandStatus {
     command.unwrap_or(if failed {
         CommandStatus::Failed
@@ -175,8 +168,6 @@ fn wrapper(entry: &Entry) -> bool {
     matches!(&entry.kind, EntryKind::Tool { name, parent: None, .. } if matches!(name.as_str(), "exec" | "wait"))
 }
 impl Projection {
-    /// Re-project only the changed tail, including an earlier parent if its first
-    /// nested call arrives after a yield.
     pub fn sync(&mut self, entries: &History<Entry>) -> Option<usize> {
         let mut first = None;
         for (i, next) in self.source.changes(entries) {
@@ -436,8 +427,6 @@ pub fn tool_name(name: &str) -> &str {
     }
 }
 pub fn reasoning_preview(text: &str) -> String {
-    // A provider can stream multiple summary sections into one reasoning item.
-    // Prefer its latest complete heading, not a generated paraphrase.
     let mut heading = None;
     let mut fence: Option<(u8, usize)> = None;
     for line in text.lines().map(str::trim) {
@@ -448,7 +437,6 @@ pub fn reasoning_preview(text: &str) -> String {
             if run >= 3 {
                 match fence {
                     None => {
-                        // CommonMark info strings on backtick fences cannot contain backticks.
                         if first == b'~' || !line[run..].contains('`') {
                             fence = Some((first, run));
                             continue;
@@ -472,7 +460,6 @@ pub fn reasoning_preview(text: &str) -> String {
             && let Some(rest) = line[hashes..].strip_prefix(|c: char| c.is_whitespace())
         {
             let trimmed = rest.trim();
-            // CommonMark strips closing '#' only when preceded by whitespace.
             let stripped = trimmed.trim_end_matches('#');
             let title = if stripped.len() < trimmed.len()
                 && (stripped.is_empty() || stripped.ends_with(char::is_whitespace))

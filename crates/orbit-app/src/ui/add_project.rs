@@ -1,4 +1,3 @@
-//! Add-project path palette. Only changing directories does filesystem work.
 use super::*;
 use iced::keyboard::key::Named;
 use iced::widget::column;
@@ -86,8 +85,6 @@ impl Picker {
 
     fn filter(&mut self, leaf: &str) -> Task<Message> {
         let query = leaf.to_lowercase();
-        // A longer query can only narrow the previous candidates. Keep these
-        // alphabetical, independent of how we rank them for display.
         if self.query.is_empty() || !query.starts_with(&self.query) {
             let hidden = query.starts_with('.');
             self.candidates.clear();
@@ -189,8 +186,6 @@ impl App {
             };
         }
 
-        // Keep the previous rows mounted but inert until the replacement arrives.
-        // An in-flight scan also serves subsequent edits of its final component.
         let request = self.project_request;
         let home = picker.home.as_ref() == Some(&directory);
         picker.directory = directory.clone();
@@ -292,7 +287,6 @@ impl App {
 }
 
 impl Folder {
-    // Match in the folded form, but highlight and complete the original spelling.
     fn highlight(&self, query: &str) -> std::ops::Range<usize> {
         let start = self.folded.find(query).expect("filtered folder");
         if query.is_empty() || self.name.is_ascii() {
@@ -334,7 +328,6 @@ impl App {
             .size(22)
             .style(theme::palette_input)
             .on_input(Message::ModalInput);
-        // Keep the preview out of the editable value, selection and clipboard.
         let mut path = stack![input].clip(true);
         if let Some(folder) = picker.selected()
             && folder.folded.starts_with(query)
@@ -380,7 +373,6 @@ impl App {
         .spacing(5)
         .align_y(iced::Center);
 
-        // Only construct visible rows and a little overscan, even in huge directories.
         let n = picker.matches.len();
         let first = ((picker.offset / ROW) as usize)
             .saturating_sub(VISIBLE)

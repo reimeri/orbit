@@ -1,7 +1,5 @@
-//! Family admission, cancellation, and atomic deletion from the session library.
 use super::*;
 
-/// The database deletion succeeded; only private file cleanup remains to retry.
 #[derive(Debug)]
 pub struct DeletionCommitted(String);
 impl std::fmt::Display for DeletionCommitted {
@@ -43,8 +41,6 @@ impl Harness {
         self.remove_sessions(Deletion::Session(session))
     }
 
-    /// Delete every conversation in a project as one database transaction.
-    /// The library barrier excludes creation of new families during discovery.
     pub fn remove_project(
         &self,
         project: &std::path::Path,
@@ -54,8 +50,6 @@ impl Harness {
     }
 
     fn remove_sessions(&self, target: Deletion<'_>) -> Result<()> {
-        // A project spans an open-ended set of families; close admission while
-        // discovering and deleting it. A single-family deletion is local.
         let deleted_project = match target {
             Deletion::Project(path, _) => Some(path),
             Deletion::Session(_) => None,
@@ -97,7 +91,6 @@ impl Harness {
         let index = self.run_index();
         ids.extend(parents.iter().flat_map(|id| index.child_ids(id).cloned()));
         drop(index);
-        // A child's only assignment may have been skipped during startup recovery.
         ids.extend(
             self.summaries
                 .lock()
@@ -133,14 +126,11 @@ impl Harness {
             .map(|gate| gate.lock().expect("loading lock"))
             .collect();
         let family: Vec<_> = order.into_iter().filter_map(|id| self.get(id)).collect();
-        // Exclude late native callbacks: none can recreate a just-deleted row.
         let _saved: Vec<_> = family.iter().map(|c| c.persisted.foreground()).collect();
-        // Serialize publication with logical deletion, not merely directory cleanup.
         let mut media_leases: Vec<_> = family
             .iter()
             .filter_map(|c| c.code.media_lifecycle())
             .collect();
-        // Delete the whole family atomically before evicting runtime state.
         let unused_media = self.store.delete_sessions(&ids, deleted_project)?;
         for lease in &mut media_leases {
             **lease = false;
@@ -172,7 +162,6 @@ impl Harness {
         }
         drop(reservations);
         drop(gates);
-        // Never replace a family gate underneath an already-admitted waiter.
         let mut registry = self.families.lock().expect("family registry");
         for parent in parents {
             if registry

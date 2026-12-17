@@ -11,27 +11,20 @@ pub struct SearchCommands {
     pub search_query: Option<Vec<SearchQuery>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_query: Option<Vec<SearchQuery>>,
-    /// Open pages by reference id or URL.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open: Option<Vec<OpenOperation>>,
-    /// Open links from previously opened pages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub click: Option<Vec<ClickOperation>>,
-    /// Find text patterns in pages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub find: Option<Vec<FindOperation>>,
-    /// Take screenshots of PDF pages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screenshot: Option<Vec<ScreenshotOperation>>,
-    /// Look up prices for the given stock symbols.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finance: Option<Vec<FinanceOperation>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weather: Option<Vec<WeatherOperation>>,
-    /// Look up sports schedules and standings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sports: Option<Vec<SportsOperation>>,
-    /// Get time for the given UTC offsets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<Vec<TimeOperation>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,10 +35,8 @@ pub struct SearchCommands {
 #[serde(deny_unknown_fields)]
 pub struct SearchQuery {
     pub q: String,
-    /// Whether to filter by recency, as a number of recent days.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recency: Option<u64>,
-    /// Whether to filter by a specific list of domains.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domains: Option<Vec<String>>,
 }
@@ -53,7 +44,6 @@ pub struct SearchQuery {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct OpenOperation {
-    /// Reference id or URL to open.
     pub ref_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lineno: Option<u64>,
@@ -62,16 +52,13 @@ pub struct OpenOperation {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ClickOperation {
-    /// Reference id containing the numbered link.
     pub ref_id: String,
-    /// Numbered link id to open.
     pub id: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FindOperation {
-    /// Reference id or URL to search within.
     pub ref_id: String,
     pub pattern: String,
 }
@@ -79,9 +66,7 @@ pub struct FindOperation {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenshotOperation {
-    /// Reference id or URL to screenshot.
     pub ref_id: String,
-    /// Zero-indexed PDF page number.
     pub pageno: u64,
 }
 
@@ -90,7 +75,6 @@ pub struct ScreenshotOperation {
 pub struct FinanceOperation {
     pub ticker: String,
     pub r#type: FinanceAssetType,
-    /// ISO 3166-1 alpha-3 country code, "OTC", or "" for cryptocurrency.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub market: Option<String>,
 }
@@ -107,12 +91,9 @@ pub enum FinanceAssetType {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WeatherOperation {
-    /// Location in "Country, Area, City" format.
     pub location: String,
-    /// Start date in YYYY-MM-DD format. Defaults to today.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
-    /// Number of days to return. Defaults to 7.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<u64>,
 }
@@ -124,16 +105,12 @@ pub struct SportsOperation {
     pub tool: Option<SportsToolName>,
     pub r#fn: SportsFunction,
     pub league: SportsLeague,
-    /// Team to look up, using the common 3 or 4 letter alias used in broadcasts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub team: Option<String>,
-    /// Opponent to use with `team` when narrowing the lookup.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opponent: Option<String>,
-    /// Start date in YYYY-MM-DD format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub date_from: Option<String>,
-    /// End date in YYYY-MM-DD format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub date_to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -172,7 +149,6 @@ pub enum SportsLeague {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TimeOperation {
-    /// UTC offset formatted like "+03:00".
     pub utc_offset: String,
 }
 

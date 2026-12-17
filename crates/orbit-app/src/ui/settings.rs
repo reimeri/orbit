@@ -229,7 +229,6 @@ impl App {
                 ))
                 .push(rule::horizontal(1));
         }
-        // Reserve room for the role, Fast switch and gutters beside two equal selectors.
         let compact = self.panel_width() - 2. * effort_width < 182.;
         let role_and_model = |role: Element<'a, Message>, model: Element<'a, Message>| {
             row![
@@ -641,7 +640,6 @@ impl App {
     pub(super) fn image_settings(&self) -> Column<'_, Message> {
         let images = &self.settings.images;
         let colors = &self.preset().colors;
-        // Leave room for the longer subscription label beside the circle in each half.
         let inline = self.panel_width() >= 400.;
         let choice = |backend, label, detail| {
             let selected = images.backend == backend;
@@ -650,7 +648,6 @@ impl App {
             } else {
                 colors.muted
             };
-            // Rasterize the ring and dot together so pixel snapping cannot offset their centers.
             static SELECTED_MARK: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(
                 || {
                     svg::Handle::from_memory(

@@ -1,4 +1,3 @@
-//! Composer-local completion state; the shared index never runs on the UI worker.
 use crate::{
     ellipsized_text::{ellipsized_text, shrinking_ellipsized_text},
     icons::{self, Icon},
@@ -86,7 +85,6 @@ impl Completion {
             self.skill_epoch += 1;
             self.catalog = Catalog::default();
             self.loading_skills = root.is_some();
-            // Dropping the old service stops discovery and its filesystem watches.
             self.service = None;
             if let Some(root) = root {
                 self.service = Some(Service::open(root, cache)?);
@@ -94,8 +92,6 @@ impl Completion {
         }
         Ok(())
     }
-    // Parse the document once per edit, not once per line or cursor move.
-    // Markdown context (e.g. fences) may start on a different line.
     pub fn scan_skills(&mut self, editor: &text_editor::Content) {
         let text = editor.text();
         let mut spans = SkillSpans::new();
@@ -174,8 +170,6 @@ impl Completion {
                 kind == new_kind && line == new_line && old.range.start == new.range.start
             },
         );
-        // Re-entering a complete filename must not expose the panel (or its
-        // navigation bindings) while the background index checks the whole tag.
         self.awaiting_path_check = next
             .as_ref()
             .is_some_and(|(_, kind, token)| *kind == Trigger::File && token.full_path.is_some())
@@ -271,7 +265,6 @@ impl Completion {
         }
         self.request += 1;
     }
-    /// Returns whether the editor was mutated; drafts use the normal autosave path.
     pub fn update(&mut self, message: Message, editor: &mut text_editor::Content) -> bool {
         match message {
             Message::Dismiss => self.dismiss(),
@@ -327,7 +320,6 @@ impl Completion {
                 generation,
                 path,
             } if self.is_open() => {
-                // Never accept retained rows from an obsolete query.
                 if self.response.phase == SearchPhase::Pending
                     || request != self.request
                     || generation != self.response.generation
@@ -373,10 +365,7 @@ impl Completion {
             path: self.response.paths.get(self.selected).cloned(),
         }
     }
-    /// Resolve plain Enter after earlier edits in the same input batch.
     pub fn enter(&self) -> Option<Message> {
-        // A complete-looking @path may still be under verification even though
-        // the panel is hidden. Don't send it before the result arrives.
         if self.active_query()
             && matches!(self.token, Some((_, Trigger::File, _)))
             && self.response.phase == SearchPhase::Pending
@@ -442,8 +431,6 @@ impl Completion {
         const ROW_PADDING: [f32; 2] = [3., crate::growing_editor::PADDING - INSET];
         const LABEL_SIZE: f32 = 12.;
         let mut rows = column![].width(Fill);
-        // Keep one result below the selection when possible, but never scroll
-        // past the last full window of results.
         let start = self
             .selected
             .saturating_sub(VISIBLE - 2)
@@ -581,7 +568,6 @@ fn events(events: &Events) -> impl iced::futures::Stream<Item = Message> + use<>
     })
 }
 
-/// Line-relative byte ranges for the picker; only resolved tokens get color.
 pub type SkillSpans = HashMap<usize, Vec<(Range<usize>, bool)>>;
 
 pub struct SkillHighlight {
@@ -746,8 +732,6 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("README.md"), "").unwrap();
-        // Clicking immediately after @ produces an empty prefix; the exact
-        // file need not fit in that prefix's limited suggestion rows.
         for n in 0..orbit_core::file_index::RESULTS {
             std::fs::write(root.path().join(format!("{n}.txt")), "").unwrap();
         }
@@ -792,8 +776,6 @@ mod tests {
         assert!(picker.update(picker.accept_selected(), &mut editor));
         assert_eq!(editor.text(), "see @README.md");
 
-        // Switching sessions within the checkout keeps this search channel;
-        // leaving the checkout shuts down its workers and closes the channel.
         picker
             .workspace(
                 Some(("second".into(), root.path().into())),

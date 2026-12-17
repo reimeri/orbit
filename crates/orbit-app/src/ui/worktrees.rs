@@ -4,12 +4,12 @@ use iced::widget::column;
 
 #[derive(Default)]
 pub(super) struct State {
-    pub popup: Option<f32>, // horizontal offset from the chat lane's left edge
+    pub popup: Option<f32>,
     pub slow_popup_load: bool,
     pub bases: bool,
     row: Option<PathBuf>,
     pub(super) confirm: Option<PathBuf>,
-    pub retry: Option<(PathBuf, PathBuf)>, // originating project and prepared checkout
+    pub retry: Option<(PathBuf, PathBuf)>,
     pub repo: Option<Result<Arc<Repo>, String>>,
     generation: u64,
     cursor: usize,
@@ -107,14 +107,12 @@ impl App {
                 self.io_busy = false;
                 let checkout = match result {
                     Ok(Outcome::Created { path, origin }) => {
-                        // The checkout exists even if starting its draft fails.
                         self.catalog.worktree_origins.insert(path.clone(), origin);
                         self.save_catalog();
                         Some(path)
                     }
                     Ok(Outcome::Opened(path)) => Some(path),
                     Ok(Outcome::Removed(path)) => {
-                        // Keep identity for historical sessions in a removed checkout.
                         if !self.sessions.iter().any(|s| s.project == path)
                             && self.catalog.worktree_origins.remove(&path).is_some()
                         {
@@ -394,8 +392,6 @@ impl App {
                     badges.push("Missing");
                 }
                 let path_label = if t.managed {
-                    // The on-disk namespace is a full digest; keep the actual
-                    // checkout name visible in a narrow panel.
                     format!(
                         "…/worktrees/…/{}",
                         t.path

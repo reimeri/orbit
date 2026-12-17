@@ -1,4 +1,3 @@
-//! Background, path-only workspace discovery. No UI/storage-thread filesystem work.
 use anyhow::Result;
 use notify::{RecursiveMode, Watcher};
 use sha2::{Digest, Sha256};
@@ -24,7 +23,6 @@ use std::{
 };
 
 pub const RESULTS: usize = 24;
-// Budget includes arena, entries and both sort indexes.
 const SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
 const RECONCILE: Duration = Duration::from_secs(30);
 const DEBOUNCE: Duration = Duration::from_millis(250);
@@ -32,9 +30,7 @@ const CACHE_MAGIC: &[u8] = b"orbit-files-2\0";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SearchPhase {
-    /// No results for this search are ready to accept yet.
     Pending,
-    /// Current results are usable while more filenames are loaded or searched.
     Partial,
     #[default]
     Complete,
@@ -45,7 +41,6 @@ pub struct Response {
     pub request: u64,
     pub generation: u64,
     pub exact_path: bool,
-    /// Encoded, complete mention strings; never truncated filesystem paths.
     pub paths: Vec<String>,
     pub phase: SearchPhase,
     pub status: String,
@@ -200,7 +195,6 @@ impl Snapshot {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for rank in 0..4 {
-            // Prefix hits are usable immediately; substring backfill may scan the corpus.
             if rank == 3 && !out.is_empty() && !cancelled() {
                 progress(&out);
             }
@@ -251,8 +245,6 @@ impl Snapshot {
         Some(out)
     }
 }
-/// Sorting is cancellable too: a workspace switch must not retain a million-path
-/// build until both whole-corpus sorts finish. Only one bounded scratch array lives.
 fn sort_ids(
     ids: &mut [u32],
     compare: impl Fn(&u32, &u32) -> Cmp,
@@ -376,8 +368,6 @@ impl Service {
 }
 impl Drop for Service {
     fn drop(&mut self) {
-        // Pair the stop predicate with the wait mutex: otherwise shutdown can
-        // notify between a worker's predicate check and its actual wait.
         let _state = self.shared.state.lock().expect("file index");
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.wake.notify_all();
@@ -420,8 +410,6 @@ fn search_worker(shared: Arc<Shared>) {
             status,
         };
         if let Some(snapshot) = snapshot {
-            // The caret prefix may match more than RESULTS files. Check the whole
-            // tag against the path index, not just the ranked suggestion rows.
             response.exact_path = request.full_path.as_ref().is_some_and(|full| {
                 snapshot
                     .paths
@@ -459,7 +447,6 @@ fn search_worker(shared: Arc<Shared>) {
         }
     }
 }
-// Keep the index from discovering its own cache, including through a parent alias.
 fn cache_paths(cache: &Path) -> Vec<PathBuf> {
     let mut paths = vec![cache.to_owned()];
     if let Ok(resolved) = cache.canonicalize()
@@ -522,7 +509,6 @@ fn discover(root: &Path, shared: &Shared, cache: &Path, watching: bool) -> Resul
     let mut watches = WatchPaths::default();
     if watching {
         watches.add_policy_paths(root);
-        // Git may track files in otherwise ignored directories.
         if let Some(index) = &tracked {
             for id in &index.paths {
                 anyhow::ensure!(!stopped(shared), "File discovery cancelled");
@@ -550,8 +536,6 @@ fn discover(root: &Path, shared: &Shared, cache: &Path, watching: bool) -> Resul
     })
 }
 
-// In a Git workspace the walker only discovers directories (including empty
-// ones). Outside Git the same traversal also supplies the complete file index.
 fn scan_workspace(
     root: &Path,
     cache: &Path,
@@ -619,7 +603,6 @@ fn enumerate_git(
             if excluded.iter().any(|path| full.starts_with(path)) {
                 continue;
             }
-            // Deleted tracked paths and submodule directories are not files.
             match fs::symlink_metadata(&full) {
                 Ok(metadata) if metadata.is_file() => snapshot.append(&path)?,
                 Ok(_) => {}
@@ -632,8 +615,6 @@ fn enumerate_git(
     Ok(status.success().then_some(snapshot))
 }
 
-// Keep metadata-only Git probes subject to the same shutdown and timeout rules
-// as filename discovery, including when a descendant holds the pipe open.
 fn read_git<T>(
     mut child: std::process::Child,
     shared: &Shared,
@@ -824,7 +805,6 @@ impl WatchPaths {
                 self.add(common.join("info"));
             }
         }
-        // Parent ignore files and conventional global ignore/config locations can alter discovery.
         for parent in root.ancestors().skip(1) {
             for name in [".gitignore", ".ignore", ".rgignore"] {
                 let path = parent.join(name);
@@ -840,9 +820,6 @@ impl WatchPaths {
         }
     }
 }
-// Unlike workspace directory entries, absent external ignore files can't be
-// covered by our directory watches. Sample their metadata before discovery,
-// including missing paths so creation/deletion and inode replacement invalidate.
 fn policy_stamp(root: &Path, shared: &Shared) -> Result<u64> {
     let mut hash = DefaultHasher::new();
     let mut stat = |path: &Path| -> std::io::Result<()> {
@@ -855,8 +832,6 @@ fn policy_stamp(root: &Path, shared: &Shared) -> Result<u64> {
         Ok(())
     };
     stat(root)?;
-    // These can appear/change outside the directory watches, including when
-    // the selected workspace is a subdirectory of a repository.
     let mut repository = std::env::var_os("GIT_DIR").is_some();
     for ancestor in root.ancestors() {
         for name in [".ignore", ".rgignore", ".gitignore"] {
@@ -868,8 +843,6 @@ fn policy_stamp(root: &Path, shared: &Shared) -> Result<u64> {
         stat(&path)?;
     }
     if repository {
-        // Let Git resolve linked worktrees, subdirectory workspaces and config
-        // includes. These queries inspect policy only; neither lists filenames.
         let probe = |args: &[&str]| -> Result<_> {
             let child = Command::new("git")
                 .arg("-C")
@@ -909,7 +882,6 @@ fn policy_stamp(root: &Path, shared: &Shared) -> Result<u64> {
                 if e.downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
             {
-                // Discovery also uses the ignore-aware walker without Git.
                 return Ok(hash.finish());
             }
             Err(e) => return Err(e),
@@ -921,7 +893,6 @@ fn policy_stamp(root: &Path, shared: &Shared) -> Result<u64> {
             .split(|&b| b == b'\n')
             .map(|b| Path::new(std::ffi::OsStr::from_bytes(b)))
             .collect();
-        // rev-parse has no NUL delimiter: ambiguous paths take the full fallback.
         let [worktree, index, config, worktree_config, exclude] = paths[..] else {
             anyhow::bail!("Ambiguous Git policy paths");
         };
@@ -951,9 +922,6 @@ fn policy_stamp(root: &Path, shared: &Shared) -> Result<u64> {
     Ok(hash.finish())
 }
 
-/// Directory ctime covers entry creation/removal/rename, not ordinary file
-/// writes. Check ignore files too: in-place policy edits can change membership.
-/// Compare to the *start* of discovery to cover the gap before watch setup.
 fn watches_unchanged(
     watched: &HashMap<PathBuf, (u64, u64)>,
     started: SystemTime,
@@ -1107,8 +1075,6 @@ fn discovery_worker(shared: Arc<Shared>, root: PathBuf, cache: PathBuf, reconcil
             }
             if now >= next {
                 drop(state);
-                // Failed discovery, missing watches, or an inconclusive probe
-                // take the full recovery path. Never do filesystem I/O under the lock.
                 if watch_error.is_some()
                     || !baseline.is_some_and(|original| {
                         watches_unchanged(&watched, started, &shared)
@@ -1119,7 +1085,7 @@ fn discovery_worker(shared: Arc<Shared>, root: PathBuf, cache: PathBuf, reconcil
                 }
                 state = shared.state.lock().expect("file index");
                 next = Instant::now() + reconcile;
-                continue; // Recheck events or manual refresh requests received during the probe.
+                continue;
             }
             let deadline = state.dirty.map_or(next, |last| (last + DEBOUNCE).min(next));
             state = shared
@@ -1130,8 +1096,6 @@ fn discovery_worker(shared: Arc<Shared>, root: PathBuf, cache: PathBuf, reconcil
         }
     }
 }
-// Track (dev, ino) per watched path so replaced directories at the same path
-// re-attach cleanly without tearing down and reinstalling unchanged watches.
 fn update_watches(
     watcher: &mut impl Watcher,
     watched: &mut HashMap<PathBuf, (u64, u64)>,
@@ -1174,7 +1138,6 @@ fn update_watches(
     }
     error
 }
-/// Disk caches are hints; absence of a cache directory never prevents live search.
 pub fn cache_dir() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -1187,7 +1150,6 @@ pub fn cache_dir() -> PathBuf {
         })
         .map(|p| p.join("orbit/files"))
         .unwrap_or_else(|| {
-            // A single component under sticky /tmp; validate before use.
             PathBuf::from(format!(
                 "/tmp/orbit-file-cache-{}",
                 rustix::process::geteuid().as_raw()
@@ -1295,7 +1257,6 @@ mod tests {
             );
         }
 
-        // Explicit tags resolve files directly, independently of autocomplete.
         let storage = tempfile::tempdir().unwrap();
         let files =
             crate::file_tags::capture(root.path(), storage.path(), "@generated/hidden").unwrap();
@@ -1336,14 +1297,12 @@ mod tests {
             }
             fs::write(root.path().join("empty/second"), "body").unwrap();
             service.query(3, b"second".to_vec(), None);
-            // No explicit refresh: an existing empty directory must be watched.
             let found_second = until(&mut rx, |r| {
                 r.request == 3
                     && r.phase != SearchPhase::Pending
                     && r.paths == vec!["@empty/second"]
             })
             .await;
-            // Replacing a watched directory at the same path must re-attach its watch.
             let replacement = root.path().join("replacement");
             fs::create_dir(&replacement).unwrap();
             fs::remove_dir_all(root.path().join("empty")).unwrap();

@@ -109,8 +109,6 @@ async fn project_management_persists_names_stash_and_deletes_without_touching_fi
     assert_eq!(catalog.project_origin(&checkout), path);
     assert!(app.error.is_none());
 
-    // Deleting chats does not unmanage the surviving checkout. Reopen it under
-    // the re-added project and verify subsequent conversations have the same owner.
     dispatch(&mut app, Message::AddProject).await;
     dispatch(&mut app, Message::ModalInput(path.display().to_string())).await;
     dispatch(&mut app, Message::Confirm).await;
@@ -139,8 +137,6 @@ async fn welcome_sign_in_remains_clickable_with_side_panels_open() {
             Default::default(),
             &mut renderer,
         );
-        // Hit-test the centered action without depending on its label or vertical
-        // position. Inspect the event only; don't launch a browser or start OAuth.
         assert!((0..540).step_by(10).any(|y| {
             let point = iced::Point::new(width / 2., y as f32);
             matches!(
@@ -171,7 +167,6 @@ async fn new_session_shows_projects_and_activity_only_while_connected() {
             assert_eq!(view.contains(project), connected);
             assert_eq!(view.contains(activity), expanded);
 
-            // The footer toggle must be reachable in both the stacked and side-by-side layouts.
             let mut ui = iced_runtime::UserInterface::build(
                 app.picker_footer(),
                 Size::new(width, FOOTER_HEIGHT),
@@ -304,8 +299,6 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
     );
     assert!(matches!(messages.as_slice(),
         [Message::ProjectMenu(path, position)] if path == Path::new("/workspace-0/client") && *position == alpha.center()));
-    // Clicking the parent folder should anchor the transition to the scrolled
-    // badge and name, not the pointer or their unscrolled positions.
     let folder = bounds.label("/workspace-0");
     assert!(folder.x >= alpha.x + alpha.width);
     let offset = iced::Vector::new(0., 37.);
@@ -366,7 +359,6 @@ async fn first_activity_expands_once_and_manual_folding_persists() {
     dispatch(&mut app, Message::Account(Some("fixture account".into()))).await;
     let store = app.harness.as_ref().unwrap().store.clone();
 
-    // A folded first-run panel must still subscribe to the initial summary.
     let mut updates = stream::select_all(
         subscription::into_recipes(app.usage_subscription())
             .into_iter()
@@ -386,7 +378,6 @@ async fn first_activity_expands_once_and_manual_folding_persists() {
 
     for collapsed in [true, false] {
         dispatch(&mut app, Message::ToggleUsagePanel).await;
-        // A summary already in flight must not override a manual choice.
         dispatch(&mut app, activity.clone()).await;
         assert_eq!(app.usage_collapsed(), collapsed);
         assert_eq!(store.load().unwrap().0.usage_collapsed, Some(collapsed));
@@ -553,8 +544,6 @@ async fn project_palette_completes_folders_and_adds_the_selected_target() {
     assert_eq!(app.modal_input, "~/Work/.atlas/");
     dispatch(&mut app, Message::ModalInput("~/Work/at".into())).await;
 
-    // In a single input batch the focused widget publishes messages before
-    // window subscriptions. Enter must not jump ahead of the selection change.
     let events = [Named::ArrowDown, Named::Enter].map(|key| {
         let Message::Event(event) = footer_key(key) else {
             unreachable!()

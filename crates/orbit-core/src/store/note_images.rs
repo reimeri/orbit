@@ -1,4 +1,3 @@
-//! Each paste owns an immutable directory, separate even for identical clipboard contents.
 use super::*;
 use image::ImageFormat;
 use sha2::{Digest, Sha256};
@@ -9,7 +8,6 @@ pub struct NoteImage {
     format: ImageFormat,
 }
 
-/// The rename has committed. A sync error affects crash durability, not visibility.
 pub struct PublishedImage {
     pub image: NoteImage,
     pub preview: image::RgbaImage,
@@ -41,8 +39,6 @@ impl NoteImage {
 
 pub(crate) fn remove_note_image_dir(path: &Path) -> Result<()> {
     crate::media::remove(path)?;
-    // Retry the directory sync even if a previous attempt already unlinked the
-    // image. A project which never contained images has no parent to sync.
     match File::open(path.parent().expect("note image directory")) {
         Ok(dir) => dir.sync_all().context("Sync note image deletion"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -80,7 +76,7 @@ impl Store {
                 || Uuid::parse_str(uuid).is_err()
                 || !entry.file_type()?.is_dir()
             {
-                continue; // staging directories and unrelated files are not images
+                continue;
             }
             let Some(
                 format @ (ImageFormat::Png

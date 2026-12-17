@@ -1,4 +1,3 @@
-//! Draw line numbers from the same shaped rows as the source, without editing it.
 use iced::{
     Font, Point, Rectangle, Renderer, Theme,
     advanced::graphics::text::cosmic_text::{Buffer, LayoutRun},
@@ -19,7 +18,6 @@ pub(super) fn numbered_rows(
         .layout_runs()
         .take_while(move |r| r.line_i < count)
         .filter_map(|r| {
-            // The first *visible* run can itself be a continuation after scrolling.
             let first = &buffer.lines[r.line_i]
                 .layout_opt()
                 .expect("visible row is laid out")[0];

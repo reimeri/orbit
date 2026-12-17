@@ -1,6 +1,5 @@
 use super::*;
 
-// GIF playback schedules another frame indefinitely, so drive only the first upload.
 async fn open_image(app: &mut App, open: Message) {
     let ready =
         crate::test_renderer::upload(&crate::test_renderer::new(16.), app.update(open)).await;
@@ -30,7 +29,6 @@ async fn image_settings_credentials_and_modal_survive_real_ui_updates() {
     dispatch(&mut app, Message::ImageModel("discard-me".into())).await;
     dispatch(&mut app, Message::CancelSettings).await;
     assert_eq!(app.settings.images.model, "custom-image-model");
-    // Reset is explicit and staged; it never changes backend or quality.
     dispatch(&mut app, Message::ToggleSettings).await;
     dispatch(&mut app, Message::ResetImageModel).await;
     assert_eq!(
@@ -161,7 +159,6 @@ async fn markdown_images_load_in_chat_open_modal_and_retry_after_source_disappea
     let diagram = app.markdown_images.loaded("diagram.svg").unwrap();
     assert_eq!((diagram.width, diagram.height), (237, 912));
     assert_eq!(diagram.bytes.as_slice(), svg);
-    // Opening the viewer must render from the cached SVG, not reread the file.
     std::fs::remove_file(root.join("diagram.svg")).unwrap();
     open_image(
         &mut app,

@@ -1,7 +1,3 @@
-// Decode only own data descriptors. CDP deep serialization and ordinary
-// JSON.stringify can invoke page getters after the evaluated script returns.
-// All traversal and spooling runs on the file thread; only the UI thread
-// submits the next CDP step, after rechecking the request deadline and lease.
 class Evaluation {
 public:
   struct Step {
@@ -10,7 +6,6 @@ public:
   };
   static constexpr size_t budget = 64 * 1024 * 1024;
   explicit Evaluation(const std::string &path) {
-    // Rust owns the temporary file. Never recreate it after cancellation.
     int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd >= 0)
       file.reset(fdopen(fd, "wb"));
@@ -43,8 +38,6 @@ public:
     out = v;
     return true;
   }
-  // Reject unpaired UTF-16 surrogate escapes explicitly rather than silently
-  // replacing them (which can collapse distinct object keys).
   static bool has_unpaired_surrogate(const std::string &bytes) {
     if (bytes.find("\\u") == std::string::npos)
       return false;
@@ -86,7 +79,6 @@ public:
   }
   Step receive(bool success, const std::string &bytes) {
     try {
-      // Bound work before parsing descriptors or expanding shared subtrees.
       if (bytes.size() > budget - received || ++steps > 16384)
         return error("Result exceeds the evaluation traversal budget; return a smaller projection");
       received += bytes.size();
@@ -165,7 +157,6 @@ private:
             Step::Done,
             {{"eval_spill", failed ? "error" : "value"}, {"bytes", raw.size()}}};
     }
-    // On a write/close failure the complete payload is still available to Rust.
     return {Step::Done,
             {{failed ? "error" : "evaluation_json", std::move(raw)}}};
   }
@@ -218,8 +209,6 @@ private:
       return error("Not JSON data: " +
                    r.value("subtype", r.at("type").get<std::string>()) +
                    "; return plain data properties instead");
-    // Object IDs are handles, not identity: Chromium can give the same object
-    // different IDs. Strict equality with ancestors does not run user code.
     Json ancestors = Json::array();
     for (const auto &f : frames)
       ancestors.push_back({{"objectId", f.id}});

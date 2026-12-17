@@ -1,5 +1,3 @@
-//! Poppler runs out of process. Only the requested page is rasterized; dropping
-//! the iced task also terminates an in-flight metadata query or page render.
 use anyhow::{Context, Result, ensure};
 use iced::widget::image::Handle;
 use std::{
@@ -35,7 +33,6 @@ async fn run(tool: &str, args: &[&str], path: &Path) -> Result<Vec<u8>> {
 
 pub async fn pages(path: &Path) -> Result<u32> {
     let info = run("pdfinfo", &[], path).await?;
-    // User metadata comes before the summary in pdfinfo's C-locale output.
     String::from_utf8_lossy(&info)
         .lines()
         .rev()

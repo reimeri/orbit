@@ -1,4 +1,3 @@
-//! Early, exclusive top-level tool execution with recoverable Responses streams.
 use super::*;
 use crate::provider::{Delta, Response};
 use crate::store::InProgressResponse;
@@ -62,7 +61,6 @@ impl Recovery {
         self.notice = None;
     }
     pub(super) fn resumed(&mut self, conversation: &Conversation) {
-        // A completed response proves the connection works; later drops get a fresh budget.
         self.attempts = 0;
         if self.notice.is_some() {
             self.notice(conversation, "Reconnected.".into());
@@ -89,8 +87,6 @@ impl Harness {
         let (items, mut received) = tokio::sync::mpsc::unbounded_channel();
         let emit = |delta| match delta {
             Delta::OutputItem { index, item } => {
-                // Text and its completion must update status on the same path:
-                // the item queue may drain after another reply is already streaming.
                 if item["type"] == "message" && item["phase"] == "commentary" {
                     let session = conversation.state.lock().expect("session lock");
                     let progress = session
@@ -106,7 +102,6 @@ impl Harness {
                         conversation.changed();
                     }
                 }
-                // The request future is scoped to this receiver; it cannot outlive it.
                 items.send((index, item)).expect("live response consumer");
             }
             Delta::Retrying(status) => {
@@ -146,14 +141,10 @@ impl Harness {
                         let completed = result?;
                         let last_answer = {
                             let mut session = conversation.state.lock().expect("session lock");
-                            // Final-response fallback items are already in the channel.
-                            // Include them in this same checkpoint, not in a later save.
                             let progress = session.in_progress_response.as_mut().expect("active response");
                             while let Ok((index, item)) = received.try_recv() {
                                 progress.items.insert(index, item);
                             }
-                            // Account for a completed model response even if a tool later
-                            // fails or the user stops while its invocation is still running.
                             conversation.turn_usage.lock().expect("turn usage lock")
                                 .record_response(&completed);
                             session.usage.record_response(completed.usage.clone());
@@ -163,7 +154,6 @@ impl Harness {
                             conversation.pending_activity.lock().expect("activity lock")
                                 .push(crate::store::activity::Sample::new(snapshot, &completed));
                             let answer = reconcile_text(&mut session, &completed.output);
-                            // A final answer can arrive without streaming any text deltas.
                             if let Some(id) = &answer {
                                 conversation.set_status(ConversationStatus::Writing(id.clone()));
                             }
@@ -185,12 +175,9 @@ impl Harness {
                     }
                     Some((index, item)) = received.recv() => {
                         record_item(conversation, index, item);
-                        // Save the raw call before it can produce any side effects.
                         conversation.save_async().await?;
                     }
                 }
-                // Completed items double as an ordered queue. Do not run a later
-                // call ahead of an earlier position whose completed item is still missing.
                 while active.is_none() {
                     let item = conversation
                         .state
@@ -232,13 +219,9 @@ impl Harness {
             if !dropped {
                 work_cancel.cancel();
             }
-            // Include already-delivered completed items even when the stream failed in
-            // the same poll. They are recovery context, never permission to run more tools.
             while let Ok((index, item)) = received.try_recv() {
                 record_item(conversation, index, item);
             }
-            // Never drop a live spawn_blocking invocation: persist its outcome before
-            // the caller repairs interrupted calls or marks the turn idle.
             if let Some(work) = active {
                 let started = {
                     let session = conversation.state.lock().expect("session lock");
@@ -259,8 +242,6 @@ impl Harness {
                     );
                 }
                 if !dropped || started {
-                    // User Stop still reaches this child token. Do not cancel a working
-                    // invocation just because the model connection disappeared.
                     work.await.context("Could not settle interrupted tool work. Inspect tool results and fix storage before continuing")?;
                 }
             }
@@ -372,7 +353,6 @@ async fn execute_call(
     if cancel.is_cancelled() {
         return Ok(());
     }
-    // The provider validates completed calls before emitting them.
     let name = call["name"]
         .as_str()
         .expect("validated tool name")

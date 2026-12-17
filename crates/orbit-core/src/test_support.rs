@@ -1,5 +1,3 @@
-//! Local-only protocol fixture; no test reads user credentials or calls OpenAI.
-
 use crate::store::Store;
 use std::{path::PathBuf, time::Duration};
 use tokio::{
@@ -8,7 +6,6 @@ use tokio::{
     sync::mpsc,
 };
 
-/// Advance immediately, or hand each scheduled delay to a test to release.
 pub type ClockStep = (Duration, tokio::sync::oneshot::Sender<()>);
 
 #[derive(Clone, Default)]
@@ -40,7 +37,6 @@ pub fn authenticated_store(root: PathBuf) -> Store {
     store
 }
 
-/// Subscribe before checking: an update racing the predicate remains unread.
 pub async fn until(
     mut changes: tokio::sync::watch::Receiver<()>,
     mut condition: impl FnMut() -> bool,
@@ -50,7 +46,6 @@ pub async fn until(
     }
 }
 
-/// Wait for durable state, which changes without any in-process notification.
 pub async fn poll_until(mut condition: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !condition() {
@@ -61,7 +56,6 @@ pub async fn poll_until(mut condition: impl FnMut() -> bool) {
     .expect("condition was not reached");
 }
 
-/// A shell can block on this FIFO until the test writes a byte (or vice versa).
 pub fn fifo(path: &std::path::Path) {
     nix::unistd::mkfifo(
         path,
@@ -103,7 +97,6 @@ pub fn completed(output: serde_json::Value) -> String {
     )
 }
 
-/// Assert the public spill notice identifies a private file with the exact size.
 pub fn saved_output(notice: &str) -> Vec<u8> {
     use std::os::unix::fs::PermissionsExt;
     let path = notice
@@ -120,7 +113,6 @@ pub fn saved_output(notice: &str) -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
 
-/// HTTP field names are case-insensitive; field values retain their original case.
 pub fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
     request
         .split_once("\r\n\r\n")
