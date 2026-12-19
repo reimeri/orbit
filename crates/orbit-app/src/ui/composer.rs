@@ -178,6 +178,7 @@ impl App {
     }
     pub(super) fn composer_available(&self) -> bool {
         self.editor_available()
+            && self.dictation.is_none()
             && self.current().is_some_and(|s| s.child.is_none())
             && self.active_questionnaire.is_none()
     }
@@ -283,9 +284,7 @@ impl App {
         }));
     }
     pub(super) fn file_completion_enabled(&self) -> bool {
-        self.editor_available()
-            && self.active_questionnaire.is_none()
-            && !self.imports.text_paste_pending()
+        self.composer_available() && !self.imports.text_paste_pending()
     }
     pub(super) fn composer_editor<'a>(
         &'a self,

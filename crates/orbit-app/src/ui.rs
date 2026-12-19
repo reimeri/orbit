@@ -6,6 +6,7 @@ mod changes;
 mod chat_scrollbar;
 mod composer;
 pub(crate) mod copy;
+mod dictation;
 mod events;
 pub(crate) mod find;
 mod footer;
@@ -315,6 +316,7 @@ pub struct App {
     find: Option<find::Find>,
     find_serial: u64,
     editor: text_editor::Content,
+    dictation: Option<dictation::State>,
     histories: DraftHistories,
     spellcheck: spellcheck::State,
     file_completion: crate::file_completion::Completion,
@@ -518,6 +520,10 @@ pub enum Message {
     ToggleSearch,
     Favorite(PathBuf),
     FocusComposer,
+    Dictate(String),
+    FinishDictation,
+    DiscardDictation,
+    Dictated(String, Result<String, dictation::Failure>),
     Editor(text_editor::Action),
     EditorScroll(crate::growing_editor::ScrollTo),
     DeletePreviousWord,
@@ -756,6 +762,7 @@ impl App {
             find: None,
             find_serial: 0,
             editor: text_editor::Content::new(),
+            dictation: None,
             histories: DraftHistories::default(),
             spellcheck: spellcheck::State::new(),
             file_completion: Default::default(),
@@ -898,6 +905,9 @@ impl App {
             .is_some_and(|view| view.activity.is_running())
     }
     fn sync_questionnaires(&mut self) {
+        if self.dictation.is_some() {
+            return;
+        }
         let mut active: Option<String> = {
             #[cfg(any(test, feature = "staged-capture"))]
             {
@@ -1203,6 +1213,12 @@ impl App {
             }
             return;
         }
+        if self.dictation.take().is_some() {
+            self.notice = Some((
+                "Dictation cancelled because the draft changed.".into(),
+                std::time::Instant::now(),
+            ));
+        }
         self.pending_selection = None;
         self.find = None;
         self.file_completion.dismiss();
@@ -1415,7 +1431,21 @@ impl App {
                 | Message::AttachmentLoaded(_)
                 | Message::AttachmentPaths(_)
         );
+        let dictating = self.dictation.is_some();
         let task = self.update_inner(message);
+        if let Some(state) = &self.dictation {
+            if self
+                .current()
+                .is_none_or(|session| session.id != state.owner)
+            {
+                self.dictation = None;
+            } else if self.modal.is_some() {
+                self.interrupt_recording();
+            }
+        }
+        if dictating && self.dictation.is_none() {
+            self.sync_questionnaires();
+        }
         if adding && !matches!(self.modal, Some(Modal::AddProject)) {
             self.add_project = Default::default();
         }
@@ -1650,6 +1680,10 @@ impl App {
                     std::time::Instant::now(),
                 ));
             }
+            Message::Dictate(owner) => return self.dictate(owner),
+            Message::FinishDictation => return self.finish_dictation(),
+            Message::DiscardDictation => return self.leave_dictation(),
+            Message::Dictated(id, result) => return self.dictated(id, result),
             Message::Paste => self.import(None),
             Message::AttachmentPaths(paths) => self.import_paths(paths),
             Message::AttachmentLoaded(result) => self.import_loaded(result),
@@ -2399,7 +2433,8 @@ impl App {
                 ) {
                     self.cancel_import_send("Pending send cancelled because you edited the draft.");
                 }
-                if self.active_questionnaire.is_some()
+                if self.dictation.is_some()
+                    || self.active_questionnaire.is_some()
                     || self.io_busy
                     || self.modal.is_some()
                     || self.context_menu.is_some()
@@ -3151,6 +3186,7 @@ impl App {
                 }
             }
             Message::Account(account) => {
+                self.dictation = None;
                 self.account_generation += 1;
                 self.account = account;
                 self.account_limits = None;
@@ -3461,6 +3497,7 @@ impl App {
         if self.closing {
             return Task::none();
         }
+        self.dictation = None;
         self.imports.retry_on_save = false;
         self.pending_selection = None;
         self.notes.cancel_reads(None);
@@ -4315,60 +4352,86 @@ impl App {
             .current_session
             .as_ref()
             .is_some_and(|s| s.activity == Activity::ManualCompaction);
-        let has_input =
-            !self.editor.is_empty() || !self.attachments.is_empty() || self.composer_importing();
-        let (icon, action, on_press) = if self.sending_message {
-            (Icon::LoaderCircle, "Sending message…", None)
-        } else if self.send_after_import.is_some() {
-            (Icon::LoaderCircle, "Waiting for attachments…", None)
-        } else if running && !has_input {
-            (
-                Icon::Square,
-                "Stop agent",
-                Some(Message::StopAgent(session.id.clone())),
-            )
-        } else if manual_compaction {
-            (Icon::ArrowUp, "Wait for compaction to finish", None)
-        } else if running {
-            (
-                Icon::ArrowRight,
-                "Steer agent",
-                Some(Message::Send(session.id.clone())),
-            )
-        } else {
-            (
-                Icon::ArrowUp,
-                "Send message",
-                has_input.then(|| Message::Send(session.id.clone())),
-            )
+        let importing = self.composer_importing();
+        let has_input = !self.editor.is_empty() || !self.attachments.is_empty() || importing;
+        let control = |icon: Icon, hint: Option<&str>, on_press: Option<Message>| {
+            let glyph = match icon {
+                Icon::StopRecording => icon.colored(16., colors.danger),
+                Icon::LoaderCircle => icon.spinning(16., true),
+                _ => icon.view(16.),
+            };
+            let button = theme::button(glyph)
+                .width(TOOLBAR_BUTTON_HEIGHT)
+                .height(TOOLBAR_BUTTON_HEIGHT)
+                .padding(5)
+                .style(if has_input && matches!(icon, Icon::Mic) {
+                    theme::text_button
+                } else {
+                    theme::composer_action
+                })
+                .on_press_maybe(on_press.filter(|message| {
+                    !self.io_busy || matches!(message, Message::FinishDictation)
+                }));
+            opaque(match hint {
+                Some(hint) => footer_tip(button, hint.into()),
+                None => button.into(),
+            })
         };
-        let mut toolbar = row![
-            opaque(self.model_selector(session, running)),
-            space().width(Fill)
-        ];
+        let mut toolbar =
+            row![container(opaque(self.model_selector(session, running))).width(Fill)];
         if self.send_after_import.is_some() {
             toolbar = toolbar.push(text("Sending after import…").size(12));
         }
+        let mut actions = row![].spacing(4);
+        if !self.sending_message && self.send_after_import.is_none() && !importing {
+            let (icon, hint, message) = match &self.dictation {
+                Some(dictation) => dictation.action(),
+                None => (
+                    Icon::Mic,
+                    Some("Dictate"),
+                    Some(Message::Dictate(session.id.clone())),
+                ),
+            };
+            actions = actions.push(control(icon, hint, message));
+        }
+        let submit = if self.sending_message {
+            Some((Icon::LoaderCircle, "Sending message…", None))
+        } else if self.send_after_import.is_some() {
+            Some((Icon::LoaderCircle, "Waiting for attachments…", None))
+        } else if has_input && self.dictation.is_none() {
+            let (icon, hint) = if manual_compaction {
+                (Icon::ArrowUp, "Wait for compaction to finish")
+            } else if running {
+                (Icon::ArrowRight, "Steer agent")
+            } else {
+                (Icon::ArrowUp, "Send message")
+            };
+            let send = (!manual_compaction).then(|| Message::Send(session.id.clone()));
+            Some((icon, hint, send))
+        } else if running && !has_input {
+            Some((
+                Icon::Square,
+                "Stop agent",
+                Some(Message::StopAgent(session.id.clone())),
+            ))
+        } else {
+            None
+        };
+        if let Some((icon, hint, message)) = submit {
+            actions = actions.push(control(icon, Some(hint), message));
+        }
         let toolbar = toolbar
-            .push(opaque(footer_tip(
-                theme::button(icon.spinning(16., self.sending_message))
-                    .width(TOOLBAR_BUTTON_HEIGHT)
-                    .height(TOOLBAR_BUTTON_HEIGHT)
-                    .padding(5)
-                    .style(theme::composer_action)
-                    .on_press_maybe(on_press.filter(|_| !self.io_busy)),
-                action.into(),
-            )))
+            .push(actions)
             .align_y(iced::Center)
             .padding(iced::Padding::new(TOOLBAR_INSET).top(0.));
         let toolbar = mouse_area(toolbar)
             .on_press(Message::FocusComposer)
             .interaction(mouse::Interaction::Text);
-        let editor = container(column![
-            self.composer_editor(&session.id, running && !manual_compaction),
-            toolbar
-        ])
-        .style(card);
+        let input = match &self.dictation {
+            Some(dictation) => dictation.view(&self.editor, self.catalog.settings.font_size),
+            None => self.composer_editor(&session.id, running && !manual_compaction),
+        };
+        let editor = container(column![input, toolbar]).style(card);
         let compose = column![above_editor, editor];
         column![chat, self.chat_lane(compose, 0.)]
             .width(Fill)

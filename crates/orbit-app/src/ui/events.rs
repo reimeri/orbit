@@ -15,6 +15,7 @@ impl App {
                 }
             }
             iced::Event::Window(window::Event::Unfocused) => {
+                self.interrupt_recording();
                 self.focus.0.send_replace(false);
                 self.sync_notifications();
                 if self.drag.take().is_some() {
@@ -110,6 +111,15 @@ impl App {
                 }
                 if repeat && key == keyboard::Key::Named(keyboard::key::Named::Escape) {
                     return Task::none();
+                }
+                if key == keyboard::Key::Named(keyboard::key::Named::Escape)
+                    && self.dictation.is_some()
+                    && self.modal.is_none()
+                    && self.context_menu.is_none()
+                    && !self.footer_menu_open
+                    && self.worktrees.popup.is_none()
+                {
+                    return self.update_inner(Message::DiscardDictation);
                 }
                 if let Some(ContextMenu::Panels(cursor)) = self.context_menu {
                     return self.panel_menu_key(cursor, key, modifiers, repeat);

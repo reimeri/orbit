@@ -1,4 +1,5 @@
 pub mod limits;
+mod transcription;
 use crate::store::{Store, now};
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -68,6 +69,34 @@ impl Auth {
         inner.issuer = issuer;
         auth
     }
+
+    async fn chatgpt_request(
+        self: &Arc<Self>,
+        request: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<(reqwest::Response, Credentials)> {
+        let mut credentials = self.token(None).await?;
+        let mut refreshed = false;
+        loop {
+            let mut request = request()
+                .header("originator", "orbit")
+                .header(
+                    reqwest::header::USER_AGENT,
+                    concat!("orbit/", env!("CARGO_PKG_VERSION")),
+                )
+                .bearer_auth(&credentials.access_token);
+            if let Some(id) = &credentials.account_id {
+                request = request.header("ChatGPT-Account-Id", id);
+            }
+            let response = request.send().await?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
+                credentials = self.token(Some(&credentials.access_token)).await?;
+                refreshed = true;
+                continue;
+            }
+            return Ok((response, credentials));
+        }
+    }
+
     pub async fn status(&self) -> Option<String> {
         self.credentials
             .lock()

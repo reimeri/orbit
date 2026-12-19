@@ -375,7 +375,12 @@ impl App {
             self.imports.queue.pop_front();
         }
     }
-    fn apply_composer_input(&mut self, input: Input, append_text: bool, original_selection: bool) {
+    pub(super) fn apply_composer_input(
+        &mut self,
+        input: Input,
+        append_text: bool,
+        original_selection: bool,
+    ) {
         match input {
             Input::Attachment(media) => {
                 self.attachments.push(media);

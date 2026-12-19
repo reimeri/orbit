@@ -66,17 +66,13 @@ impl App {
             width += gap + 12.;
             contents = contents.push(Icon::Zap.view(12.));
         }
-        let max_width = self.center_dimensions().1
-            - 2. * self.chat_inset()
-            - 2. * TOOLBAR_INSET
-            - TOOLBAR_BUTTON_HEIGHT;
         let chevron = if self.footer_menu_open {
             Icon::ChevronUp
         } else {
             Icon::ChevronDown
         };
         theme::button(contents.push(chevron.view(12.)))
-            .width(width.min(max_width))
+            .width(width)
             .height(TOOLBAR_BUTTON_HEIGHT)
             .padding([4, 6])
             .style(|theme, status| {

@@ -1,5 +1,7 @@
+mod microphone;
 use crate::media::Media;
 use anyhow::{Context, Result, bail, ensure};
+pub use microphone::{Clip, Microphone};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{

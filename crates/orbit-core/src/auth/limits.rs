@@ -147,43 +147,24 @@ impl Auth {
         self: &Arc<Self>,
         request: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response> {
-        let mut credentials = self.token(None).await?;
-        let mut refreshed = false;
-        loop {
-            let mut request = request()
-                .header("originator", "orbit")
-                .header(
-                    reqwest::header::USER_AGENT,
-                    concat!("orbit/", env!("CARGO_PKG_VERSION")),
-                )
-                .bearer_auth(&credentials.access_token);
-            if let Some(id) = &credentials.account_id {
-                request = request.header("ChatGPT-Account-Id", id);
-            }
-            let response = request.send().await?;
-            if response.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
-                credentials = self.token(Some(&credentials.access_token)).await?;
-                refreshed = true;
-                continue;
-            }
-            let status = response.status();
-            if !status.is_success() {
-                let bytes = response.bytes().await.unwrap_or_default();
-                let secrets = [
-                    credentials.access_token.as_bytes(),
-                    credentials.refresh_token.as_bytes(),
-                ];
-                let mut redacted = Vec::new();
-                crate::output::redact_prefix(&mut bytes.to_vec(), &secrets, true, |part| {
-                    redacted.extend_from_slice(part)
-                });
-                anyhow::bail!(
-                    "Account request failed ({status}): {}",
-                    super::service_error(&redacted)
-                );
-            }
-            return Ok(response);
+        let (response, credentials) = self.chatgpt_request(request).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let bytes = response.bytes().await?;
+            let secrets = [
+                credentials.access_token.as_bytes(),
+                credentials.refresh_token.as_bytes(),
+            ];
+            let mut redacted = Vec::new();
+            crate::output::redact_prefix(&mut bytes.to_vec(), &secrets, true, |part| {
+                redacted.extend_from_slice(part)
+            });
+            anyhow::bail!(
+                "Account request failed ({status}): {}",
+                super::service_error(&redacted)
+            );
         }
+        Ok(response)
     }
 }
 
