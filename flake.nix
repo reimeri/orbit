@@ -66,7 +66,18 @@
         ln -s ${patchedQuickjs.core} "$out/.build-deps/rquickjs-core"
       '';
       src = cargoSource [ ./crates ];
-      browser = import ./browser { inherit pkgs; };
+      cef = (pkgs.cef-binary.override {
+        version = "158.0.7";
+        gitRevision = "8900448";
+        chromiumVersion = "158.0.8127.108";
+        srcHashes.${system} = "sha256-wwANHEBdCD7MhgeQihwhGh6gacIIoSneMtH99GI4EIU=";
+      }).overrideAttrs (old: {
+        # CEF no longer ships separate ANGLE libraries for nixpkgs to patch.
+        installPhase = lib.concatStringsSep "\n" (builtins.filter
+          (line: !lib.hasSuffix "/libEGL.so" line && !lib.hasSuffix "/libGLESv2.so" line)
+          (lib.splitString "\n" old.installPhase));
+      });
+      browser = import ./browser { inherit pkgs cef; };
       desktopItem = pkgs.makeDesktopItem {
         name = "orbit";
         desktopName = "Orbit";
@@ -253,7 +264,7 @@
         appimage-inputs = pkgs.runCommand "orbit-appimage-inputs" { } ''
           mkdir -p "$out"
           ln -s ${src} "$out/source"
-          ln -s ${pkgs.cef-binary.src} "$out/cef.tar.bz2"
+          ln -s ${cef.src} "$out/cef.tar.bz2"
           ln -s ${spellingData} "$out/dictionaries"
           ln -s ${desktopItem}/share/applications/orbit.desktop "$out/orbit.desktop"
           ${pkgs.imagemagick}/bin/magick ${./assets/icon/orbit.png} -resize 512x512 -strip "$out/orbit.png"

@@ -101,8 +101,9 @@ jobs:
             sudo apparmor_parser -r /opt/orbit/usr/share/orbit/apparmor/orbit-browser
           fi
           LANGUAGE=de_DE ORBIT_BROWSER_HOST=/opt/orbit/usr/lib/orbit/browser/orbit-browser \
-            timeout 180s dbus-run-session -- ./browser-tests --ignored native_browser_session_lifecycle --test-threads=1 | tee browser-smoke.log
-          grep -F "1 passed;" browser-smoke.log
+            timeout 180s dbus-run-session -- ./browser-tests --ignored --test-threads=1 \
+              native_browser_session_lifecycle native_browser_spa_link_keeps_rendering | tee browser-smoke.log
+          grep -F "2 passed;" browser-smoke.log
 
   publish:
     needs: [build, smoke, release-check]

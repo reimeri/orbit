@@ -325,7 +325,6 @@ impl Browser {
             .args([
                 "--ozone-platform=headless",
                 "--disable-background-networking",
-                "--disable-features=ImmersiveReadAnything",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

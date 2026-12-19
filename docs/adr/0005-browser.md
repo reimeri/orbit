@@ -28,11 +28,16 @@ already dispatched. Browser ownership does not restrict local shell access.
   handing it to workers. Shutdown needs to allow cookie flushing; unexpected
   exit also requires cleaning up renderer processes.
 
-## Pinned CEF workarounds
+## CEF upgrades
 
 Chromium changes the stack guard in forked children that return through
 `CefExecuteProcess` ([CEF #3912](https://github.com/chromiumembedded/cef/issues/3912)).
-That explains `NO_STACK_PROTECTOR` on the Linux call path. Revisit the
-reader-mode switch on upgrade ([Orbit #19](https://github.com/reimeri/orbit/issues/19)).
-The `native_browser_spa_link_keeps_rendering` check looks for a subsequent
-paint because a URL change alone didn't catch the failure.
+That explains `NO_STACK_PROTECTOR` on the Linux call path.
+
+Chromium 151's reader-mode observer assumed every page had a Chrome tab.
+In Alloy this could crash the helper *after* a soft navigation changed the
+URL ([Orbit #19](https://github.com/reimeri/orbit/issues/19)). CEF
+[fixed the lookup](https://github.com/chromiumembedded/cef/issues/4234)
+and [Chromium 158 handles a missing tab directly](https://chromium.googlesource.com/chromium/src/+/5ff9b21a37fbc784561076fb23670ae4694bb605/chrome/browser/ui/read_anything/read_anything_soft_navigation_observer.cc).
+Orbit no longer disables reader mode. Keep `native_browser_spa_link_keeps_rendering`
+checking the paint triggered by the soft-navigation entry, not just the URL.

@@ -247,6 +247,8 @@ inside the dev shell.
   and [scrollbar.rs](../crates/orbit-app/src/scrollbar.rs). The vertical
   scrollbar reserves a gutter even when content fits, so row hit targets and
   backgrounds can stay aligned as the content grows.
+- To update the browser engine for Nix and AppImage, follow the
+  [CEF update skill](../.agents/skills/update-cef/SKILL.md).
 - To update the model catalog, follow the
   [model-update skill](../.agents/skills/update-openai-models/SKILL.md).
 

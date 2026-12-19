@@ -1,6 +1,5 @@
-{ pkgs }:
+{ pkgs, cef }:
 let
-  cef = pkgs.cef-binary;
   wrapper = pkgs.stdenv.mkDerivation {
     pname = "orbit-cef-wrapper";
     inherit (cef) version;
