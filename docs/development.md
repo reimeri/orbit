@@ -259,8 +259,9 @@ PDF previews run Poppler’s `pdfinfo` and `pdftoppm` from `ORBIT_PDF_TOOLS`
 The AppImage uses the host’s Poppler installation, including its matching fonts
 and CMap data, and does not change the agent shell’s tool or library paths.
 
-The installed wrapper provides Git and xdg-open; the desktop provides the portal
-for the optional folder chooser. Manual path entry needs no portal.
+Orbit opens external links and files with the desktop’s `gio open`, falling back
+to `xdg-open`. The Nix wrapper provides Git and `xdg-open`. The desktop provides
+the portal for the optional folder chooser. Manual path entry needs no portal.
 
 The Wayland app ID, desktop entry and icon name are all `orbit`. Packaging resizes
 [`assets/icon/orbit.png`](../assets/icon/orbit.png) for the desktop icon theme. The square sRGB master keeps

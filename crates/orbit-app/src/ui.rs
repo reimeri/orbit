@@ -4655,20 +4655,24 @@ fn external(destination: impl Into<OsString>) -> Task<Message> {
 }
 
 async fn open_external(destination: OsString) -> Result<(), String> {
-    let recovery = format!(
-        "Open {} manually, or check its default application with xdg-open.",
-        destination.to_string_lossy()
-    );
-    let status = tokio::process::Command::new("xdg-open")
-        .arg(destination)
-        .status()
-        .await
-        .map_err(|error| format!("Could not launch xdg-open: {error}. {recovery}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("xdg-open failed ({status}). {recovery}"))
+    let mut failures = Vec::new();
+    for (program, subcommand) in [("gio", Some("open")), ("xdg-open", None)] {
+        match tokio::process::Command::new(program)
+            .args(subcommand)
+            .arg(&destination)
+            .status()
+            .await
+        {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => failures.push(format!("{program} failed ({status})")),
+            Err(error) => failures.push(format!("Could not launch {program}: {error}")),
+        }
     }
+    Err(format!(
+        "{}. Open {} manually, or check its default application.",
+        failures.join("; "),
+        destination.to_string_lossy()
+    ))
 }
 
 fn effort_name(effort: &str) -> &'static str {
