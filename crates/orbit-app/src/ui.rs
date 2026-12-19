@@ -2721,7 +2721,7 @@ impl App {
                             }
                             self.modal = None;
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => self.add_project.validation_error = Some(error),
                     }
                 }
             }
@@ -2729,6 +2729,7 @@ impl App {
                 self.project_request += 1;
                 self.modal_input = value;
                 if matches!(self.modal, Some(Modal::AddProject)) {
+                    self.add_project.validation_error = None;
                     return self.update_project_folders();
                 }
             }

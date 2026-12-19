@@ -32,7 +32,8 @@ pub(super) struct Picker {
     matches: Vec<usize>,
     selected: Option<usize>,
     offset: f32,
-    error: Option<String>,
+    listing_error: Option<String>,
+    pub(super) validation_error: Option<String>,
 }
 
 fn parts(input: &str) -> (&str, &str) {
@@ -191,7 +192,7 @@ impl App {
         picker.directory = directory.clone();
         picker.pending = Some(request);
         picker.selected = None;
-        picker.error = None;
+        picker.listing_error = None;
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || list(&directory, home))
@@ -216,14 +217,14 @@ impl App {
                     Ok(folders) => picker.folders = folders,
                     Err(error) => {
                         picker.folders = Arc::default();
-                        picker.error = Some(error);
+                        picker.listing_error = Some(error);
                     }
                 }
                 let mut task = picker.filter(parts(&self.modal_input).1);
                 for key in std::mem::take(&mut picker.after_load) {
                     if key == Named::Enter {
                         task = task.chain(self.update_inner(Message::Confirm));
-                    } else if self.add_project.error.is_none() {
+                    } else if self.add_project.listing_error.is_none() {
                         task = task.chain(self.project_picker_key(key));
                     }
                 }
@@ -247,7 +248,7 @@ impl App {
             picker.after_load.push(key);
             return Task::none();
         }
-        if key == Named::Tab && picker.error.is_some() {
+        if key == Named::Tab && picker.listing_error.is_some() {
             picker.directory.clear();
             return self.set_project_path(self.modal_input.clone());
         }
@@ -266,6 +267,7 @@ impl App {
         } else {
             picker.selected.map_or(n - 1, |i| (i + n - 1) % n)
         };
+        picker.validation_error = None;
         picker.selected = Some(index);
         let top = index as f32 * ROW;
         let bottom = top + ROW - VISIBLE as f32 * ROW;
@@ -429,7 +431,7 @@ impl App {
         }
         rows = rows.push(space().height((n - end) as f32 * ROW));
         if n == 0 && picker.pending.is_none() {
-            let hint = match &picker.error {
+            let hint = match &picker.listing_error {
                 Some(error) => format!("Cannot list folders: {error}. Press Tab to retry."),
                 None if leaf.is_empty() => "No subfolders".to_owned(),
                 None => "No matching folders".to_owned(),
@@ -479,7 +481,7 @@ impl App {
                     .bottom(10)
             ),
         ];
-        if let Some(error) = &self.error {
+        if let Some(error) = &picker.validation_error {
             content =
                 content.push(container(text(error).size(13).color(c.danger)).padding([6, 22]));
         }

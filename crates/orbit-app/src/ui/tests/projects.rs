@@ -4,7 +4,10 @@ use super::*;
 async fn project_management_persists_names_stash_and_deletes_without_touching_files() {
     let mut app = app();
     let root = app.smoke_dir.clone().unwrap();
+    let link_error = "failed to open link";
+    dispatch(&mut app, Message::External(Err(link_error.into()))).await;
     dispatch(&mut app, Message::AddProject).await;
+    assert!(app.add_project.validation_error.is_none());
     dispatch(
         &mut app,
         Message::ModalInput(root.join("does-not-exist").display().to_string()),
@@ -12,7 +15,8 @@ async fn project_management_persists_names_stash_and_deletes_without_touching_fi
     .await;
     dispatch(&mut app, Message::Confirm).await;
     assert!(matches!(app.modal, Some(Modal::AddProject)));
-    assert!(app.error.is_some());
+    assert!(app.add_project.validation_error.is_some());
+    assert_eq!(app.error.as_deref(), Some(link_error));
     assert!(app.catalog.projects.is_empty());
     dispatch(&mut app, Message::ErrorDismiss).await;
 
@@ -23,6 +27,7 @@ async fn project_management_persists_names_stash_and_deletes_without_touching_fi
     let checkout = root.join("managed-checkout");
     std::fs::create_dir(&checkout).unwrap();
     dispatch(&mut app, Message::ModalInput(path.display().to_string())).await;
+    assert!(app.add_project.validation_error.is_none());
     dispatch(&mut app, Message::Confirm).await;
     app.catalog
         .worktree_origins
