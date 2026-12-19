@@ -4364,7 +4364,7 @@ impl App {
                 .width(TOOLBAR_BUTTON_HEIGHT)
                 .height(TOOLBAR_BUTTON_HEIGHT)
                 .padding(5)
-                .style(if has_input && matches!(icon, Icon::Mic) {
+                .style(if (running || has_input) && matches!(icon, Icon::Mic) {
                     theme::text_button
                 } else {
                     theme::composer_action
