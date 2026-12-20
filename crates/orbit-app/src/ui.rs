@@ -529,6 +529,7 @@ pub enum Message {
     DiscardDictation,
     Dictated(String, Result<String, dictation::Failure>),
     Editor(text_editor::Action),
+    ExpandPaste(text_editor::Position),
     EditorScroll(crate::growing_editor::ScrollTo),
     DeletePreviousWord,
     ComposerHistory(Direction),
@@ -1236,7 +1237,7 @@ impl App {
             .selected
             .as_ref()
             .filter(|id| self.draft_dirty || self.saving_session_drafts.contains_key(*id))
-            .map(|id| (id.clone(), self.composer_message()));
+            .map(|id| (id.clone(), self.composer_draft()));
         let project = match &selection {
             Selection::Picker => None,
             Selection::Draft(path, _) => Some(path),
@@ -1286,7 +1287,7 @@ impl App {
                 Message::Selected(
                     (|| {
                         if let Some((old, draft)) = draft {
-                            h.edit(&old, |s| s.set_draft(draft))?;
+                            h.edit(&old, |s| draft.save(s))?;
                         }
                         mark("outgoing draft");
                         let id = if let Selection::Session(id) = &selection {
@@ -1698,6 +1699,13 @@ impl App {
             Message::FinishDictation => return self.finish_dictation(),
             Message::DiscardDictation => return self.leave_dictation(),
             Message::Dictated(id, result) => return self.dictated(id, result),
+            Message::ExpandPaste(at) => {
+                if self.composer_available() && self.histories.active.pastes.get(at).is_some() {
+                    self.cancel_import_send("Pending send cancelled because you edited the draft.");
+                    self.expand_paste(at);
+                    return widget::operation::focus("composer");
+                }
+            }
             Message::Paste => self.import(None),
             Message::AttachmentPaths(paths) => self.import_paths(paths),
             Message::AttachmentLoaded(result) => self.import_loaded(result),
@@ -2083,6 +2091,7 @@ impl App {
                         }
                         self.submissions.remove(&id);
                         if self.selected.as_ref() == Some(&id) && self.composer_message() == text {
+                            self.imports.last_paste = None;
                             self.histories.reset(Some(DraftKey::Session(id.clone())));
                             self.editor = text_editor::Content::new();
                             if self.active_questionnaire.is_none() {
@@ -2476,6 +2485,7 @@ impl App {
                 }
                 let recheck = match message {
                     Message::Editor(action) => {
+                        self.imports.last_paste = None;
                         let cursor = self.editor.cursor();
                         let recheck = self.histories.active.perform(&mut self.editor, action);
                         if recheck.is_none() && self.editor.cursor() != cursor {
@@ -3517,7 +3527,7 @@ impl App {
                             .with_context(|| format!("Save notes for {}", project.display()))?;
                     }
                     if let Some((id, draft)) = draft {
-                        h.edit(&id, |s| s.set_draft(draft))?;
+                        h.edit(&id, |s| draft.save(s))?;
                     }
                     h.store.save_new_draft(&new_draft)?;
                     writer.save_state(&h.store, catalog)?;

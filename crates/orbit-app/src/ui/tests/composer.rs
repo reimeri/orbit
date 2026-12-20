@@ -749,3 +749,107 @@ async fn input_menu_targets_graphemes_and_preserves_a_modal_on_dismissal() {
     }
     assert_eq!(app.modal_input, "aé!z");
 }
+
+#[tokio::test]
+async fn long_paste_expands_once_only_on_an_immediate_repeat() {
+    use crate::{attachments::Input, pastes::LINE_LIMIT};
+    use text_editor::{Action, Edit, Motion};
+
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    dispatch(&mut app, Message::Create(root)).await;
+    let short = "λ\r\n".repeat(LINE_LIMIT);
+    let long = format!("{short}last line");
+    app.apply_composer_input(Input::Text(short.clone()), false, true);
+    assert_eq!(app.editor.text(), short);
+    dispatch(&mut app, Message::Editor(Action::SelectAll)).await;
+    let loaded = || Message::AttachmentLoaded(Ok(Input::Text(long.clone())));
+    let _ = app.update(Message::Paste);
+    let _ = app.update(Message::Paste);
+    let _ = app.update(loaded());
+    assert_eq!(app.editor.line_count(), 1);
+    dispatch(&mut app, loaded()).await;
+    assert_eq!(app.editor.text(), long);
+    dispatch(&mut app, Message::ComposerHistory(Direction::Undo)).await;
+    assert_eq!(app.editor.line_count(), 1);
+    dispatch(&mut app, Message::Editor(Action::Edit(Edit::Backspace))).await;
+    assert!(app.new_draft.message.is_empty());
+    dispatch(&mut app, Message::ComposerHistory(Direction::Undo)).await;
+    assert_eq!(app.new_draft.message, long);
+
+    dispatch(&mut app, Message::Editor(Action::SelectAll)).await;
+    let _ = app.update(Message::Paste);
+    dispatch(
+        &mut app,
+        Message::Editor(Action::Move(Motion::DocumentStart)),
+    )
+    .await;
+    let _ = app.update(Message::Paste);
+    let _ = app.update(loaded());
+    dispatch(&mut app, loaded()).await;
+    assert_eq!(app.editor.line_count(), 1);
+    assert_eq!(app.composer_message().text, long.repeat(3));
+}
+
+#[tokio::test]
+async fn long_paste_click_expands_the_wrapped_tag_in_place() {
+    use crate::{attachments::Input, growing_editor::PADDING, pastes::LINE_LIMIT};
+    use iced::advanced::text::{Editor as _, editor::Selection};
+    use text_editor::{Action, Motion};
+
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, root).await;
+    let prefix = "Can you help me debug this failure? ";
+    type_message(&mut app, prefix).await;
+    let log = format!("{}failure λ\n", "ok\n".repeat(LINE_LIMIT));
+    app.apply_composer_input(Input::Text(log.clone()), false, true);
+    dispatch(
+        &mut app,
+        Message::Editor(Action::Move(Motion::DocumentStart)),
+    )
+    .await;
+    type_message(&mut app, "界\n").await;
+    dispatch(&mut app, Message::Editor(Action::Move(Motion::DocumentEnd))).await;
+    dispatch(&mut app, Message::Editor(Action::Select(Motion::Left))).await;
+    assert_eq!(app.editor.selection().as_deref(), Some(log.as_str()));
+    let mut renderer = header_renderer();
+    let mut ui = iced_runtime::UserInterface::build(
+        app.composer_editor("test", false),
+        Size::new(360., 300.),
+        Default::default(),
+        &mut renderer,
+    );
+    let point = app.editor.with_editor(|editor| {
+        let Selection::Range(rects) = editor.selection() else {
+            panic!("tag not selected")
+        };
+        let tag = rects
+            .iter()
+            .max_by(|a, b| a.width.total_cmp(&b.width))
+            .unwrap();
+        assert!(tag.width > app.catalog.settings.font_size * 5.);
+        tag.center() + iced::Vector::new(PADDING, PADDING)
+    });
+    let mut scroll = Vec::new();
+    ui.update(
+        &[iced::Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0., y: 1. },
+        })],
+        mouse::Cursor::Available(point),
+        &mut renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut scroll,
+    );
+    assert!(
+        scroll
+            .iter()
+            .any(|message| matches!(message, Message::Editor(Action::Scroll { .. })))
+    );
+    let messages = click_at(&mut ui, &mut renderer, point);
+    drop(ui);
+    for message in messages {
+        dispatch(&mut app, message).await;
+    }
+    assert_eq!(app.editor.text(), format!("界\n{prefix}{log}"));
+}

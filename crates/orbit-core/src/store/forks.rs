@@ -196,6 +196,7 @@ impl Session {
         fork.reconcile_model(settings);
         fork.draft = Arc::new(SessionDraft {
             text: selected.text.clone(),
+            collapsed_pastes: Vec::new(),
             attachments: attachments.clone(),
             tagged_files: tagged_files.as_slice().into(),
         });

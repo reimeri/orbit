@@ -27,6 +27,42 @@ async fn reopening_a_new_draft_resumes_at_its_last_caret() {
 }
 
 #[tokio::test]
+async fn long_pastes_survive_reloading_a_shared_draft() {
+    use crate::{attachments::Input, pastes::LINE_LIMIT};
+    let mut first = app();
+    let root = first.smoke_dir.clone().unwrap();
+    dispatch(&mut first, Message::Create(root.clone())).await;
+    let a = format!("{}one", "λ\n".repeat(LINE_LIMIT));
+    let b = format!("two\n{}", "界\n".repeat(LINE_LIMIT));
+    type_message(&mut first, "A: ").await;
+    first.apply_composer_input(Input::Text(a.clone()), false, true);
+    type_message(&mut first, "\nB: ").await;
+    first.apply_composer_input(Input::Text(b.clone()), false, true);
+    type_message(&mut first, "!").await;
+    dispatch(&mut first, Message::SaveDraft).await;
+    let saved = first
+        .harness
+        .as_ref()
+        .unwrap()
+        .store
+        .load_new_draft()
+        .unwrap();
+    let expected = format!("A: {a}\nB: {b}!");
+    assert_eq!(saved.message, expected);
+
+    let mut resumed = app();
+    resumed.new_draft = saved;
+    dispatch(&mut resumed, Message::Create(root)).await;
+    assert_eq!(resumed.editor.line_count(), 2);
+    dispatch(
+        &mut resumed,
+        Message::Editor(text_editor::Action::SelectAll),
+    )
+    .await;
+    assert_eq!(resumed.editor.selection(), Some(expected));
+}
+
+#[tokio::test]
 async fn composer_history_follows_drafts_and_survives_failed_send() {
     let mut app = app();
     let root = app.smoke_dir.clone().unwrap();
@@ -317,9 +353,21 @@ async fn enter_during_import_sends_the_complete_draft_once() {
     stored_session(&mut app, root.clone()).await;
     let paste_id = app.selected.clone().unwrap();
     type_message(&mut app, "Review: ").await;
+    let report = format!("{}end λ", "log line\n".repeat(crate::pastes::LINE_LIMIT));
+    let _ = app.update(Message::Paste);
+    dispatch(
+        &mut app,
+        Message::AttachmentLoaded(Ok(crate::attachments::Input::Text(report.clone()))),
+    )
+    .await;
+    stored_session(&mut app, root.clone()).await;
+    dispatch(&mut app, Message::Select(paste_id.clone())).await;
+    assert_eq!(app.editor.line_count(), 1);
+    assert_eq!(app.composer_message().text, format!("Review: {report}"));
+    type_message(&mut app, " / ").await;
     let _ = app.update(Message::Paste);
     press_composer_enter(&mut app).await;
-    assert_eq!(app.editor.text(), "Review: ");
+    assert_eq!(app.composer_message().text, format!("Review: {report} / "));
     dispatch(
         &mut app,
         Message::AttachmentLoaded(Ok(crate::attachments::Input::Text("pasted prompt".into()))),
@@ -327,7 +375,7 @@ async fn enter_during_import_sends_the_complete_draft_once() {
     .await;
     assert_eq!(
         store.load_session(&paste_id).unwrap().entries[0].text,
-        "Review: pasted prompt"
+        format!("Review: {report} / pasted prompt")
     );
 
     stored_session(&mut app, root.clone()).await;

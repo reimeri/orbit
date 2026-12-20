@@ -43,6 +43,7 @@ pub fn growing_editor<'a, Message: Clone + 'a, H: Highlighter>(
     editor: TextEditor<'a, H, Message>,
     content: &'a text_editor::Content,
     spelling: Option<Spelling<'a, Message>>,
+    inline: Option<Element<'a, Message>>,
     on_scroll: impl Fn(ScrollTo) -> Message + 'a,
     scroll_lines: fn(&Message) -> Option<i32>,
 ) -> Element<'a, Message> {
@@ -50,6 +51,7 @@ pub fn growing_editor<'a, Message: Clone + 'a, H: Highlighter>(
         editor: editor.padding(editor_padding()),
         content,
         spelling,
+        inline,
         on_scroll: Box::new(on_scroll),
         scroll_lines,
     })
@@ -59,6 +61,7 @@ struct GrowingEditor<'a, Message, H: Highlighter> {
     editor: TextEditor<'a, H, Message>,
     content: &'a text_editor::Content,
     spelling: Option<Spelling<'a, Message>>,
+    inline: Option<Element<'a, Message>>,
     on_scroll: Box<dyn Fn(ScrollTo) -> Message + 'a>,
     scroll_lines: fn(&Message) -> Option<i32>,
 }
@@ -275,13 +278,20 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
     }
 
     fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(
+        let mut children = vec![Tree::new(
             &self.editor as &dyn Widget<Message, Theme, iced::Renderer>,
-        )]
+        )];
+        children.extend(self.inline.iter().map(Tree::new));
+        children
     }
 
     fn diff(&self, tree: &mut Tree) {
-        tree.children[0].diff(&self.editor as &dyn Widget<Message, Theme, iced::Renderer>);
+        let editor = &self.editor as &dyn Widget<Message, Theme, iced::Renderer>;
+        if let Some(inline) = &self.inline {
+            tree.diff_children(&[editor, inline.as_widget()]);
+        } else {
+            tree.diff_children(&[editor]);
+        }
     }
 
     fn size(&self) -> Size<Length> {
@@ -296,7 +306,16 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
     ) -> layout::Node {
         let node = self.editor.layout(&mut tree.children[0], renderer, limits);
         tree.state.downcast_mut::<State>().measure(self.content);
-        node
+        if let Some(inline) = &mut self.inline {
+            let layer = inline.as_widget_mut().layout(
+                &mut tree.children[1],
+                renderer,
+                &layout::Limits::new(Size::ZERO, node.size()),
+            );
+            layout::Node::with_children(node.size(), vec![layer])
+        } else {
+            node
+        }
     }
 
     fn operate(
@@ -424,6 +443,21 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
         } else {
             state.drag = None;
         }
+        if let Some(inline) = &mut self.inline {
+            inline.as_widget_mut().update(
+                &mut tree.children[1],
+                event,
+                layout.children().next().unwrap(),
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+            if shell.is_event_captured() {
+                return;
+            }
+        }
         let mut messages = Vec::new();
         let mut child_shell = Shell::new(&mut messages);
         self.editor.update(
@@ -461,6 +495,17 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
                 .is_some_and(|bar| cursor.is_over(bar.track))
         {
             mouse::Interaction::None
+        } else if let Some(inline) = &self.inline
+            && let interaction = inline.as_widget().mouse_interaction(
+                &tree.children[1],
+                layout.children().next().unwrap(),
+                cursor,
+                viewport,
+                renderer,
+            )
+            && interaction != mouse::Interaction::None
+        {
+            interaction
         } else {
             self.editor
                 .mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
@@ -555,6 +600,17 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
             }
         }
 
+        if let Some(inline) = &self.inline {
+            inline.as_widget().draw(
+                &tree.children[1],
+                renderer,
+                theme,
+                style,
+                layout.children().next().unwrap(),
+                cursor,
+                viewport,
+            );
+        }
         let state = tree.state.downcast_ref::<State>();
         if let Some(bar) = state.scrollbar(layout.bounds())
             && let Some(clip) = layout.bounds().intersection(viewport)
@@ -571,6 +627,23 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
                 );
             });
         }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        self.inline.as_mut()?.as_widget_mut().overlay(
+            &mut tree.children[1],
+            layout.children().next().unwrap(),
+            renderer,
+            viewport,
+            translation,
+        )
     }
 }
 
@@ -600,6 +673,7 @@ mod tests {
                 .max_height(VISIBLE_ROWS as f32 * LINE_HEIGHT + 2. * PADDING)
                 .on_action(Message::Editor),
             content,
+            None,
             None,
             Message::Scroll,
             |action| match action {

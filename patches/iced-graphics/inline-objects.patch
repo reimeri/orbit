@@ -1,0 +1,120 @@
+--- a/src/text/editor.rs
++++ b/src/text/editor.rs
+@@ -21,13 +21,46 @@
+ struct Internal {
+     editor: cosmic_text::Editor<'static>,
+     selection: RwLock<Option<Selection>>,
++    objects: Vec<(Position, f32, Arc<String>)>,
+     font: Font,
+     bounds: Size,
+     topmost_line_changed: Option<usize>,
+     version: text::Version,
+ }
+ 
++fn object_span(list: &mut cosmic_text::AttrsList, column: usize, width: f32) {
++    let attrs = cosmic_text::Attrs::new().letter_spacing(width).color(cosmic_text::Color::rgba(0, 0, 0, 0));
++    list.add_span(column..column + '\u{fffc}'.len_utf8(), &attrs);
++}
++
++impl Internal {
++    fn style_objects(&mut self, clear: bool) {
++        let buffer = buffer_mut_from_editor(&mut self.editor);
++        for group in self.objects.chunk_by(|a, b| a.0.line == b.0.line) {
++            let line = &mut buffer.lines[group[0].0.line];
++            let mut list = line.attrs_list().clone();
++            for (at, width, _) in group {
++                if clear {
++                    list.add_span(at.column..at.column + '\u{fffc}'.len_utf8(), &cosmic_text::Attrs::new());
++                } else {
++                    object_span(&mut list, at.column, *width);
++                }
++            }
++            let _ = line.set_attrs_list(list);
++        }
++    }
++}
++
+ impl Editor {
++    #[allow(missing_docs)]
++    pub fn set_inline_objects(&mut self, objects: Vec<(Position, f32, Arc<String>)>) {
++        self.with_internal_mut(|internal| {
++            internal.style_objects(true);
++            internal.objects = objects;
++            internal.style_objects(false);
++        });
++    }
++
+     /// Creates a new empty [`Editor`].
+     pub fn new() -> Self {
+         Self::default()
+@@ -256,7 +289,27 @@
+     }
+ 
+     fn copy(&self) -> Option<String> {
+-        self.internal().editor.copy_selection()
++        let internal = self.internal();
++        let mut text = internal.editor.copy_selection()?;
++        if !internal.objects.is_empty() {
++            let (start, end) = internal.editor.selection_bounds()?;
++            let mut line = start.line;
++            let mut offset = 0;
++            let mut replacements = Vec::new();
++            for (at, _, value) in &internal.objects {
++                if ((start.line, start.index)..(end.line, end.index)).contains(&(at.line, at.column)) {
++                    while line < at.line {
++                        offset += self.buffer().lines[line].text().len() + 1;
++                        line += 1;
++                    }
++                    replacements.push((offset + at.column - start.index, value));
++                }
++            }
++            for (i, value) in replacements.into_iter().rev() {
++                text.replace_range(i..i + '\u{fffc}'.len_utf8(), value);
++            }
++        }
++        Some(text)
+     }
+ 
+     fn selection(&self) -> editor::Selection {
+@@ -685,9 +738,11 @@
+                 }
+ 
+                 internal.font = new_font;
++                internal.style_objects(false);
+                 internal.topmost_line_changed = Some(0);
+             }
+ 
++            let buffer = buffer_mut_from_editor(&mut internal.editor);
+             let new_line_height = new_line_height.to_absolute(new_size);
+             buffer.set_metrics_and_size(
+                 font_system.raw(),
+@@ -744,8 +799,9 @@
+ 
+         let attributes = text::to_attributes(font);
+ 
+-        for line in &mut buffer_mut_from_editor(&mut internal.editor).lines
+-            [current_line..end]
++        let mut objects = internal.objects.iter().skip_while(|o| o.0.line < current_line).peekable();
++        for (number, line) in buffer_mut_from_editor(&mut internal.editor).lines
++            [current_line..end].iter_mut().enumerate()
+         {
+             let mut list = cosmic_text::AttrsList::new(&attributes);
+ 
+@@ -767,6 +823,9 @@
+                 }
+             }
+ 
++            while let Some((at, width, _)) = objects.next_if(|o| o.0.line == number + current_line) {
++                object_span(&mut list, at.column, *width);
++            }
+             let _ = line.set_attrs_list(list);
+         }
+ 
+@@ -801,6 +860,7 @@
+                 },
+             )),
+             selection: RwLock::new(None),
++            objects: Vec::new(),
+             font: Font::default(),
+             bounds: Size::ZERO,
+             topmost_line_changed: None,

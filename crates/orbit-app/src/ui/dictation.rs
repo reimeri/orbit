@@ -142,7 +142,7 @@ impl App {
         }
         match result {
             Ok(transcript) => {
-                self.apply_composer_input(crate::attachments::Input::Text(transcript), false, true);
+                self.insert_text(transcript);
             }
             Err(Failure {
                 message,

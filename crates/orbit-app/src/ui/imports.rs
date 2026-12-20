@@ -1,6 +1,8 @@
 use super::*;
 use crate::attachments::{Input, Prepared, Source};
 use crate::image_view::PendingAttachment;
+use crate::pastes::LINE_LIMIT;
+use iced::advanced::graphics::text::cosmic_text::LineIter;
 use std::collections::VecDeque;
 
 enum Step {
@@ -37,6 +39,7 @@ pub(super) struct Imports {
     queue: VecDeque<Import>,
     pub(super) retry_on_save: bool,
     pub(super) selection_epoch: u64,
+    pub(super) last_paste: Option<text_editor::Position>,
 }
 
 impl Imports {
@@ -74,10 +77,16 @@ impl Imports {
 fn append(
     input: Input,
     text: &mut String,
+    pastes: &mut Vec<std::ops::Range<usize>>,
     attachments: &mut Vec<orbit_core::chat_attachment::ChatAttachment>,
 ) {
     match input {
-        Input::Text(s) => text.push_str(&s),
+        Input::Text(s) => {
+            if LineIter::new(&s).count() > LINE_LIMIT {
+                pastes.push(text.len()..text.len() + s.len());
+            }
+            text.push_str(&s);
+        }
         Input::Attachment(m) => attachments.push(m),
         Input::Empty => {}
     }
@@ -337,6 +346,7 @@ impl App {
                     append(
                         input,
                         &mut self.new_draft.message,
+                        &mut self.new_draft.collapsed_pastes,
                         &mut self.new_draft.attachments,
                     );
                     self.new_draft_dirty = true;
@@ -357,7 +367,7 @@ impl App {
                         let saved = h.edit_background(&id, |s| {
                             if let Some(input) = pending.take() {
                                 let draft = Arc::make_mut(&mut s.draft);
-                                append(input, &mut draft.text, &mut draft.attachments);
+                                append(input, &mut draft.text, &mut draft.collapsed_pastes, &mut draft.attachments);
                             }
                         });
                         match saved {
@@ -394,15 +404,46 @@ impl App {
                     self.editor
                         .perform(text_editor::Action::Move(text_editor::Motion::Right));
                 }
-                if let Some(change) = self.histories.active.perform(
-                    &mut self.editor,
-                    text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text))),
-                ) {
+                let lines = LineIter::new(&text).count();
+                if lines <= LINE_LIMIT {
+                    self.insert_text(text);
+                } else if !append_text
+                    && let Some(at) = self.imports.last_paste
+                    && self
+                        .histories
+                        .active
+                        .pastes
+                        .get(at)
+                        .is_some_and(|p| *p.text == text)
+                {
+                    self.expand_paste(at);
+                } else {
+                    let at = self
+                        .histories
+                        .active
+                        .paste_tag(&mut self.editor, text, lines);
                     self.file_completion.edited(&self.editor);
-                    self.composer_edited(change);
+                    self.update_composer_draft(spellcheck::Recheck::default());
+                    self.imports.last_paste = (!append_text && original_selection).then_some(at);
                 }
             }
             Input::Empty => {}
+        }
+    }
+
+    pub(super) fn expand_paste(&mut self, at: text_editor::Position) {
+        self.histories.active.expand(&mut self.editor, at);
+        self.file_completion.edited(&self.editor);
+        self.composer_edited(spellcheck::Recheck::default());
+    }
+
+    pub(super) fn insert_text(&mut self, text: String) {
+        if let Some(change) = self.histories.active.perform(
+            &mut self.editor,
+            text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text))),
+        ) {
+            self.file_completion.edited(&self.editor);
+            self.update_composer_draft(change);
         }
     }
 }

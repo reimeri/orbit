@@ -676,6 +676,7 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                             message(Action::Spelling(target))
                         })
                     }),
+                    None,
                     move |scroll| message(Action::Scroll(scroll)),
                     |message| match &message.action {
                         Action::Editor(text_editor::Action::Scroll { lines }) => Some(*lines),

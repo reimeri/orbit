@@ -94,6 +94,23 @@ native range edits, so block indentation preserves logical lines, selection
 direction and undo history without replacing the whole draft. It does not
 change how literal tabs are rendered.
 
+## Inline paste tags
+
+`inline-objects.patch` reserves space for each registered object replacement
+character (U+FFFC) using a transparent span with extra advance in ems. The
+glyph participates in native wrapping, cursor movement and selection. Orbit
+positions a button over its layout bounds. Highlighting and font changes
+reapply these spans. Unregistered occurrences are just ordinary text.
+
+Orbit detaches the spans before editing so that inserted text cannot inherit
+the spacing or transparency. It uses the native change ranges to move or
+remove the objects, then registers them again in document order. Selection
+copy substitutes the selected objects' contents, including for iced's built-in
+keyboard copy and cut. Drafts store the expanded text and collapsed byte
+ranges, not the editor's placeholder characters. Removing or expanding a tag
+larger than the undo budget replaces older history with one reversible step
+outside the normal budget, so a stray Backspace followed by typing is recoverable.
+
 ## Layer merging
 
 `layer-merge-target.patch` fixes the merge destination in `Stack::merge`.

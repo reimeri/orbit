@@ -1,3 +1,4 @@
+use crate::pastes::{MARKER, Paste, Pastes};
 use crate::spellcheck::{BeforeEdit, Mark, Recheck};
 use iced::{
     advanced::graphics::text::cosmic_text::{Change, ChangeItem, Cursor, Selection},
@@ -48,6 +49,7 @@ enum Group {
 type Caret = (Cursor, Selection);
 
 struct Step {
+    pastes: Pastes,
     change: Change,
     before: Caret,
     after: Caret,
@@ -56,6 +58,7 @@ struct Step {
 
 #[derive(Default)]
 pub struct History {
+    pub pastes: Pastes,
     undo: VecDeque<Step>,
     redo: Vec<Step>,
     undo_bytes: usize,
@@ -102,6 +105,40 @@ impl History {
         changed.then_some(change)
     }
 
+    pub fn paste_tag(&mut self, content: &mut Content, text: String, lines: usize) -> Position {
+        self.transaction(content, |c| c.perform(Action::Edit(Edit::Insert(MARKER))));
+        let mut at = content.cursor().position;
+        at.column -= MARKER.len_utf8();
+        let index = self
+            .pastes
+            .0
+            .partition_point(|p| (p.at.line, p.at.column) < (at.line, at.column));
+        self.pastes.0.insert(
+            index,
+            Paste {
+                at,
+                text: text.into(),
+                lines,
+            },
+        );
+        self.pastes.install(content);
+        at
+    }
+
+    pub fn expand(&mut self, content: &mut Content, at: Position) {
+        let text = self.pastes.get(at).expect("paste tag").text.clone();
+        self.transaction(content, |c| {
+            c.move_to(text_editor::Cursor {
+                position: at,
+                selection: Some(Position {
+                    column: at.column + MARKER.len_utf8(),
+                    ..at
+                }),
+            });
+            c.perform(Action::Edit(Edit::Paste(text)));
+        });
+    }
+
     pub fn delete_word(&mut self, content: &mut Content) -> Option<Recheck> {
         let before = BeforeEdit::replacement(content, 0);
         let (_, changed) = self.record_at(content, None, Instant::now(), delete_previous_word);
@@ -132,6 +169,7 @@ impl History {
         now: Instant,
         edit: impl FnOnce(&mut Content) -> T,
     ) -> (T, bool) {
+        self.pastes.detach(content);
         let before = content.with_editor_mut(|e| {
             let before = e.selection_state();
             e.start_change();
@@ -140,16 +178,25 @@ impl History {
         let result = edit(content);
         let (mut change, after) =
             content.with_editor_mut(|e| (e.finish_change(), e.selection_state()));
+        let pastes = self.pastes.clone();
+        let removed = self.pastes.apply(&change);
+        self.pastes.install(content);
         if change.items.is_empty() {
             return (result, false);
         }
         self.redo.clear();
         let group = group.filter(|_| before.1 == Selection::None && after.1 == Selection::None);
-        let bytes = change
+        let mut bytes = change
             .items
             .iter()
             .map(|item| size_of::<ChangeItem>() + item.text.capacity())
-            .sum::<usize>();
+            .sum::<usize>()
+            + removed;
+        if removed > 0 && bytes > MAX_BYTES {
+            self.undo.clear();
+            self.undo_bytes = 0;
+            bytes = 0;
+        }
         self.undo_bytes += bytes;
         if self.group.is_some_and(|(kind, last)| {
             Some(kind) == group && now.duration_since(last) < TYPING_PAUSE
@@ -161,13 +208,14 @@ impl History {
             step.bytes += bytes;
         } else {
             self.undo.push_back(Step {
+                pastes,
                 before,
                 after,
                 change,
                 bytes,
             });
         }
-        self.group = group.map(|kind| (kind, now));
+        self.group = group.filter(|_| removed == 0).map(|kind| (kind, now));
         while self.undo.len() > MAX_STEPS || self.undo_bytes > MAX_BYTES {
             self.undo_bytes -= self.undo.pop_front().expect("over budget").bytes;
         }
@@ -182,20 +230,25 @@ impl History {
                     return false;
                 };
                 step.change.reverse();
+                self.pastes.detach(content);
+                std::mem::swap(&mut self.pastes, &mut step.pastes);
                 content.with_editor_mut(|e| e.replay_change(&step.change, step.before));
                 step.change.reverse();
                 self.undo_bytes -= step.bytes;
                 self.redo.push(step);
             }
             Direction::Redo => {
-                let Some(step) = self.redo.pop() else {
+                let Some(mut step) = self.redo.pop() else {
                     return false;
                 };
+                self.pastes.detach(content);
+                std::mem::swap(&mut self.pastes, &mut step.pastes);
                 content.with_editor_mut(|e| e.replay_change(&step.change, step.after));
                 self.undo_bytes += step.bytes;
                 self.undo.push_back(step);
             }
         }
+        self.pastes.install(content);
         true
     }
 }
@@ -260,7 +313,13 @@ fn fingerprint(content: &Content) -> u64 {
 }
 
 impl DraftHistories {
-    pub fn switch(&mut self, old: &Content, owner: Option<Draft>, new: &mut Content) {
+    pub fn switch(
+        &mut self,
+        old: &Content,
+        owner: Option<Draft>,
+        new: &mut Content,
+        pastes: Pastes,
+    ) {
         let mut outgoing = std::mem::take(&mut self.active);
         outgoing.separate();
         if let Some(key) = self.owner.take()
@@ -279,15 +338,21 @@ impl DraftHistories {
             .iter()
             .position(|draft| Some(&draft.owner) == owner.as_ref())
             .and_then(|i| self.parked.remove(i));
-        if let Some(draft) = parked.filter(|draft| draft.fingerprint == fingerprint(new)) {
+        if let Some(draft) = parked
+            .filter(|draft| draft.fingerprint == fingerprint(new) && draft.history.pastes == pastes)
+        {
             new.move_to(text_editor::Cursor {
                 position: draft.position,
                 selection: None,
             });
             self.active = draft.history;
-        } else if !new.is_empty() {
-            new.perform(Action::Move(Motion::DocumentEnd));
+        } else {
+            self.active.pastes = pastes;
+            if !new.is_empty() {
+                new.perform(Action::Move(Motion::DocumentEnd));
+            }
         }
+        self.active.pastes.install(new);
         if self.parked.len() > PARKED_DRAFTS {
             self.parked.pop_front();
         }
@@ -393,6 +458,19 @@ mod tests {
         assert!(!h.replay(&mut c, Undo));
         h.perform(&mut c, Action::Edit(Edit::Insert('b')));
         assert!(h.replay(&mut c, Undo));
-        assert_eq!(c.text().len(), MAX_BYTES + 1);
+        let mut large = c.text();
+        assert_eq!(large.len(), MAX_BYTES + 1);
+
+        c = Content::new();
+        h = History::default();
+        large.push_str(&"\nλ".repeat(crate::pastes::LINE_LIMIT));
+        let size = large.len();
+        h.paste_tag(&mut c, large, crate::pastes::LINE_LIMIT + 1);
+        h.perform(&mut c, Action::Edit(Edit::Backspace));
+        h.perform(&mut c, Action::Edit(Edit::Insert('b')));
+        assert!(h.replay(&mut c, Undo));
+        assert!(h.replay(&mut c, Undo));
+        c.perform(Action::SelectAll);
+        assert_eq!(c.selection().unwrap().len(), size);
     }
 }

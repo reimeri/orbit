@@ -357,6 +357,8 @@ impl From<&str> for UserMessage {
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NewSessionDraft {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_pastes: Vec<std::ops::Range<usize>>,
     pub project: Option<PathBuf>,
     pub message: String,
     pub attachments: Vec<crate::chat_attachment::ChatAttachment>,
@@ -501,6 +503,8 @@ fn serialize_question_ids<S: serde::Serializer>(
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionDraft {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_pastes: Vec<std::ops::Range<usize>>,
     #[serde(rename = "draft")]
     pub text: String,
     #[serde(rename = "draft_attachments")]
@@ -698,6 +702,7 @@ impl Session {
     }
     pub fn set_draft(&mut self, message: UserMessage) {
         self.draft = Arc::new(SessionDraft {
+            collapsed_pastes: Vec::new(),
             text: message.text,
             attachments: message.attachments,
             tagged_files: self.draft.tagged_files.clone(),
@@ -1470,7 +1475,7 @@ mod tests {
             .save_new_draft(&NewSessionDraft {
                 project: Some(root.path().into()),
                 message: "saved draft".into(),
-                attachments: vec![],
+                ..Default::default()
             })
             .unwrap();
 
@@ -1783,6 +1788,7 @@ mod tests {
             attachments: vec![],
             project: Some(dir.path().join("second-project")),
             message: "First message λ\nWith another line".into(),
+            ..Default::default()
         };
         {
             let store = Store::open(dir.path().into()).unwrap();

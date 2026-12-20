@@ -1,13 +1,25 @@
 use super::*;
 
+pub(super) struct Draft {
+    message: UserMessage,
+    pastes: Vec<std::ops::Range<usize>>,
+}
+
+impl Draft {
+    pub(super) fn save(self, session: &mut Session) {
+        session.set_draft(self.message);
+        Arc::make_mut(&mut session.draft).collapsed_pastes = self.pastes;
+    }
+}
+
 impl App {
-    pub(super) fn take_draft(&mut self) -> Option<(String, UserMessage)> {
+    pub(super) fn take_draft(&mut self) -> Option<(String, Draft)> {
         if !self.draft_dirty {
             return None;
         }
         let id = self.selected.clone()?;
         self.draft_dirty = false;
-        Some((id, self.composer_message()))
+        Some((id, self.composer_draft()))
     }
     pub(super) fn queue_new_draft_save(&mut self, draft: NewSessionDraft) {
         let Some(h) = &self.harness else {
@@ -36,7 +48,7 @@ impl App {
             )
         }));
     }
-    pub(super) fn queue_session_draft_save(&mut self, id: String, draft: UserMessage) {
+    pub(super) fn queue_session_draft_save(&mut self, id: String, draft: Draft) {
         let Some(h) = &self.harness else {
             return;
         };
@@ -58,7 +70,7 @@ impl App {
             if cancel.load(Ordering::Acquire) {
                 return Message::DraftSaved(id, generation, Ok(()));
             }
-            let result = h.edit_background(&id, |s| s.set_draft(draft)).map_err(|e| {
+            let result = h.edit_background(&id, |s| draft.save(s)).map_err(|e| {
                 format!(
                     "Could not save draft: {e:#}. Keep Orbit open and retry after fixing storage."
                 )
@@ -98,13 +110,18 @@ impl App {
         if let Err(error) = self.file_completion.workspace(workspace, cache) {
             self.error = Some(format!("Could not start file search: {error:#}"));
         }
-        let mut editor = text_editor::Content::with_text(if self.draft_session.is_some() {
-            &self.new_draft.message
+        let (text, ranges): (&str, &[_]) = if self.draft_session.is_some() {
+            (&self.new_draft.message, &self.new_draft.collapsed_pastes)
+        } else if let Some(session) = &self.current_session {
+            (&session.draft.text, &session.draft.collapsed_pastes)
         } else {
-            self.current_session.as_ref().map_or("", |s| &s.draft.text)
-        });
+            ("", &[])
+        };
+        let (mut editor, pastes) = crate::pastes::Pastes::restore(text, ranges);
+        self.imports.last_paste = None;
         let owner = self.draft_key();
-        self.histories.switch(&self.editor, owner, &mut editor);
+        self.histories
+            .switch(&self.editor, owner, &mut editor, pastes);
         self.editor = editor;
         self.file_completion.scan_skills(&self.editor);
         self.attachment_epoch += 1;
@@ -138,11 +155,16 @@ impl App {
     }
     pub(super) fn composer_edited(&mut self, change: spellcheck::Recheck) {
         self.imports.selection_epoch += 1;
+        self.update_composer_draft(change);
+    }
+    pub(super) fn update_composer_draft(&mut self, change: spellcheck::Recheck) {
+        self.imports.last_paste = None;
         if self.active_questionnaire.is_none() {
             self.spellcheck.draft.update(&self.editor, Some(change));
         }
         if self.draft_session.is_some() {
-            self.new_draft.message = self.editor.text();
+            (self.new_draft.message, self.new_draft.collapsed_pastes) =
+                self.histories.active.pastes.expanded(&self.editor);
             self.new_draft_dirty = true;
         } else {
             self.draft_dirty = true;
@@ -150,13 +172,21 @@ impl App {
         self.draft_retry_secs = 1;
     }
     pub(super) fn composer_message(&self) -> UserMessage {
-        UserMessage {
-            text: self.editor.text(),
-            attachments: self.attachments.clone(),
-            ..Default::default()
+        self.composer_draft().message
+    }
+    pub(super) fn composer_draft(&self) -> Draft {
+        let (text, pastes) = self.histories.active.pastes.expanded(&self.editor);
+        Draft {
+            message: UserMessage {
+                text,
+                attachments: self.attachments.clone(),
+                ..Default::default()
+            },
+            pastes,
         }
     }
     pub(super) fn attachment_changed(&mut self) {
+        self.imports.last_paste = None;
         self.attachment_epoch += 1;
         if self.draft_session.is_some() {
             self.new_draft.attachments = self.attachments.clone();
@@ -294,7 +324,14 @@ impl App {
         owner: &'a str,
         running: bool,
     ) -> Element<'a, Message> {
-        let line_height = self.catalog.settings.font_size * COMPOSER_LINE_HEIGHT_FACTOR;
+        let tags = &self.histories.active.pastes.0;
+        let size = self.catalog.settings.font_size;
+        let line_height = size
+            * if tags.is_empty() {
+                COMPOSER_LINE_HEIGHT_FACTOR
+            } else {
+                1.75
+            };
         let spelling = self
             .catalog
             .settings
@@ -349,6 +386,7 @@ impl App {
             editor,
             &self.editor,
             spelling.map(|document| crate::growing_editor::Spelling::new(document, Message::from)),
+            (!tags.is_empty()).then(|| widget::responsive(move |_| self.paste_tags(size)).into()),
             Message::EditorScroll,
             |message| match message {
                 Message::Editor(text_editor::Action::Scroll { lines }) => Some(*lines),
@@ -356,5 +394,48 @@ impl App {
             },
         );
         self.session_list_focus.composer(editor)
+    }
+
+    fn paste_tags(&self, size: f32) -> Element<'_, Message> {
+        use crate::growing_editor::PADDING;
+        let mut layer = stack![space().width(Fill).height(Fill)];
+        for (paste, bounds) in self.histories.active.pastes.visible(&self.editor) {
+            let tag = theme::button(
+                container(
+                    row![
+                        Icon::Paste.view(size * 0.94),
+                        text(format!("Pasted text · {} lines", paste.lines))
+                            .size(size * 0.86)
+                            .wrapping(text::Wrapping::None),
+                        Icon::ChevronDown.view(size * 0.9),
+                    ]
+                    .align_y(iced::Center)
+                    .spacing(size * 0.4),
+                )
+                .center(Fill),
+            )
+            .padding([0., size * 0.4])
+            .width(bounds.width - 4.)
+            .height(bounds.height - 2.)
+            .style(theme::primary)
+            .on_press(Message::ExpandPaste(paste.at));
+            let hint = if self.imports.last_paste == Some(paste.at) {
+                "Click or paste again to expand"
+            } else {
+                "Click to expand"
+            };
+            let tag = tooltip(tag, text(hint).size(12), tooltip::Position::Top)
+                .gap(6)
+                .style(card);
+            layer = layer.push(
+                widget::pin(crate::keyed_column::keyed_column(vec![(
+                    (paste.at.line, paste.at.column),
+                    tag.into(),
+                )]))
+                .x(PADDING + bounds.x + 2.)
+                .y(PADDING + bounds.y + 1.),
+            );
+        }
+        layer.into()
     }
 }

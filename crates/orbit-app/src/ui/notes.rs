@@ -413,6 +413,7 @@ impl App {
             spelling
                 .filter(|_| loaded)
                 .map(|document| Spelling::new(document, Message::from)),
+            None,
             move |scroll| edit(Input::Scroll(scroll)),
             |message| match message {
                 Message::Notes(Action::Edit(

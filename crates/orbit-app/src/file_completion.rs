@@ -139,7 +139,11 @@ impl Completion {
                     ));
                 }
                 self.service.as_ref()?;
-                let token = file_tags::active(text, cursor.position.column)?;
+                let mut token = file_tags::active(text, cursor.position.column)?;
+                if let Some(offset) = text[token.range.clone()].find(crate::pastes::MARKER) {
+                    let end = token.range.start + offset;
+                    token = file_tags::active(&text[..end], cursor.position.column)?;
+                }
                 let kind = if text.as_bytes()[token.range.start] == b'$' {
                     if !self
                         .skill_spans

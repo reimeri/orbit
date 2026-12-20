@@ -9,6 +9,10 @@ With the chat field focused, press **Ctrl+V** (or **Shift+Insert**) to paste.
 You can also drag one or more local files onto a main conversation window.
 
 - **Plain text** pastes into the editor. Pasting a path as text does not open it.
+  In the composer, pastes longer than 10 lines appear as an inline tag with a
+  line count. Click the tag or immediately paste the same text again to expand
+  it for editing. Copying or sending a tag includes the full text, and saved
+  drafts remember which pastes are collapsed.
   The editor stays live during transfers; delayed text goes at the current caret
   without replacing a new selection.
 - **PNG, JPEG, WebP and GIF images** get a thumbnail and are sent as prepared

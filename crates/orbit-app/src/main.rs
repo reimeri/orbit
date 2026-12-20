@@ -20,6 +20,7 @@ mod keyed_column;
 mod markdown_images;
 mod message_window;
 mod notifications;
+mod pastes;
 mod pointer_input;
 mod questionnaire;
 mod recent_previews;
