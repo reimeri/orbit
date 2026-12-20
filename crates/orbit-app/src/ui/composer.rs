@@ -177,7 +177,10 @@ impl App {
             && self.worktrees.popup.is_none()
     }
     pub(super) fn composer_available(&self) -> bool {
-        self.editor_available()
+        self.editor_available() && self.draft_editable()
+    }
+    pub(super) fn draft_editable(&self) -> bool {
+        !self.io_busy
             && self.dictation.is_none()
             && self.current().is_some_and(|s| s.child.is_none())
             && self.active_questionnaire.is_none()
@@ -292,7 +295,22 @@ impl App {
         running: bool,
     ) -> Element<'a, Message> {
         let line_height = self.catalog.settings.font_size * COMPOSER_LINE_HEIGHT_FACTOR;
+        let spelling = self
+            .catalog
+            .settings
+            .spellcheck
+            .enabled
+            .then_some(&self.spellcheck.draft);
         let editor = text_editor(&self.editor)
+            .on_context_menu(move |point| {
+                crate::growing_editor::editor_menu(
+                    spellcheck::Field::Draft,
+                    &self.editor,
+                    spelling,
+                    point,
+                )
+                .into()
+            })
             .id("composer")
             .highlight_with::<crate::file_completion::SkillHighlight>(
                 self.file_completion.skill_spans.clone(),
@@ -330,9 +348,7 @@ impl App {
         let editor = crate::growing_editor::growing_editor(
             editor,
             &self.editor,
-            self.catalog.settings.spellcheck.enabled.then(|| {
-                crate::growing_editor::Spelling::new(&self.spellcheck.draft, Message::from)
-            }),
+            spelling.map(|document| crate::growing_editor::Spelling::new(document, Message::from)),
             Message::EditorScroll,
             |message| match message {
                 Message::Editor(text_editor::Action::Scroll { lines }) => Some(*lines),

@@ -125,6 +125,15 @@ async fn code_is_selectable_before_colors_and_keeps_selection_across_batches() {
     .await;
     let selection = current(&app).editor.cursor();
     assert!(selection.selection.is_some());
+    let menu = Message::TextMenu(
+        text_menu::Target::Preview(current(&app).id),
+        iced::Point::ORIGIN,
+    );
+    dispatch(&mut app, menu).await;
+    assert_eq!(
+        copied_text(app.update(Message::TextAction(text_menu::Action::Copy))).await,
+        "let"
+    );
 
     let mut renderer = crate::test_renderer::new(16.);
     let mut cache = Default::default();

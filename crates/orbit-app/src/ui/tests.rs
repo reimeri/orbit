@@ -268,6 +268,25 @@ fn chat_text(app: &App) -> String {
     displayed_text(app.center(), iced::Size::new(930., 1350.))
 }
 
+fn right_click(
+    ui: &mut iced_runtime::UserInterface<'_, Message, Theme, iced::Renderer>,
+    renderer: &mut iced::Renderer,
+    point: iced::Point,
+) -> Message {
+    let mut messages = vec![];
+    ui.update(
+        &[iced::Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Right,
+        ))],
+        mouse::Cursor::Available(point),
+        renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut messages,
+    );
+    let [open] = messages.try_into().expect("context press on selected text");
+    open
+}
+
 fn click_at(
     ui: &mut iced_runtime::UserInterface<'_, Message, Theme, iced::Renderer>,
     renderer: &mut iced::Renderer,

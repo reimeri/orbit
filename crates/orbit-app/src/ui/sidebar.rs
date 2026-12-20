@@ -273,9 +273,8 @@ impl App {
             .on_press(Message::ToggleSearch)
             .style(theme::text_button);
         let center: Element<_> = if self.search_active {
-            text_input("Search sessions…", &self.search)
-                .id("session-search")
-                .on_input(Message::Search)
+            text_menu::Input::Search
+                .view("Search sessions…", &self.search)
                 .size(13)
                 .padding([0, 4])
                 .style(theme::search_input)

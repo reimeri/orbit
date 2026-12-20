@@ -20,6 +20,7 @@ mod notes;
 mod panel_slide;
 mod panels;
 mod preview;
+pub(crate) mod text_menu;
 mod transcript;
 use panels::RightPanel;
 mod prompt_rail;
@@ -398,6 +399,7 @@ enum ContextMenu {
 }
 #[derive(Clone, Debug)]
 enum MenuTarget {
+    Text(text_menu::Target),
     Spelling(spellcheck::Target, Option<Vec<String>>),
     Session(String),
     Project(PathBuf),
@@ -508,6 +510,8 @@ pub enum Message {
     CloseFooterMenu,
     ToolOutput(String, tool_output::Event),
     CopySelection,
+    TextMenu(text_menu::Target, iced::Point),
+    TextAction(text_menu::Action),
     New,
     Select(String),
     FileSession(String, FilingAction),
@@ -637,6 +641,9 @@ impl From<spellcheck::Request> for Message {
         match request {
             spellcheck::Request::Check(revision, text) => Self::CheckSpelling(revision, text),
             spellcheck::Request::Menu(target) => Self::Press(Press::SpellingMenu(target)),
+            spellcheck::Request::Edit(field) => {
+                Self::Press(Press::TextMenu(text_menu::Target::Editor(field)))
+            }
         }
     }
 }
@@ -930,6 +937,7 @@ impl App {
                 .or_insert_with(|| questionnaire::Draft::new(pending, Some(c.id.clone())));
         }
         if active != self.active_questionnaire {
+            self.dismiss_text_menu();
             if let Some(previous) = self
                 .active_questionnaire
                 .as_ref()
@@ -1204,6 +1212,7 @@ impl App {
         self.select_with_fork(selection, None);
     }
     fn select_with_fork(&mut self, selection: Selection, fork_entry: Option<String>) {
+        self.dismiss_text_menu();
         self.chat_selection.borrow_mut().clear();
         self.footer_menu_open = false;
         self.worktrees.popup = None;
@@ -1427,6 +1436,7 @@ impl App {
         let answer_input = matches!(
             message,
             Message::Questionnaire(..)
+                | Message::TextAction(_)
                 | Message::CorrectSpelling(..)
                 | Message::AttachmentLoaded(_)
                 | Message::AttachmentPaths(_)
@@ -1501,6 +1511,11 @@ impl App {
         {
             self.context_menu = None;
         }
+        if let Some(ContextMenu::At(MenuTarget::Text(target), _)) = &self.context_menu
+            && !self.text_target_active(target)
+        {
+            self.context_menu = None;
+        }
         if self.modal.is_some()
             && matches!(
                 self.context_menu,
@@ -1520,7 +1535,9 @@ impl App {
             self.footer_menu_open = false;
             self.worktrees.popup = None;
         }
-        if let Some(owner) = &self.send_after_import {
+        if let Some(owner) = &self.send_after_import
+            && !self.text_menu_open()
+        {
             if !self.composer_available() || self.current().is_none_or(|s| &s.id != owner) {
                 self.cancel_import_send(
                     "Pending send cancelled. Review the draft and press Enter to send.",
@@ -1761,22 +1778,30 @@ impl App {
                     && let Some(editor) = self.spelling_editor(target.revision.field)
                 {
                     let task = self.spellcheck.suggest(target.clone(), editor);
+                    self.file_completion.dismiss();
                     self.context_menu = Some(ContextMenu::At(
-                        MenuTarget::Spelling(target, None),
+                        MenuTarget::Spelling(target.clone(), None),
                         position,
                     ));
-                    return task.map(Message::Spellcheck);
+                    self.chat_selection.borrow_mut().clear();
+                    return Task::batch([
+                        task.map(Message::Spellcheck),
+                        self.focus_editor(target.revision.field),
+                    ]);
                 }
             }
             Message::Spellcheck(spellcheck::Message::Suggested(target, result)) => {
-                if let Some(ContextMenu::At(MenuTarget::Spelling(active, choices), _)) =
+                if let Some(ContextMenu::At(MenuTarget::Spelling(active, choices), position)) =
                     &mut self.context_menu
                     && *active == target
                 {
                     match result {
                         Ok(words) => *choices = Some(words),
                         Err(error) => {
-                            self.context_menu = None;
+                            self.context_menu = Some(ContextMenu::At(
+                                MenuTarget::Text(text_menu::Target::Editor(active.revision.field)),
+                                *position,
+                            ));
                             self.error = Some(error);
                         }
                     }
@@ -1803,6 +1828,9 @@ impl App {
                                 .focus()
                                 .map(move |m| Message::Questionnaire(id.clone(), m));
                         }
+                        self.cancel_import_send(
+                            "Pending send cancelled because you edited the draft.",
+                        );
                         let change = self.histories.active.correct(
                             &mut self.editor,
                             &target.mark,
@@ -1864,6 +1892,12 @@ impl App {
                 Ok(configured) => {
                     self.api_key_configured = configured;
                     self.api_key_draft.clear();
+                    if self
+                        .input_menu()
+                        .is_some_and(|selection| selection.field == text_menu::Input::Key)
+                    {
+                        self.context_menu = None;
+                    }
                 }
                 Err(e) => self.error = Some(e),
             },
@@ -3018,95 +3052,12 @@ impl App {
                 return self.open_preview(path, Some(name), preview::Mode::Rendered);
             }
             Message::CopySelection => {
-                if let Some(session) = self.current()
-                    && let Some((start, end)) = self.chat_selection.borrow().range()
-                {
-                    let settings = markdown::Settings::with_text_size(
-                        self.catalog.settings.font_size,
-                        theme::markdown_style(&self.preset().theme),
-                    );
-                    let order = &self.transcript.order;
-                    let lo = order.partition_point(|&row| row.source() < start.entry);
-                    let hi = order.partition_point(|&row| row.source() <= end.entry);
-                    let entries = order[lo..hi]
-                        .iter()
-                        .filter_map(|row| row.entry())
-                        .map(|index| {
-                            let entry = &session.entries[index];
-                            let blocks = match &entry.kind {
-                                EntryKind::Tool {
-                                    name,
-                                    input,
-                                    output,
-                                    parent,
-                                    ..
-                                } if self.details.expanded.contains(&entry.id) => {
-                                    let raw = self.details.raw_tool_inputs.contains(&entry.id);
-                                    let mut blocks = vec![chat_selection::Block {
-                                        text: tool_output::display(name, input, output, raw),
-                                        separator: "\n\n",
-                                    }];
-                                    if raw {
-                                        blocks.push(chat_selection::Block {
-                                            text: tool_reference(&entry.id, parent.as_deref()),
-                                            separator: "\n\n",
-                                        });
-                                    }
-                                    blocks
-                                }
-                                EntryKind::Tool { .. } => vec![],
-                                EntryKind::Notice
-                                    if activity::subagent_notice(entry).is_some()
-                                        && !self.details.expanded.contains(&entry.id) =>
-                                {
-                                    vec![]
-                                }
-                                EntryKind::ReasoningDrops { items }
-                                    if self.details.expanded.contains(&entry.id) =>
-                                {
-                                    vec![
-                                        chat_selection::Block {
-                                            text: entry.text.clone(),
-                                            separator: "\n\n",
-                                        },
-                                        chat_selection::Block {
-                                            text: transcript::reasoning_drop_details(items),
-                                            separator: "\n\n",
-                                        },
-                                    ]
-                                }
-                                EntryKind::User { .. }
-                                | EntryKind::Notice
-                                | EntryKind::ProviderError { .. }
-                                | EntryKind::ReasoningDrops { .. } => {
-                                    vec![chat_selection::Block {
-                                        text: entry.text.clone(),
-                                        separator: "\n\n",
-                                    }]
-                                }
-                                _ => {
-                                    let parsed;
-                                    let content = if let Some(md) = self.markdown.get(&entry.id) {
-                                        &md.content
-                                    } else {
-                                        parsed = markdown::Content::parse(&entry.text);
-                                        &parsed
-                                    };
-                                    let viewer = chat_selection::Viewer::new(
-                                        self.chat_selection.clone(),
-                                        index,
-                                    )
-                                    .with_blocks();
-                                    let _ = markdown::view_with(content.items(), settings, &viewer);
-                                    viewer.blocks.into_inner()
-                                }
-                            };
-                            (index, blocks)
-                        });
-                    let value = chat_selection::copy_blocks(&self.chat_selection.borrow(), entries);
-                    return iced::clipboard::write(value);
-                }
+                return self
+                    .chat_text()
+                    .map_or_else(Task::none, iced::clipboard::write);
             }
+            Message::TextMenu(target, position) => return self.open_text_menu(target, position),
+            Message::TextAction(action) => return self.text_action(action),
             Message::CopyTranscript {
                 entry_id,
                 part,
@@ -3693,21 +3644,122 @@ impl App {
         Subscription::batch(subscriptions)
     }
     pub fn view(&self) -> Element<'_, Message> {
-        pointer_input(
+        let content = pointer_input(
             self.content(),
             self.footer_menu_open
                 || self.browser.menu.is_some()
                 || self.worktrees.popup.is_some()
+                || self.text_menu_open()
                 || matches!(
                     self.context_menu,
-                    Some(
-                        ContextMenu::Panels(_)
-                            | ContextMenu::Preview
-                            | ContextMenu::At(MenuTarget::Spelling(..), _)
-                    )
+                    Some(ContextMenu::Panels(_) | ContextMenu::Preview)
                 ),
             self.chat_selection.clone(),
-        )
+        );
+        let layers = stack![content];
+        if let Some(ContextMenu::At(target, position)) = &self.context_menu {
+            const VISIBLE_SUGGESTIONS: usize = 5;
+            const SUGGESTION_HEIGHT: f32 = 28.;
+            const ROW_GAP: f32 = 4.;
+            let dismiss = dismiss_layer(Message::CloseMenu);
+            let actions = match target {
+                MenuTarget::Text(target) => self.text_actions(target),
+                MenuTarget::Spelling(target, choices) => {
+                    let mut suggestions = match choices {
+                        None => column![text("Looking up suggestions…").size(14)],
+                        Some(words) if words.is_empty() => {
+                            column![text("No spelling suggestions").size(14)]
+                        }
+                        Some(words) => column(words.iter().enumerate().map(|(index, word)| {
+                            theme::button(ellipsized_text(word, 14., None))
+                                .height(SUGGESTION_HEIGHT)
+                                .width(Fill)
+                                .style(theme::text_button)
+                                .on_press(Message::CorrectSpelling(target.clone(), index))
+                                .into()
+                        })),
+                    };
+                    if choices
+                        .as_ref()
+                        .is_some_and(|words| words.len() > VISIBLE_SUGGESTIONS)
+                    {
+                        suggestions = column![scroll(suggestions.spacing(ROW_GAP)).height(
+                            VISIBLE_SUGGESTIONS as f32 * (SUGGESTION_HEIGHT + ROW_GAP) - ROW_GAP
+                        )];
+                    }
+                    column![
+                        suggestions,
+                        widget::rule::horizontal(1),
+                        self.edit_actions(target.revision.field)
+                    ]
+                }
+                MenuTarget::Session(id) => column![
+                    theme::button(Icon::Pencil.label("Rename", 16.))
+                        .width(Fill)
+                        .on_press(Message::Rename(id.clone()))
+                        .style(theme::text_button),
+                    theme::button(Icon::Copy.label("Copy session ID", 16.))
+                        .width(Fill)
+                        .on_press(Message::CopySessionId(id.clone()))
+                        .style(theme::text_button),
+                    widget::rule::horizontal(1),
+                    theme::button(Icon::Trash2.label("Delete", 16.))
+                        .width(Fill)
+                        .on_press(Message::Delete(id.clone()))
+                        .style(theme::danger_text),
+                ],
+                MenuTarget::Project(path) => {
+                    let stashed = self
+                        .catalog
+                        .projects
+                        .iter()
+                        .any(|p| p.path == *path && p.stashed);
+                    column![
+                        theme::button(Icon::Pencil.label("Rename", 16.))
+                            .width(Fill)
+                            .on_press(Message::RenameProject(path.clone()))
+                            .style(theme::text_button),
+                        theme::button(
+                            (if stashed {
+                                Icon::ArchiveRestore
+                            } else {
+                                Icon::Archive
+                            })
+                            .label(if stashed { "Restore" } else { "Stash" }, 16.)
+                        )
+                        .width(Fill)
+                        .on_press(Message::StashProject(path.clone()))
+                        .style(theme::text_button),
+                        widget::rule::horizontal(1),
+                        theme::button(Icon::Trash2.label("Delete", 16.))
+                            .width(Fill)
+                            .on_press(Message::DeleteProject(path.clone()))
+                            .style(theme::danger_text),
+                    ]
+                }
+            };
+            let width: f32 = if matches!(target, MenuTarget::Text(_) | MenuTarget::Spelling(..)) {
+                248.
+            } else {
+                200.
+            };
+            let menu_width = width.min(self.window_width);
+            let menu = container(scroll(actions.spacing(ROW_GAP)))
+                .padding(6)
+                .width(menu_width)
+                .style(card);
+            let x = position.x.min(self.window_width - menu_width - 10.).max(0.);
+            let y = position.y.clamp(0., self.window_height);
+            let anchored = if y > self.window_height / 2. {
+                container(opaque(menu)).align_bottom(y)
+            } else {
+                container(column![space().height(y), opaque(menu)])
+            };
+            let positioned = row![space().width(x), anchored];
+            layers.push(dismiss).push(positioned).into()
+        } else {
+            layers.into()
+        }
     }
     fn content(&self) -> Element<'_, Message> {
         let colors = &self.preset().colors;
@@ -3883,8 +3935,12 @@ impl App {
                     ),
                     ..Default::default()
                 }
-            }))
-            .on_press(Message::Dismiss);
+            }));
+            let shade = if self.context_menu.is_none() {
+                shade.on_press(Message::Dismiss)
+            } else {
+                shade
+            };
             layers
                 .push(opaque(shade))
                 .push(
@@ -3907,88 +3963,6 @@ impl App {
                 .push(opaque(dismiss_layer(Message::CloseMenu)))
                 .push(self.preview_popup())
                 .into()
-        } else if let Some(ContextMenu::At(target, position)) = &self.context_menu {
-            const VISIBLE_SUGGESTIONS: usize = 5;
-            const SUGGESTION_HEIGHT: f32 = 28.;
-            const ROW_GAP: f32 = 4.;
-            let dismiss = dismiss_layer(Message::CloseMenu);
-            let actions = match target {
-                MenuTarget::Spelling(target, choices) => match choices {
-                    None => column![text("Looking up suggestions…").size(14)],
-                    Some(words) if words.is_empty() => {
-                        column![text("No spelling suggestions").size(14)]
-                    }
-                    Some(words) => column(words.iter().enumerate().map(|(index, word)| {
-                        theme::button(ellipsized_text(word, 14., None))
-                            .height(SUGGESTION_HEIGHT)
-                            .width(Fill)
-                            .style(theme::text_button)
-                            .on_press(Message::CorrectSpelling(target.clone(), index))
-                            .into()
-                    })),
-                },
-                MenuTarget::Session(id) => column![
-                    theme::button(Icon::Pencil.label("Rename", 16.))
-                        .width(Fill)
-                        .on_press(Message::Rename(id.clone()))
-                        .style(theme::text_button),
-                    theme::button(Icon::Copy.label("Copy session ID", 16.))
-                        .width(Fill)
-                        .on_press(Message::CopySessionId(id.clone()))
-                        .style(theme::text_button),
-                    widget::rule::horizontal(1),
-                    theme::button(Icon::Trash2.label("Delete", 16.))
-                        .width(Fill)
-                        .on_press(Message::Delete(id.clone()))
-                        .style(theme::danger_text),
-                ],
-                MenuTarget::Project(path) => {
-                    let stashed = self
-                        .catalog
-                        .projects
-                        .iter()
-                        .any(|p| p.path == *path && p.stashed);
-                    column![
-                        theme::button(Icon::Pencil.label("Rename", 16.))
-                            .width(Fill)
-                            .on_press(Message::RenameProject(path.clone()))
-                            .style(theme::text_button),
-                        theme::button(
-                            (if stashed {
-                                Icon::ArchiveRestore
-                            } else {
-                                Icon::Archive
-                            })
-                            .label(if stashed { "Restore" } else { "Stash" }, 16.)
-                        )
-                        .width(Fill)
-                        .on_press(Message::StashProject(path.clone()))
-                        .style(theme::text_button),
-                        widget::rule::horizontal(1),
-                        theme::button(Icon::Trash2.label("Delete", 16.))
-                            .width(Fill)
-                            .on_press(Message::DeleteProject(path.clone()))
-                            .style(theme::danger_text),
-                    ]
-                }
-            };
-            let menu_width = 200_f32.min(self.window_width);
-            let mut list = scroll(actions.spacing(ROW_GAP));
-            if matches!(target, MenuTarget::Spelling(_, Some(words)) if words.len() > VISIBLE_SUGGESTIONS)
-            {
-                list = list
-                    .height(VISIBLE_SUGGESTIONS as f32 * (SUGGESTION_HEIGHT + ROW_GAP) - ROW_GAP);
-            }
-            let menu = container(list).padding(6).width(menu_width).style(card);
-            let x = position.x.min(self.window_width - menu_width - 10.).max(0.);
-            let y = position.y.clamp(0., self.window_height);
-            let anchored = if y > self.window_height / 2. {
-                container(opaque(menu)).align_bottom(y)
-            } else {
-                container(column![space().height(y), opaque(menu)])
-            };
-            let positioned = row![space().width(x), anchored];
-            layers.push(dismiss).push(positioned).into()
         } else if let Some(menu) = self.browser.menu {
             layers
                 .push(opaque(dismiss_layer(Message::Browser(

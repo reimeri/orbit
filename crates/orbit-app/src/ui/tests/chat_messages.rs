@@ -450,3 +450,76 @@ async fn message_footers_copy_source_and_only_date_recorded_replies() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn chat_menu_preserves_selection_and_quotes_as_one_draft_edit() {
+    use text_menu::Action;
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, root).await;
+    let id = app.selected.clone().unwrap();
+    let source = "Read [this](src/main.rs#L2).\n\n```text\nfirst λ\nsecond\n```";
+    app.harness
+        .as_ref()
+        .unwrap()
+        .edit(&id, |s| {
+            s.entries
+                .push(Entry::new(EntryKind::Reply { final_at: None }, source));
+        })
+        .unwrap();
+    dispatch(&mut app, Message::Changed).await;
+    type_message(&mut app, "Draft").await;
+    dispatch(&mut app, Message::Editor(text_editor::Action::SelectAll)).await;
+    let original = app.editor.cursor();
+    let mut renderer = header_renderer();
+    let open = {
+        let session = app.current().unwrap();
+        let body = app.entry_view(&session.entries[0], 0);
+        let mut ui = iced_runtime::UserInterface::build(
+            pointer_input(body, false, app.chat_selection.clone()),
+            Size::new(560., 280.),
+            Default::default(),
+            &mut renderer,
+        );
+        let mut bounds = UiBounds::default();
+        ui.operate(&renderer, &mut bounds);
+        let first = bounds.label("first λ");
+        let p = iced::Point::new(first.x + 5., first.center_y());
+        let at = |block, byte| Position {
+            entry: 0,
+            block,
+            byte,
+        };
+        let mut selection = app.chat_selection.borrow_mut();
+        selection.anchor = Some(at(1, 0));
+        selection.focus = Some(at(2, 3));
+        drop(selection);
+        right_click(&mut ui, &mut renderer, p)
+    };
+    dispatch(&mut app, open.clone()).await;
+    dispatch(&mut app, footer_key(keyboard::key::Named::Escape)).await;
+    let expected = "first λ\nsec";
+    assert_eq!(
+        copied_text(app.update(Message::CopySelection)).await,
+        expected
+    );
+    for (action, text) in [
+        (Action::Copy, expected),
+        (Action::CopyPart, "first λ\nsecond\n"),
+        (Action::CopyMessage, source),
+    ] {
+        dispatch(&mut app, open.clone()).await;
+        assert_eq!(
+            copied_text(app.update(Message::TextAction(action))).await,
+            text
+        );
+        assert!(app.context_menu.is_none());
+    }
+    dispatch(&mut app, open).await;
+    dispatch(&mut app, Message::TextAction(Action::Quote)).await;
+    assert_eq!(app.editor.text(), "Draft\n\n> first λ\n> sec\n\n");
+    assert_eq!(app.current().unwrap().entries.len(), 1);
+    dispatch(&mut app, Message::ComposerHistory(Direction::Undo)).await;
+    assert_eq!(app.editor.text(), "Draft");
+    assert_eq!(app.editor.cursor(), original);
+}

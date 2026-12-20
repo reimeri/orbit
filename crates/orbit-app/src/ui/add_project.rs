@@ -323,13 +323,12 @@ impl App {
         let picker = &self.add_project;
         let (prefix, leaf) = parts(&self.modal_input);
         let query = picker.query.as_str();
-        let input = text_input("", &self.modal_input)
-            .id("modal-input")
+        let input = text_menu::Input::Modal
+            .view("", &self.modal_input)
             .padding(0)
             .font(iced::Font::MONOSPACE)
             .size(22)
-            .style(theme::palette_input)
-            .on_input(Message::ModalInput);
+            .style(theme::palette_input);
         let mut path = stack![input].clip(true);
         if let Some(folder) = picker.selected()
             && folder.folded.starts_with(query)

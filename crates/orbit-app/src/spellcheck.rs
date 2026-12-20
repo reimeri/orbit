@@ -71,6 +71,7 @@ pub struct Report {
 pub enum Request {
     Check(Revision, String),
     Menu(Target),
+    Edit(Field),
 }
 
 #[derive(Debug, Clone, Copy)]

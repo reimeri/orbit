@@ -7,10 +7,18 @@ so you can send more instructions without stopping.
 
 ## Reading and searching
 
-- Select text and press Ctrl+C to copy, including across messages and
+- Select text and right-click **Copy** or press Ctrl+C, including across messages and
   offscreen tool rows. Double-click selects a word; triple-click selects a
   paragraph or a logical line in code and tool output. Drag to extend by the
   same unit.
+- Right-click a selection and choose **Quote in prompt** to append a Markdown
+  quote to the current draft without sending it or changing the clipboard.
+  Undo removes the quote in one step. **Find in conversation** searches for
+  selected text within a user message or one rendered reply block.
+- Without selecting text, right-click a message, code block, equation, link
+  or expanded tool to copy its source, destination or output.
+- Right-click the composer, notes, questionnaire answers or a text field for
+  editing commands. Where available, spelling suggestions appear above them.
 - Ctrl+F searches user messages and rendered assistant replies, including
   code. The search is literal and case-insensitive. Enter and Shift+Enter
   move between matches. Find can unfold a prompt and scroll within wide

@@ -284,7 +284,17 @@ async fn enter_during_import_sends_the_complete_draft_once() {
     press_composer_enter(&mut app).await;
     drain(&mut app, second).await;
     assert!(store.load().unwrap().1.is_empty());
+    dispatch(
+        &mut app,
+        Message::TextMenu(
+            text_menu::Target::Editor(spellcheck::Field::Draft),
+            iced::Point::ORIGIN,
+        ),
+    )
+    .await;
     drain(&mut app, first).await;
+    assert!(store.load().unwrap().1.is_empty());
+    dispatch(&mut app, Message::CloseMenu).await;
     let saved = store.load_session(&id).unwrap();
     let users: Vec<_> = saved
         .entries

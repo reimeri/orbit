@@ -113,6 +113,24 @@ fn marked_spans(
     }
 }
 
+pub fn editor_menu(
+    field: spellcheck::Field,
+    content: &text_editor::Content,
+    document: Option<&spellcheck::Document>,
+    point: iced::Point,
+) -> spellcheck::Request {
+    if let Some(document) = document
+        && let Some(mark) = content
+            .with_editor(|editor| mark_at(editor, &document.marks, document.typing_at, point))
+    {
+        return spellcheck::Request::Menu(spellcheck::Target {
+            revision: document.revision(),
+            mark,
+        });
+    }
+    spellcheck::Request::Edit(field)
+}
+
 fn mark_at(
     editor: &iced::advanced::graphics::text::Editor,
     marks: &[Mark],
@@ -324,22 +342,6 @@ impl<Message: Clone, H: Highlighter> Widget<Message, Theme, iced::Renderer>
                 if let Some(request) = document.on_redraw(self.content, *now, focused, shell) {
                     shell.publish((spelling.request)(request));
                 }
-            }
-            if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
-                && cursor.is_over(*viewport)
-                && let Some(point) = cursor.position_in(layout.bounds().shrink(editor_padding()))
-                && let Some(mark) = self.content.with_editor(|editor| {
-                    mark_at(editor, &document.marks, document.typing_at, point)
-                })
-            {
-                shell.publish((spelling.request)(spellcheck::Request::Menu(
-                    spellcheck::Target {
-                        revision: document.revision(),
-                        mark,
-                    },
-                )));
-                shell.capture_event();
-                return;
             }
         }
         let scrollbar = state.scrollbar(layout.bounds());

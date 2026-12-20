@@ -11,7 +11,8 @@ the filename to copy the path. **↗** opens the file in its default app; **⋯*
 opens **Reload** and the source/preview switch for Markdown, SVG, and tables.
 
 - **Text and code:** scroll, select, and copy UTF-8 source. The gutter numbers
-  source lines, not wrapped rows; copied text excludes the numbers. Recognized code
+  source lines, not wrapped rows; copied text excludes the numbers. Right-click
+  for **Copy**, **Quote in prompt**, **Select all** or **Copy file path**. Recognized code
   extensions open as plain text first. The visible lines and a small scroll
   buffer receive color first; the rest of the sample is highlighted in the background.
 - **Markdown:** read the formatted document or choose **⋯ → Show source** to select

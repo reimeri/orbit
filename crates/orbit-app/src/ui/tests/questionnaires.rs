@@ -542,10 +542,17 @@ async fn questionnaire_delayed_text_pastes_keep_edits_in_order_even_on_failure()
             text_editor::Edit::Insert(ch),
         )))
     };
-    let paste = || action(Action::Paste { editor: true });
-    let _ = app.update(paste());
+    dispatch(
+        &mut app,
+        Message::TextMenu(
+            text_menu::Target::Editor(spellcheck::Field::Draft),
+            iced::Point::ORIGIN,
+        ),
+    )
+    .await;
+    let _ = app.update(Message::TextAction(text_menu::Action::Paste));
     dispatch(&mut app, type_char('B')).await;
-    let _ = app.update(paste());
+    let _ = app.update(action(Action::Paste { editor: true }));
     dispatch(&mut app, type_char('C')).await;
     let _ = app.update(Message::AttachmentLoaded(Ok(Input::Text("A".into()))));
     dispatch(

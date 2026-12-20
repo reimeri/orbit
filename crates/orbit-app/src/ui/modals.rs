@@ -252,10 +252,9 @@ impl App {
         match modal {
             Modal::Rename(_) | Modal::RenameProject(_) => {
                 content = content.push(
-                    text_input("", &self.modal_input)
+                    text_menu::Input::Modal
+                        .view("", &self.modal_input)
                         .style(theme::input)
-                        .id("modal-input")
-                        .on_input(Message::ModalInput)
                         .on_submit(Message::Confirm)
                         .padding(10),
                 );

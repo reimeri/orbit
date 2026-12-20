@@ -220,6 +220,7 @@ impl App {
     }
 
     pub(super) fn set_right_panel(&mut self, next: Option<RightPanel>) {
+        self.dismiss_text_menu();
         let width = self.revealed_panel_width();
         let velocity = self.panel_motion.as_ref().map_or(0., |m| m.velocity);
         let previous = std::mem::replace(&mut self.right_panel, next);

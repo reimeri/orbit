@@ -8,6 +8,107 @@ pub enum Part {
     Equation(usize),
 }
 
+impl Part {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Message => "Copy message",
+            Self::Code(_) => "Copy code",
+            Self::Equation(_) => "Copy LaTeX",
+        }
+    }
+}
+
+impl App {
+    pub(super) fn chat_text(&self) -> Option<String> {
+        let session = self.current()?;
+        let (start, end) = self.chat_selection.borrow().range()?;
+        let settings = markdown::Settings::with_text_size(
+            self.catalog.settings.font_size,
+            theme::markdown_style(&self.preset().theme),
+        );
+        let order = &self.transcript.order;
+        let lo = order.partition_point(|&row| row.source() < start.entry);
+        let hi = order.partition_point(|&row| row.source() <= end.entry);
+        let entries = order[lo..hi]
+            .iter()
+            .filter_map(|row| row.entry())
+            .map(|index| {
+                let entry = &session.entries[index];
+                let blocks = match &entry.kind {
+                    EntryKind::Tool {
+                        name,
+                        input,
+                        output,
+                        parent,
+                        ..
+                    } if self.details.expanded.contains(&entry.id) => {
+                        let raw = self.details.raw_tool_inputs.contains(&entry.id);
+                        let mut blocks = vec![chat_selection::Block {
+                            text: tool_output::display(name, input, output, raw),
+                            separator: "\n\n",
+                        }];
+                        if raw {
+                            blocks.push(chat_selection::Block {
+                                text: tool_reference(&entry.id, parent.as_deref()),
+                                separator: "\n\n",
+                            });
+                        }
+                        blocks
+                    }
+                    EntryKind::Tool { .. } => vec![],
+                    EntryKind::Notice
+                        if activity::subagent_notice(entry).is_some()
+                            && !self.details.expanded.contains(&entry.id) =>
+                    {
+                        vec![]
+                    }
+                    EntryKind::ReasoningDrops { items }
+                        if self.details.expanded.contains(&entry.id) =>
+                    {
+                        vec![
+                            chat_selection::Block {
+                                text: entry.text.clone(),
+                                separator: "\n\n",
+                            },
+                            chat_selection::Block {
+                                text: transcript::reasoning_drop_details(items),
+                                separator: "\n\n",
+                            },
+                        ]
+                    }
+                    EntryKind::User { .. }
+                    | EntryKind::Notice
+                    | EntryKind::ProviderError { .. }
+                    | EntryKind::ReasoningDrops { .. } => {
+                        vec![chat_selection::Block {
+                            text: entry.text.clone(),
+                            separator: "\n\n",
+                        }]
+                    }
+                    _ => {
+                        let parsed;
+                        let content = if let Some(md) = self.markdown.get(&entry.id) {
+                            &md.content
+                        } else {
+                            parsed = markdown::Content::parse(&entry.text);
+                            &parsed
+                        };
+                        let viewer =
+                            chat_selection::Viewer::new(self.chat_selection.clone(), index)
+                                .with_blocks();
+                        let _ = markdown::view_with(content.items(), settings, &viewer);
+                        viewer.blocks.into_inner()
+                    }
+                };
+                (index, blocks)
+            });
+        Some(chat_selection::copy_blocks(
+            &self.chat_selection.borrow(),
+            entries,
+        ))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Feedback(HashMap<String, HashMap<Part, Instant>>);
 
@@ -46,11 +147,7 @@ impl<'a> EntryCopy<'a> {
         if self.is_copied(part) {
             "Copied"
         } else {
-            match part {
-                Part::Message => "Copy message",
-                Part::Code(_) => "Copy code",
-                Part::Equation(_) => "Copy LaTeX",
-            }
+            part.label()
         }
     }
 

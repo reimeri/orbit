@@ -37,6 +37,7 @@ pub enum Action {
     RemoveAttachment(usize, u64),
     Back,
     Editor(text_editor::Action),
+    ContextClick(iced::Point),
     Scroll(crate::growing_editor::ScrollTo),
     Spelling(spellcheck::Request),
     DeleteWord,
@@ -177,6 +178,12 @@ impl Draft {
                 answer.attachment_epoch += 1;
             }
             crate::attachments::Input::Text(text) => {
+                if !text.is_empty()
+                    && let QuestionKind::Select(options) =
+                        &self.pending.request.questions()[question].kind
+                {
+                    answer.selected = Some(options.len());
+                }
                 answer.apply(EditorChange::Native(text_editor::Action::Edit(
                     text_editor::Edit::Paste(text.into()),
                 )));
@@ -187,6 +194,10 @@ impl Draft {
 
     pub fn editor(&self) -> &text_editor::Content {
         &self.answers[self.current].editor
+    }
+
+    pub fn history(&self) -> &History {
+        &self.answers[self.current].history
     }
 
     pub fn can_correct(&self) -> bool {
@@ -245,7 +256,7 @@ impl Draft {
         let text = a.editor.text();
         (!text.trim().is_empty()).then_some(text)
     }
-    fn editor_id(&self) -> String {
+    pub fn editor_id(&self) -> String {
         format!("questionnaire-editor-{}-{}", self.pending.id, self.current)
     }
     fn scroll_id(&self) -> String {
@@ -414,9 +425,14 @@ impl Draft {
                 self.current = self.current.saturating_sub(1);
                 focus = true;
             }
+            Action::ContextClick(point) => self.answers[self.current]
+                .edit(EditorChange::Native(text_editor::Action::Click(point))),
             Action::Editor(action) => {
                 let a = &mut self.answers[self.current];
-                if !matches!(action, text_editor::Action::Scroll { .. }) {
+                if !matches!(
+                    action,
+                    text_editor::Action::Scroll { .. } | text_editor::Action::SelectAll
+                ) {
                     a.selected = Some(count);
                 }
                 a.edit(EditorChange::Native(action));
@@ -613,6 +629,14 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                 );
             } else {
                 let editor = text_editor(&a.editor)
+                    .on_context_menu(move |point| {
+                        message(Action::Spelling(crate::growing_editor::editor_menu(
+                            spellcheck::Field::Draft,
+                            &a.editor,
+                            spelling,
+                            point,
+                        )))
+                    })
                     .max_height(editor_height)
                     .style(theme::transparent_editor)
                     .id(self.editor_id())
@@ -1292,6 +1316,11 @@ mod tests {
         assert_eq!(d.current, 0);
         assert!(d.error.is_some());
         apply(&mut d, Action::Select(1));
+        apply(&mut d, Action::ContextClick(iced::Point::ORIGIN));
+        apply(&mut d, Action::Editor(text_editor::Action::SelectAll));
+        d.start_text_paste(0);
+        d.finish_text_paste(0);
+        assert_eq!(d.value(0).as_deref(), Some("A mobile app"));
         apply(&mut d, Action::EditSelected);
         assert_eq!(d.value(0).as_deref(), Some("A mobile app"));
         assert_eq!(d.current, 0, "Edit must not advance");

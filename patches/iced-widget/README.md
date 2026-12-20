@@ -69,3 +69,10 @@ the [pulldown-cmark block extension](../pulldown-cmark/README.md).
 When updating iced, check which patches have upstream equivalents, regenerate
 the remaining diffs, and update the pin and root lockfile. Re-enter the dev
 shell and run `just verify`, `nix flake check` and `just smoke-gpu`.
+
+text-context.patch adds opt-in right-click callbacks to single-line inputs and
+multiline editors. The widgets know their actual padding, alignment, scroll
+offset and selection geometry. An input reports the selected grapheme endpoints
+or the clicked caret, never the field contents. An editor emits a normal caret
+click only outside the visible selection and reports the local text point for
+spelling. Orbit owns the popup, focus transfer and clipboard commands.

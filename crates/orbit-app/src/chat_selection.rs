@@ -1,6 +1,8 @@
 use crate::conversation_find::Paint;
+use crate::pointer_input::Press;
 use crate::scrollbar::horizontal;
 use crate::theme;
+use crate::ui::text_menu::Target;
 use crate::ui::{
     Message,
     copy::{EntryCopy, Part},
@@ -450,6 +452,29 @@ impl<'a> Viewer<'a> {
             if i == 0 { "\n\n" } else { "\n" },
         )
     }
+    fn part_menu(
+        &self,
+        content: Element<'a, Message>,
+        part: Part,
+        source: &'a str,
+    ) -> Element<'a, Message> {
+        let area: Element<'a, Message> = iced::widget::mouse_area(content)
+            .on_right_press(Message::Press(Press::TextMenu(Target::Chat {
+                entry: self.entry,
+                selected: false,
+                link: None,
+                part: None,
+            })))
+            .into();
+        area.map(move |mut message| {
+            if let Message::Press(Press::TextMenu(Target::Chat { part: target, .. })) = &mut message
+            {
+                *target = Some((part, Arc::from(source)));
+            }
+            message
+        })
+    }
+
     fn code_frame(
         &self,
         settings: markdown::Settings,
@@ -471,9 +496,13 @@ impl<'a> Viewer<'a> {
         let copy = entry.button(Part::Code(index), code, |icon| {
             theme::button(container(icon.view(16.)).center(COPY_SIZE)).padding(0)
         });
-        hover(
-            frame,
-            container(copy).align_right(Length::Fill).padding(inset),
+        self.part_menu(
+            hover(
+                frame,
+                container(copy).align_right(Length::Fill).padding(inset),
+            ),
+            Part::Code(index),
+            code,
         )
     }
 }
@@ -502,13 +531,15 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             Font::MONOSPACE,
             "\n\n",
         );
-        if !self.find.block(block).is_empty() {
+        let Some((cache, entry)) = self.controls else {
             return literal;
-        }
-        match self.controls {
-            Some((cache, entry)) => cache.view(entry, block, source, settings.text_size, literal),
-            None => literal,
-        }
+        };
+        let equation = if self.find.block(block).is_empty() {
+            cache.view(entry, block, source, settings.text_size, literal)
+        } else {
+            literal
+        };
+        self.part_menu(equation, Part::Equation(block), source)
     }
     fn heading(
         &self,
@@ -956,6 +987,33 @@ impl Selectable {
         };
         Some(Hit { byte, unit_byte })
     }
+    fn highlight(&self, state: &State) -> Option<impl Iterator<Item = Rectangle>> {
+        let range = self.selection.borrow().local_range(
+            self.at.entry,
+            self.at.block,
+            self.at.byte..self.at.byte + state.content.len(),
+        );
+        if range.is_empty() {
+            return None;
+        }
+        let start = state.index.cursor(range.start);
+        let end = state.index.cursor(range.end);
+        Some(
+            state
+                .paragraph
+                .buffer()
+                .layout_runs()
+                .filter_map(move |run| {
+                    let (x, width) = run.highlight(start, end)?;
+                    Some(Rectangle {
+                        x,
+                        y: run.line_top,
+                        width,
+                        height: run.line_height,
+                    })
+                }),
+        )
+    }
     fn link(&self, state: &State, point: Point) -> Option<String> {
         state
             .paragraph
@@ -1170,6 +1228,21 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
         }
 
         match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                if let Some(position) = position {
+                    let point = Point::new(position.x, position.y);
+                    let selected = self
+                        .highlight(state)
+                        .is_some_and(|mut regions| regions.any(|rect| rect.contains(point)));
+                    shell.publish(Message::Press(Press::TextMenu(Target::Chat {
+                        entry: self.at.entry,
+                        selected,
+                        link: self.link(state, point),
+                        part: None,
+                    })));
+                    shell.capture_event();
+                }
+            }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 state.pressed_link = None;
                 if let Some(point) = position
@@ -1346,35 +1419,19 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Selectable {
             iced::widget::text::Style::default(),
             viewport,
         );
-        let range = self.selection.borrow().local_range(
-            self.at.entry,
-            self.at.block,
-            self.at.byte..self.at.byte + state.content.len(),
-        );
-        if range.is_empty() {
-            return;
-        }
-        let buffer = paragraph.buffer();
-        let (start, end) = (
-            state.index.cursor(range.start),
-            state.index.cursor(range.end),
-        );
-        renderer.with_layer(clip, |renderer| {
-            for run in buffer.layout_runs() {
-                if let Some((x, width)) = run.highlight(start, end) {
+        if let Some(highlight) = self.highlight(state) {
+            renderer.with_layer(clip, |renderer| {
+                for rect in highlight {
                     renderer.fill_quad(
                         renderer::Quad {
-                            bounds: Rectangle::new(
-                                layout.position() + iced::Vector::new(x, run.line_top),
-                                Size::new(width, run.line_height),
-                            ),
+                            bounds: rect + translation,
                             ..Default::default()
                         },
                         crate::theme::colors(theme).selection,
                     );
                 }
-            }
-        });
+            });
+        }
     }
     fn mouse_interaction(
         &self,

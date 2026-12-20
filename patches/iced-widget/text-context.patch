@@ -1,0 +1,159 @@
+--- a/src/text_input.rs
++++ b/src/text_input.rs
+@@ -116,6 +116,7 @@
+     on_input: Option<Box<dyn Fn(String) -> Message + 'a>>,
+     on_paste: Option<Box<dyn Fn(String) -> Message + 'a>>,
+     on_submit: Option<Message>,
++    on_context_menu: Option<Box<dyn Fn(usize, usize) -> Message + 'a>>,
+     icon: Option<Icon<Renderer::Font>>,
+     class: Theme::Class<'a>,
+     last_status: Option<Status>,
+@@ -147,6 +148,7 @@
+             on_input: None,
+             on_paste: None,
+             on_submit: None,
++            on_context_menu: None,
+             icon: None,
+             class: Theme::default(),
+             last_status: None,
+@@ -156,6 +158,15 @@
+     /// Sets the [`widget::Id`] of the [`TextInput`].
+     pub fn id(mut self, id: impl Into<widget::Id>) -> Self {
+         self.id = Some(id.into());
++        self
++    }
++
++    #[allow(missing_docs)]
++    pub fn on_context_menu(
++        mut self,
++        open: impl Fn(usize, usize) -> Message + 'a,
++    ) -> Self {
++        self.on_context_menu = Some(Box::new(open));
+         self
+     }
+ 
+@@ -700,7 +711,7 @@
+         renderer: &Renderer,
+         clipboard: &mut dyn Clipboard,
+         shell: &mut Shell<'_, Message>,
+-        _viewport: &Rectangle,
++        viewport: &Rectangle,
+     ) {
+         let update_cache = |state, value| {
+             replace_paragraph(
+@@ -713,6 +724,38 @@
+                 self.line_height,
+             );
+         };
++
++        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
++            && let Some(open) = &self.on_context_menu
++            && self.on_input.is_some()
++            && cursor.is_over(*viewport)
++            && let Some(point) = cursor.position_over(layout.bounds())
++        {
++            let state = state::<Renderer>(tree);
++            let bounds = layout.children().next().unwrap().bounds();
++            let paragraph = state.value.raw();
++            let x = point.x - bounds.x
++                - alignment_offset(bounds.width, paragraph.min_width(), self.alignment);
++            let value = self.is_secure.then(|| self.value.secure());
++            let value = value.as_ref().unwrap_or(&self.value);
++            let (start, end) = if state.is_focused()
++                && let cursor::State::Selection { start, end } = state.cursor.state(value)
++                && bounds.contains(point)
++                && {
++                    let (a, _) = measure_cursor_and_scroll_offset(paragraph, bounds, start);
++                    let (b, scroll) = measure_cursor_and_scroll_offset(paragraph, bounds, end);
++                    (a.min(b)..=a.max(b)).contains(&(x + scroll))
++                }
++            {
++                (start, end)
++            } else {
++                let at = find_cursor_position(bounds, value, state, x).unwrap_or(0);
++                (at, at)
++            };
++            shell.publish(open(start, end));
++            shell.capture_event();
++            return;
++        }
+ 
+         match &event {
+             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+--- a/src/text_editor.rs
++++ b/src/text_editor.rs
+@@ -122,6 +122,7 @@
+     class: Theme::Class<'a>,
+     key_binding: Option<Box<dyn Fn(KeyPress) -> Option<Binding<Message>> + 'a>>,
+     on_edit: Option<Box<dyn Fn(Action) -> Message + 'a>>,
++    on_context_menu: Option<Box<dyn Fn(Point) -> Message + 'a>>,
+     highlighter_settings: Highlighter::Settings,
+     highlighter_format: fn(
+         &Highlighter::Highlight,
+@@ -154,6 +155,7 @@
+             class: <Theme as Catalog>::default(),
+             key_binding: None,
+             on_edit: None,
++            on_context_menu: None,
+             highlighter_settings: (),
+             highlighter_format: |_highlight, _theme| {
+                 highlighter::Format::default()
+@@ -218,6 +220,15 @@
+         on_edit: impl Fn(Action) -> Message + 'a,
+     ) -> Self {
+         self.on_edit = Some(Box::new(on_edit));
++        self
++    }
++
++    #[allow(missing_docs)]
++    pub fn on_context_menu(
++        mut self,
++        open: impl Fn(Point) -> Message + 'a,
++    ) -> Self {
++        self.on_context_menu = Some(Box::new(open));
+         self
+     }
+ 
+@@ -301,6 +312,7 @@
+             class: self.class,
+             key_binding: self.key_binding,
+             on_edit: self.on_edit,
++            on_context_menu: self.on_context_menu,
+             highlighter_settings: settings,
+             highlighter_format: to_format,
+             last_status: self.last_status,
+@@ -697,7 +709,7 @@
+         renderer: &Renderer,
+         clipboard: &mut dyn Clipboard,
+         shell: &mut Shell<'_, Message>,
+-        _viewport: &Rectangle,
++        viewport: &Rectangle,
+     ) {
+         let Some(on_edit) = self.on_edit.as_ref() else {
+             return;
+@@ -741,6 +753,25 @@
+                 }
+             }
+             _ => {}
++        }
++
++        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
++            && let Some(open) = &self.on_context_menu
++            && cursor.is_over(*viewport)
++            && let Some(position) = cursor.position_in(layout.bounds())
++        {
++            let point = position - Vector::new(self.padding.left, self.padding.top);
++            let selected = state.is_focused()
++                && self.content.with_editor(|editor| {
++                    matches!(editor.selection(), Selection::Range(rects)
++                        if rects.iter().any(|r| r.contains(point)))
++                });
++            if !selected {
++                shell.publish(on_edit(Action::Click(point)));
++            }
++            shell.publish(open(point));
++            shell.capture_event();
++            return;
+         }
+ 
+         if let Some(update) = Update::from_event(

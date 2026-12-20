@@ -1,9 +1,9 @@
-use super::{App, Message, SettingsTab, right_panel_header};
+use super::{App, Message, SettingsTab, right_panel_header, text_menu::Input};
 use crate::{ellipsized_text::ellipsized_text, icons::Icon, scrollbar::scroll, theme};
 use iced::theme::Base;
 use iced::{
     Center, Element, Fill, Right,
-    widget::{Column, column, container, row, rule, slider, space, svg, text, text_input},
+    widget::{Column, column, container, row, rule, slider, space, svg, text},
 };
 use orbit_core::{
     agent::subagents::Profile,
@@ -363,19 +363,18 @@ impl App {
             self.sign_in_controls(false)
         };
         let configured = self.api_key_configured;
-        let key = text_input(
-            if configured {
-                "Enter a replacement key"
-            } else {
-                "Enter API key"
-            },
-            &self.api_key_draft,
-        )
-        .secure(true)
-        .on_input(Message::ApiKey)
-        .style(theme::input)
-        .size(13)
-        .padding(8);
+        let key = Input::Key
+            .view(
+                if configured {
+                    "Enter a replacement key"
+                } else {
+                    "Enter API key"
+                },
+                &self.api_key_draft,
+            )
+            .style(theme::input)
+            .size(13)
+            .padding(8);
         let usage = self.account_limits.as_ref().and_then(|r| r.as_ref().ok());
         let plan = usage.and_then(|limits| limits.plan_type.as_deref());
         let show_limits = self.account.is_some()
@@ -504,9 +503,9 @@ impl App {
     }
 
     fn general_settings<'a>(&'a self) -> Column<'a, Message> {
-        let number = |placeholder, value, message: fn(String) -> Message| {
-            text_input(placeholder, value)
-                .on_input(message)
+        let number = |placeholder, value, input: Input| {
+            input
+                .view(placeholder, value)
                 .size(13)
                 .padding(8)
                 .style(theme::input)
@@ -539,12 +538,12 @@ impl App {
             rule::horizontal(1),
             self.preference_row(
                 "Context limit (tokens)",
-                number("272000", &self.context_text, Message::Context)
+                number("272000", &self.context_text, Input::Context)
             ),
             rule::horizontal(1),
             self.preference_row(
                 "Auto-compact at (%)",
-                number("80", &self.threshold_text, Message::Threshold)
+                number("80", &self.threshold_text, Input::Threshold)
             ),
             rule::horizontal(1),
             self.preference_row(
@@ -738,10 +737,10 @@ impl App {
             section("GENERATION & EDITING"),
             self.preference_row(
                 "API model",
-                text_input(DEFAULT_API_MODEL, &images.model)
+                Input::Model
+                    .view(DEFAULT_API_MODEL, &images.model)
                     .style(theme::input)
                     .size(13)
-                    .on_input(Message::ImageModel)
                     .padding(8),
             )
         ]

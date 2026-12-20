@@ -49,13 +49,13 @@ pub(super) struct State {
 }
 
 pub(super) struct Preview {
-    id: u64,
+    pub(super) id: u64,
     pub(super) copied_until: Option<std::time::Instant>,
     path: PathBuf,
     name: Option<OsString>,
     mode: Mode,
     loaded: Option<Result<Arc<file::File>, String>>,
-    editor: text_editor::Content,
+    pub(super) editor: text_editor::Content,
     visible_lines: usize,
     highlight: Option<highlight::Lines>,
     page_image: Option<Result<image::Handle, String>>,
@@ -540,6 +540,10 @@ impl App {
                         let digits = p.visible_lines.max(1).ilog10() + 1;
                         let gutter_width = digits as f32 * self.catalog.settings.font_size * 0.7;
                         let editor = text_editor(&p.editor)
+                            .id("preview-source")
+                            .on_context_menu(move |_| {
+                                Message::Press(Press::TextMenu(text_menu::Target::Preview(p.id)))
+                            })
                             .padding(padding.left(gutter_width + 2. * padding.left))
                             .font(iced::Font::MONOSPACE)
                             .size(self.catalog.settings.font_size)

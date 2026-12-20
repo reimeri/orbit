@@ -131,6 +131,16 @@ impl App {
         }
     }
 
+    pub(super) fn note_editor(&self) -> Option<(&Path, &text_editor::Content, &History)> {
+        let path = self.notes.active.as_deref()?;
+        let note = &self.notes.notes[path];
+        (!matches!(note.status, Status::Loading | Status::LoadFailed(_))).then_some((
+            path,
+            &note.content,
+            &note.history,
+        ))
+    }
+
     pub(super) fn note_for_correction(&self) -> Option<&text_editor::Content> {
         let note = &self.notes.notes[self.notes.active.as_ref()?];
         (!self.io_busy && self.notes_editable() && !note.images.text_paste_pending())
@@ -256,8 +266,11 @@ impl App {
     }
 
     fn notes_editable(&self) -> bool {
+        self.note_editor_enabled() && self.context_menu.is_none()
+    }
+
+    fn note_editor_enabled(&self) -> bool {
         self.modal.is_none()
-            && self.context_menu.is_none()
             && !self.close_requested
             && !self.closing
             && self.catalog_save_after_delete.is_none()
@@ -356,7 +369,18 @@ impl App {
                 .panel_container(column![text("Select a project to write notes.").size(13)]);
         };
         let edit = move |input| Message::Notes(Action::Edit(path.clone(), input));
+        let spelling = (self.catalog.settings.spellcheck.enabled && self.notes.active.is_some())
+            .then_some(&self.spellcheck.notes);
         let mut editor = text_editor(&note.content)
+            .on_context_menu(move |point| {
+                crate::growing_editor::editor_menu(
+                    spellcheck::Field::Notes,
+                    &note.content,
+                    spelling,
+                    point,
+                )
+                .into()
+            })
             .id("project-note")
             .style(|t, status| text_editor::Style {
                 placeholder: theme::colors(t).muted,
@@ -366,7 +390,7 @@ impl App {
             .size(self.catalog.settings.font_size)
             .height(Fill);
         let loaded = !matches!(note.status, Status::Loading | Status::LoadFailed(_));
-        if loaded && self.notes_editable() {
+        if loaded && self.note_editor_enabled() {
             editor = editor
                 .on_action(move |a| edit(Input::Editor(a)))
                 .key_binding(move |event| {
@@ -386,8 +410,9 @@ impl App {
         let editor = growing_editor(
             editor,
             &note.content,
-            (loaded && self.catalog.settings.spellcheck.enabled && self.notes.active.is_some())
-                .then(|| Spelling::new(&self.spellcheck.notes, Message::from)),
+            spelling
+                .filter(|_| loaded)
+                .map(|document| Spelling::new(document, Message::from)),
             move |scroll| edit(Input::Scroll(scroll)),
             |message| match message {
                 Message::Notes(Action::Edit(

@@ -94,6 +94,26 @@ async fn formatted_tool_copy_and_raw_disclosure_survive_viewport_eviction() {
         assert!(copied.contains(after));
         assert_eq!(copied.contains(input), raw);
     }
+    let menu = Message::TextMenu(
+        text_menu::Target::Chat {
+            entry: 0,
+            selected: true,
+            link: None,
+            part: None,
+        },
+        iced::Point::ORIGIN,
+    );
+    dispatch(&mut app, menu.clone()).await;
+    let selection = copied_text(app.update(Message::TextAction(text_menu::Action::Copy))).await;
+    assert_eq!(
+        selection,
+        copied_text(app.update(Message::CopySelection)).await
+    );
+    dispatch(&mut app, menu).await;
+    assert_eq!(
+        copied_text(app.update(Message::TextAction(text_menu::Action::CopyOutput))).await,
+        output
+    );
     let saved = h.store.load_session(&id).unwrap();
     assert!(
         matches!(&saved.entries[0].kind, EntryKind::Tool { input: original, output: result, .. } if original == input && result == output)

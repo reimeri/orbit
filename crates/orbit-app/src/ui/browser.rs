@@ -10,9 +10,9 @@ pub(super) struct State {
     pub(super) mounted: Option<String>,
     frame: Option<Frame>,
     status: Status,
-    location: String,
+    pub(super) location: String,
     editing: bool,
-    find: Option<String>,
+    pub(super) find: Option<String>,
     size: Size,
     scale: f32,
     focus: surface::Focus,
@@ -145,7 +145,8 @@ impl App {
         if s.status.url != status.url {
             s.editing = false;
         }
-        if !s.editing && s.location != status.url {
+        let changed = !s.editing && s.location != status.url;
+        if changed {
             s.location = status.url.clone();
         }
         s.status = status;
@@ -155,6 +156,13 @@ impl App {
                 .is_some_and(|f| Some(f.key.0) != s.status.surface_id)
         {
             s.frame = None;
+        }
+        if changed
+            && self
+                .input_menu()
+                .is_some_and(|selection| selection.field == text_menu::Input::Address)
+        {
+            self.context_menu = None;
         }
     }
     pub(super) fn browser_action(&mut self, a: Action) -> Task<Message> {
@@ -437,14 +445,12 @@ impl App {
         .align_y(iced::Center)
         .spacing(2);
         let field = if let Some(f) = &s.find {
-            text_input("Find", f)
-                .id("browser-find")
-                .on_input(|s| msg(Action::Query(s)))
+            text_menu::Input::PageFind
+                .view("Find", f)
                 .on_submit_maybe((!f.is_empty()).then_some(msg(Action::Next)))
         } else {
-            text_input("Address", &s.location)
-                .id("browser-location")
-                .on_input(|s| msg(Action::Location(s)))
+            text_menu::Input::Address
+                .view("Address", &s.location)
                 .on_submit(msg(Action::Go))
         };
         bar = bar.push(

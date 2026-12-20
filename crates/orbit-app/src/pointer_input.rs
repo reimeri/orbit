@@ -73,6 +73,7 @@ pub enum Press {
     ProjectMenu(std::path::PathBuf),
     PickProject(std::path::PathBuf, Id, Id),
     SpellingMenu(crate::spellcheck::Target),
+    TextMenu(crate::ui::text_menu::Target),
 }
 
 pub const PROJECT_PICKER: Id = Id::new("project-picker");
@@ -298,6 +299,20 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerInput<'_> {
                 source.translate(Vector::new(position.x, position.y));
                 Message::OpenImage(target, Some(source))
             }
+            Message::Questionnaire(id, mut message)
+                if matches!(
+                    event,
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+                ) =>
+            {
+                if let crate::questionnaire::Action::Editor(
+                    iced::widget::text_editor::Action::Click(point),
+                ) = message.action
+                {
+                    message.action = crate::questionnaire::Action::ContextClick(point);
+                }
+                Message::Questionnaire(id, message)
+            }
             Message::Press(press) => {
                 let position = match event {
                     Event::Touch(touch::Event::FingerPressed { position, .. }) => *position,
@@ -330,6 +345,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerInput<'_> {
                     }
                     Press::SessionMenu(id) => Message::SessionMenu(id, position),
                     Press::ProjectMenu(path) => Message::ProjectMenu(path, position),
+                    Press::TextMenu(target) => Message::TextMenu(target, position),
                     Press::SpellingMenu(target) => Message::SpellingMenu(target, position),
                 }
             }

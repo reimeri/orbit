@@ -23,15 +23,14 @@ pub enum Direction {
 }
 impl Direction {
     pub fn from_key_press(event: &text_editor::KeyPress) -> Option<Self> {
-        use keyboard::Modifiers;
         if !matches!(event.status, text_editor::Status::Focused { .. }) {
             return None;
         }
-        let latin = event
-            .key
-            .to_latin(event.physical_key)
-            .map(|c| c.to_ascii_lowercase());
-        match (latin, event.modifiers) {
+        Self::shortcut(event.key.to_latin(event.physical_key), event.modifiers)
+    }
+    pub fn shortcut(latin: Option<char>, modifiers: keyboard::Modifiers) -> Option<Self> {
+        use keyboard::Modifiers;
+        match (latin.map(|c| c.to_ascii_lowercase()), modifiers) {
             (Some('z'), Modifiers::CTRL) => Some(Self::Undo),
             (Some('y'), Modifiers::CTRL) => Some(Self::Redo),
             (Some('z'), m) if m == Modifiers::CTRL | Modifiers::SHIFT => Some(Self::Redo),
@@ -64,6 +63,13 @@ pub struct History {
 }
 
 impl History {
+    pub fn available(&self, direction: Direction) -> bool {
+        match direction {
+            Direction::Undo => !self.undo.is_empty(),
+            Direction::Redo => !self.redo.is_empty(),
+        }
+    }
+
     pub fn separate(&mut self) {
         self.group = None;
     }

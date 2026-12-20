@@ -633,3 +633,132 @@ async fn spelling_menu_corrects_only_the_clicked_occurrence_as_one_edit() {
     dispatch(&mut app, Message::ComposerHistory(Direction::Redo)).await;
     assert_eq!(app.editor.text(), "recieve résumé\r\nreceive!");
 }
+
+#[tokio::test]
+async fn editor_menu_cut_undo_and_switching_target() {
+    use text_menu::Action;
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, root.clone()).await;
+    type_message(&mut app, "café λ").await;
+    dispatch(
+        &mut app,
+        Message::Editor(text_editor::Action::Move(
+            text_editor::Motion::DocumentStart,
+        )),
+    )
+    .await;
+    dispatch(
+        &mut app,
+        Message::Editor(text_editor::Action::Select(text_editor::Motion::WordRight)),
+    )
+    .await;
+    let open = {
+        let mut renderer = header_renderer();
+        let editor = app.composer_editor("fixture", false);
+        let mut ui = iced_runtime::UserInterface::build(
+            pointer_input(editor, false, Default::default()),
+            Size::new(400., 100.),
+            Default::default(),
+            &mut renderer,
+        );
+        ui.operate(
+            &renderer,
+            &mut iced::advanced::widget::operation::focusable::focus("composer".into()),
+        );
+        right_click(&mut ui, &mut renderer, iced::Point::new(21., 21.))
+    };
+    dispatch(&mut app, open.clone()).await;
+    assert_eq!(
+        copied_text(app.update(Message::TextAction(Action::Cut))).await,
+        "café"
+    );
+    assert_eq!(app.editor.text(), " λ");
+    dispatch(&mut app, open.clone()).await;
+    dispatch(
+        &mut app,
+        Message::TextAction(Action::History(Direction::Undo)),
+    )
+    .await;
+    assert_eq!(app.editor.selection().as_deref(), Some("café"));
+    dispatch(&mut app, open).await;
+    stored_session(&mut app, root).await;
+    type_message(&mut app, "next").await;
+    dispatch(&mut app, Message::Editor(text_editor::Action::SelectAll)).await;
+    dispatch(&mut app, Message::TextAction(Action::Cut)).await;
+    assert_eq!(app.editor.text(), "next");
+}
+
+#[tokio::test]
+async fn input_menu_targets_graphemes_and_preserves_a_modal_on_dismissal() {
+    use text_menu::{Action, Input};
+    let mut app = app();
+    app.modal = Some(Modal::Rename("editing".into()));
+    app.modal_input = "aλe\u{301}z".into();
+    let mut renderer = header_renderer();
+    let open = {
+        use iced::advanced::widget::operation::{focusable, text_input as input};
+        let field = Input::Modal
+            .view("", &app.modal_input)
+            .id("fixture")
+            .font(iced::Font::MONOSPACE)
+            .size(16)
+            .padding(0);
+        let mut ui = iced_runtime::UserInterface::build(
+            pointer_input(field.into(), false, Default::default()),
+            Size::new(240., 40.),
+            Default::default(),
+            &mut renderer,
+        );
+        ui.operate(&renderer, &mut focusable::focus("fixture".into()));
+        ui.operate(&renderer, &mut input::select_range("fixture".into(), 3, 1));
+        right_click(&mut ui, &mut renderer, iced::Point::new(20., 10.))
+    };
+    dispatch(&mut app, open.clone()).await;
+    let size = Size::new(app.window_width, app.window_height);
+    let mut ui =
+        iced_runtime::UserInterface::build(app.view(), size, Default::default(), &mut renderer);
+    let messages = click_at(
+        &mut ui,
+        &mut renderer,
+        iced::Point::new(size.width - 8., size.height - 8.),
+    );
+    drop(ui);
+    for message in messages {
+        dispatch(&mut app, message).await;
+    }
+    assert!(app.modal.is_some() && app.context_menu.is_none());
+    dispatch(&mut app, open).await;
+    assert_eq!(
+        copied_text(app.update(Message::TextAction(Action::Cut))).await,
+        "λe\u{301}"
+    );
+    assert_eq!(app.modal_input, "az");
+    use iced::futures::StreamExt;
+    let reopen = || Message::TextMenu(Input::Modal.target(1, 1), iced::Point::ORIGIN);
+    dispatch(&mut app, reopen()).await;
+    for stale in [true, false] {
+        let paste = app.update(Message::TextAction(Action::Paste));
+        let mut actions = iced_runtime::task::into_stream(paste).unwrap();
+        let Some(iced_runtime::Action::Clipboard(iced_runtime::clipboard::Action::Read {
+            channel,
+            ..
+        })) = actions.next().await
+        else {
+            panic!("missing clipboard read")
+        };
+        channel.send(Some("é\n!".into())).unwrap();
+        let Some(iced_runtime::Action::Output(pasted)) = actions.next().await else {
+            panic!("missing paste")
+        };
+        if stale {
+            dispatch(&mut app, Message::CloseMenu).await;
+            dispatch(&mut app, reopen()).await;
+        }
+        dispatch(&mut app, pasted).await;
+        if stale {
+            assert_eq!(app.modal_input, "az");
+        }
+    }
+    assert_eq!(app.modal_input, "aé!z");
+}

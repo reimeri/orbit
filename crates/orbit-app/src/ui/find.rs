@@ -7,7 +7,7 @@ use iced::{
 };
 use std::{ops::Range, rc::Rc, sync::Mutex};
 
-const INPUT: &str = "conversation-find";
+pub(super) const INPUT: &str = "conversation-find";
 const SPINNER_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
@@ -27,7 +27,7 @@ pub enum Action {
 
 pub(super) struct Find {
     session: String,
-    query: String,
+    pub(super) query: String,
     count: String,
     spinner_at: Option<Instant>,
     index: Arc<Mutex<Index>>,
@@ -166,6 +166,7 @@ impl App {
             if self.modal.is_some() || self.context_menu.is_some() || self.switching_session {
                 return Task::none();
             }
+            self.chat_selection.borrow_mut().clear();
             self.histories.active.separate();
             self.file_completion.dismiss();
             self.find.get_or_insert_with(|| Find {
@@ -348,12 +349,11 @@ impl Find {
         let popup = container(
             row![
                 icon,
-                text_input("Find in conversation", &self.query)
-                    .id(INPUT)
+                text_menu::Input::Find
+                    .view("Find in conversation", &self.query)
                     .size(14)
                     .padding([3, 6])
-                    .style(theme::search_input)
-                    .on_input(|s| Message::Find(Action::Query(s))),
+                    .style(theme::search_input),
                 count.size(12),
                 button(
                     Icon::ChevronUp,
