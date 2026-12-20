@@ -2486,7 +2486,11 @@ impl App {
                 ) {
                     self.cancel_import_send("Pending send cancelled because you edited the draft.");
                 }
-                if self.composer_dictation().is_some()
+                let scrolling = matches!(
+                    message,
+                    Message::Editor(text_editor::Action::Scroll { .. }) | Message::EditorScroll(_)
+                );
+                if (self.composer_dictation().is_some() && !scrolling)
                     || self.active_questionnaire.is_some()
                     || self.io_busy
                     || self.modal.is_some()
@@ -4383,9 +4387,8 @@ impl App {
             .is_some_and(|s| s.activity == Activity::ManualCompaction);
         let importing = self.composer_importing();
         let has_input = !self.editor.is_empty() || !self.attachments.is_empty() || importing;
-        let control = |icon: Icon, hint: Option<&str>, on_press: Option<Message>| {
+        let control = |icon: Icon, hint: &str, on_press: Option<Message>| {
             let glyph = match icon {
-                Icon::StopRecording => icon.colored(16., colors.danger),
                 Icon::LoaderCircle => icon.spinning(16., true),
                 _ => icon.view(16.),
             };
@@ -4398,41 +4401,42 @@ impl App {
                 } else {
                     theme::composer_action
                 })
-                .on_press_maybe(on_press.filter(|message| {
-                    !self.io_busy || matches!(message, Message::FinishDictation)
-                }));
-            opaque(match hint {
-                Some(hint) => footer_tip(button, hint.into()),
-                None => button.into(),
-            })
+                .on_press_maybe(on_press.filter(|_| !self.io_busy));
+            opaque(footer_tip(button, hint.into()))
         };
-        let mut toolbar =
-            row![container(opaque(self.model_selector(session, running))).width(Fill)];
-        if self.send_after_import.is_some() {
-            toolbar = toolbar.push(text("Sending after import…").size(12));
-        }
         let mut actions = row![].spacing(4);
-        if !self.sending_message && self.send_after_import.is_none() && !importing {
-            let (icon, hint, message) = match &self.dictation {
-                Some(state) if self.dictating_note() => {
-                    (Icon::Mic, Some(state.target.busy_hint()), None)
-                }
-                Some(dictation) => dictation.action(),
-                None => (
-                    Icon::Mic,
-                    Some("Dictate"),
-                    Some(Message::Dictate(dictation::Target::Composer(
-                        session.id.clone(),
-                    ))),
-                ),
-            };
-            actions = actions.push(control(icon, hint, message));
-        }
+        let dictation = self.composer_dictation();
+        let narrow = dictation.is_some() && self.center_dimensions().1 < 120.;
+        let inset = if narrow { 0. } else { TOOLBAR_INSET };
+        let toolbar = if let Some(state) = dictation {
+            let controls =
+                state.controls(Message::FinishDictation, Some(Message::DiscardDictation));
+            row![container(controls).padding(iced::Padding::ZERO.left(inset))].spacing(4)
+        } else {
+            let mut toolbar =
+                row![container(opaque(self.model_selector(session, running))).width(Fill)];
+            if self.send_after_import.is_some() {
+                toolbar = toolbar.push(text("Sending after import…").size(12));
+            }
+            if !self.sending_message && self.send_after_import.is_none() && !importing {
+                let (hint, message) = match self.dictation_target() {
+                    Some(target) => (target.busy_hint(), None),
+                    None => (
+                        "Dictate",
+                        Some(Message::Dictate(dictation::Target::Composer(
+                            session.id.clone(),
+                        ))),
+                    ),
+                };
+                actions = actions.push(control(Icon::Mic, hint, message));
+            }
+            toolbar
+        };
         let submit = if self.sending_message {
             Some((Icon::LoaderCircle, "Sending message…", None))
         } else if self.send_after_import.is_some() {
             Some((Icon::LoaderCircle, "Waiting for attachments…", None))
-        } else if has_input && self.composer_dictation().is_none() {
+        } else if has_input && dictation.is_none() {
             let (icon, hint) = if manual_compaction {
                 (Icon::ArrowUp, "Wait for compaction to finish")
             } else if running {
@@ -4442,7 +4446,7 @@ impl App {
             };
             let send = (!manual_compaction).then(|| Message::Send(session.id.clone()));
             Some((icon, hint, send))
-        } else if running && !has_input {
+        } else if running && !has_input && !narrow {
             Some((
                 Icon::Square,
                 "Stop agent",
@@ -4452,19 +4456,16 @@ impl App {
             None
         };
         if let Some((icon, hint, message)) = submit {
-            actions = actions.push(control(icon, Some(hint), message));
+            actions = actions.push(control(icon, hint, message));
         }
         let toolbar = toolbar
             .push(actions)
             .align_y(iced::Center)
-            .padding(iced::Padding::new(TOOLBAR_INSET).top(0.));
+            .padding(iced::Padding::new(inset).top(0.).bottom(TOOLBAR_INSET));
         let toolbar = mouse_area(toolbar)
             .on_press(Message::FocusComposer)
             .interaction(mouse::Interaction::Text);
-        let input = match self.composer_dictation() {
-            Some(dictation) => dictation.view(&self.editor, self.catalog.settings.font_size),
-            None => self.composer_editor(&session.id, running && !manual_compaction),
-        };
+        let input = self.composer_editor(&session.id, running && !manual_compaction);
         let editor = container(column![input, toolbar]).style(card);
         let compose = column![above_editor, editor];
         column![chat, self.chat_lane(compose, 0.)]

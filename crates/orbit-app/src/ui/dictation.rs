@@ -282,6 +282,21 @@ impl App {
     }
 }
 
+fn button<'a, M: Clone + 'a>(icon: Icon, hint: &'static str, action: Option<M>) -> Element<'a, M> {
+    let style = if matches!(icon, Icon::StopRecording) {
+        theme::danger
+    } else {
+        theme::composer_action
+    };
+    footer_tip(
+        theme::button(container(icon.view(17.)).center(TOOLBAR_BUTTON_HEIGHT))
+            .padding(0)
+            .style(style)
+            .on_press_maybe(action),
+        hint.into(),
+    )
+}
+
 impl<'a> Control<'a> {
     pub(crate) fn view<M: Clone + 'a>(
         self,
@@ -289,127 +304,84 @@ impl<'a> Control<'a> {
         start: Option<M>,
         finish: M,
     ) -> Element<'a, M> {
-        let button = |icon: Icon, hint: &'static str, action: Option<M>| {
-            let style = if matches!(icon, Icon::StopRecording) {
-                theme::danger
-            } else {
-                theme::composer_action
-            };
-            footer_tip(
-                theme::button(container(icon.view(17.)).center(30))
-                    .padding(0)
-                    .style(style)
-                    .on_press_maybe(action),
-                hint.into(),
-            )
-        };
-        let state = match self {
-            Self::Ready => return button(Icon::Mic, label, start),
-            Self::Busy(hint) => return button(Icon::Mic, hint, None),
-            Self::Active(state) => state,
-        };
-        let controls = match &state.phase {
-            Phase::Recording { mic, started, .. } => {
-                let elapsed = started.elapsed().as_secs();
-                row![
-                    text(format!("{}:{:02}", elapsed / 60, elapsed % 60)).size(13),
-                    Element::new(waveform::Wave {
-                        mic: Some(mic),
-                        height: 30.
-                    }),
-                    button(
-                        Icon::StopRecording,
-                        "Stop and transcribe · Esc to discard",
-                        Some(finish)
-                    )
-                ]
-            }
-            Phase::Processing => row![
-                text("Transcribing…")
-                    .size(13)
-                    .width(Fill)
-                    .style(theme::muted),
-                container(Icon::LoaderCircle.spinning(16., true)).center(30),
-            ],
-            Phase::Retained { message, .. } => row![
-                footer_tip(
-                    text("Audio kept · Esc to discard").size(12).width(Fill),
-                    message.clone(),
-                ),
-                button(Icon::RotateCcw, "Transcribe recording", Some(finish)),
-            ],
-        };
-        controls
-            .spacing(10)
-            .align_y(iced::Center)
-            .width(Fill)
-            .into()
+        match self {
+            Self::Ready => button(Icon::Mic, label, start),
+            Self::Busy(hint) => button(Icon::Mic, hint, None),
+            Self::Active(state) => state.controls(finish, None),
+        }
     }
 }
 
 impl State {
     pub(crate) fn needs_timer(&self) -> bool {
-        matches!(self.phase, Phase::Recording { .. }) && !matches!(self.target, Target::Composer(_))
+        matches!(self.phase, Phase::Recording { .. })
     }
 
-    pub(super) fn action(&self) -> (Icon, Option<&'static str>, Option<Message>) {
-        match self.phase {
-            Phase::Recording { .. } => (Icon::StopRecording, None, Some(Message::FinishDictation)),
-            Phase::Processing => (Icon::LoaderCircle, None, None),
-            Phase::Retained { .. } => (
-                Icon::RotateCcw,
-                Some("Transcribe recording"),
-                Some(Message::FinishDictation),
-            ),
-        }
-    }
-
-    pub(super) fn view(
-        &self,
-        editor: &text_editor::Content,
-        font_size: f32,
-    ) -> Element<'_, Message> {
-        use crate::growing_editor::PADDING;
-        use iced::advanced::text::Editor as _;
-
-        let mic = match &self.phase {
-            Phase::Recording { mic, .. } => Some(mic.as_ref()),
-            Phase::Processing => None,
-            Phase::Retained { message, .. } => {
-                return container(
+    pub(super) fn controls<'a, M: Clone + 'a>(
+        &'a self,
+        finish: M,
+        discard: Option<M>,
+    ) -> Element<'a, M> {
+        let controls = match &self.phase {
+            Phase::Recording { mic, started, .. } => {
+                let elapsed = started.elapsed().as_secs();
+                return widget::responsive(move |size| {
+                    let stop = button(
+                        Icon::StopRecording,
+                        "Stop and transcribe · Esc to discard",
+                        Some(finish.clone()),
+                    );
+                    if size.width < 90. {
+                        return container(stop).align_right(Fill).into();
+                    }
                     row![
-                        text(format!(
-                            "{message} Audio retained. Transcribe or discard it."
-                        ))
-                        .size(13)
-                        .width(Fill),
-                        footer_tip(
-                            theme::button(Icon::X.view(16.))
-                                .padding(5)
-                                .style(theme::text_button)
-                                .on_press(Message::DiscardDictation),
-                            "Discard recording".into(),
-                        )
+                        text(format!("{}:{:02}", elapsed / 60, elapsed % 60)).size(13),
+                        Element::new(waveform::Wave { mic }),
+                        stop
                     ]
+                    .spacing(10)
                     .align_y(iced::Center)
-                    .spacing(8),
-                )
-                .padding(PADDING)
+                    .into()
+                })
+                .height(TOOLBAR_BUTTON_HEIGHT)
                 .into();
             }
+            Phase::Processing => row![
+                text("Transcribing…")
+                    .size(13)
+                    .wrapping(text::Wrapping::None)
+                    .width(Fill)
+                    .style(theme::muted),
+                container(Icon::LoaderCircle.spinning(16., true)).center(TOOLBAR_BUTTON_HEIGHT),
+            ],
+            Phase::Retained { message, .. } => {
+                let status = if let Some(discard) = discard {
+                    row![
+                        footer_tip(
+                            ellipsized_text(&format!("Audio retained. {message}"), 13., None),
+                            format!("{message} Audio retained. Transcribe or discard it."),
+                        ),
+                        button(Icon::X, "Discard recording", Some(discard)),
+                    ]
+                } else {
+                    row![footer_tip(
+                        text("Audio kept · Esc to discard").size(12).width(Fill),
+                        message.clone(),
+                    )]
+                };
+                status.push(button(
+                    Icon::RotateCcw,
+                    "Transcribe recording",
+                    Some(finish),
+                ))
+            }
         };
-        let line_height = font_size * COMPOSER_LINE_HEIGHT_FACTOR;
-        let min_height = COMPOSER_MIN_LINES as f32 * line_height;
-        let draft_height = editor
-            .with_editor(|e| e.min_bounds().height)
-            .clamp(min_height, COMPOSER_MAX_LINES as f32 * line_height);
-        container(Element::new(waveform::Wave {
-            mic,
-            height: min_height + 2. * PADDING,
-        }))
-        .padding([0., PADDING])
-        .center_y(draft_height + 2. * PADDING)
-        .into()
+        controls
+            .height(TOOLBAR_BUTTON_HEIGHT)
+            .spacing(10)
+            .align_y(iced::Center)
+            .width(Fill)
+            .into()
     }
 }
 

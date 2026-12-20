@@ -11,8 +11,7 @@ use iced::{
 use orbit_core::recording::Microphone;
 
 pub(super) struct Wave<'a> {
-    pub mic: Option<&'a Microphone>,
-    pub height: f32,
+    pub mic: &'a Microphone,
 }
 
 const MAX_BARS: usize = 200;
@@ -35,7 +34,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Wave<'_> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, self.height.into())
+        Size::new(Length::Fill, Length::Fill)
     }
 
     fn layout(
@@ -44,7 +43,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Wave<'_> {
         _: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        layout::Node::new(limits.resolve(Length::Fill, self.height, Size::ZERO))
+        layout::Node::new(limits.resolve(Length::Fill, Length::Fill, Size::ZERO))
     }
 
     fn update(
@@ -59,13 +58,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Wave<'_> {
         viewport: &Rectangle,
     ) {
         if let Event::Window(window::Event::RedrawRequested(now)) = event
-            && let Some(mic) = self.mic
             && layout.bounds().intersects(viewport)
         {
             let history = tree.state.downcast_mut::<History>();
             if *now >= history.next_sample {
                 history.levels.rotate_left(1);
-                history.levels[MAX_BARS - 1] = ((mic.level() - 0.04) * 2.).clamp(0., 1.);
+                history.levels[MAX_BARS - 1] = ((self.mic.level() - 0.04) * 2.).clamp(0., 1.);
                 while history.next_sample <= *now {
                     history.next_sample += Duration::from_millis(50);
                 }

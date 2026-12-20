@@ -73,6 +73,92 @@ async fn session_row_press_and_pending_load_keep_the_composer_focused() {
 }
 
 #[tokio::test]
+async fn dictating_composer_keeps_a_scrollable_read_only_draft_and_resumes_at_the_caret() {
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    dispatch(&mut app, Message::Create(root)).await;
+    dispatch(&mut app, Message::Account(Some("fixture".into()))).await;
+    let prefix = "A line of context\n".repeat(COMPOSER_MAX_LINES + 3);
+    let draft = format!("{prefix}Fix !");
+    type_message(&mut app, &draft).await;
+    dispatch(
+        &mut app,
+        Message::Editor(text_editor::Action::Move(text_editor::Motion::Left)),
+    )
+    .await;
+
+    let mut renderer = header_renderer();
+    let size = Size::new(720., 480.);
+    let mut cache = Default::default();
+    drive_ui_messages(
+        App::center,
+        &mut app,
+        &mut renderer,
+        &mut cache,
+        size,
+        vec![Message::FocusComposer],
+    )
+    .await;
+    let idle = ui_bounds(app.center(), size).composer.unwrap();
+    let owner = app.current().unwrap().id.clone();
+    let _capture = app.update(Message::Dictate(dictation::Target::Composer(owner)));
+    let commit = |text: &str| {
+        iced::Event::InputMethod(iced::advanced::input_method::Event::Commit(text.into()))
+    };
+    let wheel = iced::Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0., y: 1. },
+    });
+    let scroll_line = |app: &App| {
+        app.editor
+            .with_editor(|editor| editor.buffer().scroll().line)
+    };
+    let before = scroll_line(&app);
+    for (events, next) in [
+        (
+            vec![commit("ignored"), wheel],
+            Some(Message::FinishDictation),
+        ),
+        (vec![], Some(footer_key(keyboard::key::Named::Escape))),
+        (vec![commit("this")], None),
+    ] {
+        assert_eq!(app.composer_dictation().is_some(), next.is_some());
+        let mut ui = iced_runtime::UserInterface::build(app.center(), size, cache, &mut renderer);
+        let mut bounds = UiBounds::default();
+        ui.operate(&renderer, &mut bounds);
+        assert!(bounds.focused.is_some());
+        let draft_bounds = bounds.composer.unwrap();
+        assert!(
+            ((draft_bounds.y + draft_bounds.height) - (idle.y + idle.height)).abs() < 2.,
+            "dictation moved the bottom of the draft"
+        );
+        assert_eq!(app.editor.text(), draft);
+        if next.is_none() {
+            assert!(scroll_line(&app) < before);
+        }
+        let mut messages = vec![];
+        ui.update(
+            &events,
+            mouse::Cursor::Available(draft_bounds.center()),
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        cache = ui.into_cache();
+        messages.extend(next);
+        drive_ui_messages(
+            App::center,
+            &mut app,
+            &mut renderer,
+            &mut cache,
+            size,
+            messages,
+        )
+        .await;
+    }
+    assert_eq!(app.editor.text(), format!("{prefix}Fix this!"));
+}
+
+#[tokio::test]
 async fn image_paste_preserves_composer_focus_across_attachment_changes() {
     use iced::advanced::widget::operation::focusable;
     use iced_runtime::{UserInterface, user_interface::Cache};

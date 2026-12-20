@@ -365,6 +365,9 @@ impl App {
             })
             .on_action(Message::Editor)
             .key_binding(move |event| {
+                if self.composer_dictation().is_some() {
+                    return None;
+                }
                 if self.file_completion_enabled()
                     && self.file_completion.is_open()
                     && event.key == keyboard::Key::Named(keyboard::key::Named::Escape)
