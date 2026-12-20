@@ -1,3 +1,6 @@
+mod gallery;
+pub use gallery::Gallery;
+
 use crate::gif;
 use crate::icons::{Icon, tip as icon_tip};
 use crate::ui::ImageTarget;

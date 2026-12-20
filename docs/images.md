@@ -43,6 +43,11 @@ draft even if you switch sessions.
 In an expanded [questionnaire](questionnaires.md), they attach to the current
 answer instead. Read-only child conversations cannot accept attachments.
 
+In sent messages, images appear in a thumbnail strip below the text. Image-only
+messages use a larger gallery. Click **+N** to show the rest of the images
+inline, then **Show fewer** to collapse them. This is separate from **Read more**
+for long messages. Click any thumbnail to open the full-size viewer.
+
 Orbit keeps private snapshots in its configuration directory under `attachments/`.
 Moving or deleting the source does not break a draft or sent message. Images are
 content-addressed; other files are streamed to individual snapshots in `attachments/files/`.

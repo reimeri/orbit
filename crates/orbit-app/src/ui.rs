@@ -109,6 +109,7 @@ enum TranscriptKey {
 #[derive(Default, PartialEq)]
 struct Disclosures {
     prompts: HashSet<String>,
+    galleries: HashSet<String>,
     groups: HashSet<String>,
     execution: HashSet<String>,
     expanded: HashSet<String>,
@@ -360,6 +361,7 @@ pub struct App {
     drag: Option<(bool, f32, f32)>,
     auto_scroll: bool,
     hold_prompt_at_bottom: bool,
+    collapsing_gallery: Option<(u64, ActivityRow)>,
     sidebar_follow_top: bool,
     sidebar_branches: HashMap<PathBuf, String>,
     git: HashMap<PathBuf, crate::git::Info>,
@@ -588,6 +590,7 @@ pub enum Message {
     Delete(String),
     ToggleEntry(String),
     TogglePrompt(String),
+    ToggleGallery(String),
     HistoricalRun(String, String, Result<Option<RunInfo>, String>),
     ToggleToolRaw(String),
     ToggleGroup(String),
@@ -811,6 +814,7 @@ impl App {
             drag: None,
             auto_scroll: true,
             hold_prompt_at_bottom: false,
+            collapsing_gallery: None,
             sidebar_follow_top: true,
             sidebar_branches: HashMap::new(),
             git: HashMap::new(),
@@ -2870,22 +2874,32 @@ impl App {
                 }
                 self.prepare_visible();
             }
-            Message::TogglePrompt(id) => {
+            Message::TogglePrompt(ref id) | Message::ToggleGallery(ref id) => {
                 let viewport = self.chat_viewport();
                 self.view_epoch = self.view_epoch.wrapping_add(1);
                 if let Some(find) = &mut self.find {
                     find.reveal = None;
                 }
-                if self.details.prompts.remove(&id) {
-                    if let Some(index) = self.current().and_then(|s| s.entries.index_of(&id))
+                let gallery = matches!(message, Message::ToggleGallery(_));
+                let open = if gallery {
+                    &mut self.details.galleries
+                } else {
+                    &mut self.details.prompts
+                };
+                if open.remove(id) {
+                    if let Some(index) = self.current().and_then(|s| s.entries.index_of(id))
                         && let Some(pos) = self.transcript.position(ActivityRole::Entry.at(index))
                         && self.transcript.prefix(pos) < self.transcript.offset
                     {
-                        return self.jump_to_prompt(&id);
+                        if !gallery {
+                            return self.jump_to_prompt(id);
+                        }
+                        self.collapsing_gallery =
+                            Some((self.view_epoch, ActivityRole::Entry.at(index)));
                     }
                 } else {
                     self.auto_scroll = false;
-                    self.details.prompts.insert(id);
+                    open.insert(id.clone());
                     if let Some(view) = viewport {
                         self.tasks
                             .push(chat_scrollbar::Action::Seek(view.offset).apply());

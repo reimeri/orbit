@@ -11,6 +11,89 @@ async fn open_image(app: &mut App, open: Message) {
 }
 
 #[tokio::test]
+async fn user_gallery_loads_overflow_on_demand_and_keeps_it_clickable_in_narrow_messages() {
+    use iced::advanced::{layout, widget::Tree};
+    use iced::futures::StreamExt;
+    use orbit_core::chat_attachment::ChatAttachment;
+
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    let store = orbit_core::media::MediaStore::new(root.join("images"));
+    let first = store
+        .image(include_bytes!("../../fixtures/media.png"))
+        .unwrap();
+    let last = store
+        .image(include_bytes!("../../fixtures/media.gif"))
+        .unwrap();
+    let mut attachments = vec![ChatAttachment::Image(first); 17];
+    attachments.push(ChatAttachment::Image(last.clone()));
+    let mut session = Session::new(root, &app.catalog.settings);
+    for text in ["", "Notes"] {
+        session.accept(UserMessage {
+            text: text.into(),
+            attachments: attachments.clone(),
+            ..Default::default()
+        });
+    }
+    app.current_session = Some(snapshot(session));
+    app.rebuild_transcript();
+    app.prepare_visible();
+    let initial = Task::batch(app.tasks.drain(..));
+    drain(&mut app, initial).await;
+
+    let renderer = header_renderer();
+    let bottom_right = |app: &App, i: usize, width: f32| {
+        let mut entry = app.entry_view(&app.current().unwrap().entries[i], i);
+        let mut tree = Tree::new(entry.as_widget());
+        let size = entry
+            .as_widget_mut()
+            .layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, f32::INFINITY)),
+            )
+            .size();
+        iced::Point::new(size.width - 30., size.height - 30.)
+    };
+    let activate = |app: &App, i: usize, width: f32, point| {
+        let entry = app.entry_view(&app.current().unwrap().entries[i], i);
+        crate::image_transition::tests::activate(container(entry).max_width(width).into(), point)
+    };
+    let narrow = bottom_right(&app, 1, 90.);
+    assert!(matches!(
+        activate(&app, 1, 90., narrow),
+        Message::ToggleGallery(_)
+    ));
+    let grid = bottom_right(&app, 0, 800.);
+    let expand = activate(&app, 0, 800., grid);
+    assert!(matches!(expand, Message::ToggleGallery(_)));
+    let mut work =
+        iced_runtime::task::into_stream(app.update(expand.clone())).expect("load remaining images");
+    let mut loaded_last = false;
+    while let Some(action) = work.next().await {
+        if let iced_runtime::Action::Output(message) = action {
+            if let Message::Image(crate::image_view::Message::Thumbnail(path, Some(Ok(_)))) =
+                &message
+            {
+                loaded_last |= Some(path) == last.thumbnail.as_ref();
+            }
+            dispatch(&mut app, message).await;
+        }
+    }
+    assert!(loaded_last);
+    assert!(bottom_right(&app, 0, 800.).y > grid.y);
+    assert!(matches!(
+        activate(&app, 0, 800., grid),
+        Message::OpenImage(ImageTarget::Saved(_), Some(_))
+    ));
+    dispatch(&mut app, expand).await;
+    assert!(matches!(
+        activate(&app, 0, 800., grid),
+        Message::ToggleGallery(_)
+    ));
+}
+
+#[tokio::test]
 async fn image_settings_credentials_and_modal_survive_real_ui_updates() {
     let mut app = app();
     dispatch(&mut app, Message::ToggleSettings).await;

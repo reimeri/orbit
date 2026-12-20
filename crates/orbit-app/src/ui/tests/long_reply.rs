@@ -259,13 +259,20 @@ async fn embedded_paragraph_breaks_do_not_hide_the_tail_of_a_fence() {
 }
 
 #[tokio::test]
-async fn expanding_prompt_at_chat_end_shows_the_next_lines_without_scrolling() {
+async fn prompt_and_gallery_disclosures_keep_their_own_content_in_view() {
     let mut app = fixture(&"Previous findings.  \n".repeat(45));
+    let image = orbit_core::media::MediaStore::new(app.smoke_dir.as_ref().unwrap().join("images"))
+        .image(include_bytes!("../../fixtures/media.png"))
+        .unwrap();
     let session = Arc::make_mut(&mut app.current_session.as_mut().unwrap().session);
     let source: String = (0..180)
         .map(|i| format!("Paragraph {i}: Review the changes to the navigation bar.\n"))
         .collect();
-    session.accept(source.into());
+    session.accept(UserMessage {
+        text: source,
+        attachments: vec![orbit_core::chat_attachment::ChatAttachment::Image(image); 36],
+        ..Default::default()
+    });
     let id = session.entries[1].id.clone();
     session.entries.push(Entry::new(
         EntryKind::Reply { final_at: None },
@@ -275,7 +282,7 @@ async fn expanding_prompt_at_chat_end_shows_the_next_lines_without_scrolling() {
     let mut renderer = header_renderer();
     let mut cache = Cache::new();
     let size = Size::new(900., 700.);
-    for message in [Message::JumpToLatest, Message::TogglePrompt(id)] {
+    for message in [Message::JumpToLatest, Message::TogglePrompt(id.clone())] {
         drive_messages(&mut app, &mut renderer, &mut cache, size, vec![message]).await;
         settle(&mut app, &mut renderer, &mut cache, size, None).await;
     }
@@ -293,6 +300,41 @@ async fn expanding_prompt_at_chat_end_shows_the_next_lines_without_scrolling() {
                 .contains(labels.label(&line).center() - iced::Vector::new(0., viewport.dy))
         );
     }
+
+    cache = ui.into_cache();
+    for message in [Message::JumpToLatest, Message::ToggleGallery(id.clone())] {
+        drive_messages(&mut app, &mut renderer, &mut cache, size, vec![message]).await;
+        settle(&mut app, &mut renderer, &mut cache, size, None).await;
+    }
+    let session = Arc::make_mut(&mut app.current_session.as_mut().unwrap().session);
+    session.entries.push(Entry::new(
+        EntryKind::Reply { final_at: None },
+        "More findings.  \n".repeat(50),
+    ));
+    app.append_transcript();
+    let tail = app.transcript.prefix(2) - app.transcript.viewport / 2.;
+    move_to(&app, &mut renderer, &mut cache, size, tail);
+    settle(&mut app, &mut renderer, &mut cache, size, None).await;
+    drive_messages(
+        &mut app,
+        &mut renderer,
+        &mut cache,
+        size,
+        vec![Message::ToggleGallery(id)],
+    )
+    .await;
+    settle(&mut app, &mut renderer, &mut cache, size, None).await;
+    let mut ui = UserInterface::build(app.center(), size, cache, &mut renderer);
+    let mut viewport = Viewport::default();
+    let mut labels = UiBounds::default();
+    ui.operate(&renderer, &mut viewport);
+    ui.operate(&renderer, &mut labels);
+    let last = labels.label("Paragraph 179: Review the changes to the navigation bar.");
+    assert!(
+        viewport
+            .bounds
+            .contains(last.center() - iced::Vector::new(0., viewport.dy))
+    );
 }
 
 #[tokio::test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::image_view::Gallery;
 use iced::widget::column;
 
 pub(super) fn message_bubble<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
@@ -162,9 +163,12 @@ impl App {
         };
         let height = height + spacing;
         let size_changed = (height - self.transcript.height(pos)).abs() >= 0.5;
-        let inside = if (self.transcript.prefix(pos)..self.transcript.prefix(pos + 1))
-            .contains(&self.transcript.offset)
-        {
+        let start = self.transcript.prefix(pos);
+        let inside = if self.collapsing_gallery == Some((self.view_epoch, row)) {
+            self.collapsing_gallery = None;
+            let anchor = (start + height - self.transcript.viewport / 2.).max(start);
+            (anchor - self.transcript.offset).min(0.)
+        } else if (start..self.transcript.prefix(pos + 1)).contains(&self.transcript.offset) {
             inner.unwrap_or(0.)
         } else {
             0.
@@ -324,8 +328,10 @@ impl App {
                                 )
                                 .filter_map(|i| attachments[i].image().cloned()),
                         );
-                    } else {
-                        visible_media.extend(attachments.iter().filter_map(|a| a.image().cloned()));
+                    } else if let Some(gallery) =
+                        Gallery::new(entry, self.details.galleries.contains(&entry.id))
+                    {
+                        visible_media.extend(gallery.visible(width).iter().copied().cloned());
                     }
                     visible_media.extend(tagged_files.iter().filter_map(|file| file.image.clone()));
                 }
@@ -845,7 +851,7 @@ impl App {
                 } = &entry.kind
                 {
                     if questionnaire.is_none() {
-                        for media in attachments {
+                        for media in attachments.iter().filter(|a| a.image().is_none()) {
                             content =
                                 content.push(self.image_view.chat_attachment(media, colors.muted));
                         }
@@ -874,6 +880,7 @@ impl App {
                     .as_ref()
                     .map(|f| f.paint(index, entry))
                     .unwrap_or_default();
+                let gallery = Gallery::new(entry, self.details.galleries.contains(&entry.id));
                 if let Some(markdown) = self.markdown.get(&entry.id) {
                     let mut viewer =
                         chat_selection::Viewer::new(self.chat_selection.clone(), index)
@@ -888,33 +895,38 @@ impl App {
                         ),
                         &viewer,
                     ));
-                } else if let Some(prompt) = self.prompt_windows.get(&entry.id) {
-                    let EntryKind::User { attachments, .. } = &entry.kind else {
-                        unreachable!("user prompt")
-                    };
-                    content = content.push(prompt.view(
-                        |i| {
-                            self.image_view
-                                .chat_attachment(&attachments[i], colors.muted)
-                        },
-                        crate::message_window::PromptView {
-                            expanded: self.details.prompts.contains(&entry.id),
-                            entry: index,
-                            size: self.catalog.settings.font_size,
-                            colors,
-                            selection: self.chat_selection.clone(),
-                            find: paint,
-                        },
-                    ));
-                } else {
-                    content = content.push(chat_selection::prompt_find(
-                        entry,
-                        colors.accent,
-                        self.catalog.settings.font_size,
-                        self.chat_selection.clone(),
-                        index,
-                        paint,
-                    ));
+                } else if gallery.is_none() || !entry.text.trim().is_empty() {
+                    if let Some(prompt) = self.prompt_windows.get(&entry.id) {
+                        let EntryKind::User { attachments, .. } = &entry.kind else {
+                            unreachable!("user prompt")
+                        };
+                        content = content.push(prompt.view(
+                            |i| {
+                                self.image_view
+                                    .chat_attachment(&attachments[i], colors.muted)
+                            },
+                            crate::message_window::PromptView {
+                                expanded: self.details.prompts.contains(&entry.id),
+                                entry: index,
+                                size: self.catalog.settings.font_size,
+                                colors,
+                                selection: self.chat_selection.clone(),
+                                find: paint,
+                            },
+                        ));
+                    } else {
+                        content = content.push(chat_selection::prompt_find(
+                            entry,
+                            colors.accent,
+                            self.catalog.settings.font_size,
+                            self.chat_selection.clone(),
+                            index,
+                            paint,
+                        ));
+                    }
+                }
+                if let Some(gallery) = gallery {
+                    content = content.push(gallery.view(&self.image_view));
                 }
                 if let EntryKind::User { steering, .. } = entry.kind {
                     let bubble = message_bubble(content);
