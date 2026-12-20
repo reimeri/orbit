@@ -15,7 +15,6 @@ impl App {
                 }
             }
             iced::Event::Window(window::Event::Unfocused) => {
-                self.interrupt_recording();
                 self.focus.0.send_replace(false);
                 self.sync_notifications();
                 if self.drag.take().is_some() {

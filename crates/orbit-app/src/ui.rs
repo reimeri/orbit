@@ -1443,15 +1443,12 @@ impl App {
         );
         let dictating = self.dictation.is_some();
         let task = self.update_inner(message);
-        if let Some(state) = &self.dictation {
-            if self
+        if let Some(state) = &self.dictation
+            && self
                 .current()
                 .is_none_or(|session| session.id != state.owner)
-            {
-                self.dictation = None;
-            } else if self.modal.is_some() {
-                self.interrupt_recording();
-            }
+        {
+            self.dictation = None;
         }
         if dictating && self.dictation.is_none() {
             self.sync_questionnaires();

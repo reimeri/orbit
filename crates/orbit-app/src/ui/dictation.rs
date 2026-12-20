@@ -113,14 +113,6 @@ impl App {
         Task::none()
     }
 
-    pub(super) fn interrupt_recording(&mut self) {
-        if let Some(state) = &mut self.dictation
-            && matches!(state.phase, Phase::Recording { .. })
-        {
-            state.phase = Phase::Processing;
-        }
-    }
-
     pub(super) fn leave_dictation(&mut self) -> Task<Message> {
         self.dictation = None;
         if !self.composer_available() || self.browser.page_focused() {
@@ -217,15 +209,12 @@ impl State {
         let draft_height = editor
             .with_editor(|e| e.min_bounds().height)
             .clamp(min_height, COMPOSER_MAX_LINES as f32 * line_height);
-        mouse_area(
-            container(Element::new(waveform::Wave {
-                mic,
-                height: min_height + 2. * PADDING,
-            }))
-            .padding([0., PADDING])
-            .center_y(draft_height + 2. * PADDING),
-        )
-        .on_right_press(Message::DiscardDictation)
+        container(Element::new(waveform::Wave {
+            mic,
+            height: min_height + 2. * PADDING,
+        }))
+        .padding([0., PADDING])
+        .center_y(draft_height + 2. * PADDING)
         .into()
     }
 }
@@ -240,7 +229,18 @@ mod tests {
     async fn only_an_explicit_stop_approves_upload_and_escape_aborts_capture() {
         let mut app = app();
         let root = app.smoke_dir.clone().unwrap();
-        dispatch(&mut app, Message::Create(root)).await;
+        dispatch(&mut app, Message::Create(root.clone())).await;
+
+        let pending = app.dictation_task(Phase::Processing, async {
+            Err(Failure {
+                message: "interrupted".into(),
+                audio: Some(Arc::new(vec![1, 2])),
+            })
+        });
+        drain(&mut app, pending).await;
+        assert!(app.new_draft.message.is_empty());
+        assert!(!app.composer_available());
+        dispatch(&mut app, Message::DiscardDictation).await;
 
         let capture = |app: &mut App| {
             let (stop, finished) = oneshot::channel();
@@ -249,32 +249,36 @@ mod tests {
                 stop,
             };
             app.dictation_task(phase, async move {
-                finished.await.map_err(|_| Failure {
-                    message: "interrupted".into(),
-                    audio: Some(Arc::new(vec![1, 2])),
-                })?;
+                finished.await.expect("explicit stop");
                 Ok("dictated".into())
             })
         };
-        let pending = capture(&mut app);
-        dispatch(
-            &mut app,
-            Message::Event(iced::Event::Window(window::Event::Unfocused)),
-        )
-        .await;
-        drain(&mut app, pending).await;
-        assert!(app.new_draft.message.is_empty());
-        assert!(!app.composer_available());
-        dispatch(&mut app, Message::DiscardDictation).await;
-
         let cancelled = capture(&mut app);
         dispatch(&mut app, footer_key(keyboard::key::Named::Escape)).await;
         let mut stream = iced_runtime::task::into_stream(cancelled).unwrap();
         assert!(stream.next().await.is_none());
 
+        let media = orbit_core::media::MediaStore::new(root.join("media"))
+            .image(include_bytes!("../fixtures/media.gif"))
+            .unwrap();
         let pending = capture(&mut app);
+        let _load = app.update(Message::OpenImage(ImageTarget::Saved(media), None));
+        assert!(matches!(app.modal, Some(Modal::Image(_))));
+        dispatch(&mut app, footer_key(keyboard::key::Named::Escape)).await;
+        assert!(app.modal.is_none());
+        dispatch(&mut app, Message::Logout).await;
+        assert!(matches!(app.modal, Some(Modal::Logout)));
+        dispatch(&mut app, Message::Dismiss).await;
+        for event in [window::Event::Unfocused, window::Event::Focused] {
+            dispatch(&mut app, Message::Event(iced::Event::Window(event))).await;
+        }
+        let mut stream = iced_runtime::task::into_stream(pending).unwrap();
+        assert!(iced::futures::poll!(stream.next()).is_pending());
         dispatch(&mut app, Message::FinishDictation).await;
-        drain(&mut app, pending).await;
+        let iced_runtime::Action::Output(result) = stream.next().await.unwrap() else {
+            panic!("expected transcription result");
+        };
+        dispatch(&mut app, result).await;
         assert_eq!(app.new_draft.message, "dictated");
     }
 
