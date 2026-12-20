@@ -3658,39 +3658,39 @@ impl App {
         );
         let layers = stack![content];
         if let Some(ContextMenu::At(target, position)) = &self.context_menu {
-            const VISIBLE_SUGGESTIONS: usize = 5;
-            const SUGGESTION_HEIGHT: f32 = 28.;
-            const ROW_GAP: f32 = 4.;
+            use text_menu::{ROW_GAP, ROW_HEIGHT, spelling_item};
             let dismiss = dismiss_layer(Message::CloseMenu);
             let actions = match target {
                 MenuTarget::Text(target) => self.text_actions(target),
                 MenuTarget::Spelling(target, choices) => {
-                    let mut suggestions = match choices {
-                        None => column![text("Looking up suggestions…").size(14)],
-                        Some(words) if words.is_empty() => {
-                            column![text("No spelling suggestions").size(14)]
+                    const VISIBLE_SUGGESTIONS: usize = 5;
+                    let suggestions = match choices.as_deref() {
+                        None => spelling_item("Looking up suggestions…", None),
+                        Some([]) => spelling_item("No spelling suggestions", None),
+                        Some(words) => {
+                            let list = column(words.iter().enumerate().map(|(index, word)| {
+                                spelling_item(
+                                    word,
+                                    Some(Message::CorrectSpelling(target.clone(), index)),
+                                )
+                            }))
+                            .spacing(ROW_GAP);
+                            if words.len() > VISIBLE_SUGGESTIONS {
+                                scroll(list)
+                                    .height(
+                                        VISIBLE_SUGGESTIONS as f32 * (ROW_HEIGHT + ROW_GAP)
+                                            - ROW_GAP,
+                                    )
+                                    .into()
+                            } else {
+                                list.into()
+                            }
                         }
-                        Some(words) => column(words.iter().enumerate().map(|(index, word)| {
-                            theme::button(ellipsized_text(word, 14., None))
-                                .height(SUGGESTION_HEIGHT)
-                                .width(Fill)
-                                .style(theme::text_button)
-                                .on_press(Message::CorrectSpelling(target.clone(), index))
-                                .into()
-                        })),
                     };
-                    if choices
-                        .as_ref()
-                        .is_some_and(|words| words.len() > VISIBLE_SUGGESTIONS)
-                    {
-                        suggestions = column![scroll(suggestions.spacing(ROW_GAP)).height(
-                            VISIBLE_SUGGESTIONS as f32 * (SUGGESTION_HEIGHT + ROW_GAP) - ROW_GAP
-                        )];
-                    }
                     column![
                         suggestions,
                         widget::rule::horizontal(1),
-                        self.edit_actions(target.revision.field)
+                        self.edit_actions(target.revision.field).spacing(ROW_GAP)
                     ]
                 }
                 MenuTarget::Session(id) => column![

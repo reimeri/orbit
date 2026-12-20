@@ -117,6 +117,35 @@ pub enum Action {
 
 type Items = widget::Column<'static, Message>;
 
+pub(super) const ROW_HEIGHT: f32 = 28.;
+pub(super) const ROW_GAP: f32 = 4.;
+
+fn menu_button(
+    icon: Option<Icon>,
+    label: Element<'static, Message>,
+    shortcut: &'static str,
+) -> widget::Button<'static, Message> {
+    let leading = icon.map_or_else(
+        || space().width(16).height(16).into(),
+        |icon| icon.view(16.),
+    );
+    theme::button(
+        row![leading, label]
+            .push((!shortcut.is_empty()).then(|| text(shortcut).size(12)))
+            .spacing(8)
+            .align_y(iced::Center),
+    )
+    .width(Fill)
+    .height(ROW_HEIGHT)
+    .style(theme::text_button)
+}
+
+pub(super) fn spelling_item(label: &str, action: Option<Message>) -> Element<'static, Message> {
+    menu_button(None, ellipsized_text(label, 14., None), "")
+        .on_press_maybe(action)
+        .into()
+}
+
 fn item(label: &'static str, action: Action, enabled: bool) -> Element<'static, Message> {
     let (icon, shortcut) = match action {
         Action::History(Direction::Undo) => (Icon::Undo2, "Ctrl+Z"),
@@ -135,18 +164,11 @@ fn item(label: &'static str, action: Action, enabled: bool) -> Element<'static, 
         | Action::CopyPath => (Icon::Copy, ""),
         Action::Pasted(..) => unreachable!("clipboard response"),
     };
-    theme::button(
-        row![
-            icon.view(16.),
-            text(label).size(14).width(Fill),
-            text(shortcut).size(12)
-        ]
-        .spacing(8)
-        .align_y(iced::Center),
+    menu_button(
+        Some(icon),
+        text(label).size(14).width(Fill).into(),
+        shortcut,
     )
-    .width(Fill)
-    .height(28)
-    .style(theme::text_button)
     .on_press_maybe(enabled.then_some(Message::TextAction(action)))
     .into()
 }
