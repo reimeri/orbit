@@ -12,8 +12,10 @@ impl App {
             });
         }
         let project = workspace.join("atlas");
+        let branch = "tile-cache";
+        let worktree = workspace.join("worktrees").join(branch);
         let harness = self.harness.as_ref().expect("isolated capture storage");
-        let mut session = Session::new(project.clone(), &self.settings);
+        let mut session = Session::new(worktree.clone(), &self.settings);
         session.title = "Keep map tiles warm".into();
         for (title, minutes_ago) in [
             ("Tune the contour palette", 24),
@@ -82,10 +84,24 @@ impl App {
         ]
         .into();
         self.git.insert(
-            project,
+            project.clone(),
             crate::git::Info::Changes {
                 unreadable: 0,
-                branch: "tile-cache".into(),
+                branch: "main".into(),
+                added: 0,
+                removed: 0,
+            },
+        );
+        self.catalog
+            .worktree_origins
+            .insert(worktree.clone(), project);
+        self.sidebar_branches
+            .insert(worktree.clone(), branch.into());
+        self.git.insert(
+            worktree,
+            crate::git::Info::Changes {
+                unreadable: 0,
+                branch: branch.into(),
                 added: 48,
                 removed: 12,
             },
