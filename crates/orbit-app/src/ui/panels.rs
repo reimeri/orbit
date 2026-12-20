@@ -220,6 +220,10 @@ impl App {
     }
 
     pub(super) fn set_right_panel(&mut self, next: Option<RightPanel>) {
+        if self.dictating_note() && self.block_dictation_navigation() {
+            self.context_menu = None;
+            return;
+        }
         self.dismiss_text_menu();
         let width = self.revealed_panel_width();
         let velocity = self.panel_motion.as_ref().map_or(0., |m| m.velocity);

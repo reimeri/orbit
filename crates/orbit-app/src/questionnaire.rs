@@ -1,6 +1,7 @@
 use crate::editor_history::{Direction, History};
 use crate::icons::{Icon, tip};
 use crate::scrollbar::scroll;
+use crate::ui::dictation;
 use crate::{
     spellcheck::{self, Recheck},
     theme,
@@ -23,6 +24,8 @@ use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Debug)]
 pub enum Action {
+    Dictate,
+    FinishDictation,
     Toggle,
     Dismiss,
     Select(usize),
@@ -200,7 +203,7 @@ impl Draft {
         &self.answers[self.current].history
     }
 
-    pub fn can_correct(&self) -> bool {
+    pub fn can_edit_text(&self) -> bool {
         let answer = &self.answers[self.current];
         !self.collapsed && answer.replace.is_none() && answer.after_paste.is_empty()
     }
@@ -262,7 +265,7 @@ impl Draft {
     fn scroll_id(&self) -> String {
         format!("questionnaire-body-{}", self.pending.id)
     }
-    fn focus_target(&self) -> Option<widget::Id> {
+    pub(crate) fn focus_target(&self) -> Option<widget::Id> {
         if self.collapsed {
             None
         } else if self.uses_editor() && self.answers[self.current].replace.is_none() {
@@ -479,6 +482,7 @@ impl Draft {
         spelling: Option<&'a spellcheck::Document>,
         font_size: f32,
         max_height: f32,
+        dictation: dictation::Control<'a>,
         enabled: bool,
         take_focus: bool,
     ) -> Element<'a, Message> {
@@ -489,7 +493,8 @@ impl Draft {
         let a = &self.answers[self.current];
         let editor_focused = Rc::new(Cell::new(false));
         let last = self.current + 1 == self.answers.len();
-        let navigating = !self.collapsed && a.replace.is_none();
+        let dictating = matches!(dictation, dictation::Control::Active(_));
+        let navigating = !dictating && !self.collapsed && a.replace.is_none();
         let can_advance = navigating
             && a.after_paste.is_empty()
             && self.answered(self.current)
@@ -502,8 +507,12 @@ impl Draft {
                 hint,
             )
         };
-        let hint = "↑/↓ or digits select · E edits · Enter/Tab continues
-Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
+        let hint = if dictating {
+            "Esc discards dictation without dismissing the question"
+        } else {
+            "↑/↓ or digits select · E edits · Enter/Tab continues
+Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses"
+        };
         let header = row![
             container(tip(Icon::Info.label("Question", 12.), hint))
                 .width(Fill)
@@ -527,7 +536,7 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                 } else {
                     Icon::ChevronDown
                 },
-                Some(Action::Toggle),
+                (!dictating).then_some(Action::Toggle),
                 if self.collapsed {
                     "Resume questionnaire"
                 } else {
@@ -581,8 +590,7 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                         theme::button(Icon::Pencil.label("Edit", 12.))
                             .padding([7, 10])
                             .on_press_maybe(
-                                a.after_paste
-                                    .is_empty()
+                                (!dictating && a.after_paste.is_empty())
                                     .then(|| message(Action::Edit(index)))
                             )
                             .style(theme::text_button),
@@ -593,7 +601,9 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                             theme::button(option_row)
                                 .width(Fill)
                                 .padding(0)
-                                .on_press(message(Action::Select(index)))
+                                .on_press_maybe(
+                                    (!dictating).then(|| message(Action::Select(index))),
+                                )
                                 .style(move |theme, status| {
                                     theme::option_button(theme, status, selected)
                                 }),
@@ -602,6 +612,11 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                     );
                 }
             }
+            let max_height = if dictating {
+                max_height - 36.
+            } else {
+                max_height
+            };
             let editor_height = (max_height * 0.3).clamp(80., 160.);
             panel = panel.push(
                 container(scroll(body).id(self.scroll_id()).height(Length::Shrink))
@@ -646,7 +661,6 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                         "Or write your own response"
                     })
                     .size(font_size)
-                    .on_action(move |action| message(Action::Editor(action)))
                     .key_binding(move |event| {
                         if let Some(direction) = Direction::from_key_press(&event) {
                             Some(text_editor::Binding::Custom(message(Action::History(
@@ -668,6 +682,11 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                             }
                         }
                     });
+                let editor = if dictating {
+                    editor
+                } else {
+                    editor.on_action(move |action| message(Action::Editor(action)))
+                };
                 let editor = crate::growing_editor::growing_editor(
                     editor,
                     &a.editor,
@@ -683,23 +702,41 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
                         _ => None,
                     },
                 );
-                let answer_row = row![
+                let controls = dictation.view(
+                    "Dictate answer",
+                    (enabled && self.can_edit_text()).then(|| message(Action::Dictate)),
+                    message(Action::FinishDictation),
+                );
+                let field = row![
                     tip(
                         theme::button(Icon::Pencil.view(14.))
                             .style(theme::text_button)
-                            .on_press(message(Action::Select(self.options().len()))),
+                            .on_press_maybe(
+                                (!dictating).then(|| message(Action::Select(self.options().len())))
+                            ),
                         "Write your own response"
                     ),
                     editor,
-                    theme::button(if last {
-                        Icon::Check.label("Submit", 16.)
-                    } else {
-                        Icon::ArrowRight.label("Next", 16.)
-                    })
-                    .on_press_maybe(can_advance.then(|| message(Action::Next)))
-                    .style(theme::text_button),
                 ]
                 .align_y(iced::Center);
+                let advance = theme::button(if last {
+                    Icon::Check.label("Submit", 16.)
+                } else {
+                    Icon::ArrowRight.label("Next", 16.)
+                })
+                .on_press_maybe(can_advance.then(|| message(Action::Next)))
+                .style(theme::text_button);
+                let answer_row = if let dictation::Control::Active(state) = dictation {
+                    let inset = if state.needs_timer() { 4 } else { 46 };
+                    column![
+                        field,
+                        row![controls, advance]
+                            .padding(iced::Padding::ZERO.left(inset).bottom(6))
+                            .align_y(iced::Center)
+                    ]
+                } else {
+                    column![field.push(controls).push(advance)]
+                };
                 let focused = editor_focused.clone();
                 panel = panel.push(
                     container(answer_row)
@@ -731,6 +768,7 @@ Shift+Tab goes back · Shift+Enter adds a line · Esc dismisses";
         Element::new(Input {
             content,
             enabled,
+            dictating,
             take_focus,
             collapsed: self.collapsed,
             editor_focused,
@@ -807,6 +845,7 @@ impl Operation<Message> for Reveal {
 struct Input<'a> {
     content: Element<'a, Message>,
     enabled: bool,
+    dictating: bool,
     take_focus: bool,
     collapsed: bool,
     editor_focused: Rc<Cell<bool>>,
@@ -847,10 +886,11 @@ impl Input<'_> {
             &mut operation::black_box(&mut query),
         );
         let focused = matches!(query.finish(), operation::Outcome::Some(true));
-        if focused {
+        if focused || self.dictating {
             tree.state.downcast_mut::<Focus>().focused = false;
         }
-        self.editor_focused.set(self.enabled && focused);
+        self.editor_focused
+            .set(self.enabled && !self.dictating && focused);
     }
 }
 impl Widget<Message, Theme, iced::Renderer> for Input<'_> {
@@ -932,7 +972,11 @@ impl Widget<Message, Theme, iced::Renderer> for Input<'_> {
             focus.focused = cursor.is_over(layout.bounds());
         }
         if matches!(event, Event::Keyboard(_) | Event::InputMethod(_)) {
-            if !self.enabled || self.collapsed || !(focus.focused || self.editor_focused.get()) {
+            if !self.enabled
+                || self.dictating
+                || self.collapsed
+                || !(focus.focused || self.editor_focused.get())
+            {
                 return;
             }
             if let Event::Keyboard(keyboard::Event::KeyPressed {
@@ -1112,7 +1156,7 @@ mod tests {
         let mut renderer = crate::test_renderer::new(14.);
         let messages = {
             let mut ui = UserInterface::build(
-                draft.view(None, 14., 360., enabled, true),
+                draft.view(None, 14., 360., dictation::Control::Ready, enabled, true),
                 Size::new(600., 500.),
                 user_interface::Cache::new(),
                 &mut renderer,
@@ -1163,7 +1207,7 @@ mod tests {
         for edit in [Edit::Insert('!'), Edit::Enter, Edit::Insert('A')] {
             apply(&mut draft, Action::Editor(Native::Edit(edit)));
             cache = UserInterface::build(
-                draft.view(None, 14., 360., true, true),
+                draft.view(None, 14., 360., dictation::Control::Ready, true, true),
                 Size::new(350., 500.),
                 cache,
                 &mut renderer,
@@ -1196,7 +1240,7 @@ mod tests {
         let draft = draft();
         let mut renderer = crate::test_renderer::new(14.);
         let mut ui = UserInterface::build(
-            draft.view(None, 14., 360., true, true),
+            draft.view(None, 14., 360., dictation::Control::Ready, true, true),
             Size::new(600., 500.),
             user_interface::Cache::new(),
             &mut renderer,
@@ -1257,7 +1301,7 @@ mod tests {
         let mut first_bounds = None;
         for stage in 0..3 {
             let mut ui = UserInterface::build(
-                draft.view(None, 14., 360., true, true),
+                draft.view(None, 14., 360., dictation::Control::Ready, true, true),
                 Size::new(340., 500.),
                 cache,
                 &mut renderer,
@@ -1473,7 +1517,7 @@ mod tests {
         let d = draft();
         let mut renderer = crate::test_renderer::new(14.);
         let mut ui = UserInterface::build(
-            d.view(None, 14., 360., true, false),
+            d.view(None, 14., 360., dictation::Control::Ready, true, false),
             Size::new(600., 500.),
             user_interface::Cache::new(),
             &mut renderer,

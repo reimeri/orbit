@@ -87,6 +87,9 @@ impl App {
                 self.window_height = size.height;
             }
             iced::Event::Window(window::Event::CloseRequested) => {
+                if self.block_dictation_navigation() {
+                    return Task::none();
+                }
                 if self.notes.reading_clipboard()
                     || self
                         .harness
@@ -113,6 +116,7 @@ impl App {
                 }
                 if key == keyboard::Key::Named(keyboard::key::Named::Escape)
                     && self.dictation.is_some()
+                    && self.browser.menu.is_none()
                     && self.modal.is_none()
                     && self.context_menu.is_none()
                     && !self.footer_menu_open

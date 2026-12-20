@@ -84,6 +84,18 @@ use clips between 25 ms and 20 minutes, within 50 MiB **after** base64 encoding
 context, including earlier turns and tool results. If you hit this limit, start
 a new chat with fewer or shorter clips. Orbit does not truncate recordings.
 
+## Dictate project notes
+
+Place the caret or select text, then click the microphone at the bottom of Notes,
+beside the panel menu. **Stop** sends just the recording for transcription, not
+the existing note or its images. **Esc** cancels dictation without closing Notes.
+The transcript is an ordinary, undoable edit and autosaves with the project.
+Nothing is sent to chat.
+
+The note stays visible but read-only while dictating. Finish dictation or
+discard it before switching sessions or closing the panel. If transcription
+fails and audio is available, retry in the footer without recording again.
+
 ## Paste images into project notes
 
 With the Notes editor focused, **Ctrl+V** or **Shift+Insert** pastes an image

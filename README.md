@@ -17,8 +17,9 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
   - [Integrated browser](docs/browser.md)
   - Subagents
 - [File tags](docs/file-tags.md) and [pasted or dropped attachments](docs/images.md#attach-files-to-chat)
-- Voice dictation (keeps recording through dialogs and while you use other apps,
-  up to five minutes; press Stop to transcribe)
+- Voice dictation in chat, [questionnaire answers](docs/questionnaires.md#dictation)
+  and [project notes](docs/images.md#dictate-project-notes). Record for up to five
+  minutes, even through dialogs or while using another app. Press Stop to transcribe.
 - Spell checking
 - Markdown and LaTeX rendering, with syntax highlighting for language-tagged code blocks
 - [File previews](docs/file-previews.md) for PDF, text/code, Markdown, images, SVG, and CSV

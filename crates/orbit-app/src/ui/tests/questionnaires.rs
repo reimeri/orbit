@@ -14,6 +14,50 @@ fn escape(repeat: bool) -> Message {
 }
 
 #[tokio::test]
+async fn escape_from_answer_dictation_returns_keyboard_input_to_the_text_answer() {
+    let mut app = app();
+    let path = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, path).await;
+    dispatch(&mut app, Message::Account(Some("fixture".into()))).await;
+    app.stage_smoke_questionnaire(
+        orbit_core::questionnaire::Request::parse(
+            r#"{"questions":[{"id":"q","question":"Any notes?","kind":"text"}]}"#,
+        )
+        .unwrap(),
+    );
+    let id = app.active_questionnaire.clone().unwrap();
+    let _capture = app.update(Message::Dictate(dictation::Target::Answer(id.clone(), 0)));
+    let mut renderer = header_renderer();
+    let size = Size::new(720., 480.);
+    let mut cache =
+        iced_runtime::UserInterface::build(app.center(), size, Default::default(), &mut renderer)
+            .into_cache();
+    drive_ui_messages(
+        App::center,
+        &mut app,
+        &mut renderer,
+        &mut cache,
+        size,
+        vec![escape(false)],
+    )
+    .await;
+    let mut messages = vec![];
+    iced_runtime::UserInterface::build(app.center(), size, cache, &mut renderer).update(
+        &[iced::Event::InputMethod(
+            iced::advanced::input_method::Event::Commit("typed after Esc".into()),
+        )],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut messages,
+    );
+    for message in messages {
+        dispatch(&mut app, message).await;
+    }
+    assert_eq!(app.questionnaires[&id].editor().text(), "typed after Esc");
+}
+
+#[tokio::test]
 async fn questionnaires_preserve_session_drafts_queue_and_modal_priority() {
     let mut app = app();
     let path = app.smoke_dir.clone().unwrap();

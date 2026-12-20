@@ -54,6 +54,11 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn active_note(&self) -> Option<(&Path, u64)> {
+        let path = self.active.as_deref()?;
+        Some((path, self.notes[path].generation))
+    }
+
     pub(super) fn image_io_pending(&self) -> bool {
         self.notes.values().any(|n| n.images.writing())
     }
@@ -104,7 +109,7 @@ impl App {
         }
     }
 
-    fn edit_note(&mut self, path: &Path, action: Input) {
+    pub(super) fn edit_note(&mut self, path: &Path, action: Input) {
         let note = self.notes.notes.get_mut(path).expect("note to edit");
         note.images.confirm = None;
         let change = match action {
@@ -141,10 +146,12 @@ impl App {
         ))
     }
 
-    pub(super) fn note_for_correction(&self) -> Option<&text_editor::Content> {
-        let note = &self.notes.notes[self.notes.active.as_ref()?];
-        (!self.io_busy && self.notes_editable() && !note.images.text_paste_pending())
-            .then_some(&note.content)
+    pub(super) fn editable_note(&self) -> Option<&text_editor::Content> {
+        let (path, content, _) = self.note_editor()?;
+        (!self.io_busy
+            && self.notes_editable()
+            && !self.notes.notes[path].images.text_paste_pending())
+        .then_some(content)
     }
 
     pub(super) fn correct_note(
@@ -270,7 +277,8 @@ impl App {
     }
 
     fn note_editor_enabled(&self) -> bool {
-        self.modal.is_none()
+        !self.dictating_note()
+            && self.modal.is_none()
             && !self.close_requested
             && !self.closing
             && self.catalog_save_after_delete.is_none()
@@ -462,6 +470,21 @@ impl App {
                 );
             }
             _ => {}
+        }
+        if loaded {
+            let control = self.dictation_control(self.dictating_note()).view(
+                "Dictate note",
+                self.editable_note().map(|_| {
+                    Message::Dictate(dictation::Target::Note(path.clone(), note.generation))
+                }),
+                Message::FinishDictation,
+            );
+            body = body.push(widget::rule::horizontal(1)).push(
+                container(control)
+                    .padding([0, 10])
+                    .align_right(Fill)
+                    .center_y(RAIL_BUTTON_SIZE + 2. * RAIL_PADDING),
+            );
         }
         container(body)
             .width(self.panel_width())

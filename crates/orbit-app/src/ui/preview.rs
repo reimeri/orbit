@@ -91,6 +91,9 @@ impl App {
         name: Option<OsString>,
         mode: Mode,
     ) -> Task<Message> {
+        if self.dictating_note() && self.block_dictation_navigation() {
+            return Task::none();
+        }
         self.preview_request += 1;
         let id = self.preview_request;
         let input = path.clone();

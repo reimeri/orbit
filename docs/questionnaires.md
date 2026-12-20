@@ -33,6 +33,23 @@ in-memory UI drafts, not saved answers.
   Attachments follow their answer in chat and in the agent message.
   If saving fails, the panel retains the draft for retry.
 
+## Dictation
+
+Click the microphone beside **Next** or **Submit** to dictate into a text
+answer or a custom response. **Stop** sends the recording for transcription.
+**Esc** cancels dictation without dismissing the question. If a preset is
+selected, it stays selected until dictation succeeds.
+
+The draft remains visible. Editing that answer, navigating the questionnaire
+and submitting are paused while dictating. The transcript is inserted at the
+caret or replaces the selection as one undoable edit. Review it before
+continuing: dictation never advances or submits an answer.
+
+Orbit shares one recorder between chat, answers and Notes. Sign in to ChatGPT
+to use it. If transcription fails or recording reaches the five-minute limit,
+Orbit keeps usable audio in memory. Click the retry button to transcribe it
+or press **Esc** to discard it.
+
 ## Validation and limits
 
 - 1–24 questions with unique, nonblank IDs of at most 128 UTF-8 bytes.

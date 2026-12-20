@@ -143,11 +143,12 @@ impl App {
         field: spellcheck::Field,
     ) -> Option<&text_editor::Content> {
         if field == spellcheck::Field::Notes {
-            return self.note_for_correction();
+            return self.editable_note();
         }
         if let Some(id) = &self.active_questionnaire {
             let draft = &self.questionnaires[id];
-            (self.editor_available() && draft.can_correct()).then(|| draft.editor())
+            (self.editor_available() && !self.dictating_answer() && draft.can_edit_text())
+                .then(|| draft.editor())
         } else {
             (self.composer_available() && !self.imports.text_paste_pending())
                 .then_some(&self.editor)
@@ -211,7 +212,7 @@ impl App {
     }
     pub(super) fn draft_editable(&self) -> bool {
         !self.io_busy
-            && self.dictation.is_none()
+            && self.composer_dictation().is_none()
             && self.current().is_some_and(|s| s.child.is_none())
             && self.active_questionnaire.is_none()
     }

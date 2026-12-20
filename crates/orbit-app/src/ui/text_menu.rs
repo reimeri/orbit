@@ -288,10 +288,11 @@ impl App {
             Target::Chat { entry, .. } => self.current().is_some_and(|s| *entry < s.entries.len()),
             Target::Editor(Field::Draft) => {
                 !self.io_busy
-                    && self.dictation.is_none()
+                    && self.composer_dictation().is_none()
+                    && !self.dictating_answer()
                     && self.current().is_some_and(|s| s.child.is_none())
             }
-            Target::Editor(Field::Notes) => self.note_editor().is_some(),
+            Target::Editor(Field::Notes) => !self.dictating_note() && self.note_editor().is_some(),
             Target::Input(input) => {
                 input.field != Input::Modal && input.field.value(self).is_some()
             }
@@ -368,7 +369,7 @@ impl App {
                 || self
                     .active_questionnaire
                     .as_ref()
-                    .is_none_or(|id| self.questionnaires[id].can_correct()));
+                    .is_none_or(|id| self.questionnaires[id].can_edit_text()));
         let items = history_actions(
             history.available(Direction::Undo),
             history.available(Direction::Redo),
@@ -668,7 +669,7 @@ impl App {
                     && self
                         .active_questionnaire
                         .as_ref()
-                        .is_some_and(|id| !self.questionnaires[id].can_correct())
+                        .is_some_and(|id| !self.questionnaires[id].can_edit_text())
                 {
                     return Task::none();
                 }

@@ -6,7 +6,7 @@ mod changes;
 mod chat_scrollbar;
 mod composer;
 pub(crate) mod copy;
-mod dictation;
+pub(crate) mod dictation;
 mod events;
 pub(crate) mod find;
 mod footer;
@@ -156,6 +156,8 @@ fn storage_error(message: &str, error: orbit_core::Error) -> String {
 type PendingLogin = Arc<tokio::sync::Mutex<Option<Login>>>;
 
 const RAIL_WIDTH: f32 = 50.;
+const RAIL_BUTTON_SIZE: f32 = 34.;
+const RAIL_PADDING: f32 = 14.;
 const DIVIDER_HIT_WIDTH: f32 = 5.;
 const DIVIDER_LINE_WIDTH: f32 = 1.;
 const DIVIDER_OVERLAP: f32 = (DIVIDER_HIT_WIDTH - DIVIDER_LINE_WIDTH) / 2.;
@@ -524,7 +526,7 @@ pub enum Message {
     ToggleSearch,
     Favorite(PathBuf),
     FocusComposer,
-    Dictate(String),
+    Dictate(dictation::Target),
     FinishDictation,
     DiscardDictation,
     Dictated(String, Result<String, dictation::Failure>),
@@ -609,6 +611,7 @@ pub enum Message {
     Login,
     LoginStarted(Result<(PendingLogin, String), String>),
     LoggedIn(Result<String, String>),
+    LoggedOut(Result<(), String>),
     Account(Option<String>),
     AccountLimits(u64, Result<AccountLimits, String>),
     ResetCredits(u64, Result<Vec<ResetCredit>, String>),
@@ -913,7 +916,7 @@ impl App {
             .is_some_and(|view| view.activity.is_running())
     }
     fn sync_questionnaires(&mut self) {
-        if self.dictation.is_some() {
+        if self.composer_dictation().is_some() {
             return;
         }
         let mut active: Option<String> = {
@@ -1223,6 +1226,10 @@ impl App {
             }
             return;
         }
+        if self.block_dictation_navigation() {
+            self.jump_after_select = None;
+            return;
+        }
         if self.dictation.take().is_some() {
             self.notice = Some((
                 "Dictation cancelled because the draft changed.".into(),
@@ -1444,21 +1451,20 @@ impl App {
         );
         let dictating = self.dictation.is_some();
         let task = self.update_inner(message);
-        if let Some(state) = &self.dictation
-            && self
-                .current()
-                .is_none_or(|session| session.id != state.owner)
+        if adding && !matches!(self.modal, Some(Modal::AddProject)) {
+            self.add_project = Default::default();
+        }
+        self.sync_browser();
+        self.sync_notes();
+        if self
+            .dictation_target()
+            .is_some_and(|target| !target.current(self))
         {
             self.dictation = None;
         }
         if dictating && self.dictation.is_none() {
             self.sync_questionnaires();
         }
-        if adding && !matches!(self.modal, Some(Modal::AddProject)) {
-            self.add_project = Default::default();
-        }
-        self.sync_browser();
-        self.sync_notes();
         if self.right_panel == Some(RightPanel::Preview)
             && self.preview.as_ref().expect("mounted preview").owner != self.selected
         {
@@ -2345,7 +2351,8 @@ impl App {
                 self.save_catalog();
             }
             Message::Questionnaire(id, message) => {
-                if self.io_busy
+                if self.dictating_answer()
+                    || self.io_busy
                     || self.modal.is_some()
                     || self.context_menu.is_some()
                     || self.footer_menu_open
@@ -2475,7 +2482,7 @@ impl App {
                 ) {
                     self.cancel_import_send("Pending send cancelled because you edited the draft.");
                 }
-                if self.dictation.is_some()
+                if self.composer_dictation().is_some()
                     || self.active_questionnaire.is_some()
                     || self.io_busy
                     || self.modal.is_some()
@@ -3150,6 +3157,11 @@ impl App {
                     Err(e) => self.error = Some(e),
                 }
             }
+            Message::LoggedOut(result) => {
+                self.io_busy = false;
+                self.fail(result);
+                return self.update_inner(Message::Account(None));
+            }
             Message::Account(account) => {
                 self.dictation = None;
                 self.account_generation += 1;
@@ -3296,6 +3308,14 @@ impl App {
         if self.io_busy || self.closing {
             return Task::none();
         }
+        if matches!(
+            self.modal,
+            Some(Modal::Delete(_) | Modal::DeleteProject(_) | Modal::Logout)
+        ) && self.block_dictation_navigation()
+        {
+            self.modal = None;
+            return Task::none();
+        }
         match self.modal.clone() {
             Some(Modal::AddProject) => {
                 let Some(path) = self.project_to_add() else {
@@ -3435,12 +3455,10 @@ impl App {
                 } else if let Some(h) = &self.harness {
                     let auth = h.auth.clone();
                     self.modal = None;
+                    self.io_busy = true;
                     return Task::perform(
                         async move { auth.logout().await.map_err(|e| e.to_string()) },
-                        |result| match result {
-                            Ok(()) => Message::Account(None),
-                            Err(e) => Message::External(Err(e)),
-                        },
+                        Message::LoggedOut,
                     );
                 }
             }
@@ -3629,6 +3647,13 @@ impl App {
                     })
                 },
             ));
+        }
+        if self
+            .dictation
+            .as_ref()
+            .is_some_and(dictation::State::needs_timer)
+        {
+            subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick));
         }
         if self.notice.is_some() {
             subscriptions
@@ -3929,7 +3954,7 @@ impl App {
                 .spacing(12)
                 .width(Fill),
         )
-        .padding([14, 4])
+        .padding([RAIL_PADDING, 4.])
         .height(Fill)
         .width(RAIL_WIDTH)
         .style(surface);
@@ -4294,6 +4319,7 @@ impl App {
                         .then_some(&self.spellcheck.draft),
                     self.catalog.settings.font_size,
                     self.window_height * 0.65,
+                    self.dictation_control(self.dictating_answer()),
                     self.editor_available(),
                     !matches!(
                         self.right_panel,
@@ -4307,6 +4333,10 @@ impl App {
                 )
                 .map(move |message| match message.action {
                     questionnaire::Action::Spelling(request) => Message::from(request),
+                    questionnaire::Action::Dictate => {
+                        Message::Dictate(dictation::Target::Answer(id.clone(), message.question))
+                    }
+                    questionnaire::Action::FinishDictation => Message::FinishDictation,
                     _ => Message::Questionnaire(id.clone(), message),
                 });
             return column![
@@ -4370,11 +4400,16 @@ impl App {
         let mut actions = row![].spacing(4);
         if !self.sending_message && self.send_after_import.is_none() && !importing {
             let (icon, hint, message) = match &self.dictation {
+                Some(state) if self.dictating_note() => {
+                    (Icon::Mic, Some(state.target.busy_hint()), None)
+                }
                 Some(dictation) => dictation.action(),
                 None => (
                     Icon::Mic,
                     Some("Dictate"),
-                    Some(Message::Dictate(session.id.clone())),
+                    Some(Message::Dictate(dictation::Target::Composer(
+                        session.id.clone(),
+                    ))),
                 ),
             };
             actions = actions.push(control(icon, hint, message));
@@ -4383,7 +4418,7 @@ impl App {
             Some((Icon::LoaderCircle, "Sending message…", None))
         } else if self.send_after_import.is_some() {
             Some((Icon::LoaderCircle, "Waiting for attachments…", None))
-        } else if has_input && self.dictation.is_none() {
+        } else if has_input && self.composer_dictation().is_none() {
             let (icon, hint) = if manual_compaction {
                 (Icon::ArrowUp, "Wait for compaction to finish")
             } else if running {
@@ -4412,7 +4447,7 @@ impl App {
         let toolbar = mouse_area(toolbar)
             .on_press(Message::FocusComposer)
             .interaction(mouse::Interaction::Text);
-        let input = match &self.dictation {
+        let input = match self.composer_dictation() {
             Some(dictation) => dictation.view(&self.editor, self.catalog.settings.font_size),
             None => self.composer_editor(&session.id, running && !manual_compaction),
         };
@@ -4508,10 +4543,7 @@ fn copy_feedback_timer() -> (std::time::Instant, Task<Message>) {
     (until, timeout)
 }
 
-fn footer_tip<'a>(
-    content: impl Into<Element<'a, Message>>,
-    details: String,
-) -> Element<'a, Message> {
+fn footer_tip<'a, M: 'a>(content: impl Into<Element<'a, M>>, details: String) -> Element<'a, M> {
     tooltip(
         content,
         container(text(details).size(12)).max_width(440),
@@ -4539,8 +4571,8 @@ fn rail_button<'a>(
     on_press: impl Into<Option<Message>>,
 ) -> Element<'a, Message> {
     tooltip(
-        theme::button(container(icon).center_x(Fill).center_y(34))
-            .width(34)
+        theme::button(container(icon).center_x(Fill).center_y(RAIL_BUTTON_SIZE))
+            .width(RAIL_BUTTON_SIZE)
             .padding(0)
             .style(if open { secondary } else { theme::text_button })
             .on_press_maybe(on_press.into()),
