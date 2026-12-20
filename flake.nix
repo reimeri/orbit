@@ -321,6 +321,12 @@
               unset icd
             fi
 
+            # CEF's ANGLE backend needs EGL vendor discovery independently of Vulkan.
+            if [[ ! -d /run/opengl-driver &&
+                  -z "''${__EGL_VENDOR_LIBRARY_DIRS:-}" && -z "''${__EGL_VENDOR_LIBRARY_FILENAMES:-}" ]]; then
+              export __EGL_VENDOR_LIBRARY_DIRS="/etc/glvnd/egl_vendor.d:/usr/share/glvnd/egl_vendor.d:${pkgs.mesa}/share/glvnd/egl_vendor.d"
+            fi
+
             # Locate this checkout even when entering from a package subdirectory.
             root="$PWD"
             while [[ ! -f "$root/patches/winit/default.nix" ]]; do
