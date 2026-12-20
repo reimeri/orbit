@@ -2864,6 +2864,7 @@ impl App {
                 self.prepare_visible();
             }
             Message::TogglePrompt(id) => {
+                let viewport = self.chat_viewport();
                 self.view_epoch = self.view_epoch.wrapping_add(1);
                 if let Some(find) = &mut self.find {
                     find.reveal = None;
@@ -2878,6 +2879,10 @@ impl App {
                 } else {
                     self.auto_scroll = false;
                     self.details.prompts.insert(id);
+                    if let Some(view) = viewport {
+                        self.tasks
+                            .push(chat_scrollbar::Action::Seek(view.offset).apply());
+                    }
                 }
                 self.prepare_visible();
             }
@@ -3827,10 +3832,7 @@ impl App {
                 }),
             );
         }
-        let geometry = self
-            .chat_scroll
-            .filter(|(epoch, _)| *epoch == self.view_epoch)
-            .map(|(_, view)| view);
+        let geometry = self.chat_viewport();
         let mut center = stack![column![notices, self.center()].width(Fill).height(Fill)];
         if let Some(session) = self.current()
             && !self.activity.prompts.is_empty()

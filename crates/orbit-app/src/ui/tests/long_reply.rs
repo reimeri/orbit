@@ -259,6 +259,43 @@ async fn embedded_paragraph_breaks_do_not_hide_the_tail_of_a_fence() {
 }
 
 #[tokio::test]
+async fn expanding_prompt_at_chat_end_shows_the_next_lines_without_scrolling() {
+    let mut app = fixture(&"Previous findings.  \n".repeat(45));
+    let session = Arc::make_mut(&mut app.current_session.as_mut().unwrap().session);
+    let source: String = (0..180)
+        .map(|i| format!("Paragraph {i}: Review the changes to the navigation bar.\n"))
+        .collect();
+    session.accept(source.into());
+    let id = session.entries[1].id.clone();
+    session.entries.push(Entry::new(
+        EntryKind::Reply { final_at: None },
+        "Short reply",
+    ));
+    app.rebuild_transcript();
+    let mut renderer = header_renderer();
+    let mut cache = Cache::new();
+    let size = Size::new(900., 700.);
+    for message in [Message::JumpToLatest, Message::TogglePrompt(id)] {
+        drive_messages(&mut app, &mut renderer, &mut cache, size, vec![message]).await;
+        settle(&mut app, &mut renderer, &mut cache, size, None).await;
+    }
+
+    let mut ui = UserInterface::build(app.center(), size, cache, &mut renderer);
+    let mut viewport = Viewport::default();
+    let mut labels = UiBounds::default();
+    ui.operate(&renderer, &mut viewport);
+    ui.operate(&renderer, &mut labels);
+    for i in [0, crate::message_window::PROMPT_PREVIEW_LINES] {
+        let line = format!("Paragraph {i}: Review the changes to the navigation bar.");
+        assert!(
+            viewport
+                .bounds
+                .contains(labels.label(&line).center() - iced::Vector::new(0., viewport.dy))
+        );
+    }
+}
+
+#[tokio::test]
 async fn folded_prompt_expands_and_finds_and_copies_across_unmounted_text() {
     let mut paragraph = String::new();
     for i in 0..400 {

@@ -103,8 +103,15 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Viewport<'_, Mess
         viewport: &Rectangle,
     ) {
         let redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_)));
-        if redraw && let Observer::Viewport(epoch, on_change) = &self.observer {
-            if let Some((frame, bottom_inset)) = &self.frame {
+        let release = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                | Event::Touch(iced::touch::Event::FingerLifted { .. })
+        );
+        if (redraw || release)
+            && let Observer::Viewport(epoch, on_change) = &self.observer
+        {
+            if redraw && let Some((frame, bottom_inset)) = &self.frame {
                 frame.viewport.set(Rectangle {
                     height: (viewport.height - bottom_inset).max(0.),
                     ..*viewport
@@ -243,10 +250,14 @@ mod tests {
                 events.push(Event::Mouse(mouse::Event::WheelScrolled {
                     delta: mouse::ScrollDelta::Pixels { x: 0., y },
                 }));
+                events.push(Event::Mouse(mouse::Event::ButtonReleased(
+                    mouse::Button::Left,
+                )));
+            } else {
+                events.push(Event::Window(window::Event::RedrawRequested(
+                    iced::time::Instant::now(),
+                )));
             }
-            events.push(Event::Window(window::Event::RedrawRequested(
-                iced::time::Instant::now(),
-            )));
             let mut messages = vec![];
             ui.update(
                 &events,

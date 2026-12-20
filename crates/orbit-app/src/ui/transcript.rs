@@ -120,6 +120,11 @@ impl App {
             })
             .collect()
     }
+    pub(super) fn chat_viewport(&self) -> Option<ChatViewport> {
+        self.chat_scroll
+            .filter(|(epoch, _)| *epoch == self.view_epoch)
+            .map(|(_, view)| view)
+    }
     pub(super) fn jump_to_prompt(&mut self, entry: &str) -> Task<Message> {
         let Some(index) = self.current().and_then(|s| s.entries.index_of(entry)) else {
             return Task::none();
@@ -127,17 +132,13 @@ impl App {
         let Some(pos) = self.transcript.position(ActivityRole::Entry.at(index)) else {
             return Task::none();
         };
-        let max_scroll = self
-            .chat_scroll
-            .filter(|(epoch, _)| *epoch == self.view_epoch)
-            .map_or_else(
-                || {
-                    (self.transcript.total() + 2. * CHAT_VERTICAL_PADDING
-                        - self.transcript.viewport)
-                        .max(0.)
-                },
-                |(_, view)| view.content_height - view.height,
-            );
+        let max_scroll = self.chat_viewport().map_or_else(
+            || {
+                (self.transcript.total() + 2. * CHAT_VERTICAL_PADDING - self.transcript.viewport)
+                    .max(0.)
+            },
+            |view| view.content_height - view.height,
+        );
         let scroll_y = (self.transcript.prefix(pos) + CHAT_VERTICAL_PADDING).min(max_scroll);
         if let Some(find) = &mut self.find {
             find.reveal = None;
