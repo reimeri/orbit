@@ -9,3 +9,21 @@
                  Kind::Primary => clipboard.read_primary().and_then(Result::ok),
              },
              State::Unavailable => None,
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1419,6 +1419,15 @@
+         }
+         Action::Clipboard(action) => match action {
++            clipboard::Action::Read {
++                target: crate::core::clipboard::Kind::Standard,
++                channel,
++            } => {
++                let offer = winit::platform::wayland::clipboard_offer();
++                let _ = std::thread::spawn(move || {
++                    let _ = channel.send(offer.and_then(|offer| offer.read_text()));
++                });
++            }
+             clipboard::Action::Read { target, channel } => {
+                 let _ = channel.send(clipboard.read(target));
+             }
+             clipboard::Action::Write { target, contents } => {

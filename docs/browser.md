@@ -12,7 +12,12 @@ to expand directly to that width or restore the previous width. The same menu
 lets you find text, change logins, or close the tab. With the page focused,
 Ctrl+L selects the address and Ctrl+F replaces it with Find. Press Enter for
 the next match; dismiss Find with its × or Escape to restore the address.
-Clipboard shortcuts exchange plain text with the desktop.
+Right-click selected page text to **Copy**, **Find in page**, or **Quote in
+prompt**. Quoting appends a Markdown quote to your draft without sending it.
+Right-click a link to copy its address or open an HTTP(S) destination in
+the same tab. In a web form, the menu shows editing commands available for
+that field. Menu actions and keyboard shortcuts exchange plain text with the
+desktop. Sites that handle right-click themselves can show their own menu.
 
 Orbit starts the sandboxed CEF helper on first use, not on startup. The user
 and the main agent drive **the same tab**. Switching panels or sessions hides

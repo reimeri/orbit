@@ -97,7 +97,7 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
     dispatch(&mut app, Message::Select(first.clone())).await;
     let b = app.harness.as_ref().unwrap().browser.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/page", listener.local_addr().unwrap());
+    let server = format!("http://{}", listener.local_addr().unwrap());
     let http = tokio::spawn(async move {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         loop {
@@ -112,7 +112,11 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
                 {
                     return;
                 }
-                let html = r#"<body style="background:#de317a" onmousedown="if(event.button===2)window.right=true"><input style="position:absolute;right:10px;top:10px;width:60px;height:40px" onkeydown="if(event.keyCode===46)window.bad=true; if(event.keyCode===120 && event.code==='F9')window.f9=true; if(event.keyCode===49 && event.code==='Digit1' && event.shiftKey)window.digit=true" oninput="if(this.value==='!.' &amp;&amp; !window.bad &amp;&amp; window.right &amp;&amp; window.f9 &amp;&amp; window.digit)document.body.style.background='#30c974'"><button style="position:absolute;left:65%;top:70%;width:80px;height:50px" onclick="document.body.style.background=window.hit?'red':'#31429a';window.hit=true">Open</button>"#;
+                let html = r#"<body style="background:#de317a" onmousedown="if(event.button===2)window.right=true">
+                    <input style="position:absolute;right:10px;top:10px;width:60px;height:40px" onkeydown="if(event.keyCode===46)window.bad=true; if(event.keyCode===120 && event.code==='F9')window.f9=true; if(event.keyCode===49 && event.code==='Digit1' && event.shiftKey)window.digit=true" oninput="document.title='typed:'+this.value; if(this.value==='!.' &amp;&amp; !window.bad &amp;&amp; window.right &amp;&amp; window.f9 &amp;&amp; window.digit)document.body.style.background='#30c974'">
+                    <button style="position:absolute;left:65%;top:70%;width:80px;height:50px" onclick="document.body.style.background=window.hit?'red':'#31429a';window.hit=true">Open</button>
+                    <a style="position:absolute;left:10px;top:80px" href="/other" onclick="event.preventDefault();getSelection().selectAllChildren(this)">Linked text</a>
+                    <input style="position:absolute;left:10px;top:140px;height:40px" onmousemove="this.focus()" onfocus="document.title='moved'" oninput="document.title='other:'+this.value">"#;
                 let _=socket.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html}",html.len()).as_bytes()).await;
             });
         }
@@ -122,8 +126,13 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
     let size = Size::new(1200., 800.);
     let mut cache = Cache::default();
     dispatch(&mut app, Message::Browser(Action::Toggle)).await;
-    dispatch(&mut app, Message::Browser(Action::Location(url))).await;
+    dispatch(
+        &mut app,
+        Message::Browser(Action::Location(format!("{server}/page"))),
+    )
+    .await;
     dispatch(&mut app, Message::Browser(Action::Go)).await;
+    dispatch(&mut app, Message::Browser(Action::Scale(1.25))).await;
     let mut switched = false;
     let mut clicked = false;
     let mut fit_bounds = None;
@@ -345,6 +354,170 @@ async fn native_browser_panel_renders_and_routes_input_after_session_switch() {
             }
         }
     }
+    while !app.browser.ready_for_input() {
+        dispatch(
+            &mut app,
+            tokio::time::timeout_at(deadline, frames.next())
+                .await
+                .expect("fit frame")
+                .unwrap(),
+        )
+        .await;
+    }
+    let page = fit_bounds.unwrap();
+    let input = iced::Point::new(page.x + page.width - 64., page.y + 27.);
+    let link = iced::Point::new(page.x + 20., page.y + 88.);
+    use text_menu::Action as Edit;
+    let mut changes = b.subscribe();
+    let mut wait = async |ready: fn(&orbit_core::browser::Status) -> bool| {
+        while !ready(&b.status(&first)) {
+            tokio::time::timeout_at(deadline, changes.changed())
+                .await
+                .expect("page action")
+                .unwrap();
+        }
+    };
+    let mut cache = Cache::default();
+    let mut click = async |app: &mut App, renderer: &mut iced::Renderer, point, button| {
+        let messages = {
+            let mut ui =
+                UserInterface::build(app.view(), size, std::mem::take(&mut cache), renderer);
+            let mut messages = vec![];
+            ui.update(
+                &[
+                    iced::Event::Mouse(mouse::Event::ButtonPressed(button)),
+                    iced::Event::Mouse(mouse::Event::ButtonReleased(button)),
+                ],
+                mouse::Cursor::Available(point),
+                renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+            cache = ui.into_cache();
+            messages
+        };
+        drive_ui_messages(App::view, app, renderer, &mut cache, size, messages).await;
+        while button == mouse::Button::Right && !app.text_menu_open() {
+            dispatch(
+                app,
+                tokio::time::timeout_at(deadline, frames.next())
+                    .await
+                    .expect("context event")
+                    .unwrap(),
+            )
+            .await;
+        }
+    };
+    click(&mut app, &mut renderer, input, mouse::Button::Right).await;
+    dispatch(&mut app, Message::TextAction(Edit::SelectAll)).await;
+    wait(|s| s.selection.as_ref() == "!.").await;
+    click(&mut app, &mut renderer, input, mouse::Button::Right).await;
+    assert_eq!(
+        copied_text(app.update(Message::TextAction(Edit::Cut))).await,
+        "!."
+    );
+    wait(|s| s.title == "typed:").await;
+    click(&mut app, &mut renderer, input, mouse::Button::Right).await;
+    dispatch(
+        &mut app,
+        Message::TextAction(Edit::History(Direction::Undo)),
+    )
+    .await;
+    wait(|s| s.title == "typed:!.").await;
+    click(&mut app, &mut renderer, input, mouse::Button::Right).await;
+    dispatch(
+        &mut app,
+        Message::TextAction(Edit::History(Direction::Redo)),
+    )
+    .await;
+    wait(|s| s.title == "typed:").await;
+    click(&mut app, &mut renderer, input, mouse::Button::Right).await;
+    let paste = menu_paste(&mut app, "café").await;
+    dispatch(&mut app, paste).await;
+    wait(|s| s.title == "typed:café").await;
+    click(&mut app, &mut renderer, input, mouse::Button::Right).await;
+    use orbit_core::browser::UserCommand as Cmd;
+    let stale = menu_paste(&mut app, "expired").await;
+    b.user(
+        &first,
+        Cmd::Move {
+            x: 20,
+            y: 150,
+            mods: 0,
+            leave: false,
+        },
+    )
+    .unwrap();
+    wait(|s| s.title == "moved" && s.context.is_none()).await;
+    dispatch(&mut app, stale).await;
+    for text in ["first", "β"] {
+        b.paste(&first, move || Some(text.into())).unwrap();
+    }
+    b.user(&first, Cmd::Text { text: "!".into() }).unwrap();
+    wait(|s| s.title == "other:firstβ!").await;
+    click(&mut app, &mut renderer, link, mouse::Button::Right).await;
+    assert_eq!(
+        copied_text(app.update(Message::TextAction(Edit::CopyLink))).await,
+        format!("{server}/other")
+    );
+    click(&mut app, &mut renderer, link, mouse::Button::Left).await;
+    wait(|s| s.selection.as_ref() == "Linked text").await;
+    let shortcut = {
+        let mut ui = UserInterface::build(app.view(), size, Cache::default(), &mut renderer);
+        let mut messages = vec![];
+        let key = keyboard::Key::Character("c".into());
+        ui.update(
+            &[iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::CTRL,
+                text: None,
+                repeat: false,
+            })],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        let [copy] = messages.try_into().expect("copy shortcut");
+        copy
+    };
+    let copied = copied_text(app.update(shortcut)).await;
+    assert_eq!(copied, "Linked text");
+    click(&mut app, &mut renderer, link, mouse::Button::Right).await;
+    assert_eq!(
+        copied_text(app.update(Message::TextAction(Edit::Copy))).await,
+        copied
+    );
+    click(&mut app, &mut renderer, link, mouse::Button::Right).await;
+    drive_ui_messages(
+        App::view,
+        &mut app,
+        &mut renderer,
+        &mut Cache::default(),
+        size,
+        vec![Message::TextAction(Edit::Quote)],
+    )
+    .await;
+    assert!(!app.browser.page_focused());
+    assert_eq!(app.editor.text(), "> Linked text\n\n");
+    click(&mut app, &mut renderer, link, mouse::Button::Right).await;
+    drive_ui_messages(
+        App::view,
+        &mut app,
+        &mut renderer,
+        &mut Cache::default(),
+        size,
+        vec![Message::TextAction(Edit::Find)],
+    )
+    .await;
+    assert!(!app.browser.page_focused());
+    assert_eq!(app.browser.find.as_deref(), Some("Linked text"));
+    click(&mut app, &mut renderer, link, mouse::Button::Right).await;
+    dispatch(&mut app, Message::TextAction(Edit::OpenLink)).await;
+    wait(|s| s.url.ends_with("/other") && !s.loading).await;
     dispatch(&mut app, Message::ToggleAgents).await;
     assert!(app.right_panel == Some(RightPanel::Agents));
     b.shutdown().unwrap();

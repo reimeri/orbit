@@ -132,6 +132,24 @@ async fn drive_ui_messages(
     }
 }
 
+async fn menu_paste(app: &mut App, value: &str) -> Message {
+    use iced::futures::StreamExt;
+    let paste = app.update(Message::TextAction(text_menu::Action::Paste));
+    let mut actions = iced_runtime::task::into_stream(paste).unwrap();
+    let Some(iced_runtime::Action::Clipboard(iced_runtime::clipboard::Action::Read {
+        channel,
+        ..
+    })) = actions.next().await
+    else {
+        panic!("missing clipboard read")
+    };
+    channel.send(Some(value.into())).unwrap();
+    let Some(iced_runtime::Action::Output(pasted)) = actions.next().await else {
+        panic!("missing paste")
+    };
+    pasted
+}
+
 pub(super) async fn copied_text(task: Task<Message>) -> String {
     use iced::futures::StreamExt;
     let mut stream = iced_runtime::task::into_stream(task).expect("copy action");

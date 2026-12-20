@@ -26,13 +26,28 @@ use tempfile::NamedTempFile;
 use tokio::sync::{oneshot, watch};
 
 pub const MAX_SIDE: u32 = 4096;
+pub const RIGHT_BUTTON: i32 = 64;
 const MAX_FRAME_BYTES: usize = (MAX_SIDE as usize) * (MAX_SIDE as usize) * 4;
+#[derive(Debug, Deserialize)]
+pub struct PageContext {
+    request: u64,
+    pub editable: bool,
+    pub selection: Arc<str>,
+    pub link: String,
+    pub undo: bool,
+    pub redo: bool,
+    pub cut: bool,
+    pub paste: bool,
+    pub select_all: bool,
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Status {
     pub surface_id: Option<u64>,
     pub viewport: Option<(u32, u32)>,
     pub handoff_pending: bool,
     pub selection: Arc<str>,
+    pub context: Option<Arc<PageContext>>,
     pub url: String,
     pub title: String,
     pub back: bool,
@@ -41,6 +56,13 @@ pub struct Status {
     pub error: Option<String>,
     pub isolated: bool,
     pub user_control: bool,
+}
+impl Status {
+    pub fn has_context(&self, menu: &PageContext) -> bool {
+        self.context
+            .as_deref()
+            .is_some_and(|active| std::ptr::eq(active, menu))
+    }
 }
 type PixelPool = Mutex<Option<Vec<Vec<u8>>>>;
 
@@ -148,6 +170,8 @@ pub enum UserCommand {
     Preedit {
         text: String,
     },
+    Undo,
+    Redo,
     Copy,
     Cut,
     SelectAll,
@@ -163,6 +187,14 @@ struct Tab {
     surface: Option<Arc<Surface>>,
     status: Status,
     epoch: u32,
+    menu_request: Option<u64>,
+}
+
+impl Tab {
+    fn dismiss_menu(&mut self) {
+        self.menu_request = None;
+        self.status.context = None;
+    }
 }
 enum Reply {
     Host(Value),
@@ -193,6 +225,13 @@ enum EventKind {
     Selection {
         text: String,
     },
+    ContextMenu {
+        context: PageContext,
+    },
+    MenuClosed {
+        request: u64,
+    },
+    Document,
     Error {
         error: String,
     },
@@ -210,6 +249,7 @@ struct Pending {
 struct Job {
     msg: Value,
     project: Option<PathBuf>,
+    paste: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
 }
 struct Host {
     surfaces: tempfile::TempDir,
@@ -231,18 +271,26 @@ impl State {
         self.serial
     }
     fn send(&self, msg: Value) -> Result<()> {
+        self.enqueue(Job {
+            msg,
+            project: None,
+            paste: None,
+        })
+    }
+    fn enqueue(&self, job: Job) -> Result<()> {
         self.host
             .as_ref()
             .context("Browser is not running")?
             .tx
             .as_ref()
             .context("Browser is shutting down")?
-            .send(Job { msg, project: None })
+            .send(job)
             .map_err(|_| anyhow!("Browser host stopped; reopen the tab"))
     }
     fn revoke(&mut self, id: &str) {
         self.pending.retain(|_, p| p.id != id);
         if let Some(t) = self.tabs.get_mut(id) {
+            t.dismiss_menu();
             t.epoch += 1;
         }
     }
@@ -366,6 +414,7 @@ impl Browser {
                     s.host = None;
                     for tab in s.tabs.values_mut() {
                         if tab.surface.take().is_some() {
+                            tab.dismiss_menu();
                             tab.status.loading = false;
                             tab.status.handoff_pending = false;
                             tab.status.surface_id = None;
@@ -393,6 +442,10 @@ impl Browser {
             for mut job in rx {
                 if writer_stopping.load(Ordering::Acquire) {
                     break;
+                }
+                if let Some(read) = job.paste {
+                    let Some(text) = read() else { continue };
+                    job.msg["text"] = Value::String(text);
                 }
                 if let Some(project) = job.project {
                     match store
@@ -461,15 +514,11 @@ impl Browser {
         let epoch = t.epoch;
         let isolated = t.status.isolated;
         let deny = t.status.user_control;
-        s.host
-            .as_ref()
-            .unwrap()
-            .tx.as_ref().context("Browser is shutting down")?
-            .send(Job {
-                project: (!isolated).then(|| project.to_owned()),
-                msg: json!({"op":"open","tab":key,"file":file.path().to_str().context("CEF requires a UTF-8 temporary path")?,"profile":""}),
-            })
-            .map_err(|_| anyhow!("Browser host stopped"))?;
+        s.enqueue(Job {
+            paste: None,
+            project: (!isolated).then(|| project.to_owned()),
+            msg: json!({"op":"open","tab":key,"file":file.path().to_str().context("CEF requires a UTF-8 temporary path")?,"profile":""}),
+        })?;
         let t = s.tabs.get_mut(id).unwrap();
         t.status = Status {
             isolated: t.status.isolated,
@@ -497,23 +546,85 @@ impl Browser {
         Ok(())
     }
     pub fn hide(&self, id: &str) {
-        let s = self.state.lock().unwrap();
-        if let Some(surface) = s.tabs.get(id).and_then(|t| t.surface.as_ref()) {
-            *surface.pool.lock().unwrap() = None;
-            let _ = s.send(json!({"op":"visible","tab":surface.id,"show":false}));
+        let mut s = self.state.lock().unwrap();
+        if let Some(tab) = s.tabs.get_mut(id) {
+            tab.dismiss_menu();
+            if let Some(surface) = &tab.surface {
+                let key = surface.id;
+                *surface.pool.lock().unwrap() = None;
+                let _ = s.send(json!({"op":"visible","tab":key,"show":false}));
+            }
         }
     }
     pub fn user(&self, id: &str, command: UserCommand) -> Result<()> {
-        let mut msg = serde_json::to_value(command)?;
-        let s = self.state.lock().unwrap();
-        msg["tab"] = json!(
-            s.tabs
-                .get(id)
-                .and_then(|t| t.surface.as_ref())
-                .context("Open the browser first")?
-                .id
-        );
-        s.send(msg)
+        self.user_input(id, command, None).map(drop)
+    }
+
+    pub fn paste(
+        &self,
+        id: &str,
+        read: impl FnOnce() -> Option<String> + Send + 'static,
+    ) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        let tab = s.tabs.get_mut(id).context("Open the browser first")?;
+        let key = tab.status.surface_id.context("Open the browser first")?;
+        tab.dismiss_menu();
+        s.send(json!({"tab":key,"op":"begin_paste"}))?;
+        s.enqueue(Job {
+            msg: json!({"tab":key,"op":"paste"}),
+            project: None,
+            paste: Some(Box::new(read)),
+        })
+    }
+
+    pub fn user_input(
+        &self,
+        id: &str,
+        command: UserCommand,
+        menu: Option<&PageContext>,
+    ) -> Result<Option<Arc<str>>> {
+        let mut msg = serde_json::to_value(&command)?;
+        let mut s = self.state.lock().unwrap();
+        let request = matches!(
+            command,
+            UserCommand::Down {
+                button: RIGHT_BUTTON,
+                ..
+            }
+        )
+        .then(|| s.serial());
+        let tab = s.tabs.get_mut(id).context("Open the browser first")?;
+        msg["tab"] = json!(tab.status.surface_id.context("Open the browser first")?);
+        if let Some(menu) = menu {
+            ensure!(
+                tab.status.has_context(menu),
+                "Page changed. Right-click again."
+            );
+            msg["menu"] = json!(menu.request);
+        }
+        if !matches!(
+            command,
+            UserCommand::Move { .. }
+                | UserCommand::Up { .. }
+                | UserCommand::Keyup { .. }
+                | UserCommand::Focus { focus: true }
+        ) {
+            tab.dismiss_menu();
+        }
+        if let Some(request) = request {
+            tab.menu_request = Some(request);
+            msg["menu_request"] = json!(request);
+        }
+        let copy = matches!(command, UserCommand::Cut | UserCommand::Copy)
+            .then(|| {
+                menu.map_or_else(
+                    || tab.status.selection.clone(),
+                    |menu| menu.selection.clone(),
+                )
+            })
+            .filter(|text| !text.is_empty());
+        s.send(msg)?;
+        Ok(copy)
     }
     pub fn control(&self, id: &str, user: bool) -> Result<()> {
         let mut s = self.state.lock().unwrap();
@@ -676,6 +787,9 @@ impl Browser {
                 forward,
                 loading,
             } => {
+                if t.status.url != url {
+                    t.dismiss_menu();
+                }
                 let a = &mut t.status;
                 a.url = url;
                 a.title = title;
@@ -686,15 +800,44 @@ impl Browser {
                     a.error = None;
                 }
             }
-            EventKind::Viewport { fixed } => t.status.viewport = fixed,
+            EventKind::Viewport { fixed } => {
+                t.dismiss_menu();
+                t.status.viewport = fixed;
+            }
             EventKind::Control { epoch } => {
                 if epoch == t.epoch {
                     t.status.handoff_pending = false;
                 }
             }
-            EventKind::Selection { text } => t.status.selection = Arc::from(text),
-            EventKind::Error { error } => t.status.error = Some(error),
+            EventKind::Selection { text } => {
+                t.status.selection = Arc::from(text);
+            }
+            EventKind::MenuClosed { request } => {
+                if t.status
+                    .context
+                    .as_ref()
+                    .is_some_and(|c| c.request == request)
+                {
+                    t.dismiss_menu();
+                }
+            }
+            EventKind::ContextMenu { context } => {
+                if t.menu_request != Some(context.request) {
+                    return;
+                }
+                t.menu_request = None;
+                t.status.context = Some(Arc::new(context));
+            }
+            EventKind::Document => {
+                t.dismiss_menu();
+                t.status.selection = Arc::default();
+            }
+            EventKind::Error { error } => {
+                t.dismiss_menu();
+                t.status.error = Some(error);
+            }
             EventKind::OpenFailed { .. } | EventKind::Closed => {
+                t.dismiss_menu();
                 let reason = if let EventKind::OpenFailed { error } = event.kind {
                     t.status.error = Some(error.clone());
                     error

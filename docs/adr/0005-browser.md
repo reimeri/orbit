@@ -16,6 +16,14 @@ already dispatched. Browser ownership does not restrict local shell access.
 - A resized panel may still display an old frame. Its coordinates are not
   valid for the new surface. Similarly, a semantic action targets the node
   from inspection, not whatever element now has focus or a matching label.
+- Right-clicks use the original window position for Orbit's popup, even in
+  a scaled preview. CEF returns the page context asynchronously, without a
+  request ID. The helper matches the latest press in view coordinates,
+  allowing one DIP for fractional-scale rounding. The menu belongs to that
+  request and frame; a change of selection, focused node or document
+  invalidates it, including any outstanding menu paste. For keyboard paste
+  the browser writer reads the captured Wayland offer in input order, so
+  later keystrokes cannot overtake the paste or block the window thread.
 - Reading a JavaScript value can run page code. Calling a getter or
   `toJSON` while collecting a result could perform an action the requested
   expression never did. [Evaluation](../browser.md#evaluate-page-javascript)

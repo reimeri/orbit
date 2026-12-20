@@ -399,7 +399,7 @@ enum ContextMenu {
 }
 #[derive(Clone, Debug)]
 enum MenuTarget {
-    Text(text_menu::Target),
+    Text(Arc<text_menu::Target>),
     Spelling(spellcheck::Target, Option<Vec<String>>),
     Session(String),
     Project(PathBuf),
@@ -1799,7 +1799,9 @@ impl App {
                         Ok(words) => *choices = Some(words),
                         Err(error) => {
                             self.context_menu = Some(ContextMenu::At(
-                                MenuTarget::Text(text_menu::Target::Editor(active.revision.field)),
+                                MenuTarget::Text(Arc::new(text_menu::Target::Editor(
+                                    active.revision.field,
+                                ))),
                                 *position,
                             ));
                             self.error = Some(error);

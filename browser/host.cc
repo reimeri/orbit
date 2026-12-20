@@ -74,6 +74,20 @@ static bool web(const std::string &u) {
   return u.starts_with("http://") || u.starts_with("https://") ||
          u == "about:blank";
 }
+class Renderer final : public CefApp, public CefRenderProcessHandler {
+public:
+  CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override {
+    return this;
+  }
+  void OnFocusedNodeChanged(B b, F frame, CefRefPtr<CefDOMNode>) override {
+    if (!frame)
+      frame = b->GetMainFrame();
+    if (frame)
+      frame->SendProcessMessage(PID_BROWSER, CefProcessMessage::Create("focus"));
+  }
+  IMPLEMENT_REFCOUNTING(Renderer);
+};
+
 class Tab final : public CefClient,
                   public CefRenderHandler,
                   public CefLifeSpanHandler,
@@ -169,9 +183,38 @@ public:
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override {
     return this;
   }
-  void OnBeforeContextMenu(B, F, CefRefPtr<CefContextMenuParams>,
+  uint64_t menu_request = 0, active_menu = 0;
+  CefPoint menu_point;
+  CefString menu_frame, paste_frame;
+  void dismiss_menu() {
+    if (active_menu) {
+      emit({{"tab", id}, {"event", "menu_closed"}, {"request", active_menu}});
+      active_menu = 0;
+    }
+  }
+  void OnBeforeContextMenu(B, F frame, CefRefPtr<CefContextMenuParams> params,
                            CefRefPtr<CefMenuModel> menu) override {
     menu->Clear();
+    if (!visible || !menu_request ||
+        std::abs(params->GetXCoord() - menu_point.x) > 1 ||
+        std::abs(params->GetYCoord() - menu_point.y) > 1)
+      return;
+    active_menu = std::exchange(menu_request, 0);
+    menu_frame = frame->GetIdentifier();
+    auto flags = params->GetEditStateFlags();
+    bool copy = flags & CM_EDITFLAG_CAN_COPY;
+    emit({{"tab", id},
+          {"event", "context_menu"},
+          {"context",
+           {{"request", active_menu},
+            {"editable", params->IsEditable()},
+            {"selection", copy ? params->GetSelectionText().ToString() : ""},
+            {"link", params->GetLinkUrl().ToString()},
+            {"undo", bool(flags & CM_EDITFLAG_CAN_UNDO)},
+            {"redo", bool(flags & CM_EDITFLAG_CAN_REDO)},
+            {"cut", bool(flags & CM_EDITFLAG_CAN_CUT)},
+            {"paste", bool(flags & CM_EDITFLAG_CAN_PASTE)},
+            {"select_all", bool(flags & CM_EDITFLAG_CAN_SELECT_ALL)}}}});
   }
   bool OnFileDialog(B, FileDialogMode, const CefString &, const CefString &,
                     const std::vector<CefString> &,
@@ -408,8 +451,17 @@ public:
     title = t.ToString();
     state(b);
   }
+  bool OnProcessMessageReceived(B, F, CefProcessId source,
+                                CefRefPtr<CefProcessMessage> message) override {
+    if (source != PID_RENDERER || message->GetName() != "focus")
+      return false;
+    dismiss_menu();
+    paste_frame.clear();
+    return true;
+  }
   void OnTextSelectionChanged(B, const CefString &text,
                               const CefRange &) override {
+    dismiss_menu();
     if (visible)
       emit({{"tab", id}, {"event", "selection"}, {"text", text.ToString()}});
   }
@@ -419,8 +471,13 @@ public:
       b->GetHost()->Invalidate(PET_VIEW);
   }
   void OnLoadStart(B, F f, TransitionType) override {
-    if (f->IsMain() && semantics)
-      semantics->new_document();
+    if (f->IsMain()) {
+      menu_request = active_menu = 0;
+      paste_frame.clear();
+      emit({{"tab", id}, {"event", "document"}});
+      if (semantics)
+        semantics->new_document();
+    }
   }
   void OnLoadError(B, F f, ErrorCode code, const CefString &text,
                    const CefString &) override {
@@ -539,6 +596,13 @@ static void command(Json j) {
         (!t->allowed ||
          j.at("lease") != std::atomic_ref<uint32_t>(t->mem->lease).load()))
       throw std::runtime_error("User has browser control");
+    if (j.contains("menu")) {
+      auto focused = b->GetFocusedFrame();
+      if (j.at("menu") != t->active_menu || !focused ||
+          focused->GetIdentifier() != t->menu_frame)
+        return;
+      t->active_menu = 0;
+    }
     if (op == "close") {
       t->close_tab();
       return;
@@ -616,11 +680,22 @@ static void command(Json j) {
       host->SetFocus(j.at("focus"));
     else if (op == "capture_lost")
       host->SendCaptureLostEvent();
-    else if (op == "copy")
-      frame->Copy();
-    else if (op == "cut")
-      frame->Cut();
-    else if (op == "preedit") {
+    else if (op == "copy" || op == "cut" || op == "select_all" ||
+             op == "undo" || op == "redo") {
+      auto target = b->GetFocusedFrame();
+      if (!target)
+        return;
+      if (op == "copy")
+        target->Copy();
+      else if (op == "cut")
+        target->Cut();
+      else if (op == "select_all")
+        target->SelectAll();
+      else if (op == "undo")
+        target->Undo();
+      else
+        target->Redo();
+    } else if (op == "preedit") {
       CefString text(j.at("text").get<std::string>());
       if (text.empty())
         host->ImeCancelComposition();
@@ -644,9 +719,16 @@ static void command(Json j) {
           host->SendKeyEvent(e);
         }
       }
-    } else if (op == "select_all")
-      frame->SelectAll();
-    else if (op == "text") {
+    } else if (op == "begin_paste") {
+      auto target = b->GetFocusedFrame();
+      t->paste_frame = target ? target->GetIdentifier() : CefString();
+    } else if (op == "text" || op == "paste") {
+      if (op == "paste") {
+        auto target = b->GetFocusedFrame();
+        if (!target || target->GetIdentifier() != t->paste_frame)
+          return;
+        t->paste_frame.clear();
+      }
       host->SetFocus(true);
       host->ImeCommitText(j.at("text").get<std::string>(),
                           CefRange::InvalidRange(), 0);
@@ -687,8 +769,12 @@ static void command(Json j) {
         auto flag = j.value("button", int(EVENTFLAG_LEFT_MOUSE_BUTTON));
         auto button = flag == EVENTFLAG_RIGHT_MOUSE_BUTTON ? MBT_RIGHT
                     : flag == EVENTFLAG_MIDDLE_MOUSE_BUTTON ? MBT_MIDDLE : MBT_LEFT;
-        if (op != "up")
+        if (op != "up") {
+          t->dismiss_menu();
+          t->menu_request = j.value("menu_request", uint64_t(0));
+          t->menu_point = CefPoint(e.x, e.y);
           host->SendMouseClickEvent(e, button, false, j.value("count", 1));
+        }
         if (op != "down")
           host->SendMouseClickEvent(e, button, true, j.value("count", 1));
       }
@@ -732,7 +818,7 @@ static void command(Json j) {
 NO_STACK_PROTECTOR
 int main(int argc, char **argv) {
   CefMainArgs args(argc, argv);
-  int sub = CefExecuteProcess(args, nullptr, nullptr);
+  int sub = CefExecuteProcess(args, new Renderer(), nullptr);
   if (sub >= 0)
     return sub;
   events = fdopen(fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3), "w");

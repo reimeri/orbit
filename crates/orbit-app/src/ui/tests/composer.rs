@@ -734,23 +734,10 @@ async fn input_menu_targets_graphemes_and_preserves_a_modal_on_dismissal() {
         "λe\u{301}"
     );
     assert_eq!(app.modal_input, "az");
-    use iced::futures::StreamExt;
     let reopen = || Message::TextMenu(Input::Modal.target(1, 1), iced::Point::ORIGIN);
     dispatch(&mut app, reopen()).await;
     for stale in [true, false] {
-        let paste = app.update(Message::TextAction(Action::Paste));
-        let mut actions = iced_runtime::task::into_stream(paste).unwrap();
-        let Some(iced_runtime::Action::Clipboard(iced_runtime::clipboard::Action::Read {
-            channel,
-            ..
-        })) = actions.next().await
-        else {
-            panic!("missing clipboard read")
-        };
-        channel.send(Some("é\n!".into())).unwrap();
-        let Some(iced_runtime::Action::Output(pasted)) = actions.next().await else {
-            panic!("missing paste")
-        };
+        let pasted = menu_paste(&mut app, "é\n!").await;
         if stale {
             dispatch(&mut app, Message::CloseMenu).await;
             dispatch(&mut app, reopen()).await;

@@ -1,14 +1,14 @@
-use super::{Action, Message, gpu::Pixels};
+use super::{Action, Message, gpu::Pixels, text_menu::Action as Edit};
 use iced::{
     Element, Event, Length, Point, Rectangle, Size,
     advanced::{
-        Clipboard, InputMethod, Layout, Shell, Widget, clipboard, input_method, layout, renderer,
+        Clipboard, InputMethod, Layout, Shell, Widget, input_method, layout, renderer,
         widget::{Id, Operation, Tree, operation::Focusable, tree},
     },
     keyboard, mouse,
 };
-use orbit_core::browser::Frame;
 use orbit_core::browser::UserCommand as Cmd;
+use orbit_core::browser::{Frame, RIGHT_BUTTON};
 use std::{cell::Cell, rc::Rc};
 #[derive(Default, Clone)]
 pub(super) struct Focus(pub Rc<Cell<bool>>);
@@ -29,7 +29,6 @@ pub(super) struct Surface<'a> {
     pub frame: Option<&'a Frame>,
     pub interactive: bool,
     pub focus: Focus,
-    pub selection: &'a str,
     pub disabled: bool,
     pub finding: bool,
     pub dip: (u32, u32),
@@ -287,7 +286,7 @@ fn button_flag(button: mouse::Button) -> Option<i32> {
     match button {
         mouse::Button::Left => Some(16),
         mouse::Button::Middle => Some(32),
-        mouse::Button::Right => Some(64),
+        mouse::Button::Right => Some(RIGHT_BUTTON),
         _ => None,
     }
 }
@@ -344,7 +343,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Surface<'_> {
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _: &iced::Renderer,
-        clip: &mut dyn Clipboard,
+        _: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
         _: &Rectangle,
     ) {
@@ -419,7 +418,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Surface<'_> {
                 };
                 state.click = Some(click);
                 state.click_count = count;
-                shell.publish(Message::Browser(Action::PageFocus));
+                let menu = (*button == mouse::Button::Right)
+                    .then(|| cursor.position().expect("page press"));
+                shell.publish(Message::Browser(Action::PageFocus(menu)));
                 let _ = self.service.user(
                     self.id,
                     Cmd::Down {
@@ -530,26 +531,25 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Surface<'_> {
                 {
                     suppress(state);
                     let _ = self.service.user(self.id, Cmd::Reload);
-                } else if plain_cmd && latin == Some('a') {
+                } else if let Some(action) = Edit::shortcut(key, *physical_key, *m)
+                    && !matches!(action, Edit::History(_))
+                {
                     suppress(state);
-                    let _ = self.service.user(self.id, Cmd::SelectAll);
-                } else if plain_cmd && matches!(latin, Some('c' | 'x')) {
-                    suppress(state);
-                    if !self.selection.is_empty() {
-                        clip.write(clipboard::Kind::Standard, self.selection.into());
-                    }
-                    let _ = self.service.user(
-                        self.id,
-                        if latin == Some('x') {
-                            Cmd::Cut
-                        } else {
-                            Cmd::Copy
-                        },
-                    );
-                } else if plain_cmd && latin == Some('v') {
-                    suppress(state);
-                    if let Some(s) = clip.read(clipboard::Kind::Standard) {
-                        let _ = self.service.user(self.id, Cmd::Text { text: s });
+                    let command = match action {
+                        Edit::Copy => Cmd::Copy,
+                        Edit::Cut => Cmd::Cut,
+                        Edit::SelectAll => Cmd::SelectAll,
+                        Edit::Paste => {
+                            if let Some(offer) = winit::platform::wayland::clipboard_offer() {
+                                let _ = self.service.paste(self.id, move || offer.read_text());
+                            }
+                            shell.capture_event();
+                            return;
+                        }
+                        _ => unreachable!("clipboard shortcut"),
+                    };
+                    if let Ok(Some(text)) = self.service.user_input(self.id, command, None) {
+                        shell.publish(Message::Copy(text.to_string()));
                     }
                 } else if plain_alt
                     && matches!(key.as_ref(), keyboard::Key::Named(Named::ArrowLeft))

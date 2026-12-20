@@ -3,7 +3,7 @@ mod surface;
 use super::*;
 use iced::widget::column;
 use orbit_core::browser::UserCommand as Cmd;
-use orbit_core::browser::{Frame, MAX_SIDE, Status, address};
+use orbit_core::browser::{Frame, MAX_SIDE, PageContext, Status, address};
 
 pub(super) struct State {
     pub expanded: bool,
@@ -16,6 +16,7 @@ pub(super) struct State {
     size: Size,
     scale: f32,
     focus: surface::Focus,
+    pending_menu: Option<iced::Point>,
     pub(super) menu: Option<Menu>,
 }
 impl Default for State {
@@ -31,6 +32,7 @@ impl Default for State {
             size: Size::new(960., 720.),
             scale: 1.,
             focus: Default::default(),
+            pending_menu: None,
             menu: None,
         }
     }
@@ -42,6 +44,17 @@ impl State {
             self.size.width.round().clamp(1., max) as u32,
             self.size.height.round().clamp(1., max) as u32,
         )
+    }
+    pub(super) fn ready_for_input(&self) -> bool {
+        let view = self.status.viewport.unwrap_or_else(|| self.dip());
+        let scale = if self.status.viewport.is_some() {
+            1.
+        } else {
+            self.scale
+        };
+        self.frame
+            .as_ref()
+            .is_some_and(|f| f.view == view && (f.scale - scale).abs() < 1e-4)
     }
     pub(super) fn find_open(&self) -> bool {
         self.mounted.is_some() && self.find.is_some()
@@ -77,8 +90,9 @@ pub enum Action {
     Location(String),
     Go,
     AddressFocus,
-    PageFocus,
+    PageFocus(Option<iced::Point>),
     Nav(Cmd),
+    Edit(Cmd, Arc<PageContext>),
     Fit,
     FindFocus,
     Query(String),
@@ -136,6 +150,14 @@ impl App {
             self.refresh_browser();
         }
     }
+    pub(super) fn page_context_active(&self, context: &PageContext) -> bool {
+        self.browser.page_focused()
+            && self.harness.as_ref().is_some_and(|h| {
+                let id = self.browser.mounted.as_ref().expect("focused page");
+                h.browser.status(id).has_context(context)
+            })
+    }
+
     pub(super) fn refresh_browser(&mut self) {
         let s = &mut self.browser;
         let (Some(h), Some(id)) = (&self.harness, &s.mounted) else {
@@ -157,10 +179,13 @@ impl App {
         {
             s.frame = None;
         }
-        if changed
-            && self
-                .input_menu()
-                .is_some_and(|selection| selection.field == text_menu::Input::Address)
+        let stale_page = matches!(self.text_target().map(Arc::as_ref), Some(text_menu::Target::Page(context))
+            if !self.browser.status.has_context(context));
+        if stale_page
+            || (changed
+                && self
+                    .input_menu()
+                    .is_some_and(|selection| selection.field == text_menu::Input::Address))
         {
             self.context_menu = None;
         }
@@ -211,6 +236,18 @@ impl App {
                     }
                     _ => (),
                 }
+                if let Some(context) = &s.status.context
+                    && let Some(position) = s.pending_menu.take()
+                    && self.context_menu.is_none()
+                    && s.menu.is_none()
+                    && (context.editable
+                        || !context.selection.is_empty()
+                        || !context.link.is_empty()
+                        || context.select_all)
+                {
+                    let target = text_menu::Target::Page(context.clone());
+                    return self.open_text_menu(target, position);
+                }
                 return Task::none();
             }
             Action::Location(s) => {
@@ -245,7 +282,9 @@ impl App {
                     scale: self.browser.scale,
                 }
             }
-            Action::PageFocus => {
+            Action::PageFocus(menu) => {
+                self.browser.pending_menu = menu;
+                self.chat_selection.borrow_mut().clear();
                 self.browser.location = self.browser.status.url.clone();
                 self.browser.editing = false;
                 return widget::operation::focus("browser-page");
@@ -257,6 +296,14 @@ impl App {
                 let _ = b.user(&id, Cmd::Focus { focus: false });
                 return widget::operation::focus("browser-location")
                     .chain(widget::operation::select_all("browser-location"));
+            }
+            Action::Edit(command, context) => {
+                match b.user_input(&id, command, Some(&context)) {
+                    Ok(Some(text)) => return iced::clipboard::write(text.to_string()),
+                    Ok(None) => (),
+                    Err(e) => self.error = Some(e.to_string()),
+                }
+                return Task::none();
             }
             Action::Nav(op) => {
                 self.browser.editing = false;
@@ -501,15 +548,7 @@ impl App {
             let owner = id.clone();
             let resize = move |size| msg(Action::Size(owner.clone(), size));
             let target_view = state.viewport.unwrap_or_else(|| s.dip());
-            let target_scale = if state.viewport.is_some() {
-                1.
-            } else {
-                s.scale
-            };
-            let frame_matches = s
-                .frame
-                .as_ref()
-                .is_some_and(|f| f.view == target_view && (f.scale - target_scale).abs() < 1e-4);
+            let frame_matches = s.ready_for_input();
             let frame = s
                 .frame
                 .as_ref()
@@ -521,11 +560,16 @@ impl App {
                     frame,
                     interactive: frame_matches,
                     focus: s.focus.clone(),
-                    selection: &state.selection,
                     finding: s.find.is_some(),
                     disabled: s.menu.is_some()
                         || self.modal.is_some()
-                        || matches!(self.context_menu, Some(ContextMenu::At(..))),
+                        || matches!(
+                            self.context_menu,
+                            Some(ContextMenu::At(
+                                MenuTarget::Session(_) | MenuTarget::Project(_),
+                                _
+                            ))
+                        ),
                     fixed: state.viewport,
                     dip: target_view,
                 })

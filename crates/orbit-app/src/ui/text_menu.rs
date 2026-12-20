@@ -1,5 +1,6 @@
 use super::*;
 use iced::widget::column;
+use orbit_core::browser::{PageContext, UserCommand as Cmd};
 use spellcheck::Field;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,7 +16,7 @@ pub enum Input {
     PageFind,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct InputSelection {
     pub(super) field: Input,
     start: usize,
@@ -24,11 +25,11 @@ pub struct InputSelection {
 
 impl Input {
     pub(super) fn target(self, start: usize, end: usize) -> Target {
-        Target::Input(Arc::new(InputSelection {
+        Target::Input(InputSelection {
             field: self,
             start,
             end,
-        }))
+        })
     }
 
     fn id(self) -> &'static str {
@@ -93,8 +94,9 @@ pub enum Target {
         part: Option<(copy::Part, Arc<str>)>,
     },
     Editor(Field),
-    Input(Arc<InputSelection>),
+    Input(InputSelection),
     Preview(u64),
+    Page(Arc<PageContext>),
 }
 
 #[derive(Clone, Debug)]
@@ -102,7 +104,7 @@ pub enum Action {
     Copy,
     Cut,
     Paste,
-    Pasted(Arc<InputSelection>, Option<String>),
+    Pasted(Arc<Target>, Option<String>),
     SelectAll,
     History(Direction),
     Quote,
@@ -113,6 +115,23 @@ pub enum Action {
     OpenLink,
     CopyLink,
     CopyPath,
+}
+
+impl Action {
+    pub(super) fn shortcut(
+        key: &keyboard::Key,
+        physical: keyboard::key::Physical,
+        modifiers: keyboard::Modifiers,
+    ) -> Option<Self> {
+        let latin = key.to_latin(physical);
+        match (latin, modifiers) {
+            (Some('c'), keyboard::Modifiers::CTRL) => Some(Self::Copy),
+            (Some('x'), keyboard::Modifiers::CTRL) => Some(Self::Cut),
+            (Some('a'), keyboard::Modifiers::CTRL) => Some(Self::SelectAll),
+            _ if paste_shortcut(key, physical, modifiers) => Some(Self::Paste),
+            _ => Direction::shortcut(latin, modifiers).map(Self::History),
+        }
+    }
 }
 
 type Items = widget::Column<'static, Message>;
@@ -173,24 +192,70 @@ fn item(label: &'static str, action: Action, enabled: bool) -> Element<'static, 
     .into()
 }
 
-fn clipboard_actions(mut items: Items, selected: bool, secure: bool, empty: bool) -> Items {
-    if !secure {
-        items = items.push(item("Cut", Action::Cut, selected)).push(item(
-            "Copy",
-            Action::Copy,
-            selected,
-        ));
-    }
+fn history_actions(undo: bool, redo: bool) -> Items {
+    column![
+        item("Undo", Action::History(Direction::Undo), undo),
+        item("Redo", Action::History(Direction::Redo), redo),
+        widget::rule::horizontal(1),
+    ]
+}
+
+fn clipboard_actions(
+    mut items: Items,
+    cut: bool,
+    copy: bool,
+    paste: bool,
+    select_all: bool,
+) -> Items {
+    items = items
+        .push(item("Cut", Action::Cut, cut))
+        .push(item("Copy", Action::Copy, copy));
+    paste_actions(items, paste, select_all)
+}
+
+fn paste_actions(items: Items, paste: bool, select_all: bool) -> Items {
     items
-        .push(item("Paste", Action::Paste, true))
+        .push(item("Paste", Action::Paste, paste))
         .push(widget::rule::horizontal(1))
-        .push(item("Select all", Action::SelectAll, !empty))
+        .push(item("Select all", Action::SelectAll, select_all))
+}
+
+fn link_actions(items: Items, file: bool, open: bool) -> Items {
+    items
+        .push(item(
+            if file { "Open file" } else { "Open link" },
+            Action::OpenLink,
+            open,
+        ))
+        .push(item(
+            if file {
+                "Copy file path"
+            } else {
+                "Copy link address"
+            },
+            Action::CopyLink,
+            true,
+        ))
+}
+
+fn page_url(link: &str) -> Option<String> {
+    if !link.starts_with("https://") && !link.starts_with("http://") {
+        return None;
+    }
+    orbit_core::browser::address(link).ok()
 }
 
 impl App {
-    pub(super) fn input_menu(&self) -> Option<&Arc<InputSelection>> {
+    pub(super) fn text_target(&self) -> Option<&Arc<Target>> {
         match &self.context_menu {
-            Some(ContextMenu::At(MenuTarget::Text(Target::Input(selection)), _)) => Some(selection),
+            Some(ContextMenu::At(MenuTarget::Text(target), _)) => Some(target),
+            _ => None,
+        }
+    }
+
+    pub(super) fn input_menu(&self) -> Option<&InputSelection> {
+        match self.text_target()?.as_ref() {
+            Target::Input(selection) => Some(selection),
             _ => None,
         }
     }
@@ -231,6 +296,7 @@ impl App {
                 input.field != Input::Modal && input.field.value(self).is_some()
             }
             Target::Preview(id) => self.preview.as_ref().is_some_and(|p| p.current.id == *id),
+            Target::Page(context) => self.page_context_active(context),
         }
     }
 
@@ -267,9 +333,12 @@ impl App {
                     selection.end,
                 ))
             }
-            Target::Chat { .. } => Task::none(),
+            Target::Chat { .. } | Target::Page(_) => Task::none(),
         };
-        self.context_menu = Some(ContextMenu::At(MenuTarget::Text(target), position));
+        self.context_menu = Some(ContextMenu::At(
+            MenuTarget::Text(Arc::new(target)),
+            position,
+        ));
         focus
     }
 
@@ -300,20 +369,11 @@ impl App {
                     .active_questionnaire
                     .as_ref()
                     .is_none_or(|id| self.questionnaires[id].can_correct()));
-        let items = column![
-            item(
-                "Undo",
-                Action::History(Direction::Undo),
-                history.available(Direction::Undo)
-            ),
-            item(
-                "Redo",
-                Action::History(Direction::Redo),
-                history.available(Direction::Redo)
-            ),
-            widget::rule::horizontal(1),
-        ];
-        clipboard_actions(items, selected, false, content.is_empty())
+        let items = history_actions(
+            history.available(Direction::Undo),
+            history.available(Direction::Redo),
+        );
+        clipboard_actions(items, selected, selected, true, !content.is_empty())
     }
 
     pub(super) fn text_actions(&self, target: &Target) -> Items {
@@ -325,12 +385,45 @@ impl App {
             )
         };
         match target {
-            Target::Input(input) => clipboard_actions(
-                column![],
-                input.start != input.end,
-                input.field == Input::Key,
-                input.field.value(self).expect("active input").is_empty(),
-            ),
+            Target::Input(input) => {
+                let nonempty = !input.field.value(self).expect("active input").is_empty();
+                let selected = input.start != input.end;
+                if input.field == Input::Key {
+                    paste_actions(column![], true, nonempty)
+                } else {
+                    clipboard_actions(column![], selected, selected, true, nonempty)
+                }
+            }
+            Target::Page(context) => {
+                let selected = !context.selection.is_empty();
+                let mut actions = if context.editable {
+                    clipboard_actions(
+                        history_actions(context.undo, context.redo),
+                        context.cut && selected,
+                        selected,
+                        context.paste,
+                        context.select_all,
+                    )
+                } else if selected {
+                    column![
+                        item("Copy", Action::Copy, true),
+                        quote(),
+                        item("Find in page", Action::Find, true),
+                        item("Select all", Action::SelectAll, context.select_all),
+                    ]
+                } else if context.link.is_empty() {
+                    column![item("Select all", Action::SelectAll, context.select_all)]
+                } else {
+                    column![]
+                };
+                if !context.link.is_empty() {
+                    if selected || context.editable {
+                        actions = actions.push(widget::rule::horizontal(1));
+                    }
+                    actions = link_actions(actions, false, page_url(&context.link).is_some());
+                }
+                actions
+            }
             Target::Editor(field) => self.edit_actions(*field),
             Target::Preview(_) => {
                 let editor = &self
@@ -371,21 +464,7 @@ impl App {
                             link_destination(url, Some(&session.project)),
                             Ok(LinkDestination::File(..))
                         );
-                    actions = actions
-                        .push(item(
-                            if file { "Open file" } else { "Open link" },
-                            Action::OpenLink,
-                            true,
-                        ))
-                        .push(item(
-                            if file {
-                                "Copy file path"
-                            } else {
-                                "Copy link address"
-                            },
-                            Action::CopyLink,
-                            true,
-                        ));
+                    actions = link_actions(actions, file, true);
                 }
                 if let Some((part, _)) = part {
                     actions = actions.push(item(part.label(), Action::CopyPart, true));
@@ -402,14 +481,17 @@ impl App {
     pub(super) fn text_action(&mut self, action: Action) -> Task<Message> {
         if let Action::Pasted(request, _) = &action
             && !self
-                .input_menu()
+                .text_target()
                 .is_some_and(|active| Arc::ptr_eq(active, request))
         {
             return Task::none();
         }
         if matches!(action, Action::Paste)
-            && let Some(request) = self.input_menu().cloned()
+            && let Some(target) = self.text_target()
+            && (matches!(target.as_ref(), Target::Input(_))
+                || matches!(target.as_ref(), Target::Page(ctx) if ctx.editable && ctx.paste))
         {
+            let request = target.clone();
             return iced::clipboard::read()
                 .map(move |value| Message::TextAction(Action::Pasted(request.clone(), value)));
         }
@@ -417,13 +499,16 @@ impl App {
             return Task::none();
         };
         let target = match target {
-            MenuTarget::Text(target) if self.text_target_active(&target) => target,
+            MenuTarget::Text(target) if self.text_target_active(&target) => {
+                Arc::unwrap_or_clone(target)
+            }
             MenuTarget::Spelling(target, _) => Target::Editor(target.revision.field),
             _ => return Task::none(),
         };
         match target {
             Target::Input(selection) => self.input_action(&selection, action),
             Target::Editor(field) => self.editor_action(field, action),
+            Target::Page(context) => self.page_action(context, action),
             Target::Preview(id) => {
                 let editor = &self
                     .preview
@@ -499,6 +584,41 @@ impl App {
                 }
             }
         }
+    }
+
+    fn page_action(&mut self, context: Arc<PageContext>, action: Action) -> Task<Message> {
+        use browser::Action as Page;
+        let selected = !context.selection.is_empty();
+        let command = match action {
+            Action::Copy if selected => Cmd::Copy,
+            Action::Cut if context.editable && context.cut && selected => Cmd::Cut,
+            Action::History(Direction::Undo) if context.editable && context.undo => Cmd::Undo,
+            Action::History(Direction::Redo) if context.editable && context.redo => Cmd::Redo,
+            Action::SelectAll if context.select_all => Cmd::SelectAll,
+            Action::Pasted(_, Some(text)) if context.editable && context.paste => {
+                Cmd::Text { text }
+            }
+            Action::Quote if selected && !context.editable => {
+                return self.quote(context.selection.to_string());
+            }
+            Action::Find if selected && !context.editable => {
+                let focus = self.browser_action(Page::FindFocus);
+                let search = self.browser_action(Page::Query(context.selection.to_string()));
+                return Task::batch([
+                    focus.chain(widget::operation::select_all("browser-find")),
+                    search,
+                ]);
+            }
+            Action::CopyLink => return iced::clipboard::write(context.link.clone()),
+            Action::OpenLink => {
+                let Some(url) = page_url(&context.link) else {
+                    return Task::none();
+                };
+                return self.browser_action(Page::Nav(Cmd::Navigate { url }));
+            }
+            _ => return Task::none(),
+        };
+        self.browser_action(Page::Edit(command, context))
     }
 
     fn input_action(&mut self, selection: &InputSelection, action: Action) -> Task<Message> {

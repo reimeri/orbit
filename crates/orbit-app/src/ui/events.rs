@@ -128,19 +128,11 @@ impl App {
                 {
                     if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
                         self.context_menu = None;
-                    } else if !repeat && !matches!(self.context_menu, Some(ContextMenu::Preview)) {
-                        use text_menu::Action;
-                        let latin = key.to_latin(physical_key);
-                        let action = match (latin, modifiers) {
-                            (Some('c'), keyboard::Modifiers::CTRL) => Action::Copy,
-                            (Some('x'), keyboard::Modifiers::CTRL) => Action::Cut,
-                            (Some('a'), keyboard::Modifiers::CTRL) => Action::SelectAll,
-                            _ if paste_shortcut(&key, physical_key, modifiers) => Action::Paste,
-                            _ => match Direction::shortcut(latin, modifiers) {
-                                Some(direction) => Action::History(direction),
-                                None => return Task::none(),
-                            },
-                        };
+                    } else if !repeat
+                        && self.text_menu_open()
+                        && let Some(action) =
+                            text_menu::Action::shortcut(&key, physical_key, modifiers)
+                    {
                         return Task::done(Message::TextAction(action));
                     }
                     return Task::none();

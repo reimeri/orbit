@@ -8,8 +8,10 @@ Base: checksum-pinned crates.io **iced_winit 0.14.1**. See
   See [native window activation](../../docs/notifications.md#native-window-activation).
 - [`wayland-clipboard.patch`](wayland-clipboard.patch) reads standard text
   from [winit's Wayland offer](../winit/README.md). Two independent data
-  devices don't reliably receive the same selection. Writes and primary
-  selection still use iced.
+  devices don't reliably receive the same selection. For asynchronous
+  clipboard tasks (including browser and menu paste), capture the offer at
+  dispatch and read it on a worker so a slow clipboard owner cannot block
+  the window thread. Writes and primary selection still use iced.
 
 ## Screenshot ordering
 
