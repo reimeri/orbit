@@ -990,10 +990,18 @@ impl App {
             return;
         }
         self.catalog_revision = revision;
-        self.child_statuses = h.child_statuses();
-        (self.sessions, self.active_turns) = h.session_list();
-        self.sessions
-            .sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+        let child_statuses = h.child_statuses();
+        let (mut sessions, active_turns) = h.session_list();
+        sessions.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+        if child_statuses == self.child_statuses
+            && active_turns == self.active_turns
+            && sessions == self.sessions
+        {
+            return;
+        }
+        self.child_statuses = child_statuses;
+        self.active_turns = active_turns;
+        self.sessions = sessions;
         if !self.questionnaires.is_empty() {
             let owners: HashSet<_> = self
                 .sessions

@@ -40,7 +40,13 @@ pub(super) struct Index {
     main: [Vec<(usize, SessionStatus)>; 3],
     collapsed: [Vec<usize>; 3],
     keys: Vec<usize>,
-    search: Option<Vec<(String, String)>>,
+    search: Vec<Option<SearchRow>>,
+}
+
+struct SearchRow {
+    session: Arc<SessionSummary>,
+    title: String,
+    project: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +172,10 @@ impl App {
                 (std::cmp::Reverse(s.filing.expect("filed row").at), &s.id)
             });
         }
+        index.search = std::mem::take(&mut self.sidebar_index.search);
+        for (row, session) in index.search.iter_mut().zip(&self.sessions) {
+            row.take_if(|cached| !Arc::ptr_eq(&cached.session, session));
+        }
         self.sidebar_index = index;
         self.filter_sidebar();
     }
@@ -174,28 +184,21 @@ impl App {
         let index = &mut self.sidebar_index;
         let needle = self.search.to_lowercase();
         if needle.is_empty() {
-            index.search = None;
+            index.search = Vec::new();
         } else {
-            index.search.get_or_insert_with(|| {
-                self.sessions
-                    .iter()
-                    .map(|s| {
-                        if s.child.is_some() {
-                            return (String::new(), String::new());
-                        }
-                        (
-                            s.title.to_lowercase(),
-                            s.project.to_string_lossy().to_lowercase(),
-                        )
-                    })
-                    .collect()
-            });
+            index.search.resize_with(self.sessions.len(), || None);
         }
-        let matches = |i: usize| {
-            index.search.as_ref().is_none_or(|search| {
-                let (title, project) = &search[i];
-                title.contains(&needle) || project.contains(&needle)
-            })
+        let mut matches = |i: usize| {
+            if needle.is_empty() {
+                return true;
+            }
+            let session = &self.sessions[i];
+            let row = index.search[i].get_or_insert_with(|| SearchRow {
+                session: session.clone(),
+                title: session.title.to_lowercase(),
+                project: session.project.to_string_lossy().to_lowercase(),
+            });
+            row.title.contains(&needle) || row.project.contains(&needle)
         };
 
         self.sidebar_rows.clear();

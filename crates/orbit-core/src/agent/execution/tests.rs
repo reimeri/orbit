@@ -951,7 +951,16 @@ async fn missing_earlier_items_cannot_reverse_execution_order() {
     );
     assert_eq!(next.body["input"][4]["call_id"], "a");
     assert_eq!(next.body["input"][5]["call_id"], "b");
-    next.reply.send(completed(json!([]))).unwrap();
+    let answer = json!({"type":"message","id":"answer","role":"assistant","content":[{"type":"output_text","text":"Done"}]});
+    next.reply.send(done(0, &answer)).unwrap();
+    poll_until(|| {
+        f.saved()
+            .in_progress_response
+            .is_some_and(|p| p.items.get(&0) == Some(&answer))
+    })
+    .await;
+    assert!(f.saved().in_progress_response.unwrap().results.is_empty());
+    next.reply.send(completed(json!([answer]))).unwrap();
     until(f.h.subscribe(), || !f.c.is_turn_active()).await;
     assert!(!f.saved().needs_attention);
 }

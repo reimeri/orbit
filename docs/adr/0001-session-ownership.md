@@ -52,6 +52,12 @@ text on an existing streaming row belongs to the next normal checkpoint,
 just like text arriving immediately after acceptance. The writer keeps the
 actual saved snapshot as its baseline so those deltas are not lost.
 
+While a response is in progress, completed tool results are stored by
+output index, separately from the response metadata. Later checkpoints
+don't rewrite earlier tool output. Moving results into provider history
+and clearing the temporary rows happen in one transaction. Older sessions
+can still supply inline results; these aren't a baseline of saved rows.
+
 The draft is shared separately from the live session. A streaming update
 can copy the session without copying unsent text or attachments. Draft
 edits can appear before their save completes and remain available for retry

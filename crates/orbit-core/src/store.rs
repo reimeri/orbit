@@ -472,7 +472,10 @@ impl Usage {
 pub struct InProgressResponse {
     pub(crate) text_rows: im::HashMap<String, String>,
     pub items: im::OrdMap<usize, Value>,
+    #[serde(default, skip_serializing)]
     pub results: im::OrdMap<usize, Value>,
+    #[serde(skip)]
+    inline_results: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -829,7 +832,7 @@ impl Session {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub has_async_question: bool,
     pub origin: Option<ForkOrigin>,
@@ -930,6 +933,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS browser_policy (session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, isolated INTEGER NOT NULL, user_control INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS session_order ON sessions(updated DESC, id);
             CREATE TABLE IF NOT EXISTS entries (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, position INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session,position));
+            CREATE TABLE IF NOT EXISTS response_results (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, position INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session,position));
             CREATE TABLE IF NOT EXISTS subagent_runs (id TEXT PRIMARY KEY, parent TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, request TEXT NOT NULL, metadata TEXT NOT NULL, result TEXT, error TEXT, UNIQUE(parent,request));
             CREATE INDEX IF NOT EXISTS subagent_parent ON subagent_runs(parent);
             CREATE TABLE IF NOT EXISTS fork_media (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, owner TEXT NOT NULL, PRIMARY KEY(session,owner));
@@ -1041,6 +1045,20 @@ impl Store {
         })?;
         if session.id != id {
             bail!("Session metadata identity mismatch; database preserved");
+        }
+        if let Some(progress) = &mut session.in_progress_response {
+            progress.inline_results = !progress.results.is_empty();
+            if !progress.inline_results {
+                let mut query =
+                    db.prepare("SELECT position,data FROM response_results WHERE session=?1")?;
+                let mut rows = query.query([id])?;
+                while let Some(row) = rows.next()? {
+                    progress.results.insert(
+                        row.get(0)?,
+                        serde_json::from_str(row.get_ref(1)?.as_str()?)?,
+                    );
+                }
+            }
         }
         (session.entries, session.input) = match cached {
             Some(histories) => histories,
@@ -1224,6 +1242,7 @@ impl Store {
         let metadata_json = serde_json::to_string(session)?;
         let entries = prepare_history(before.map(|s| &s.entries), &session.entries)?;
         let context = prepare_history(before.map(|s| &s.input), &session.input)?;
+        let results = prepare_results(before, session)?;
         let forks = forks::prepare(self, before, session, &entries, &context)?;
         let start_run = match checkpoint {
             Checkpoint::StartRun(run) => Some((run, serde_json::to_string(run)?)),
@@ -1250,6 +1269,7 @@ impl Store {
             params![session.id,session.updated as i64,summary_json,metadata_json])?;
         write_prepared_history(&tx, "entries", &session.id, &entries)?;
         write_prepared_history(&tx, "context", &session.id, &context)?;
+        write_prepared_history(&tx, "response_results", &session.id, &results)?;
         forks::write(&tx, &session.id, &forks)?;
         if let Some((run, metadata)) = &start_run {
             tx.execute("INSERT INTO subagent_runs (id,parent,session,request,metadata) VALUES (?1,?2,?3,?4,?5)", params![run.run_id,run.parent_id,run.session_id,run.request_id,metadata])?;
@@ -1412,6 +1432,35 @@ fn read_history<T: Record + serde::de::DeserializeOwned + Send>(
 struct PreparedHistory {
     replace: bool,
     changes: Vec<(usize, Option<String>)>,
+}
+
+fn prepare_results(before: Option<&Session>, next: &Session) -> Result<PreparedHistory> {
+    use im::ordmap::DiffItem;
+
+    let empty = im::OrdMap::new();
+    let previous = before.and_then(|s| s.in_progress_response.as_ref());
+    let replace = before.is_none() || previous.is_some_and(|p| p.inline_results);
+    let saved = previous.filter(|_| !replace).map_or(&empty, |p| &p.results);
+    let current = next
+        .in_progress_response
+        .as_ref()
+        .map_or(&empty, |p| &p.results);
+    let mut changes = Vec::new();
+    if !current.is_empty() {
+        for change in saved.diff(current) {
+            changes.push(match change {
+                DiffItem::Add(&i, value)
+                | DiffItem::Update {
+                    new: (&i, value), ..
+                } => (i, Some(serde_json::to_string(value)?)),
+                DiffItem::Remove(&i, _) => (i, None),
+            });
+        }
+    }
+    Ok(PreparedHistory {
+        replace: replace || (current.is_empty() && !saved.is_empty()),
+        changes,
+    })
 }
 
 fn prepare_history<T: Record + Serialize>(
