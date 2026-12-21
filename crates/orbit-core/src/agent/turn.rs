@@ -114,7 +114,7 @@ impl Harness {
                 let mut snapshot = conversation.snapshot();
                 snapshot.persistent_deadline = None;
                 harness
-                    .compact_context(&conversation, &snapshot, &instructions, &cancel)
+                    .compact_context(&conversation, &snapshot, &instructions, None, &cancel)
                     .await
             }
             .await;
@@ -219,6 +219,21 @@ impl Harness {
         });
         conversation.save_async().await?;
         let instructions = self.prepare_context(conversation, cancel).await?;
+        let resumed = self
+            .unresumed_sessions
+            .lock()
+            .expect("unresumed sessions")
+            .remove(&conversation.id);
+        let mut reset = (resumed && conversation.session().entries.iter().rev().any(|entry| {
+            matches!(&entry.kind, EntryKind::Tool { name, .. } if name == "exec")
+        })).then(|| json!({
+            "type": "message",
+            "role": "developer",
+            "content": "Code Mode restarted. Previous store/load values, cell IDs and shell session IDs are unavailable. Conversation history and workspace files remain. Recreate helpers before using them; check for prior effects before repeating commands."
+        }));
+        if let Some(notice) = &reset {
+            conversation.edit(|s| s.input.push(notice.clone()));
+        }
         let mut compacted_size = None;
         loop {
             if cancel.is_cancelled() {
@@ -243,8 +258,14 @@ impl Harness {
             {
                 conversation.update(|state| state.progress(ConversationStatus::CompactingContext));
                 compacted_size = Some(
-                    self.compact_context(conversation, &snapshot, &instructions, cancel)
-                        .await?,
+                    self.compact_context(
+                        conversation,
+                        &snapshot,
+                        &instructions,
+                        reset.as_ref(),
+                        cancel,
+                    )
+                    .await?,
                 );
                 continue;
             }
@@ -281,13 +302,20 @@ impl Harness {
                         state.progress(ConversationStatus::RecoveringContext);
                     });
                     compacted_size = Some(
-                        self.compact_context(conversation, &snapshot, &instructions, cancel)
-                            .await?,
+                        self.compact_context(
+                            conversation,
+                            &snapshot,
+                            &instructions,
+                            reset.as_ref(),
+                            cancel,
+                        )
+                        .await?,
                     );
                     continue;
                 }
                 Err(error) => return Err(error),
             };
+            reset = None;
             let final_text = crate::provider::final_text(&response.output);
             let has_calls = response.output.iter().any(is_tool_call);
             conversation.edit(|s| {
@@ -308,6 +336,7 @@ impl Harness {
         conversation: &Arc<Conversation>,
         snapshot: &Session,
         instructions: &str,
+        reset: Option<&Value>,
         cancel: &CancellationToken,
     ) -> Result<usize> {
         let manual = conversation.manually_compacting();
@@ -333,6 +362,7 @@ impl Harness {
                     session.input.push(item.clone());
                 }
             }
+            session.input.extend(reset.cloned());
             session
                 .input
                 .extend(snapshot.unanswered_submissions.iter().map(|id| {

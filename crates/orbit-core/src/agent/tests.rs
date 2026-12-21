@@ -817,15 +817,48 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
         c.snapshot().async_questions.as_slice(),
         std::slice::from_ref(late)
     );
-    h.answer_question(&id, &late.id, vec!["Two pages".into()], settings)?;
+    h.edit(&id, |s| s.usage.input = settings.context_limit)?;
+    let prior = c.snapshot().input.len();
+    h.answer_question(&id, &late.id, vec!["Two pages".into()], settings.clone())?;
+    let compact = requests.recv().await.unwrap();
+    assert_eq!(
+        compact.body["input"].as_array().unwrap().last().unwrap()["type"],
+        "compaction_trigger"
+    );
+    let reset = c
+        .snapshot()
+        .input
+        .range(prior)
+        .find(|item| item["role"] == "developer")
+        .unwrap()
+        .clone();
+    compact.reply.send(completed(
+        json!([{"type":"compaction","encrypted_content":"resumed"}]),
+    ))?;
     let resumed = requests.recv().await.unwrap();
-    let message = resumed.body["input"].as_array().unwrap().last().unwrap();
+    let input = resumed.body["input"].as_array().unwrap();
+    assert!(input.contains(&reset));
+    let message = input.last().unwrap();
     assert_eq!(message["role"], "user");
     let text = message["content"].as_str().unwrap();
     assert!(text.contains(&late.id) && text.contains("Length?") && text.contains("Two pages"));
     resumed.reply.send(completed(json!([])))?;
     until(h.subscribe(), || !c.is_executing()).await;
     assert!(store.load_session(&id)?.async_questions.is_empty());
+    h.evict_inactive(None)?;
+    h.send(&id, "follow-up", "Continue".into(), settings)?;
+    let next = requests.recv().await.unwrap();
+    assert_eq!(
+        next.body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| **item == reset)
+            .count(),
+        1
+    );
+    next.reply.send(completed(json!([])))?;
+    until(h.subscribe(), || !h.get(&id).unwrap().is_executing()).await;
     server.abort();
     Ok(())
 }

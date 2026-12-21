@@ -125,8 +125,10 @@ These are current [cell](../crates/orbit-core/src/code_mode.rs) and
   serialized `store` holds 16 MiB. For large data, keep paths rather than
   loading the whole file into JavaScript.
 - A conversation can have 32 open cells, 64 concurrent nested calls and
-  64 open command sessions. Collect finished results with `wait` or
-  `write_stdin` to free slots. A wait of up to 300 seconds limits how long
+  64 running commands. Collect finished cells with `wait` to free cell slots.
+  Commands release their slot on exit once output has drained; unread results
+  stay available through `write_stdin` with the original session ID.
+  A wait of up to 300 seconds limits how long
   the caller blocks, not how long a command can run.
 - Yield or finish the cell after 64 media emissions to deliver the batch
   before emitting more.
@@ -161,7 +163,9 @@ characters per approximate token, capped at 100,000 tokens.
   returns the complete data inline (hexadecimal for non-UTF-8 bytes).
 - Switching sessions preserves cell and command IDs, unread results and
   `store` values while Orbit stays open. These live resources don't
-  survive an app restart.
+  survive an app restart. When a conversation that used Code Mode resumes
+  after restart, Orbit tells the model once to recreate helpers and check
+  prior command effects before retrying. This also applies to child sessions.
 
 Session Stop cancels cells and process groups without discarding unread output.
 Use the original cell or command ID to collect it while Orbit remains open. If a

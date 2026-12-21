@@ -134,7 +134,7 @@ impl RunInfo {
 #[serde(deny_unknown_fields)]
 struct Spawn {
     #[serde(rename = "type")]
-    profile: Profile,
+    profile: Option<Profile>,
     task: String,
     title: Option<String>,
     session_id: Option<String>,
@@ -499,15 +499,15 @@ impl Harness {
             .as_deref()
             .map(|session| self.load(session))
             .transpose()?;
-        let session_id = if let Some(child) = &existing {
+        let (session_id, profile) = if let Some(child) = &existing {
             let snapshot = child.session();
-            if snapshot.child.as_ref()
-                != Some(&Child {
-                    parent_id: parent.into(),
-                    profile: args.profile,
-                })
-            {
-                bail!("Resume only your own child with its original profile");
+            let info = snapshot
+                .child
+                .as_ref()
+                .filter(|info| info.parent_id == parent)
+                .context("Resume only your own child")?;
+            if args.profile.is_some_and(|profile| profile != info.profile) {
+                bail!("Resume a child with its original profile or omit type");
             }
             if child.is_executing()
                 || self
@@ -517,11 +517,15 @@ impl Harness {
             {
                 bail!("Child is busy. Wait for its current assignment before continuing it.");
             }
-            child.id.clone()
+            (child.id.clone(), info.profile)
         } else {
-            id()
+            (
+                id(),
+                args.profile
+                    .context("Provide type (review or explore) for a new subagent")?,
+            )
         };
-        let configuration = &settings.subagents[&args.profile];
+        let configuration = &settings.subagents[&profile];
         let title = args
             .title
             .filter(|s| !s.trim().is_empty())
@@ -533,7 +537,7 @@ impl Harness {
             session_id: session_id.clone(),
             parent_id: parent.into(),
             request_id: request.into(),
-            profile: args.profile,
+            profile,
             configuration: configuration.clone(),
             title,
             status: RunStatus::Running,
@@ -578,7 +582,7 @@ impl Harness {
             session.id = session_id;
             session.child = Some(Child {
                 parent_id: parent.into(),
-                profile: args.profile,
+                profile,
             });
             assign(&mut session);
             let body = self.load_gate(&session.id);

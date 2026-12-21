@@ -47,7 +47,7 @@ impl Fixture {
         self.h.spawn_subagent(
             &self.parent,
             Spawn {
-                profile,
+                profile: Some(profile),
                 task: format!("Inspect {request}"),
                 title: Some(request.into()),
                 session_id: session,
@@ -533,13 +533,33 @@ text(listed.session_id);
         .subagents
         .insert(Profile::Explore, follow_up.clone());
     f.h.store.save_catalog(&catalog).unwrap();
-    let resumed = f
-        .spawn(
-            Profile::Explore,
+    assert!(
+        f.spawn(
+            Profile::Review,
             Some(explore.session_id.clone()),
-            "follow-up",
+            "wrong-profile"
         )
-        .unwrap();
+        .is_err()
+    );
+    let spawn = |input: Value| {
+        f.h.subagent_tool(
+            &f.parent,
+            "spawn_subagent",
+            &input.to_string(),
+            "follow-up",
+            &CancellationToken::new(),
+        )
+    };
+    assert!(spawn(json!({"task":"Inspect follow-up"})).is_err());
+    let resumed: RunInfo = serde_json::from_str(
+        &spawn(json!({
+            "session_id":explore.session_id, "task":"Inspect follow-up"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resumed.profile, explore.profile);
+    assert_eq!(resumed.session_id, explore.session_id);
     assert_ne!(resumed.run_id, explore.run_id);
     let continuation = f.request().await;
     assert_eq!(resumed.configuration, follow_up);
@@ -565,18 +585,10 @@ text(listed.session_id);
         f.wait(vec![explore.run_id.clone()], 0).await["runs"][0]["final_response"],
         "Final sapphire finding"
     );
-    assert!(
-        f.spawn(
-            Profile::Review,
-            Some(explore.session_id.clone()),
-            "wrong-profile"
-        )
-        .is_err()
-    );
     let nested = f.h.spawn_subagent(
         &review.session_id,
         Spawn {
-            profile: Profile::Explore,
+            profile: Some(Profile::Explore),
             task: "nested".into(),
             title: None,
             session_id: None,
@@ -619,7 +631,7 @@ async fn concurrent_capacity_is_per_parent_and_single_child_stop_wakes_only_its_
             h.spawn_subagent(
                 &parent,
                 Spawn {
-                    profile: Profile::Explore,
+                    profile: Some(Profile::Explore),
                     task: format!("Task {n}"),
                     title: None,
                     session_id: None,
@@ -657,7 +669,7 @@ async fn concurrent_capacity_is_per_parent_and_single_child_stop_wakes_only_its_
         f.h.spawn_subagent(
             &other_id,
             Spawn {
-                profile: Profile::Review,
+                profile: Some(Profile::Review),
                 task: "Independent child".into(),
                 title: None,
                 session_id: None,
@@ -667,20 +679,6 @@ async fn concurrent_capacity_is_per_parent_and_single_child_stop_wakes_only_its_
         )
         .unwrap();
     let independent_request = f.request().await;
-    assert!(
-        f.h.spawn_subagent(
-            &other_id,
-            Spawn {
-                profile: Profile::Explore,
-                task: "Wrong owner".into(),
-                title: None,
-                session_id: Some(accepted[0].session_id.clone())
-            },
-            "foreign",
-            &CancellationToken::new()
-        )
-        .is_err()
-    );
     f.h.stop(&accepted[0].session_id);
     let wake = f.request().await;
     assert_eq!(wake.body["prompt_cache_key"], f.parent);
@@ -715,6 +713,20 @@ async fn concurrent_capacity_is_per_parent_and_single_child_stop_wakes_only_its_
         f.h.all().iter().all(|c| !c.is_executing())
     })
     .await;
+    assert!(
+        f.h.spawn_subagent(
+            &other_id,
+            Spawn {
+                profile: None,
+                task: "Wrong owner".into(),
+                title: None,
+                session_id: Some(accepted[0].session_id.clone())
+            },
+            "foreign",
+            &CancellationToken::new()
+        )
+        .is_err()
+    );
     f.h.remove(&f.parent).unwrap();
     assert!(f.h.store.load_session(&f.parent).is_err());
     for run in accepted {

@@ -139,6 +139,7 @@ pub struct Harness {
     web_client: reqwest::Client,
     runtime: Option<tokio::runtime::Runtime>,
     conversations: Mutex<HashMap<String, Arc<Conversation>>>,
+    unresumed_sessions: Mutex<HashSet<String>>,
     summaries: Mutex<indexmap::IndexMap<String, Arc<SessionSummary>>>,
     catalog_revision: Arc<AtomicU64>,
     library: RwLock<()>,
@@ -195,6 +196,9 @@ impl Harness {
             provider,
             runtime: Some(runtime),
             conversations: Mutex::new(HashMap::new()),
+            unresumed_sessions: Mutex::new(
+                sessions.iter().map(|session| session.id.clone()).collect(),
+            ),
             catalog_revision: Arc::default(),
             summaries: Mutex::new(
                 sessions

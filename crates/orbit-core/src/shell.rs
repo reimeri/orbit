@@ -23,7 +23,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const BUFFER_LIMIT: usize = 1024 * 1024;
-const SESSION_LIMIT: usize = 64;
+const COMMAND_LIMIT: usize = 64;
 fn exit_code(status: ExitStatus) -> i32 {
     status
         .code()
@@ -313,7 +313,7 @@ pub struct Shell {
     pending_status: Arc<AtomicUsize>,
     cwd: PathBuf,
     slots: Arc<tokio::sync::Semaphore>,
-    processes: Mutex<HashMap<i32, (Arc<Process>, tokio::sync::OwnedSemaphorePermit)>>,
+    processes: Mutex<HashMap<i32, Arc<Process>>>,
     next: AtomicI32,
     runtime: tokio::runtime::Handle,
 }
@@ -327,7 +327,7 @@ impl Shell {
             pending_status: Arc::new(AtomicUsize::new(0)),
             runtime,
             cwd,
-            slots: Arc::new(tokio::sync::Semaphore::new(SESSION_LIMIT)),
+            slots: Arc::new(tokio::sync::Semaphore::new(COMMAND_LIMIT)),
             processes: Mutex::new(HashMap::new()),
             next: AtomicI32::new(rand::random_range(1_000..i32::MAX / 2)),
         }
@@ -353,7 +353,7 @@ impl Shell {
         }
         let slot = self.slots.clone().try_acquire_owned().map_err(|_| {
             anyhow::anyhow!(
-                "{SESSION_LIMIT} command sessions are open. Poll existing sessions to collect their results before starting more."
+                "{COMMAND_LIMIT} commands are running. Wait for a command to finish before starting another."
             )
         })?;
         let cwd = args
@@ -419,6 +419,7 @@ impl Shell {
                 .map_err(std::io::Error::from);
                 drop(child);
                 drop(pair.master);
+                drop(slot);
                 state.0.lock().expect("output lock").exit = Some(status);
                 state.1.notify_waiters();
             });
@@ -452,6 +453,7 @@ impl Shell {
             self.runtime.spawn(async move {
                 wait_for_readers(&state).await;
                 let status = child.wait().await.map(exit_code);
+                drop(slot);
                 state.0.lock().expect("output lock").exit = Some(status);
                 state.1.notify_waiters();
             });
@@ -476,7 +478,7 @@ impl Shell {
         self.processes
             .lock()
             .expect("process lock")
-            .insert(id, (process.clone(), slot));
+            .insert(id, process.clone());
         if let Some((_, observer)) = tracking {
             self.pending_status.fetch_add(1, Ordering::AcqRel);
             let pending = PendingStatus(self.pending_status.clone());
@@ -542,7 +544,7 @@ impl Shell {
             .lock()
             .expect("process lock")
             .get(&args.session_id)
-            .map(|(process, _)| process.clone())
+            .cloned()
             .context("Unknown or already closed command session; start a new command")?;
         if !args.chars.is_empty() {
             let stdin = process.stdin.as_ref().context(
@@ -596,13 +598,7 @@ impl Shell {
     }
     #[cfg(test)]
     pub(crate) async fn settled(&self) {
-        let processes: Vec<_> = self
-            .processes
-            .lock()
-            .unwrap()
-            .values()
-            .map(|(process, _)| process.clone())
-            .collect();
+        let processes: Vec<_> = self.processes.lock().unwrap().values().cloned().collect();
         for process in processes {
             process.wait_for_exit().await;
         }
@@ -623,7 +619,7 @@ impl Shell {
             .lock()
             .expect("process lock")
             .values()
-            .any(|(p, _)| p.is_running())
+            .any(|p| p.is_running())
     }
     pub(crate) fn stop_running_commands(&self) -> impl Future<Output = Result<()>> + use<> {
         let running: Vec<_> = self
@@ -631,8 +627,8 @@ impl Shell {
             .lock()
             .expect("process lock")
             .values()
-            .filter(|(p, _)| p.is_running())
-            .map(|(p, _)| p.clone())
+            .filter(|p| p.is_running())
+            .cloned()
             .collect();
         for process in &running {
             process.stop();
@@ -651,7 +647,7 @@ impl Shell {
         !self.processes.lock().expect("process lock").is_empty()
     }
     pub fn stop_all(&self) {
-        for (process, _) in self.processes.lock().expect("process lock").values() {
+        for process in self.processes.lock().expect("process lock").values() {
             process.stop();
         }
     }
@@ -688,7 +684,15 @@ mod tests {
     #[test]
     fn command_status_includes_children_retaining_output_after_shell_exit() {
         let dir = tempfile::tempdir().unwrap();
-        let shell = Shell::new(dir.path().into());
+        let mut shell = Shell::new(dir.path().into());
+        shell.slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let next = || {
+            shell.exec(
+                serde_json::from_value(serde_json::json!({"cmd":"printf next", "login":false}))
+                    .unwrap(),
+                &CancellationToken::new(),
+            )
+        };
         for name in ["release", "emitted", "hold"] {
             crate::test_support::fifo(&dir.path().join(name));
         }
@@ -718,8 +722,10 @@ mod tests {
             received.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
         ));
+        assert!(next().is_err());
         shell.stop_all();
         assert_eq!(received.recv().unwrap(), CommandStatus::Failed);
+        assert_eq!(next().unwrap().output, "next");
         let poll = || {
             shell.write(
                 StdinArgs {

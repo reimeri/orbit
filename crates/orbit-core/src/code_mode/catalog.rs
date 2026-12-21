@@ -248,11 +248,11 @@ pub(super) fn definitions(capabilities: Capabilities, workspace: &Path) -> Vec<T
                 name: "spawn_subagent",
                 description: "Start or resume an asynchronous read-only subagent.".into(),
                 input_schema: json!({"type":"object","properties":{
-                    "type":{"type":"string","enum":["review","explore"],"description":"Review changes or explore the project."},
+                    "type":{"type":"string","enum":["review","explore"],"description":"Required for new children. Omit when resuming with session_id."},
                     "task":{"type":"string","description":"Children cannot see the parent conversation. State the question you need answered and include any case-specific evidence or constraints needed to answer it. If work is split, say what this child should verify and what others are handling."},
                     "title":{"type":"string","description":"Short assignment title."},
                     "session_id":{"type":"string","description":"Resume this parent's idle child, retaining its profile."}
-                },"required":["type","task"],"additionalProperties":false}),
+                },"required":["task"],"anyOf":[{"required":["type"]},{"required":["session_id"]}],"additionalProperties":false}),
                 output_schema: run.clone(),
             },
             Tool {
@@ -301,7 +301,9 @@ fn typescript(schema: &Value, depth: usize) -> String {
     if schema.as_object().is_some_and(|s| s.is_empty()) {
         return "unknown".into();
     }
-    if let Some(variants) = schema["anyOf"].as_array() {
+    if schema.get("type").is_none()
+        && let Some(variants) = schema["anyOf"].as_array()
+    {
         return variants
             .iter()
             .map(|variant| typescript(variant, depth))

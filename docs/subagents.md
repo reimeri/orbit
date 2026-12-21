@@ -43,7 +43,7 @@ type RunInfo = {
 }
 
 spawn_subagent({
-  type: "review" | "explore",
+  type?: "review" | "explore",
   task: string,
   title?: string,
   session_id?: string
@@ -69,8 +69,9 @@ record including `session_id`, `run_id`, profile, title, assignment number, and
 JavaScript cell. Await spawning before ending a cell: unawaited JavaScript tool
 calls have the same uncertain-outcome rules as other code-mode side effects.
 
-Omitting `session_id` creates an isolated child conversation. Supplying it
-continues only an **idle child owned by this parent, with the original profile**.
+New children require `type`. Supplying `session_id` continues only an
+**idle child owned by this parent**. Orbit reuses the child's original profile;
+if you also supply `type`, it must match.
 A busy child is rejected, not queued. A new assignment consumes no parent
 history; include all relevant context in the task. Request identity is tied to
 the persisted nested tool-call ID, so redispatching the same accepted call cannot

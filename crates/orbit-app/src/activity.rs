@@ -268,6 +268,7 @@ impl Projection {
                     EntryKind::Tool {
                         name,
                         input,
+                        output,
                         complete,
                         failed,
                         command_status,
@@ -293,7 +294,15 @@ impl Projection {
                             if name == "spawn_subagent"
                                 && let Ok(input) = serde_json::from_str::<serde_json::Value>(input)
                             {
-                                match input["type"].as_str() {
+                                let result = if input.get("type").is_none() {
+                                    serde_json::from_str::<serde_json::Value>(output).ok()
+                                } else {
+                                    None
+                                };
+                                match input["type"]
+                                    .as_str()
+                                    .or_else(|| result.as_ref()?["profile"].as_str())
+                                {
                                     Some("review") => summary.reviews += 1,
                                     Some("explore") => summary.explores += 1,
                                     _ => {}
@@ -504,7 +513,7 @@ pub fn tool_preview(name: &str, input: &str) -> String {
         }
         "spawn_subagent" => format!(
             "{} · {}",
-            string("type"),
+            value["type"].as_str().unwrap_or("resume"),
             value["title"].as_str().unwrap_or_else(|| string("task"))
         ),
         "view_image" => string("path").to_owned(),
@@ -633,19 +642,23 @@ mod tests {
         );
     }
     #[test]
-    fn group_labels_count_subagents_by_explicit_profile() {
+    fn group_labels_count_new_and_resumed_subagents_by_profile() {
         let source: History<_> = ["explore", "review", "explore"]
             .into_iter()
             .enumerate()
             .map(|(i, profile)| {
                 let mut entry = tool(&format!("spawn-{i}"), "spawn_subagent", None, true, false);
-                if let EntryKind::Tool { input, .. } = &mut entry.kind {
-                    *input = serde_json::json!({
-                        "type": profile,
-                        "title": "Inspect implementation",
-                        "task": "Inspect the relevant code"
-                    })
-                    .to_string();
+                if let EntryKind::Tool { input, output, .. } = &mut entry.kind {
+                    if i == 2 {
+                        *input =
+                            serde_json::json!({"session_id":"previous","task":"Inspect again"})
+                                .to_string();
+                        *output = serde_json::json!({"profile":profile}).to_string();
+                    } else {
+                        *input =
+                            serde_json::json!({"type":profile,"task":"Inspect the relevant code"})
+                                .to_string();
+                    }
                 }
                 entry
             })
