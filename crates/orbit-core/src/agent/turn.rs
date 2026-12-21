@@ -74,7 +74,7 @@ impl Harness {
                         if child {
                             h.finish_assignment(&c, writer, result, cancelled);
                         } else {
-                            if let Err(error) = writer.save() {
+                            if let Err(error) = writer.finish_parent() {
                                 c.checkpoint_failed(&error);
                             }
                             drop(writer);

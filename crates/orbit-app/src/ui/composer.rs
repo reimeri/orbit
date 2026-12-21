@@ -13,6 +13,15 @@ impl Draft {
 }
 
 impl App {
+    pub(super) fn sending_message(&self) -> bool {
+        self.current()
+            .is_some_and(|s| self.sending.contains_key(&s.id))
+    }
+
+    pub(super) fn sending_new(&self) -> bool {
+        self.sending.values().any(|key| *key == DraftKey::New)
+    }
+
     pub(super) fn take_draft(&mut self) -> Option<(String, Draft)> {
         if !self.draft_dirty {
             return None;
@@ -83,7 +92,7 @@ impl App {
         if self.io_busy {
             return;
         }
-        if self.new_draft_dirty && self.saving_new_draft.is_none() {
+        if self.new_draft_dirty && self.saving_new_draft.is_none() && !self.sending_new() {
             let draft = self.new_draft.clone();
             self.new_draft_dirty = false;
             self.queue_new_draft_save(draft);
@@ -225,7 +234,7 @@ impl App {
             return;
         };
         if self.io_busy {
-            if !self.sending_message {
+            if !self.sending_message() {
                 let reason = if self.switching_session {
                     "the session is changing"
                 } else {
@@ -250,7 +259,7 @@ impl App {
             self.file_completion.dismiss();
             return;
         }
-        let message = self.composer_message();
+        let Draft { message, pastes } = self.composer_draft();
         if message.is_empty() {
             self.notice = Some((
                 "Not sent: type a message or attach a file first.".into(),
@@ -286,7 +295,8 @@ impl App {
                 }));
             return;
         }
-        self.sending_message = true;
+        self.sending
+            .insert(id.clone(), self.draft_key().expect("composer owner"));
         let submission = self
             .submissions
             .entry(id.clone())
@@ -296,24 +306,30 @@ impl App {
         }
         let submission = submission.1.clone();
         let queued = orbit_core::send_trace::queued();
-        if let Some(save) = self.saving_session_drafts.get(&id) {
+        if let Some(save) = self.saving_session_drafts.remove(&id) {
             save.cancel.store(true, Ordering::Release);
         }
         let mut lanes = vec![Lane::Family(h.family_id(&id))];
         if draft.is_some() {
-            if let Some(save) = &self.saving_new_draft {
+            if let Some(save) = self.saving_new_draft.take() {
                 save.cancel.store(true, Ordering::Release);
             }
             lanes.push(Lane::NewDraft);
         }
         self.tasks.push(self.io.run_in(lanes, move || {
+            let new = draft.is_some();
             let result = orbit_core::send_trace::run(queued, || {
                 if let Some(draft) = draft {
                     h.send_new(draft, &submission, message.clone(), settings)
                 } else {
                     h.send(&id, &submission, message.clone(), settings)
                 }
-            }).map_err(|e| format!("Could not send message: {e:#}. Your message is preserved; fix the problem and retry."));
+            }).map_err(|e| {
+                if !new && let Err(save) = h.edit(&id, |s| Draft { message: message.clone(), pastes }.save(s)) {
+                    return format!("Could not send message: {e:#}. Could not save the draft: {save:#}. Keep Orbit open and retry in the original session.");
+                }
+                format!("Could not send message: {e:#}. Your message is preserved; fix the problem and retry in the original draft.")
+            });
             Message::Sent(id, message, result)
         }));
     }

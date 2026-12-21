@@ -139,6 +139,7 @@ pub struct Harness {
     web_client: reqwest::Client,
     runtime: Option<tokio::runtime::Runtime>,
     conversations: Mutex<HashMap<String, Arc<Conversation>>>,
+    recent: Mutex<indexmap::IndexMap<String, (usize, crate::store::Histories)>>,
     unresumed_sessions: Mutex<HashSet<String>>,
     summaries: Mutex<indexmap::IndexMap<String, Arc<SessionSummary>>>,
     catalog_revision: Arc<AtomicU64>,
@@ -196,6 +197,7 @@ impl Harness {
             provider,
             runtime: Some(runtime),
             conversations: Mutex::new(HashMap::new()),
+            recent: Mutex::default(),
             unresumed_sessions: Mutex::new(
                 sessions.iter().map(|session| session.id.clone()).collect(),
             ),
@@ -466,14 +468,23 @@ impl Harness {
         self.load_locked(id)
     }
     fn load_locked(&self, id: &str) -> Result<Arc<Conversation>> {
+        let restore = || {
+            let cached = self
+                .recent
+                .lock()
+                .expect("recent sessions")
+                .shift_remove(id);
+            self.store
+                .load_with_histories(id, cached.map(|(_, histories)| histories))
+        };
         if let Some(c) = self.get(id) {
             if c.evicted() {
-                let session = self.store.load_session(id)?;
+                let session = restore()?;
                 c.writer(Priority::Foreground).restore(session);
             }
             return Ok(c);
         }
-        let session = self.store.load_session(id)?;
+        let session = restore()?;
         let session = if let Some(repaired) = recover_after_restart(&session) {
             self.store.save_changes(Some(&session), &repaired)
                 .context("Could not save session recovery. Check disk space and permissions, then reopen the session to retry")?;
@@ -535,9 +546,12 @@ impl Harness {
         Ok(())
     }
     pub fn evict_idle(&self, id: &str) -> Result<()> {
-        self.evict_idle_if(id, &AtomicBool::new(false))
+        self.release_idle(id, &AtomicBool::new(false), false)
     }
-    pub fn evict_idle_if(&self, id: &str, cancel: &AtomicBool) -> Result<()> {
+    pub fn park_idle(&self, id: &str, cancel: &AtomicBool) -> Result<()> {
+        self.release_idle(id, cancel, true)
+    }
+    fn release_idle(&self, id: &str, cancel: &AtomicBool, cache: bool) -> Result<()> {
         if let Some(c) = self.get(id) {
             if cancel.load(Ordering::Acquire)
                 || !c.idle_body()
@@ -565,10 +579,13 @@ impl Harness {
         }
         let mut writer = c.writer(Priority::Background);
         writer.save()?;
-        if cancel.load(Ordering::Acquire) || !writer.evict() {
+        if cancel.load(Ordering::Acquire) {
             return Ok(());
         }
-        let summary = Arc::new(SessionSummary::from(c.session().as_ref()));
+        let Some(snapshot) = writer.evict() else {
+            return Ok(());
+        };
+        let summary = Arc::new(SessionSummary::from(snapshot.as_ref()));
         self.summaries
             .lock()
             .expect("summary lock")
@@ -579,7 +596,31 @@ impl Harness {
                 .expect("conversations lock")
                 .remove(&c.id);
         }
+        drop(writer);
+        if cache {
+            self.cache_histories(&snapshot);
+        }
         Ok(())
+    }
+    fn cache_histories(&self, session: &Session) {
+        const CACHE_BYTES: usize = 64 * 1024 * 1024;
+        const CACHE_SESSIONS: usize = 4;
+        let bytes = session.estimated_history_bytes();
+        if bytes > CACHE_BYTES {
+            return;
+        }
+        let mut retired = Vec::new();
+        let mut recent = self.recent.lock().expect("recent sessions");
+        let mut used = recent.values().map(|(size, _)| size).sum::<usize>();
+        while recent.len() >= CACHE_SESSIONS || used + bytes > CACHE_BYTES {
+            let (_, (size, histories)) = recent.shift_remove_index(0).expect("oldest session");
+            used -= size;
+            retired.push(histories);
+        }
+        recent.insert(
+            session.id.clone(),
+            (bytes, (session.entries.clone(), session.input.clone())),
+        );
     }
     pub fn flush(&self) -> Result<()> {
         let _library = self.library.write().expect("library lock");

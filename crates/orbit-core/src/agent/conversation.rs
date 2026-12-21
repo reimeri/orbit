@@ -651,10 +651,10 @@ impl Writer<'_> {
         });
     }
 
-    pub(super) fn evict(&mut self) -> bool {
+    pub(super) fn evict(&mut self) -> Option<Arc<Session>> {
         let mut state = self.owner.state();
         if Arc::strong_count(&self.owner.attention_pin) > 1 {
-            return false;
+            return None;
         }
         let session = state.session();
         session.points = Default::default();
@@ -663,8 +663,12 @@ impl Writer<'_> {
         state.residency = Residency::Evicted;
         state.revision += 1;
         drop(state);
-        self.persistence.saved = None;
-        true
+        Some(
+            self.persistence
+                .saved
+                .take()
+                .expect("saved before eviction"),
+        )
     }
 
     fn write(
@@ -690,6 +694,17 @@ impl Writer<'_> {
     pub(super) fn finish_run(&mut self, completion: Arc<subagents::Completion>) -> Result<()> {
         self.persistence.completion = Some(completion);
         self.save()
+    }
+
+    pub(super) fn finish_parent(&mut self) -> Result<()> {
+        self.save()?;
+        let saved = self.persistence.saved.as_ref().expect("saved parent");
+        if let Err(error) = self.owner.store.stage_fork(saved) {
+            eprintln!(
+                "Could not prepare the next fork checkpoint; will retry on submission: {error:#}"
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn save(&mut self) -> Result<()> {

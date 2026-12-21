@@ -55,7 +55,25 @@ actual saved snapshot as its baseline so those deltas are not lost.
 The draft is shared separately from the live session. A streaming update
 can copy the session without copying unsent text or attachments. Draft
 edits can appear before their save completes and remain available for retry
-on failure.
+on failure. A pending send owns its draft until acceptance or recovery.
+Opening another chat skips saving that outgoing draft: a late draft write
+could otherwise put a sent message back into the composer. The original
+session's storage lane orders a return visit after the send. A first send
+also owns the shared new-session draft, but not other sessions' composers.
+
+On navigation, the harness can retain a few recently saved pairs of
+transcript and provider histories under an estimated memory budget. Loading
+removes the pair from the cache under the session load gate. Metadata and
+fork boundaries still come from storage. This keeps only one editable owner
+and lets inactive runtimes and decoded historical fork payloads be released.
+
+After saving a parent turn, the writer can stage the next fork delta at
+the end of the transcript. A point at that position is not yet a fork:
+there is no user entry there. History edits invalidate it in the same
+transaction as the edit. The next submission can reuse it only for the
+same saved histories and context state. Committing the user entry makes the
+point visible and advances change tracking atomically. If staging fails,
+submission still computes the delta normally.
 
 A child’s final transcript and assignment result commit together. Otherwise
 a crash could leave a completed answer in the transcript but report an

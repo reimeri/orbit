@@ -150,6 +150,10 @@ impl Harness {
                 .expect("conversations lock")
                 .remove(id);
             self.summaries.lock().expect("summary lock").swap_remove(id);
+            self.recent
+                .lock()
+                .expect("recent sessions")
+                .shift_remove(id);
         }
         for parent in &parents {
             self.run_index().forget_family(parent);

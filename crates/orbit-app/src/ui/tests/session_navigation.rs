@@ -207,29 +207,85 @@ async fn clean_cold_switch_does_not_wait_for_a_database_writer() {
 }
 
 #[tokio::test]
-async fn sidebar_click_during_send_is_honored_after_send_completes() {
+async fn unrelated_composer_is_usable_while_send_waits_for_storage() {
+    for new in [false, true] {
+        let mut app = app();
+        let store = app.harness.as_ref().unwrap().store.clone();
+        let root = app.smoke_dir.clone().unwrap();
+        stored_session(&mut app, root.clone()).await;
+        let second = app.selected.clone().unwrap();
+        if new {
+            dispatch(&mut app, Message::Create(root)).await;
+        } else {
+            stored_session(&mut app, root).await;
+        }
+        let first = app.current().unwrap().id.clone();
+        type_message(&mut app, "send before switching").await;
+
+        let writer = rusqlite::Connection::open(store.root().join("sessions.sqlite3")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let send_task = app.update(Message::Send(first.clone()));
+        dispatch(&mut app, Message::Select(second.clone())).await;
+        assert_eq!(app.selected.as_ref(), Some(&second));
+        type_message(&mut app, "unrelated draft").await;
+        assert_eq!(app.editor.text(), "unrelated draft");
+        writer.execute_batch("ROLLBACK").unwrap();
+        drain(&mut app, send_task).await;
+
+        assert_eq!(app.selected.as_ref(), Some(&second));
+        assert_eq!(app.editor.text(), "unrelated draft");
+        dispatch(&mut app, Message::Select(first.clone())).await;
+        assert!(app.editor.is_empty());
+        assert_eq!(
+            store.load_session(&second).unwrap().draft.text,
+            "unrelated draft"
+        );
+        assert!(store.load_new_draft().unwrap().message.is_empty());
+        assert_eq!(
+            store.load_session(&first).unwrap().entries[0].text,
+            "send before switching"
+        );
+        assert!(app.error.is_none(), "{:?}", app.error);
+    }
+}
+
+#[tokio::test]
+async fn failed_offscreen_send_restores_only_the_original_draft() {
     let mut app = app();
-    let store = app.harness.as_ref().unwrap().store.clone();
     let root = app.smoke_dir.clone().unwrap();
     stored_session(&mut app, root.clone()).await;
-    let first = app.selected.clone().unwrap();
-    stored_session(&mut app, root).await;
-    let second = app.selected.clone().unwrap();
-    dispatch(&mut app, Message::Select(first.clone())).await;
-    type_message(&mut app, "send before switching").await;
+    let other = app.selected.clone().unwrap();
+    stored_session(&mut app, root.join("worktrees/missing")).await;
+    let owner = app.selected.clone().unwrap();
+    type_message(&mut app, "retry after restoring checkout").await;
+    let send = app.update(Message::Send(owner.clone()));
+    dispatch(&mut app, Message::Select(other)).await;
+    type_message(&mut app, "keep this").await;
+    drain(&mut app, send).await;
+    assert!(app.error.is_some());
+    assert_eq!(app.editor.text(), "keep this");
+    send_current(&mut app).await;
+    assert!(app.error.is_some());
+    assert_eq!(app.current().unwrap().entries[0].text, "keep this");
+    dispatch(&mut app, Message::Select(owner)).await;
+    assert_eq!(app.editor.text(), "retry after restoring checkout");
+    assert!(app.current().unwrap().entries.is_empty());
+}
 
-    let writer = rusqlite::Connection::open(store.root().join("sessions.sqlite3")).unwrap();
-    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let send_task = app.update(Message::Send(first.clone()));
-    assert!(app.io_busy);
-    let click_task = app.update(Message::Select(second.clone()));
-    writer.execute_batch("ROLLBACK").unwrap();
-    drain(&mut app, Task::batch([send_task, click_task])).await;
-
-    assert_eq!(app.selected.as_ref(), Some(&second));
-    assert_eq!(
-        store.load_session(&first).unwrap().entries[0].text,
-        "send before switching"
-    );
-    assert!(app.error.is_none(), "{:?}", app.error);
+#[tokio::test]
+async fn failed_first_send_during_navigation_saves_the_shared_draft() {
+    let mut app = app();
+    let root = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, root.clone()).await;
+    let other = app.selected.clone().unwrap();
+    dispatch(&mut app, Message::Create(root.join("worktrees/missing"))).await;
+    type_message(&mut app, "new draft").await;
+    let send = app.update(Message::Send(app.current().unwrap().id.clone()));
+    let switch = app.update(Message::Select(other));
+    drain(&mut app, send).await;
+    drain(&mut app, switch).await;
+    assert!(app.error.is_some());
+    assert!(app.editor.is_empty());
+    let store = &app.harness.as_ref().unwrap().store;
+    assert_eq!(store.load_new_draft().unwrap().message, "new draft");
 }

@@ -284,7 +284,7 @@ pub struct App {
     io_busy: bool,
     pending_selection: Option<Selection>,
     switching_session: bool,
-    sending_message: bool,
+    sending: HashMap<String, DraftKey>,
     send_after_import: Option<String>,
     closing: bool,
     close_requested: bool,
@@ -737,7 +737,7 @@ impl App {
             io_busy: false,
             pending_selection: None,
             switching_session: false,
-            sending_message: false,
+            sending: HashMap::new(),
             send_after_import: None,
             closing: false,
             close_requested: false,
@@ -1224,7 +1224,9 @@ impl App {
         self.chat_selection.borrow_mut().clear();
         self.footer_menu_open = false;
         self.worktrees.popup = None;
-        if self.io_busy {
+        if (self.io_busy && (self.switching_session || !self.sending_message()))
+            || (!matches!(selection, Selection::Session(_)) && self.sending_new())
+        {
             if fork_entry.is_none() {
                 self.pending_selection = Some(selection);
             }
@@ -1247,16 +1249,20 @@ impl App {
         let draft = self
             .selected
             .as_ref()
-            .filter(|id| self.draft_dirty || self.saving_session_drafts.contains_key(*id))
+            .filter(|id| {
+                !self.sending.contains_key(*id)
+                    && (self.draft_dirty || self.saving_session_drafts.contains_key(*id))
+            })
             .map(|id| (id.clone(), self.composer_draft()));
         let project = match &selection {
             Selection::Picker => None,
             Selection::Draft(path, _) => Some(path),
             Selection::Session(_) => self.new_draft.project.as_ref(),
         };
-        let new_draft = (self.new_draft_dirty
-            || self.saving_new_draft.is_some()
-            || project != self.new_draft.project.as_ref())
+        let new_draft = (!self.sending_new()
+            && (self.new_draft_dirty
+                || self.saving_new_draft.is_some()
+                || project != self.new_draft.project.as_ref()))
         .then(|| NewSessionDraft {
             project: project.cloned(),
             ..self.new_draft.clone()
@@ -1344,6 +1350,7 @@ impl App {
     fn release_idle_session(&mut self, h: &Arc<Harness>, c: &orbit_core::agent::Conversation) {
         if self.selected.as_ref() == Some(&c.id)
             || !c.idle_body()
+            || self.sending.contains_key(&c.id)
             || self.saving_session_drafts.contains_key(&c.id)
         {
             return;
@@ -1365,7 +1372,7 @@ impl App {
         self.tasks
             .push(self.io.run_in([Lane::Maintenance], move || {
                 let result = h
-                    .evict_idle_if(&id, &cancel)
+                    .park_idle(&id, &cancel)
                     .map_err(|e| format!("Could not release inactive session: {e:#}"));
                 Message::Evicted(id, result)
             }));
@@ -1559,6 +1566,7 @@ impl App {
             && self.imports.is_empty()
             && !self.notes.image_io_pending()
             && !self.io_busy
+            && self.sending.is_empty()
             && self.pending_settings.is_none()
             && !self.closing
         {
@@ -1958,6 +1966,10 @@ impl App {
                             }
                         }
                         self.new_draft_dirty = false;
+                        self.io_busy = self
+                            .selected
+                            .as_ref()
+                            .is_some_and(|id| self.sending.contains_key(id));
                         self.release_inactive_sessions();
                         #[cfg(any(test, feature = "staged-capture"))]
                         {
@@ -2029,6 +2041,7 @@ impl App {
                     }
                     Err(error) => {
                         self.jump_after_select = None;
+                        self.io_busy = self.sending_message();
                         self.refresh();
                         if self.worktrees.retry.as_ref().is_some_and(|(origin, _)| {
                             self.current().is_some_and(|s| &s.project == origin)
@@ -2086,20 +2099,31 @@ impl App {
                 self.refresh();
             }
             Message::Sent(id, text, result) => {
-                self.sending_message = false;
-                self.io_busy = false;
+                let new = self.sending.remove(&id) == Some(DraftKey::New);
+                let current = self.current().is_some_and(|s| s.id == id);
+                if current && !self.switching_session {
+                    self.io_busy = false;
+                }
+                if !current && !self.io_busy && !self.closing {
+                    self.release_inactive_sessions();
+                }
                 match result {
                     Ok(()) => {
-                        self.error = None;
+                        if new {
+                            self.new_draft = NewSessionDraft::default();
+                            self.new_draft_dirty = false;
+                        }
+                        self.submissions.remove(&id);
+                        if !current {
+                            self.refresh();
+                            return Task::none();
+                        }
                         if self.draft_session.as_ref().is_some_and(|s| s.id == id) {
                             self.draft_session = None;
                             self.project_motion = None;
-                            self.new_draft = NewSessionDraft::default();
-                            self.new_draft_dirty = false;
                             self.selected = Some(id.clone());
                             self.save_catalog();
                         }
-                        self.submissions.remove(&id);
                         if self.selected.as_ref() == Some(&id) && self.composer_message() == text {
                             self.imports.last_paste = None;
                             self.histories.reset(Some(DraftKey::Session(id.clone())));
@@ -2114,14 +2138,27 @@ impl App {
                                 self.save_draft();
                             }
                         }
+                        if self.switching_session {
+                            return Task::none();
+                        }
                         self.auto_scroll = true;
                         self.refresh();
                         return bottom();
                     }
                     Err(error) => {
-                        self.error = Some(error);
-                        self.draft_dirty = self.selected.is_some();
-                        self.new_draft_dirty |= self.draft_session.is_some();
+                        self.error = Some(if new {
+                            format!("New session: {error}")
+                        } else if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
+                            format!("{}: {error}", session.title)
+                        } else {
+                            error
+                        });
+                        if new {
+                            self.new_draft_dirty = false;
+                            self.queue_new_draft_save(self.new_draft.clone());
+                        } else if current {
+                            self.draft_dirty = true;
+                        }
                     }
                 }
             }
@@ -3323,7 +3360,11 @@ impl App {
         }
     }
     fn confirm(&mut self) -> Task<Message> {
-        if self.io_busy || self.closing {
+        if self.io_busy
+            || self.closing
+            || (!self.sending.is_empty()
+                && matches!(self.modal, Some(Modal::DeleteProject(_) | Modal::Logout)))
+        {
             return Task::none();
         }
         if matches!(
@@ -3503,6 +3544,7 @@ impl App {
         self.pending_selection = None;
         self.notes.cancel_reads(None);
         if self.io_busy
+            || !self.sending.is_empty()
             || !self.imports.is_empty()
             || self.notes.image_io_pending()
             || self.pending_settings.is_some()
@@ -4418,7 +4460,7 @@ impl App {
             if self.send_after_import.is_some() {
                 toolbar = toolbar.push(text("Sending after import…").size(12));
             }
-            if !self.sending_message && self.send_after_import.is_none() && !importing {
+            if !self.sending_message() && self.send_after_import.is_none() && !importing {
                 let (hint, message) = match self.dictation_target() {
                     Some(target) => (target.busy_hint(), None),
                     None => (
@@ -4432,7 +4474,7 @@ impl App {
             }
             toolbar
         };
-        let submit = if self.sending_message {
+        let submit = if self.sending_message() {
             Some((Icon::LoaderCircle, "Sending message…", None))
         } else if self.send_after_import.is_some() {
             Some((Icon::LoaderCircle, "Waiting for attachments…", None))

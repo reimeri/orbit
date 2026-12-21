@@ -568,7 +568,42 @@ fn model_defaults_for(settings: &Settings, id: &str) -> ModelDefaults {
     settings.models[model(id).expect("current catalog model").family].clone()
 }
 
+pub(crate) type Histories = (History<Entry>, History<Value>);
+
 impl Session {
+    pub(crate) fn estimated_history_bytes(&self) -> usize {
+        fn json_bytes(value: &Value) -> usize {
+            std::mem::size_of::<Value>()
+                + match value {
+                    Value::String(s) => s.len(),
+                    Value::Array(values) => values.iter().map(json_bytes).sum(),
+                    Value::Object(map) => map.iter().map(|(k, v)| k.len() + json_bytes(v)).sum(),
+                    _ => 0,
+                }
+        }
+        let entries = self.entries.iter().map(|entry| {
+            std::mem::size_of::<Entry>()
+                + entry.text.len()
+                + match &entry.kind {
+                    EntryKind::Tool { input, output, .. } => input.len() + output.len(),
+                    EntryKind::User {
+                        skills,
+                        tagged_files,
+                        ..
+                    } => {
+                        skills.iter().map(String::len).sum::<usize>()
+                            + tagged_files
+                                .iter()
+                                .filter_map(|f| f.inline.as_ref())
+                                .map(String::len)
+                                .sum::<usize>()
+                    }
+                    _ => 0,
+                }
+        });
+        entries.chain(self.input.iter().map(json_bytes)).sum()
+    }
+
     pub(crate) fn has_pending_input(&self) -> bool {
         !self.pending_submissions.is_empty()
             || !self.pending_tool_outputs.is_empty()
@@ -981,6 +1016,13 @@ impl Store {
         )?)
     }
     pub fn load_session(&self, id: &str) -> Result<Session> {
+        self.load_with_histories(id, None)
+    }
+    pub(crate) fn load_with_histories(
+        &self,
+        id: &str,
+        cached: Option<Histories>,
+    ) -> Result<Session> {
         #[derive(Deserialize)]
         struct QuestionIds {
             #[serde(default)]
@@ -1000,7 +1042,13 @@ impl Store {
         if session.id != id {
             bail!("Session metadata identity mismatch; database preserved");
         }
-        session.entries = read_history(&db, "entries", id)?;
+        (session.entries, session.input) = match cached {
+            Some(histories) => histories,
+            None => (
+                read_history(&db, "entries", id)?,
+                read_history(&db, "context", id)?,
+            ),
+        };
         let async_question_ids = if metadata.contains("\"async_question_ids\"") {
             serde_json::from_str::<QuestionIds>(&metadata)?.async_question_ids
         } else {
@@ -1030,7 +1078,6 @@ impl Store {
                 request: Arc::new(crate::questionnaire::Request::parse(input)?),
             });
         }
-        session.input = read_history(&db, "context", id)?;
         forks::load(&db, &self.root, &mut session)?;
         db.commit()?;
         Ok(session)

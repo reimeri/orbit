@@ -10,8 +10,6 @@ pub struct ForkOrigin {
     pub inherited: usize,
 }
 
-type Histories = (History<Entry>, History<Value>);
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Points {
     records: im::OrdMap<usize, Arc<Point>>,
@@ -126,23 +124,26 @@ impl Session {
         self.points.records.contains_key(&index)
     }
     pub(crate) fn checkpoint(&mut self) {
+        self.points
+            .records
+            .insert(self.entries.len(), Arc::new(self.fork_point()));
+    }
+
+    fn fork_point(&self) -> Point {
         let mut boundary = self.clone();
         boundary.consume_pending();
         let input_len = boundary.input.len();
-        self.points.records.insert(
-            self.entries.len(),
-            Arc::new(Point {
-                history: PointHistory::Live((boundary.entries, boundary.input)),
-                context: ContextState {
-                    effort_baseline: self.effort_baseline.clone(),
-                    unanswered_submissions: boundary.unanswered_submissions,
-                    account: self.context_account.clone(),
-                    reported_drops: self.reported_drops.clone(),
-                    input_tokens: self.usage.input,
-                    input_len: Some(input_len),
-                },
-            }),
-        );
+        Point {
+            history: PointHistory::Live((boundary.entries, boundary.input)),
+            context: ContextState {
+                effort_baseline: self.effort_baseline.clone(),
+                unanswered_submissions: boundary.unanswered_submissions,
+                account: self.context_account.clone(),
+                reported_drops: self.reported_drops.clone(),
+                input_tokens: self.usage.input,
+                input_len: Some(input_len),
+            },
+        }
     }
 
     pub(crate) fn fork(&self, entry: &str, settings: &Settings) -> Result<Self> {
@@ -270,8 +271,69 @@ fn tracked_delta<'a, T: Record>(
 pub(super) struct Prepared<'a> {
     replace: bool,
     parent_media: Option<&'a str>,
+    discard: Option<usize>,
+    reused: bool,
     points: Vec<(i64, String, String, String)>,
     edits: Vec<(&'static str, usize)>,
+}
+
+fn encode_deltas(
+    store: &Store,
+    before: Option<&Session>,
+    points: &Points,
+    previous: Option<(&usize, &Arc<Point>)>,
+    current: &Histories,
+) -> Result<(String, String)> {
+    let empty = Histories::default();
+    let (entries, input) = if let (Some(saved), Some((&len, prev))) = (before, previous)
+        && matches!(prev.history, PointHistory::Stored(_))
+        && let Some(input_len) = prev.context.input_len
+    {
+        let db = store.read_connection()?;
+        (
+            tracked_delta(&db, &saved.id, "entries", len, &saved.entries, &current.0)?,
+            tracked_delta(
+                &db,
+                &saved.id,
+                "context",
+                input_len,
+                &saved.input,
+                &current.1,
+            )?,
+        )
+    } else {
+        let base = match previous {
+            Some((i, _)) => points.histories_at(*i)?,
+            None => &empty,
+        };
+        (delta(&base.0, &current.0), delta(&base.1, &current.1))
+    };
+    Ok((
+        serde_json::to_string(&entries)?,
+        serde_json::to_string(&input)?,
+    ))
+}
+
+impl Store {
+    pub(crate) fn stage_fork(&self, saved: &Session) -> Result<()> {
+        if saved.has_pending_input() {
+            return Ok(());
+        }
+        let point = saved.fork_point();
+        let state = serde_json::to_string(&point.context)?;
+        let (entries, input) = encode_deltas(
+            self,
+            Some(saved),
+            &saved.points,
+            saved.points.records.iter().next_back(),
+            point.history.decoded().expect("live checkpoint"),
+        )?;
+        self.writer(Priority::Background).execute(
+            "INSERT OR REPLACE INTO fork_points VALUES (?1,?2,?3,?4,?5)",
+            params![saved.id, saved.entries.len(), state, entries, input],
+        )?;
+        Ok(())
+    }
 }
 
 pub(super) fn prepare<'a>(
@@ -292,34 +354,27 @@ pub(super) fn prepare<'a>(
     {
         next.points.histories_at(*last)?;
     }
-    let empty = Histories::default();
     let mut points = Vec::new();
+    let mut reused = false;
     for (index, p) in records.range(start..) {
         let current = p.history.decoded().expect("resolved checkpoint");
-        let (entry_delta, input_delta) = if let (Some(saved), Some((&len, prev))) =
-            (before, previous)
-            && matches!(prev.history, PointHistory::Stored(_))
-            && let Some(input_len) = prev.context.input_len
+        let state = serde_json::to_string(&p.context)?;
+        if let Some(saved) = before
+            && *index == saved.entries.len()
+            && current.0.ptr_eq(&saved.entries)
+            && current.1.ptr_eq(&saved.input)
+            && store.read_connection()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fork_points WHERE session=?1 AND position=?2 AND state=?3)",
+                params![saved.id, index, state],
+                |row| row.get::<_, bool>(0),
+            )?
         {
-            let db = store.read_connection()?;
-            let id = &saved.id;
-            (
-                tracked_delta(&db, id, "entries", len, &saved.entries, &current.0)?,
-                tracked_delta(&db, id, "context", input_len, &saved.input, &current.1)?,
-            )
-        } else {
-            let base = match previous {
-                Some((i, _)) => next.points.histories_at(*i)?,
-                None => &empty,
-            };
-            (delta(&base.0, &current.0), delta(&base.1, &current.1))
-        };
-        points.push((
-            *index as i64,
-            serde_json::to_string(&p.context)?,
-            serde_json::to_string(&entry_delta)?,
-            serde_json::to_string(&input_delta)?,
-        ));
+            reused = true;
+            previous = Some((index, p));
+            continue;
+        }
+        let (entries, input) = encode_deltas(store, before, &next.points, previous, current)?;
+        points.push((*index as i64, state, entries, input));
         previous = Some((index, p));
     }
 
@@ -333,7 +388,7 @@ pub(super) fn prepare<'a>(
                 edits.push((name, i));
             }
         };
-        if points.is_empty() {
+        if points.is_empty() && !reused {
             for &(i, _) in &entries.changes {
                 mark("entries", i, *position);
             }
@@ -352,6 +407,10 @@ pub(super) fn prepare<'a>(
     }
     Ok(Prepared {
         replace: before.is_none(),
+        discard: before
+            .filter(|_| !reused && (!entries.changes.is_empty() || !context.changes.is_empty()))
+            .map(|s| s.entries.len()),
+        reused,
         parent_media: before
             .is_none()
             .then(|| next.origin.as_ref().map(|o| o.parent.as_str()))
@@ -374,8 +433,11 @@ pub(super) fn write(db: &Connection, session_id: &str, prepared: &Prepared<'_>) 
             )?;
         }
         db.execute("DELETE FROM fork_points WHERE session=?1", [session_id])?;
+    } else if let Some(position) = prepared.discard {
+        db.prepare_cached("DELETE FROM fork_points WHERE session=?1 AND position=?2")?
+            .execute(params![session_id, position])?;
     }
-    if prepared.replace || !prepared.points.is_empty() {
+    if prepared.replace || prepared.reused || !prepared.points.is_empty() {
         db.execute("DELETE FROM fork_changes WHERE session=?1", [session_id])?;
     }
     if !prepared.edits.is_empty() {
@@ -403,6 +465,9 @@ pub(super) fn load(db: &Connection, root: &Path, s: &mut Session) -> Result<()> 
     let mut rows = stmt.query([&s.id])?;
     while let Some(row) = rows.next()? {
         let index = usize::try_from(row.get::<_, i64>(0)?)?;
+        if index == s.entries.len() {
+            continue;
+        }
         anyhow::ensure!(
             index < s.entries.len() && matches!(s.entries[index].kind, EntryKind::User { .. }),
             "Invalid fork boundary"
@@ -425,6 +490,49 @@ pub(super) fn load(db: &Connection, root: &Path, s: &mut Session) -> Result<()> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn prepared_boundary_survives_reload_but_not_late_history_edits() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let settings = Settings::default();
+        let db = Store::open(root.path().into())?;
+        let mut session = Session::new(root.path().into(), &settings);
+        session.checkpoint();
+        session.accept_submission("first".into(), "start".into(), false);
+        session.consume_pending();
+        session
+            .entries
+            .push(Entry::new(EntryKind::Notice, "running"));
+        db.save_session(&session)?;
+        for (id, status) in [("second", "running"), ("third", "finished")] {
+            let saved = db.load_session(&session.id)?;
+            db.stage_fork(&saved)?;
+            let mut next = db.load_session(&session.id)?;
+            assert!(!next.can_fork(next.entries.len()));
+            if id == "third" {
+                next.entries[1].text = status.into();
+                next.input[0] = json!({"role":"user","content":"revised"});
+            }
+            next.set_draft("editing".into());
+            db.save_changes(Some(&saved), &next)?;
+            let before = db.load_session(&session.id)?;
+            next = before.clone();
+            next.checkpoint();
+            next.accept_submission(id.into(), "continue".into(), false);
+            next.consume_pending();
+            db.save_changes(Some(&before), &next)?;
+            let reopened = db.load_session(&session.id)?;
+            let fork = reopened.fork(id, &settings)?;
+            assert_eq!(fork.entries[1].text, status);
+            assert_eq!(fork.input, before.input);
+        }
+        let reopened = db.load_session(&session.id)?;
+        assert_eq!(
+            reopened.fork("second", &settings)?.entries[1].text,
+            "running"
+        );
+        Ok(())
+    }
 
     #[test]
     fn resumed_checkpoint_includes_pending_input_after_compaction() -> Result<()> {
