@@ -684,7 +684,10 @@ impl ResponseStream<'_> {
                 let (code, message) = error_details(body);
                 let transient = event_status(&event).is_some_and(|s| retryable_status(s, code.as_deref()))
                     || match code.as_deref() {
-                        Some("server_overloaded" | "overloaded" | "server_error" | "internal_server_error") => true,
+                        Some(
+                            "server_overloaded" | "server_is_overloaded" | "overloaded"
+                            | "server_error" | "internal_server_error"
+                        ) => true,
                         None => error_message(body).is_some_and(|text| {
                             let text = text.trim();
                             text.eq_ignore_ascii_case("Our servers are currently overloaded. Please try again later.")
@@ -806,12 +809,15 @@ mod tests {
     #[tokio::test]
     async fn transient_failures_retry_only_before_partial_or_completed_output() {
         let overloaded = json!({"type":"response.failed","response":{"error":{"message":"Our servers are currently overloaded. Please try again later."}}});
+        let mut coded_overload = overloaded.clone();
+        coded_overload["response"]["error"]["code"] = json!("server_is_overloaded");
         let failure = json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"Processing failed"}}});
         let call = json!({"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","call_id":"c","name":"exec","input":"text(1)"}});
         let partial =
             "{\"type\":\"response.output_text.delta\",\"item_id\":\"a\",\"delta\":\"partial\"}\n\n";
         let (dir, _, provider, mut requests, server) = fixture([
             (200, overloaded.to_string()),
+            (200, coded_overload.to_string()),
             (200, failure.to_string()),
             (200, crate::test_support::completed(json!([]))),
             (200, format!("{call}\n\n{failure}")),
@@ -826,7 +832,7 @@ mod tests {
             .await
             .unwrap();
         let original = requests.recv().await.unwrap();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let retry = requests.recv().await.unwrap();
             assert_eq!(
                 original.split_once("\r\n\r\n").unwrap().1,
