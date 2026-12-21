@@ -8,8 +8,8 @@ and subagent tools are available on the JavaScript `tools` object.
 The [tool catalog](../crates/orbit-core/src/code_mode/catalog.rs) supplies
 the descriptions and TypeScript signatures in `exec`, the JavaScript
 `tools` object and `ALL_TOOLS`. When changing a handler, update its input and
-output schemas there. Some tools return JSON **text**: check the return type
-before using the result.
+output schemas there. Shell, browser and subagent calls return native
+JavaScript values. Use the declared return types directly, without `JSON.parse`.
 
 The shell entry suggests `rg`, `fd`/`fdfind`, `locate`/`plocate`, and `jq` only
 when their executables are on the inherited `PATH` in the project directory.
@@ -51,7 +51,9 @@ cells/turns in the current app process, not restarts.
 type CommandResult = {
   chunk_id: string, wall_time_seconds: number,
   exit_code?: number, session_id?: number,
-  original_token_count: number, output: string, notice?: string
+  original_token_count: number, output: string, notice?: string,
+  output_file?: string, output_bytes?: number,
+  output_reason?: "budget" | "non_utf8" | "spooled", invalid_utf8_offset?: number
 }
 
 exec_command({
@@ -138,9 +140,20 @@ characters per approximate token, capped at 100,000 tokens.
 
 - Oversized results, including nonempty results with a zero budget, return
   an absolute path and exact byte count for a complete private file under
-  `/tmp`. Non-UTF-8 command output is saved byte-for-byte, not decoded
-  lossily. Use shell commands to read or search the file. A later `wait`
-  won't replay that output.
+  `/tmp`. Shell and cell notices can include a **partial preview** of the
+  beginning, within the requested budget. A zero budget still returns the
+  file reference, without a preview. A later `wait` won't replay that output.
+- Check `output_file` before parsing a shell result. If present, `output` is
+  the notice, not the command's raw text. `output_bytes` counts all original
+  bytes. For `output_reason: "budget"` (inline limit) or `"spooled"` (streamed
+  to disk), use a targeted search or a range such as `sed -n '10,30p'` rather
+  than printing the entire file again.
+- `"non_utf8"` means the file contains the exact raw bytes. The first invalid
+  sequence starts at `invalid_utf8_offset` (zero-based). A larger budget cannot
+  fix encoding errors. Use a binary-aware reader such as
+  `od -Ax -tx1 -j OFFSET -N 64 FILE` or decode the bytes with the correct encoding.
+  If a poll ends midway through a UTF-8 character, Orbit holds those bytes
+  for the next poll until the character completes or the process exits.
 - Each file is a snapshot, not a growing log. Orbit leaves cleanup to the
   OS. If saving buffered output fails, fix the storage issue and retry
   with the reported session or cell ID rather than rerunning the command.

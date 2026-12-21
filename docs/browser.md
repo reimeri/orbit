@@ -137,9 +137,12 @@ replays an evaluation or reloads the page on failure.
   booleans, null, dense arrays, or plain data objects. Return the properties
   you need from a DOM node, not the node itself. Orbit reads own data
   properties, not page-defined getters or `toJSON`. Shared data is copied by
-  value. Accessors, cycles, functions, `undefined`, and
-  other non-JSON types produce a diagnostic rather than a live handle. Return
-  `null` explicitly for a side-effect-only expression.
+  value. Accessors, cycles, functions and other unsupported types produce
+  a diagnostic rather than a live handle.
+- Side-effect-only expressions such as `button.click()` and promises that resolve
+  to `undefined` succeed with `value_type: "undefined"` and no `value` field.
+  Explicit `null` remains `value: null`. As in JSON serialization, undefined
+  array elements become null and undefined object properties are omitted.
 - Small results are in `value`. Larger results return `result_file` and
   `bytes` for the complete JSON in a private file. If Orbit cannot save
   the result, it can return `warning` and the complete text in `value_json`.

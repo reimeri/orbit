@@ -56,10 +56,10 @@ impl Fixture {
             &CancellationToken::new(),
         )
     }
-    async fn wait_raw(&self, ids: Vec<String>, timeout: u64) -> String {
+    async fn wait(&self, ids: Vec<String>, timeout: u64) -> Value {
         let h = self.h.clone();
         let parent = self.parent.clone();
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             h.wait_subagent(
                 &parent,
                 Wait {
@@ -71,10 +71,8 @@ impl Fixture {
         })
         .await
         .unwrap()
-        .unwrap()
-    }
-    async fn wait(&self, ids: Vec<String>, timeout: u64) -> Value {
-        serde_json::from_str(&self.wait_raw(ids, timeout).await).unwrap()
+        .unwrap();
+        serde_json::from_str(&result).unwrap()
     }
 }
 async fn assert_tool_capabilities(
@@ -350,15 +348,23 @@ async fn both_child_profiles_have_web_search_and_workspace_skill_metadata() {
 async fn parallel_children_isolate_context_wake_parent_and_resume_with_stable_results() {
     let mut f = Fixture::new().await;
     let c = f.h.get(&f.parent).unwrap();
-    let script = "text(await tools.spawn_subagent({type:'explore',task:'\\nTrace the sapphire invariant\\nReview boundaries'}));";
+    let script = r#"
+const child = await tools.spawn_subagent({type:'explore',task:'\nTrace the sapphire invariant\nReview boundaries'});
+const listed = (await tools.list_subagents({})).find(run => run.run_id === child.run_id);
+text(listed.session_id);
+"#;
     let out = tokio::task::spawn_blocking(move || {
-        c.code.exec(script, "outer", &CancellationToken::new())
+        c.code
+            .exec_output(script, "outer", &CancellationToken::new())
     })
     .await
     .unwrap()
     .unwrap();
-    assert!(out.contains("run_id"));
+    assert!(!out.failed, "{}", out.summary());
     let explore = f.h.subagent_runs(&f.parent).pop().unwrap();
+    assert!(
+        matches!(out.parts.last(), Some(crate::media::Part::InputText {text}) if text == &explore.session_id)
+    );
     assert_eq!(explore.title, "Trace the sapphire invariant");
     let explore_request = f.request().await;
     assert_tool_capabilities(
@@ -480,7 +486,7 @@ async fn parallel_children_isolate_context_wake_parent_and_resume_with_stable_re
             .to_string()
             .contains("Final sapphire finding")
     );
-    wake.reply.send(crate::test_support::completed(json!([{"type":"custom_tool_call","call_id":"retrieve","name":"exec","input":format!("text(await tools.wait_subagent({{run_ids:[{:?}]}}));",explore.run_id)}]))).unwrap();
+    wake.reply.send(crate::test_support::completed(json!([{"type":"custom_tool_call","call_id":"retrieve","name":"exec","input":format!("text((await tools.wait_subagent({{run_ids:[{:?}]}})).runs[0].final_response);",explore.run_id)}]))).unwrap();
     let acknowledged = f.request().await;
     assert!(
         acknowledged.body["input"]
@@ -836,8 +842,20 @@ async fn wait_preserves_oversized_result_without_a_budget_argument() {
     );
     f.request().await.reply.send(answer(&response)).unwrap();
     until(f.h.subscribe(), || f.h.active_children(&f.parent) == 0).await;
-    let notice = f.wait_raw(vec![run.run_id.clone()], 0).await;
-    let saved = crate::test_support::saved_output(&notice);
+    let result = f.wait(vec![run.run_id.clone()], 0).await;
+    assert_eq!(
+        result["runs"][0],
+        json!({
+            "run_id":run.run_id,"session_id":run.session_id,"status":"completed"
+        })
+    );
+    assert_eq!(result["output_reason"], "budget");
+    let saved = std::fs::read(result["output_file"].as_str().unwrap()).unwrap();
+    assert_eq!(result["output_bytes"], saved.len());
+    assert_eq!(
+        crate::test_support::saved_output(result["notice"].as_str().unwrap()),
+        saved
+    );
     assert_eq!(
         serde_json::from_slice::<Value>(&saved).unwrap(),
         json!({

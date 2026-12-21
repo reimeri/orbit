@@ -79,6 +79,8 @@ pub struct CommandOutput {
     pub session_id: Option<i32>,
     pub original_token_count: u64,
     pub output: String,
+    #[serde(flatten)]
+    pub(crate) saved: Option<crate::output::SavedOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
     #[serde(skip)]
@@ -182,10 +184,10 @@ impl Process {
             );
         }
         let complete = output.complete();
-        let original_token_count = output.buffer.byte_len().div_ceil(4);
+        let buffered = output.buffer.byte_len();
         let body = output
             .buffer
-            .read(character_budget(tokens))
+            .read(character_budget(tokens), complete)
             .with_context(|| {
                 format!("Could not return command output. Retry write_stdin with session_id {id}")
             })?;
@@ -198,7 +200,7 @@ impl Process {
             Some(Err(error)) => Some(format!("Could not determine command exit status: {error}")),
             Some(_) if output.stopped => Some("Command stopped. Side effects already performed are not undone.".into()),
             None if output.stopped => Some("Stop requested. Poll this session for remaining output.".into()),
-            None if matches!(read, Read::Poll) && body.is_empty() => Some("No new output. Do independent work before polling again. If you only need the exit result, set yield_time_ms to 300000 on both write_stdin and the enclosing @exec cell; the wait returns early on exit. Use shorter polls for intermediate output.".into()),
+            None if matches!(read, Read::Poll) && body.text.is_empty() => Some("No new output. Do independent work before polling again. If you only need the exit result, set yield_time_ms to 300000 on both write_stdin and the enclosing @exec cell; the wait returns early on exit. Use shorter polls for intermediate output.".into()),
             _ => None,
         };
         Ok(CommandOutput {
@@ -206,8 +208,9 @@ impl Process {
             wall_time_seconds: started.elapsed().as_secs_f64(),
             exit_code,
             session_id: (!complete).then_some(id),
-            original_token_count,
-            output: body,
+            original_token_count: (buffered - output.buffer.byte_len()).div_ceil(4),
+            output: body.text,
+            saved: body.saved,
             notice,
             failed: complete && (output.stopped || exit_code != Some(0)),
         })
@@ -788,6 +791,15 @@ mod tests {
             .unwrap();
         assert!(!first.failed);
         assert_eq!(first.original_token_count, text.len().div_ceil(4) as u64);
+        let saved = serde_json::to_value(&first).unwrap();
+        assert_eq!(saved["output_bytes"], text.len());
+        assert_eq!(saved["output_reason"], "budget");
+        assert_eq!(
+            std::fs::read(saved["output_file"].as_str().unwrap()).unwrap(),
+            text.as_bytes()
+        );
+        assert!(first.output.ends_with("star"));
+        assert!(!first.output.contains("λ中"));
         assert_eq!(
             crate::test_support::saved_output(&first.output),
             text.as_bytes()
@@ -824,6 +836,10 @@ mod tests {
         assert!(!shell.has_work());
         drop(shell);
         assert_eq!(crate::test_support::saved_output(&result.output), bytes);
+        let saved = serde_json::to_value(&result).unwrap();
+        assert_eq!(saved["output_reason"], "non_utf8");
+        assert_eq!(saved["invalid_utf8_offset"], 8);
+        assert_eq!(saved["output_bytes"], bytes.len());
         assert_eq!(
             crate::test_support::saved_output(&first.output),
             text.as_bytes()
@@ -900,7 +916,7 @@ mod tests {
         let first = shell
             .exec(
                 serde_json::from_value(serde_json::json!({
-                    "cmd": "printf before; printf x >ready; cat release >/dev/null; printf after >&2; exit 7",
+                    "cmd": r"printf 'before\347' >&2; printf x >ready; cat release >/dev/null; printf '\225\214after' >&2; exit 7",
                     "login": false, "yield_time_ms": 0
                 }))
                 .unwrap(),
@@ -914,7 +930,7 @@ mod tests {
         while before.len() < "before".len() {
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for stdout: {before:?}"
+                "timed out waiting for stderr: {before:?}"
             );
             let next = shell
                 .write(
@@ -963,7 +979,7 @@ mod tests {
         assert_eq!(second.exit_code, Some(7));
         assert!(second.session_id.is_none());
         assert!(!first.failed);
-        assert_eq!(second.output, "after", "the first marker must not replay");
+        assert_eq!(second.output, "界after", "the first marker must not replay");
     }
 
     #[test]

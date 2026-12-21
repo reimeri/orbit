@@ -186,6 +186,8 @@ private:
     return r.at("value");
   }
   Step visit(Json r) {
+    if (r.at("type") == "undefined")
+      return {Step::Done, {{"value_type", "undefined"}}};
     if (scalar(r))
       return output(dump_utf8(scalar_value(r)), false);
     if (phase == Initial && r.value("subtype", std::string()) == "promise") {
@@ -207,7 +209,7 @@ private:
         (!array && (r.contains("subtype") ||
                     r.value("className", std::string()) != "Object")))
       return error("Not JSON data: " +
-                   r.value("subtype", r.at("type").get<std::string>()) +
+                   r.value("className", r.value("subtype", r.at("type").get<std::string>())) +
                    "; return plain data properties instead");
     Json ancestors = Json::array();
     for (const auto &f : frames)
@@ -250,6 +252,11 @@ private:
         if (f.value.is_array() && f.key != std::to_string(f.value.size()))
           return error("Not JSON data: sparse array or extra array property");
         const auto &v = p.at("value");
+        if (v.at("type") == "undefined") {
+          if (f.value.is_array())
+            append(f, nullptr);
+          continue;
+        }
         if (!scalar(v))
           return descend(v);
         append(f, scalar_value(v));

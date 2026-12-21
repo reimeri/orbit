@@ -449,7 +449,12 @@ async fn native_browser_main_world_evaluation() -> Result<()> {
     act(&tab, json!({"action":"navigate","url":url})).await?;
     act(&tab, json!({"action":"wait","role":"button","name":"Run"})).await?;
     let eval = |s: &str| json!({"action":"evaluate","expression":s});
-    let v=act(&tab,eval("new Promise(resolve=>queueMicrotask(()=>{run.click(); resolve({name:appFixture.name, data:[document.title, runs, null, false]})}))")).await?.0;
+    for expression in ["run.click()", "Promise.resolve(undefined)"] {
+        let v = act(&tab, eval(expression)).await?.0;
+        assert_eq!(v["value_type"], "undefined");
+        assert!(v.get("value").is_none());
+    }
+    let v = act(&tab, eval("new Promise(resolve=>queueMicrotask(()=>resolve({name:appFixture.name, missing:undefined, data:[document.title, runs, undefined, false]})))")).await?.0;
     assert_eq!(v["url"], url);
     assert_eq!(
         v["value"],
@@ -481,8 +486,8 @@ async fn native_browser_main_world_evaluation() -> Result<()> {
     for expression in [
         "({nested: document.body})",
         "(()=>{const a={};a.self=a;return a})()",
-        "[undefined]",
-        "({answer: undefined})",
+        "[,undefined]",
+        "({get answer(){return undefined}})",
         "new Number(42)",
         "({'\\uD800':'first','\\uD801':'second'})",
     ] {

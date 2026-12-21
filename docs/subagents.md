@@ -29,23 +29,38 @@ children have shell tools, `view_image`,
 and live web search (`web__run`), but cannot generate images. Children use
 their own web conversation identity and profile model; pass source URLs, not
 conversation-scoped web reference IDs, between agents.
-Delegation tools return JSON text unless an output
-budget requires a complete-file reference.
+Delegation calls resolve to native JavaScript objects or arrays. Use their
+fields directly, without `JSON.parse`.
 
 ```ts
+type Status = "running" | "completed" | "failed" | "cancelled" | "interrupted";
+type RunInfo = {
+  run_id: string, session_id: string, parent_id: string, request_id: string,
+  profile: "review" | "explore", title: string, status: Status,
+  configuration: { model: string, effort: string, fast: boolean },
+  assignment: number, started: number, finished: number | null,
+  notified: boolean, attention_acknowledged: boolean
+}
+
 spawn_subagent({
   type: "review" | "explore",
   task: string,
   title?: string,
   session_id?: string
-}): Promise<string>
+}): Promise<RunInfo>
 
 wait_subagent({
   run_ids: string[],
   timeout_ms?: number
-}): Promise<string>
+}): Promise<{
+  runs: Array<{
+    run_id: string, session_id: string, status: Status,
+    final_response?: string, error?: string | null
+  }>,
+  output_file?: string, output_bytes?: number, output_reason?: "budget", notice?: string
+}>
 
-list_subagents({}): Promise<string>
+list_subagents({}): Promise<RunInfo[]>
 ```
 
 `spawn_subagent` durably accepts the task before scheduling it and returns a
@@ -83,8 +98,11 @@ timeout. It returns the status of each requested run and terminal results:
 ```
 
 - Default timeout: 10,000 ms; capped at 300,000 ms. Zero polls immediately.
-- Large results use [private output files](code-mode.md#output-and-cancellation),
-  not truncated JSON.
+- Large results keep IDs and statuses in `runs`. The complete JSON, including
+  final responses and errors, is preserved in a [private output file](code-mode.md#output-and-cancellation).
+  Check `output_file` and `output_bytes` before accessing `final_response`.
+  The `notice` includes a partial preview only. Use e.g.
+  `jq -r '.runs[0].final_response' FILE | sed -n '1,30p'` to inspect a section.
 - Results can be retrieved repeatedly, including after continuing the same child
   or restarting Orbit. Waits identify assignments by run ID, not by the latest
   activity in a session.
@@ -103,14 +121,15 @@ and lifecycle status. It does not return final answers or full transcripts.
 Example:
 
 ```js
-const explore = JSON.parse(await tools.spawn_subagent({
+const explore = await tools.spawn_subagent({
   type: "explore",
   title: "Trace login refresh",
   task: "Read-only: trace refresh-token persistence. Identify relevant paths and failure handling. Do not change files."
-}));
+});
 text(explore);
 // Do independent main-agent work here, or in another cell.
-text(await tools.wait_subagent({run_ids: [explore.run_id]}));
+const result = await tools.wait_subagent({run_ids: [explore.run_id]});
+text(result.notice ?? result.runs[0]);
 ```
 
 ## Completion, Stop and restart

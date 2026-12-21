@@ -47,7 +47,7 @@ const DESCRIPTION: &str = r#"Run JavaScript tool calls in a fresh async QuickJS 
 Only emitted output is returned. Await tool calls; unawaited work ends with the cell. Independent calls can use Promise.all.
 Optional first line: // @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}
 Shell max_output_tokens limits what exec_command or write_stdin returns to JavaScript; @exec max_output_tokens separately limits what the cell emits inline. Raise both for larger inline shell output.
-Oversized text is saved in full under /tmp with its path and byte size. Read or search that file with exec_command; wait does not replay it.
+Saved output: previews are partial; read selected lines or search the complete file under /tmp. Shell output_file, output_bytes and output_reason identify spills. For non_utf8 inspect raw bytes or decode explicitly; raising the budget will not help. wait does not replay output.
 Shell calls resolve with output and exit_code (even nonzero) or a running session_id. Poll with write_stdin; use wait for a running cell_id.
 Globals:
 - text(value): emit text or JSON.

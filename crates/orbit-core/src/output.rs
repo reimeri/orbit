@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use serde::Serialize;
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
@@ -62,10 +63,83 @@ pub(crate) fn redact_prefix(
     bytes.drain(..at);
 }
 
+const PREVIEW_BYTES: usize = 2048;
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    Budget,
+    NonUtf8,
+    Spooled,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SavedOutput {
+    output_file: PathBuf,
+    output_bytes: u64,
+    output_reason: Reason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invalid_utf8_offset: Option<u64>,
+}
+
+impl SavedOutput {
+    pub(crate) fn save(bytes: &[u8]) -> Result<Self> {
+        let mut spill = Spill::new()?;
+        spill.file.write_all(bytes)?;
+        spill.stats.bytes = bytes.len() as u64;
+        spill.stats.invalid_utf8_offset = std::str::from_utf8(bytes)
+            .err()
+            .map(|error| error.valid_up_to() as u64);
+        Ok(spill.metadata(Reason::Budget))
+    }
+
+    pub(crate) fn notice(&self, prefix: &[u8], characters: usize) -> String {
+        let reason = match self.output_reason {
+            Reason::NonUtf8 => format!(
+                "Invalid UTF-8 at byte offset {} (zero-based). Increasing the budget won't help. Inspect bytes with od -Ax -tx1 or decode explicitly.",
+                self.invalid_utf8_offset.expect("invalid UTF-8 offset")
+            ),
+            Reason::Budget => "Inline output budget exceeded. Read selected lines with sed -n or search with rg instead of printing the whole file.".into(),
+            Reason::Spooled => "Output streamed to disk. Read selected lines with sed -n or search with rg instead of printing the whole file.".into(),
+        };
+        let mut notice = format!(
+            "{reason}\nOutput saved in full ({} bytes).\nPath: {}",
+            self.output_bytes,
+            self.output_file.display()
+        );
+        let prefix = &prefix[..prefix.len().min(PREVIEW_BYTES)];
+        let valid = prefix
+            .utf8_chunks()
+            .next()
+            .map_or("", |chunk| chunk.valid());
+        let preview: String = valid.chars().take(characters).collect();
+        if !preview.is_empty() && !preview.contains('\0') {
+            notice.push_str(
+                "\nPartial preview from the start only (full output at the path above):\n",
+            );
+            notice.push_str(&preview);
+        }
+        notice
+    }
+}
+
+pub(crate) struct Prepared {
+    pub text: String,
+    pub saved: Option<SavedOutput>,
+}
+
+#[derive(Default)]
+struct SpillStats {
+    bytes: u64,
+    checked: u64,
+    invalid_utf8_offset: Option<u64>,
+    prefix: Vec<u8>,
+}
+
 struct Spill {
     file: File,
     path: PathBuf,
-    bytes: u64,
+    stats: SpillStats,
 }
 impl Spill {
     fn new() -> Result<Self> {
@@ -79,15 +153,55 @@ impl Spill {
         Ok(Self {
             file,
             path,
-            bytes: 0,
+            stats: SpillStats::default(),
         })
     }
-    fn notice(&self) -> String {
-        format!(
-            "Output saved in full to a temporary file ({} bytes).\nPath: {}\nRead or search this file with shell commands to retrieve the content you need.",
-            self.bytes,
-            self.path.display()
-        )
+
+    fn metadata(&self, reason: Reason) -> SavedOutput {
+        SavedOutput {
+            output_file: self.path.clone(),
+            output_bytes: self.stats.bytes,
+            output_reason: if self.stats.invalid_utf8_offset.is_some() {
+                Reason::NonUtf8
+            } else {
+                reason
+            },
+            invalid_utf8_offset: self.stats.invalid_utf8_offset,
+        }
+    }
+
+    fn write(&mut self, pending: &mut Vec<u8>, finished: bool) -> Result<()> {
+        let stats = &mut self.stats;
+        let mut end = pending.len();
+        if stats.invalid_utf8_offset.is_none() {
+            let from = (stats.checked - stats.bytes) as usize;
+            if let Err(error) = std::str::from_utf8(&pending[from..]) {
+                let offset = from + error.valid_up_to();
+                if !finished && error.error_len().is_none() {
+                    end = offset;
+                } else {
+                    stats.invalid_utf8_offset = Some(stats.bytes + offset as u64);
+                }
+            }
+            stats.checked = stats.bytes + end as u64;
+        }
+        let mut written = 0;
+        let result = (|| -> io::Result<()> {
+            while written < end {
+                match self.file.write(&pending[written..end]) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => written += n,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        })();
+        let preview = written.min(PREVIEW_BYTES - stats.prefix.len());
+        stats.prefix.extend_from_slice(&pending[..preview]);
+        stats.bytes += written as u64;
+        pending.drain(..written);
+        result.with_context(|| format!("Could not save complete output to {}", self.path.display()))
     }
 }
 
@@ -103,7 +217,7 @@ impl OutputBuffer {
     }
 
     pub(crate) fn byte_len(&self) -> u64 {
-        self.spill.as_ref().map_or(0, |spill| spill.bytes) + self.pending.len() as u64
+        self.spill.as_ref().map_or(0, |spill| spill.stats.bytes) + self.pending.len() as u64
     }
 
     pub(crate) fn would_spill(&self, incoming: usize, memory_limit: usize) -> bool {
@@ -113,44 +227,34 @@ impl OutputBuffer {
     pub(crate) fn append(&mut self, bytes: &[u8], memory_limit: usize) {
         let flush = self.would_spill(bytes.len(), memory_limit);
         self.pending.extend_from_slice(bytes);
-        if flush && self.flush().is_err() {
+        if flush && self.flush(false).is_err() {
             self.spill_failed = true;
         }
     }
 
-    fn flush(&mut self) -> Result<()> {
+    fn flush(&mut self, finished: bool) -> Result<()> {
         if self.spill.is_none() {
             self.spill = Some(Spill::new()?);
         }
-        let spill = self.spill.as_mut().expect("created spill file");
-        let mut written = 0;
-        let result = (|| -> io::Result<()> {
-            while written < self.pending.len() {
-                match spill.file.write(&self.pending[written..]) {
-                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                    Ok(n) => {
-                        written += n;
-                        spill.bytes += n as u64;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok(())
-        })();
-        self.pending.drain(..written);
-        result.with_context(|| {
-            format!("Could not save complete output to {}", spill.path.display())
-        })?;
+        self.spill
+            .as_mut()
+            .expect("created spill file")
+            .write(&mut self.pending, finished)?;
         self.spill_failed = false;
         Ok(())
     }
 
     pub(crate) fn finish_diagnostic(mut self) -> String {
-        match self.read(0) {
-            Ok(notice) => notice,
+        match self.read(0, true) {
+            Ok(result) => result.text,
             Err(error) => {
-                let prefix = self.spill.as_ref().map(Spill::notice);
+                let prefix = self.spill.as_ref().map(|spill| {
+                    format!(
+                        "Saved prefix ({} bytes): {}",
+                        spill.stats.bytes,
+                        spill.path.display()
+                    )
+                });
                 format!(
                     "Could not finish saving diagnostics: {error:#}. {}Remaining bytes:\n{}",
                     prefix.map(|p| p + "\n").unwrap_or_default(),
@@ -159,25 +263,47 @@ impl OutputBuffer {
             }
         }
     }
-    pub(crate) fn read(&mut self, characters: usize) -> Result<String> {
-        let result = self.prepare_read(characters)?;
-        *self = Self::default();
+    pub(crate) fn read(&mut self, characters: usize, finished: bool) -> Result<Prepared> {
+        let result = self.prepare(characters, finished)?;
+        if result.saved.is_none() {
+            self.pending.drain(..result.text.len());
+        }
+        self.spill = None;
         Ok(result)
     }
+
     pub(crate) fn prepare_read(&mut self, characters: usize) -> Result<String> {
-        let inline = if self.spill.is_some() || self.spill_failed {
-            None
-        } else {
-            std::str::from_utf8(&self.pending)
-                .ok()
-                .filter(|text| text.chars().count() <= characters)
-        };
-        Ok(match inline {
-            Some(text) => text.to_owned(),
-            None => {
-                self.flush().context("Output is retained for retry. Check /tmp disk space and permissions, then poll again; do not rerun the command")?;
-                self.spill.as_ref().expect("flushed spill file").notice()
+        Ok(self.prepare(characters, true)?.text)
+    }
+
+    fn prepare(&mut self, characters: usize, finished: bool) -> Result<Prepared> {
+        if self.spill.is_none() && !self.spill_failed {
+            let text = match std::str::from_utf8(&self.pending) {
+                Err(error) if !finished && error.error_len().is_none() => {
+                    std::str::from_utf8(&self.pending[..error.valid_up_to()])
+                }
+                other => other,
+            };
+            if let Ok(text) = text
+                && text.chars().count() <= characters
+            {
+                return Ok(Prepared {
+                    text: text.to_owned(),
+                    saved: None,
+                });
             }
+        }
+        let reason = if self.spill.is_some() {
+            Reason::Spooled
+        } else {
+            Reason::Budget
+        };
+        self.flush(finished).context("Output is retained for retry. Check /tmp disk space and permissions, then poll again; do not rerun the command")?;
+        let spill = self.spill.as_ref().expect("flushed spill file");
+        let saved = spill.metadata(reason);
+        Ok(Prepared {
+            text: saved.notice(&spill.stats.prefix, characters),
+            saved: Some(saved),
         })
     }
 }
@@ -193,24 +319,8 @@ pub(crate) fn preserve_bytes(bytes: &[u8], characters: usize) -> String {
     {
         return text.to_owned();
     }
-    let saved = (|| -> Result<String> {
-        let mut spill = Spill::new()?;
-        let mut written = 0;
-        while written < bytes.len() {
-            match spill.file.write(&bytes[written..]) {
-                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
-                Ok(n) => {
-                    written += n;
-                    spill.bytes += n as u64;
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(spill.notice())
-    })();
-    match saved {
-        Ok(result) => result,
+    match SavedOutput::save(bytes) {
+        Ok(saved) => saved.notice(&[], 0),
         Err(error) => {
             let complete = match std::str::from_utf8(bytes) {
                 Ok(text) => text.to_owned(),
@@ -274,17 +384,44 @@ mod tests {
         for chunk in bytes.chunks(193) {
             buffer.append(chunk, 256);
         }
-        let notice = buffer.read(usize::MAX).unwrap();
+        let notice = buffer.read(usize::MAX, true).unwrap().text;
         assert_eq!(saved_output(&notice), bytes);
         buffer.append(b"new bytes", 1024);
-        assert_eq!(buffer.read(100).unwrap(), "new bytes");
-        assert_eq!(buffer.read(0).unwrap(), "");
+        assert_eq!(buffer.read(100, true).unwrap().text, "new bytes");
+        assert_eq!(buffer.read(0, true).unwrap().text, "");
         drop(buffer);
         assert_eq!(saved_output(&notice), bytes);
+    }
 
-        let mut binary = OutputBuffer::default();
-        binary.append(b"before\xffafter", 1024);
-        assert_eq!(saved_output(&binary.read(100).unwrap()), b"before\xffafter");
+    #[test]
+    fn streaming_utf8_across_flushes_keeps_offsets_and_preview_boundaries() {
+        let mut buffer = OutputBuffer::default();
+        for part in [b"start\xe7".as_slice(), b"\x95", b"\x8c-end"] {
+            buffer.append(part, 0);
+        }
+        let result = buffer.read(6, true).unwrap();
+        let saved = serde_json::to_value(result.saved).unwrap();
+        assert_eq!(saved["output_reason"], "spooled");
+        assert!(saved.get("invalid_utf8_offset").is_none());
+        assert!(result.text.contains("start界"));
+        assert!(!result.text.contains("-end"));
+        assert_eq!(saved_output(&result.text), "start界-end".as_bytes());
+
+        buffer.append(b"previous\xe7", 0);
+        let poll = buffer.read(4, false).unwrap();
+        assert_eq!(saved_output(&poll.text), b"previous");
+        buffer.append(b"\x95", 32);
+        assert!(buffer.read(4, false).unwrap().text.is_empty());
+        buffer.append(b"\x8c", 32);
+        assert_eq!(buffer.read(4, true).unwrap().text, "界");
+
+        buffer.append("λ-data".as_bytes(), 0);
+        buffer.append(b"x\xffafter", 0);
+        let result = buffer.read(100, true).unwrap();
+        let saved = serde_json::to_value(result.saved).unwrap();
+        assert_eq!(saved["output_reason"], "non_utf8");
+        assert_eq!(saved["invalid_utf8_offset"], 8);
+        assert_eq!(saved_output(&result.text), b"\xce\xbb-datax\xffafter");
     }
 
     #[test]
@@ -293,15 +430,18 @@ mod tests {
             spill: Some(Spill {
                 file: OpenOptions::new().write(true).open("/dev/full").unwrap(),
                 path: PathBuf::from("/dev/full"),
-                bytes: 0,
+                stats: SpillStats::default(),
             }),
             ..Default::default()
         };
         buffer.append(b"before", 0);
         buffer.append(b"\xffafter", 0);
-        assert!(buffer.read(100).is_err());
+        assert!(buffer.read(100, true).is_err());
         buffer.spill = Some(Spill::new().unwrap());
-        assert_eq!(saved_output(&buffer.read(100).unwrap()), b"before\xffafter");
-        assert_eq!(buffer.read(100).unwrap(), "");
+        assert_eq!(
+            saved_output(&buffer.read(100, true).unwrap().text),
+            b"before\xffafter"
+        );
+        assert_eq!(buffer.read(100, true).unwrap().text, "");
     }
 }

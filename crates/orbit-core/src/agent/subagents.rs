@@ -146,6 +146,26 @@ struct Wait {
     run_ids: Vec<String>,
     timeout_ms: Option<u64>,
 }
+fn wait_output(mut runs: Vec<Value>) -> Result<String> {
+    let full = serde_json::to_string(&json!({"runs":runs}))?;
+    let budget = crate::output::character_budget(crate::output::DEFAULT_OUTPUT_TOKENS);
+    if full.chars().count() <= budget {
+        return Ok(full);
+    }
+    let saved = crate::output::SavedOutput::save(full.as_bytes()).context(
+        "Could not save large subagent results. Results are retained; check /tmp and retry wait_subagent with the same run IDs",
+    )?;
+    for run in &mut runs {
+        let fields = run.as_object_mut().expect("run result");
+        fields.remove("final_response");
+        fields.remove("error");
+    }
+    let mut result = serde_json::to_value(&saved)?;
+    result["runs"] = Value::Array(runs);
+    result["notice"] = json!(saved.notice(full.as_bytes(), budget));
+    Ok(serde_json::to_string(&result)?)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct List {}
@@ -618,7 +638,7 @@ impl Harness {
                             results.push(json!({"run_id":run.run_id,"session_id":run.session_id,"status":run.status}));
                         }
                     }
-                    return Ok(crate::output::preserve_default(&serde_json::to_string(&json!({"runs":results}))?));
+                    return wait_output(results);
                 }
                 tokio::select! { _ = cancel.cancelled() => bail!("Wait cancelled; child assignments are unchanged"), _ = tokio::time::sleep_until(deadline) => {}, result = changes.changed() => { result.context("Harness closed")?; } }
             }
