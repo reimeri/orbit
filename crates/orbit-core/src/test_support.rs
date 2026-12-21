@@ -56,6 +56,24 @@ pub async fn poll_until(mut condition: impl FnMut() -> bool) {
     .expect("condition was not reached");
 }
 
+pub fn start_yielded_command(code: &crate::code_mode::CodeMode, cmd: &str, tty: bool) {
+    let args = serde_json::json!({"cmd":cmd, "login":false, "tty":tty, "yield_time_ms":0});
+    let result = code
+        .exec_output(
+            &format!("text(await tools.exec_command({args}));"),
+            "outer",
+            &crate::CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(!result.failed, "{}", result.summary());
+    let Some(crate::media::Part::InputText { text }) = result.parts.last() else {
+        panic!()
+    };
+    let command: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert!(command["session_id"].is_i64());
+    assert!(command.get("exit_code").is_none());
+}
+
 pub fn fifo(path: &std::path::Path) {
     nix::unistd::mkfifo(
         path,

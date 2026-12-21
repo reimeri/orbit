@@ -1463,13 +1463,13 @@ async fn panel_stop_shell_poll_then_yielded_command_preserves_output_and_sibling
         "outer",
         r#"
 const cmd = await tools.exec_command({cmd:"cat go >/dev/null; printf 'unread bytes'; printf x >ready; cat hold >/dev/null",login:false,yield_time_ms:0});
-const id = Number(cmd.match(/session ID (\d+)/)[1]);
+const id = cmd.session_id;
 const [poll,sibling] = await Promise.allSettled([
     tools.write_stdin({session_id:id, yield_time_ms:300000}),
     tools.exec_command({cmd:"cat release >/dev/null; printf 'sibling finished'",login:false,yield_time_ms:300000})
 ]);
-text(String(poll.reason)); text(sibling.value);
-text(await tools.write_stdin({session_id:id,yield_time_ms:300000}));
+text(String(poll.reason)); text(sibling.value.output);
+text((await tools.write_stdin({session_id:id,yield_time_ms:300000})).output);
 "#,
     );
     stream.reply.send(done(0, &outer)).unwrap();

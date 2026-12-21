@@ -12,6 +12,7 @@ use std::{
 #[derive(Clone, Copy)]
 pub(super) struct Capabilities {
     pub browser: bool,
+    pub editing: bool,
     pub delegation: bool,
     pub web: bool,
     pub questionnaires: bool,
@@ -22,6 +23,7 @@ impl Capabilities {
     pub fn conversation(child: bool) -> Self {
         Self {
             browser: !child,
+            editing: !child,
             delegation: !child,
             web: true,
             questionnaires: !child,
@@ -95,6 +97,15 @@ fn cached_shell_description(workspace: &Path) -> String {
 }
 
 pub(super) fn definitions(capabilities: Capabilities, workspace: &Path) -> Vec<Tool> {
+    let command_result = json!({"type":"object","properties":{
+        "chunk_id":{"type":"string"},
+        "wall_time_seconds":{"type":"number"},
+        "exit_code":{"type":"integer"},
+        "session_id":{"type":"integer"},
+        "original_token_count":{"type":"integer"},
+        "output":{"type":"string"},
+        "notice":{"type":"string"}
+    },"required":["output","wall_time_seconds","chunk_id","original_token_count"],"additionalProperties":false});
     let mut tools = vec![
         Tool {
             name: "exec_command",
@@ -109,7 +120,7 @@ pub(super) fn definitions(capabilities: Capabilities, workspace: &Path) -> Vec<T
                 "max_output_tokens":{"type":"integer","description":"Inline output token budget."},
                 "timeout_ms":{"type":"integer","description":"Command timeout in milliseconds."}
             },"required":["cmd"],"additionalProperties":false}),
-            output_schema: json!({"type":"string"}),
+            output_schema: command_result.clone(),
         },
         Tool {
             name: "write_stdin",
@@ -120,9 +131,17 @@ pub(super) fn definitions(capabilities: Capabilities, workspace: &Path) -> Vec<T
                 "yield_time_ms":{"type":"integer","description":"Wait before returning; default 250 ms."},
                 "max_output_tokens":{"type":"integer","description":"Inline output token budget."}
             },"required":["session_id"],"additionalProperties":false}),
-            output_schema: json!({"type":"string"}),
+            output_schema: command_result,
         },
     ];
+    if capabilities.editing {
+        tools.push(Tool {
+            name: "apply_patch",
+            description: "Edit workspace files directly, not via exec_command. Pass one patch string from *** Begin Patch to *** End Patch. Use *** Add File: path (+ lines), *** Delete File: path, or *** Update File: path (optional *** Move to: path, then @@ hunks with space context, - removals and + additions). Rejects on failure.".into(),
+            input_schema: json!({"type":"string"}),
+            output_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+        });
+    }
     if capabilities.browser {
         tools.push(Tool {
             name: "browser",

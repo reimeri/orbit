@@ -398,6 +398,7 @@ impl Harness {
                         },
                     ) as crate::code_mode::Delegation
                 }),
+                session.child.is_none(),
             )
             .with_images(images)
             .with_web(web)

@@ -10,7 +10,7 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
   - Light on system resources
 - Very light base system instructions (~50 tokens)
 - Code mode with essential tools
-  - Shell
+  - [Shell and file editing](docs/code-mode.md)
   - [Async questionnaires](docs/questionnaires.md)
   - Image viewing and generation
   - Web search

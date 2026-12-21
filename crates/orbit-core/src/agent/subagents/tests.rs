@@ -327,6 +327,7 @@ async fn both_child_profiles_have_web_search_and_workspace_skill_metadata() {
                 "list_subagents",
                 "ask_user_async",
                 "browser",
+                "apply_patch",
                 "image_gen__imagegen",
             ],
         )
@@ -431,6 +432,7 @@ async fn parallel_children_isolate_context_wake_parent_and_resume_with_stable_re
         &main.body,
         &[
             "exec_command",
+            "apply_patch",
             "ask_user_async",
             "spawn_subagent",
             "wait_subagent",
@@ -786,15 +788,15 @@ async fn project_deletion_is_atomic_includes_children_and_preserves_other_projec
     assert!(!background.is_executing());
     crate::test_support::fifo(&checkout.join("release-shell"));
     let execution = background.clone();
-    let output = tokio::task::spawn_blocking(move || execution.code.exec(
-        r#"text(await tools.exec_command({cmd:"cat release-shell >/dev/null; printf done", login:false, yield_time_ms:0}));"#,
-        "background-shell", &CancellationToken::new()
-    )).await.unwrap().unwrap();
-    assert!(output.contains("Script completed"), "{output}");
-    assert!(
-        output.contains("Process running with session ID"),
-        "{output}"
-    );
+    tokio::task::spawn_blocking(move || {
+        crate::test_support::start_yielded_command(
+            &execution.code,
+            "cat release-shell >/dev/null; printf done",
+            false,
+        );
+    })
+    .await
+    .unwrap();
     assert!(!background.is_running());
     assert!(background.is_executing());
     assert!(f.h.remove_project(&project, &catalog).is_err());

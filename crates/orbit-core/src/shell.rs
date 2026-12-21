@@ -10,8 +10,9 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicI32, AtomicUsize, Ordering},
@@ -23,6 +24,12 @@ use tokio_util::sync::CancellationToken;
 
 const BUFFER_LIMIT: usize = 1024 * 1024;
 const SESSION_LIMIT: usize = 64;
+fn exit_code(status: ExitStatus) -> i32 {
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().expect("terminated by signal"))
+}
+
 fn exec_yield() -> u64 {
     10_000
 }
@@ -62,15 +69,41 @@ pub enum CommandStatus {
 }
 pub type CommandObserver = Arc<dyn Fn(CommandStatus) -> Result<()> + Send + Sync>;
 
+#[derive(Serialize)]
 pub struct CommandOutput {
-    pub text: String,
+    pub chunk_id: String,
+    pub wall_time_seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<i32>,
+    pub original_token_count: u64,
+    pub output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    #[serde(skip)]
     pub failed: bool,
+}
+
+impl std::fmt::Display for CommandOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "Wall time: {:.3} seconds", self.wall_time_seconds)?;
+        if let Some(id) = self.session_id {
+            writeln!(f, "Process running with session ID {id}")?;
+        } else if let Some(code) = self.exit_code {
+            writeln!(f, "Process exited with code {code}")?;
+        }
+        if let Some(notice) = &self.notice {
+            writeln!(f, "{notice}")?;
+        }
+        write!(f, "Output:\n{}", self.output)
+    }
 }
 
 #[derive(Default)]
 struct Output {
     buffer: OutputBuffer,
-    exit: Option<(String, bool)>,
+    exit: Option<std::io::Result<i32>>,
     stopped: bool,
     readers: usize,
 }
@@ -89,7 +122,6 @@ struct Process {
     stdin: Option<tokio::sync::Mutex<Weak<Async<FileDescriptor>>>>,
     runtime: tokio::runtime::Handle,
     pid: u32,
-    started: Instant,
 }
 impl Process {
     fn is_running(&self) -> bool {
@@ -122,7 +154,8 @@ impl Process {
         tokens: usize,
         cancel: &CancellationToken,
         read: Read<'_>,
-    ) -> Result<(CommandOutput, bool)> {
+    ) -> Result<CommandOutput> {
+        let started = Instant::now();
         self.runtime.block_on(async {
             let deadline = tokio::time::sleep(Duration::from_millis(wait.min(300_000)));
             if let Read::Start(panel_stop) = read {
@@ -149,42 +182,35 @@ impl Process {
             );
         }
         let complete = output.complete();
-        let exit = output.exit.clone();
-        let stopped = output.stopped;
+        let original_token_count = output.buffer.byte_len().div_ceil(4);
         let body = output
             .buffer
             .read(character_budget(tokens))
             .with_context(|| {
                 format!("Could not return command output. Retry write_stdin with session_id {id}")
             })?;
-        drop(output);
-        let status = if complete {
-            format!(
-                "Process exited with code {}",
-                exit.as_ref().expect("complete process").0
-            )
-        } else {
-            format!("Process running with session ID {id}")
+        let exit_code = output
+            .exit
+            .as_ref()
+            .and_then(|exit| exit.as_ref().ok())
+            .copied();
+        let notice = match &output.exit {
+            Some(Err(error)) => Some(format!("Could not determine command exit status: {error}")),
+            Some(_) if output.stopped => Some("Command stopped. Side effects already performed are not undone.".into()),
+            None if output.stopped => Some("Stop requested. Poll this session for remaining output.".into()),
+            None if matches!(read, Read::Poll) && body.is_empty() => Some("No new output. Do independent work before polling again. If you only need the exit result, set yield_time_ms to 300000 on both write_stdin and the enclosing @exec cell; the wait returns early on exit. Use shorter polls for intermediate output.".into()),
+            _ => None,
         };
-        let hint = if stopped && !complete {
-            "\nStop requested. Poll this session for remaining output."
-        } else if stopped {
-            "\nCommand stopped. Side effects already performed are not undone."
-        } else if matches!(read, Read::Poll) && !complete && body.is_empty() {
-            "\nNo new output. Do independent work before polling again. If you only need the exit result, set yield_time_ms to 300000 on both write_stdin and the enclosing @exec cell; the wait returns early on exit. Use shorter polls for intermediate output."
-        } else {
-            ""
-        };
-        Ok((
-            CommandOutput {
-                text: format!(
-                    "Wall time: {:.3} seconds\n{status}{hint}\nOutput:\n{body}",
-                    self.started.elapsed().as_secs_f64()
-                ),
-                failed: complete && (stopped || exit.as_ref().is_some_and(|(_, failed)| *failed)),
-            },
-            complete,
-        ))
+        Ok(CommandOutput {
+            chunk_id: crate::store::id(),
+            wall_time_seconds: started.elapsed().as_secs_f64(),
+            exit_code,
+            session_id: (!complete).then_some(id),
+            original_token_count,
+            output: body,
+            notice,
+            failed: complete && (output.stopped || exit_code != Some(0)),
+        })
     }
 }
 type SharedOutput = Arc<(Mutex<Output>, tokio::sync::Notify)>;
@@ -377,10 +403,18 @@ impl Shell {
             let runtime = self.runtime.clone();
             thread::spawn(move || {
                 runtime.block_on(wait_for_readers(&state));
-                let status = child
-                    .wait()
-                    .map(|s| (s.exit_code().to_string(), !s.success()))
-                    .unwrap_or_else(|e| (format!("unknown ({e})"), true));
+                let status = rustix::io::retry_on_intr(|| {
+                    rustix::process::waitpid(
+                        rustix::process::Pid::from_raw(pid as i32),
+                        rustix::process::WaitOptions::empty(),
+                    )
+                })
+                .map(|result| {
+                    let (_, status) = result.expect("blocking waitpid");
+                    exit_code(ExitStatus::from_raw(status.as_raw()))
+                })
+                .map_err(std::io::Error::from);
+                drop(child);
                 drop(pair.master);
                 state.0.lock().expect("output lock").exit = Some(status);
                 state.1.notify_waiters();
@@ -390,7 +424,6 @@ impl Shell {
                 stdin: Some(tokio::sync::Mutex::new(Arc::downgrade(&pty))),
                 runtime: self.runtime.clone(),
                 pid,
-                started: Instant::now(),
             })
         } else {
             let _runtime = self.runtime.enter();
@@ -415,18 +448,7 @@ impl Shell {
             let state = output.clone();
             self.runtime.spawn(async move {
                 wait_for_readers(&state).await;
-                let status = child
-                    .wait()
-                    .await
-                    .map(|s| {
-                        (
-                            s.code()
-                                .map(|c| c.to_string())
-                                .unwrap_or_else(|| "signal".into()),
-                            !s.success(),
-                        )
-                    })
-                    .unwrap_or_else(|e| (format!("unknown ({e})"), true));
+                let status = child.wait().await.map(exit_code);
                 state.0.lock().expect("output lock").exit = Some(status);
                 state.1.notify_waiters();
             });
@@ -435,7 +457,6 @@ impl Shell {
                 stdin: None,
                 runtime: self.runtime.clone(),
                 pid,
-                started: Instant::now(),
             })
         };
         if let Some(timeout) = args.timeout_ms {
@@ -478,7 +499,7 @@ impl Shell {
                     let state = watched.output.0.lock().expect("output lock");
                     if interrupted {
                         CommandStatus::Interrupted
-                    } else if state.stopped || state.exit.as_ref().expect("exited command").1 {
+                    } else if state.stopped || !matches!(state.exit, Some(Ok(0))) {
                         CommandStatus::Failed
                     } else {
                         CommandStatus::Succeeded
@@ -503,12 +524,12 @@ impl Shell {
         if cancelled {
             process.stop();
         }
-        let (output, complete) = result?;
-        if complete {
+        let output = result?;
+        if output.session_id.is_none() {
             self.processes.lock().expect("process lock").remove(&id);
         }
-        if cancelled && (!complete || output.failed) {
-            bail!("Command cancelled. {}", output.text);
+        if cancelled && (output.session_id.is_some() || output.failed) {
+            bail!("Command cancelled. {output}");
         }
         Ok(output)
     }
@@ -550,7 +571,7 @@ impl Shell {
                 Ok(())
             })?;
         }
-        let (output, complete) = process.read(
+        let output = process.read(
             args.session_id,
             args.yield_time_ms,
             args.max_output_tokens
@@ -562,7 +583,7 @@ impl Shell {
                 Read::AfterWrite
             },
         )?;
-        if complete {
+        if output.session_id.is_none() {
             self.processes
                 .lock()
                 .expect("process lock")
@@ -640,14 +661,6 @@ impl Drop for Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn running_id(output: &str) -> i32 {
-        output
-            .lines()
-            .find_map(|line| line.strip_prefix("Process running with session ID "))
-            .expect("running command")
-            .parse()
-            .unwrap()
-    }
     #[test]
     fn rejected_running_checkpoint_does_not_leave_a_handle_or_publish_exit() {
         let shell = Shell::new(std::env::temp_dir());
@@ -694,7 +707,7 @@ mod tests {
                 )),
             )
             .unwrap();
-        let id = running_id(&result.text);
+        let id = result.session_id.unwrap();
         assert_eq!(received.recv().unwrap(), CommandStatus::Running);
         std::fs::write(dir.path().join("release"), "").unwrap();
         assert_eq!(std::fs::read(dir.path().join("emitted")).unwrap(), b"x");
@@ -715,7 +728,7 @@ mod tests {
                 &CancellationToken::new(),
             )
         };
-        assert!(poll().unwrap().text.ends_with("unread"));
+        assert!(poll().unwrap().output.ends_with("unread"));
         assert!(poll().is_err(), "consumed results release their handle");
     }
 
@@ -774,8 +787,9 @@ mod tests {
             )
             .unwrap();
         assert!(!first.failed);
+        assert_eq!(first.original_token_count, text.len().div_ceil(4) as u64);
         assert_eq!(
-            crate::test_support::saved_output(&first.text),
+            crate::test_support::saved_output(&first.output),
             text.as_bytes()
         );
 
@@ -792,7 +806,7 @@ mod tests {
                 &cancel,
             )
             .unwrap();
-        let session_id = running_id(&initial.text);
+        let session_id = initial.session_id.unwrap();
         std::fs::write(dir.path().join("release"), "").unwrap();
         shell.runtime.block_on(shell.settled());
         let result = shell
@@ -809,9 +823,9 @@ mod tests {
         assert!(result.failed);
         assert!(!shell.has_work());
         drop(shell);
-        assert_eq!(crate::test_support::saved_output(&result.text), bytes);
+        assert_eq!(crate::test_support::saved_output(&result.output), bytes);
         assert_eq!(
-            crate::test_support::saved_output(&first.text),
+            crate::test_support::saved_output(&first.output),
             text.as_bytes()
         );
     }
@@ -847,7 +861,7 @@ mod tests {
                 assert!(result.err().unwrap().to_string().contains("before stop"));
             } else {
                 let output = result.unwrap();
-                assert!(output.failed && output.text.contains("before stop"));
+                assert!(output.failed && output.output.contains("before stop"));
             }
             assert!(
                 !shell.has_work(),
@@ -893,12 +907,9 @@ mod tests {
                 &cancel,
             )
             .unwrap();
-        let session_id = running_id(&first.text);
+        let session_id = first.session_id.unwrap();
         assert_eq!(std::fs::read(dir.path().join("ready")).unwrap(), b"x");
-        fn output(text: &str) -> &str {
-            text.split_once("\nOutput:\n").unwrap().1
-        }
-        let mut before = output(&first.text).to_owned();
+        let mut before = first.output;
         let deadline = Instant::now() + Duration::from_secs(5);
         while before.len() < "before".len() {
             assert!(
@@ -917,7 +928,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(!next.failed);
-            before.push_str(output(&next.text));
+            before.push_str(&next.output);
         }
         assert_eq!(before, "before");
         let empty = shell
@@ -931,7 +942,9 @@ mod tests {
                 &cancel,
             )
             .unwrap();
-        assert_eq!(output(&empty.text), "");
+        assert_eq!(empty.output, "");
+        assert_eq!(empty.session_id, Some(session_id));
+        assert!(empty.exit_code.is_none());
 
         std::fs::write(dir.path().join("release"), "").unwrap();
         shell.runtime.block_on(shell.settled());
@@ -947,12 +960,24 @@ mod tests {
             )
             .unwrap();
         assert!(second.failed);
+        assert_eq!(second.exit_code, Some(7));
+        assert!(second.session_id.is_none());
         assert!(!first.failed);
-        assert_eq!(
-            output(&second.text),
-            "after",
-            "the first marker must not replay"
-        );
+        assert_eq!(second.output, "after", "the first marker must not replay");
+    }
+
+    #[test]
+    fn signal_exit_codes_agree_for_pipe_and_pty_commands() {
+        let shell = Shell::new(std::env::temp_dir());
+        for tty in [false, true] {
+            let args = serde_json::from_value(serde_json::json!({
+                "cmd":"kill -KILL $$", "shell":"/bin/sh", "login":false, "tty":tty
+            }))
+            .unwrap();
+            let result = shell.exec(args, &CancellationToken::new()).unwrap();
+            assert_eq!(result.exit_code, Some(137));
+            assert!(result.failed);
+        }
     }
 
     #[test]
@@ -970,7 +995,7 @@ mod tests {
                 &cancel,
             )
             .unwrap();
-        let session_id = running_id(&first.text);
+        let session_id = first.session_id.unwrap();
         let out = shell
             .write(
                 StdinArgs {
@@ -982,7 +1007,7 @@ mod tests {
                 &cancel,
             )
             .unwrap();
-        assert!(out.text.contains("received:asymmetric"));
+        assert!(out.output.contains("received:asymmetric"));
         assert!(!out.failed);
         shell.runtime.block_on(shell.settled());
         assert!(!shell.has_work());

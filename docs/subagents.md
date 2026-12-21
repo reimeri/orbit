@@ -24,7 +24,8 @@ cannot delegate.
 Parent and child conversations have top-level `exec` and `wait` tools. An Astra
 profile set to [Persistent](responses-websocket.md#persistent-mode) also gets
 its own clock and deadline per assignment. Main conversations have
-three additional delegation tools on `tools`; children have shell tools, `view_image`,
+the file editing tool `apply_patch` and three delegation tools on `tools`;
+children have shell tools, `view_image`,
 and live web search (`web__run`), but cannot generate images. Children use
 their own web conversation identity and profile model; pass source URLs, not
 conversation-scoped web reference IDs, between agents.

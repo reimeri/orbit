@@ -102,6 +102,10 @@ impl OutputBuffer {
         self.pending.is_empty() && self.spill.is_none()
     }
 
+    pub(crate) fn byte_len(&self) -> u64 {
+        self.spill.as_ref().map_or(0, |spill| spill.bytes) + self.pending.len() as u64
+    }
+
     pub(crate) fn would_spill(&self, incoming: usize, memory_limit: usize) -> bool {
         !self.spill_failed && self.pending.len() + incoming > memory_limit
     }

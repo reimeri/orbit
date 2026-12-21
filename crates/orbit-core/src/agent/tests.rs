@@ -377,11 +377,11 @@ async fn filing_persists_retries_and_only_accepted_messages_restore() {
 fn start_lingering_command(c: &Conversation) {
     let gate = c.code.shell().cwd().join(format!("hold-{}", c.id));
     crate::test_support::fifo(&gate);
-    let output = c.code.exec(
-        &format!(r#"text(await tools.exec_command({{cmd:"cat hold-{} >/dev/null", login:false, yield_time_ms:0}}));"#, c.id),
-        "outer", &CancellationToken::new(),
-    ).unwrap();
-    assert!(output.contains("Process running with session ID"));
+    crate::test_support::start_yielded_command(
+        &c.code,
+        &format!("cat hold-{} >/dev/null", c.id),
+        false,
+    );
     c.code
         .shell()
         .runtime()
@@ -469,21 +469,10 @@ fn command_status_tracks_yielded_processes_without_polling() {
         let h = Harness::new(store.clone(), vec![]).unwrap();
         let c = h.insert(Session::new(dir.path().into(), &Settings::default()));
         crate::test_support::fifo(&dir.path().join("release"));
-        let args = json!({
-            "cmd": format!("cat release >/dev/null; printf finished; exit {exit}"),
-            "login": false, "tty": tty, "yield_time_ms": 0
-        });
-        let result = c
-            .code
-            .exec(
-                &format!("text(await tools.exec_command({args}));"),
-                "outer",
-                &CancellationToken::new(),
-            )
-            .unwrap();
-        assert!(
-            result.contains("Process running with session ID"),
-            "{result}"
+        crate::test_support::start_yielded_command(
+            &c.code,
+            &format!("cat release >/dev/null; printf finished; exit {exit}"),
+            tty,
         );
         let snapshot = c.snapshot();
         let entry = snapshot

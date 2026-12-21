@@ -2,7 +2,7 @@
 
 Orbit sends `exec` and `wait` as top-level Responses tools.
 [Persistent mode](responses-websocket.md#persistent-mode) also exposes the local
-`clock` namespace. Shell, [browser](browser.md), web, media, questionnaire
+`clock` namespace. Shell, file editing, [browser](browser.md), web, media, questionnaire
 and subagent tools are available on the JavaScript `tools` object.
 
 The [tool catalog](../crates/orbit-core/src/code_mode/catalog.rs) supplies
@@ -27,7 +27,7 @@ const results = await Promise.all([
   tools.exec_command({cmd: "pwd", login: false}),
   tools.exec_command({cmd: "git status --short", login: false})
 ]);
-for (const result of results) text(result);
+for (const result of results) text(result.exit_code === 0 ? result.output : result);
 ```
 
 `wait` is a function tool with `cell_id: string` required and optional
@@ -48,26 +48,71 @@ cells/turns in the current app process, not restarts.
 ## Shell commands
 
 ```ts
+type CommandResult = {
+  chunk_id: string, wall_time_seconds: number,
+  exit_code?: number, session_id?: number,
+  original_token_count: number, output: string, notice?: string
+}
+
 exec_command({
   cmd: string,
   workdir?: string, shell?: string, login?: boolean, tty?: boolean,
   yield_time_ms?: number, max_output_tokens?: number, timeout_ms?: number
-}): Promise<string>
+}): Promise<CommandResult>
 
 write_stdin({
   session_id: number, chars?: string,
   yield_time_ms?: number, max_output_tokens?: number
-}): Promise<string>
+}): Promise<CommandResult>
 ```
 
 Defaults: project working directory, `$SHELL` (or `/bin/sh`), login shell enabled,
-TTY disabled, exec yield 10,000 ms, stdin yield 250 ms. A running command returns
-a numeric session ID; empty `chars` polls it. TTY mode keeps input open and accepts
-control characters such as `\u0003`. Non-TTY commands have closed stdin.
+TTY disabled, exec yield 10,000 ms, stdin yield 250 ms. Each result contains
+only the newly collected stdout and stderr in `output` (or the full-file notice
+described below), without status headers. `chunk_id` identifies this read,
+`wall_time_seconds` measures its wait, and `original_token_count` estimates
+the original output size at four bytes per token. Polling hints, stop notices
+and exit-status errors appear separately in `notice`.
+
+A completed command resolves with `exit_code`, even for nonzero exits.
+Signal termination uses 128 plus the signal number. A running command returns
+a numeric `session_id` instead; empty `chars` polls it. TTY mode keeps input
+open and accepts control characters such as `\u0003`. Non-TTY commands have
+closed stdin.
 An empty poll on a still-running command suggests doing other work first. If only
 the exit result matters, set `yield_time_ms: 300000` on both `write_stdin` and
 the enclosing `@exec` cell. The shell wait returns early on exit, not on new
 output; use shorter polls for prompts or readiness messages.
+
+## Editing files
+
+Main conversations can call `tools.apply_patch(patch: string)` inside `exec`.
+Pass the patch directly, not a JSON wrapper or shell command. Relative paths
+resolve against the workspace. The call resolves to `{}` on success and rejects
+on failure, so an awaited edit can gate subsequent commands.
+
+```js
+await tools.apply_patch(`*** Begin Patch
+*** Update File: src/main.rs
+@@ fn main() {
+-    println!("Hello");
++    println!("Hello, world!");
+*** Add File: notes.txt
++First line
+*** End Patch`);
+text(await tools.exec_command({cmd: "git diff"}));
+```
+
+Use one section per file, with multiple `@@` hunks as needed. Optional text
+on the `@@` line anchors the search; prefix unchanged context lines with a
+space. `*** End of File` matches the final lines. To move a file, put
+`*** Move to: new/path` immediately after its update header. To delete one,
+use `*** Delete File: path`. Add and move destinations must not exist.
+
+Orbit checks the patch and matches all updates before writing. Each new or
+updated file is staged beside its destination before replacement. File operations
+are not a single transaction: if a write fails, check the reported completed
+edits and the workspace before retrying. Stopping a cell does not undo writes.
 
 ## Working within runtime limits
 
@@ -173,3 +218,8 @@ The top-level grammar/schema and execution semantics were checked against the
 
 The generated exec catalog follows Codex's code-mode-only description assembly,
 checked at revision `b1573f102413e96a6481087922bf425231222dee`.
+
+Nested shell results and patch calls were checked against Codex revision
+`223c75678f8ea16b2d6ddb52bdfb7aa19f4f8e1d` (`codex-rs/core/src/tools/context.rs`,
+`codex-rs/core/tests/suite/code_mode.rs` and `codex-rs/apply-patch`). Orbit uses
+its own file editor and preserves oversized shell output rather than truncating it.

@@ -35,7 +35,7 @@
         });
         if (hasError) throw firstError;
     };
-    const deliver = (id, output, failed, structured) => { const p = lookup(id); if (!p) return; forget(id); failed ? p.reject(new Error(output)) : p.resolve(structured ? decode(output) : output); };
+    const deliver = (id, output, failed) => { const p = lookup(id); if (!p) return; forget(id); failed ? p.reject(new Error(output)) : p.resolve(p.structured ? decode(output) : output); };
     const mediaUrl = (value, kind) => {
         if (typeof value === 'string') return value;
         if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError(`${kind} expects a data URL, ${kind}_url object, or ${kind} content block`);
@@ -85,11 +85,13 @@
         return value;
     };
     globalThis.ALL_TOOLS = deepFreeze(decode(__tools));
-    globalThis.tools = Object.freeze(Object.fromEntries(ALL_TOOLS.map(({name}) => [name, args => new Promise((resolve, reject) => {
-        const encoded = encode(args ?? {});
+    globalThis.tools = Object.freeze(Object.fromEntries(ALL_TOOLS.map(({name, input_schema, output_schema}) => [name, args => new Promise((resolve, reject) => {
+        const freeform = input_schema.type === 'string';
+        if (freeform && typeof args !== 'string') throw new TypeError(`${name} expects a string`);
+        const encoded = freeform ? args : encode(args ?? {});
         if (encoded === undefined) throw new TypeError('Tool arguments must be JSON-serializable');
         const id = __call(name, encoded);
-        remember(id, {resolve, reject});
+        remember(id, {resolve, reject, structured: output_schema.type !== 'string'});
     })])));
     return {nextTimer, tick, deliver};
 })();

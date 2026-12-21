@@ -24,6 +24,7 @@ const WORKER_LIMIT: u32 = 64;
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 pub const GRAMMAR: &str = "\nstart: pragma_source | plain_source\npragma_source: PRAGMA_LINE NEWLINE SOURCE\nplain_source: SOURCE\n\nPRAGMA_LINE: /[ \\t]*\\/\\/ @exec:[^\\r\\n]*/\nNEWLINE: /\\r?\\n/\nSOURCE: /[\\s\\S]+/\n";
+mod apply_patch;
 mod catalog;
 mod live;
 pub(crate) use live::Calls;
@@ -47,7 +48,7 @@ Only emitted output is returned. Await tool calls; unawaited work ends with the 
 Optional first line: // @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}
 Shell max_output_tokens limits what exec_command or write_stdin returns to JavaScript; @exec max_output_tokens separately limits what the cell emits inline. Raise both for larger inline shell output.
 Oversized text is saved in full under /tmp with its path and byte size. Read or search that file with exec_command; wait does not replay it.
-For new output, use wait with a running cell_id or write_stdin with a running shell session_id.
+Shell calls resolve with output and exit_code (even nonzero) or a running session_id. Poll with write_stdin; use wait for a running cell_id.
 Globals:
 - text(value): emit text or JSON.
 - image(value), audio(value): emit a base64 data URL, URL object or MCP media block. For local audio on audio-capable models use audio({path:"clip.wav"}) (WAV, MP3, M4A, audio WebM or Ogg, up to 20 min and 50 MiB encoded).
@@ -141,17 +142,19 @@ pub struct CodeMode {
 }
 impl CodeMode {
     pub fn new(shell: Arc<Shell>, observer: Observer) -> Self {
-        Self::with_tools(shell, observer, None)
+        Self::with_tools(shell, observer, None, true)
     }
     pub fn with_tools(
         shell: Arc<Shell>,
         observer: Observer,
         delegation: Option<Delegation>,
+        editing: bool,
     ) -> Self {
         Self {
             services: Services {
                 shell,
                 delegation,
+                editing,
                 images: None,
                 web: None,
                 browser: None,
@@ -516,6 +519,7 @@ struct Services {
     browser: Option<crate::browser::AgentTab>,
     shell: Arc<Shell>,
     delegation: Option<Delegation>,
+    editing: bool,
     images: Option<Arc<ImageTools>>,
     web: Option<Arc<crate::web_search::WebSearch>>,
 }
@@ -523,7 +527,6 @@ struct Completion {
     id: String,
     output: String,
     failed: bool,
-    structured: bool,
     on_stop: Option<(CancellationToken, Observer, String)>,
 }
 impl Drop for Completion {
@@ -549,6 +552,7 @@ fn run_cell(
         browser,
         shell,
         delegation,
+        editing,
         images,
         web,
     }: Services,
@@ -669,6 +673,7 @@ fn run_cell(
             .map_err(js_error)?;
         let definitions = catalog::definitions(Capabilities {
             browser: browser.is_some() && images.is_some(),
+            editing,
             delegation: delegation.is_some(),
             web: web.is_some(),
             questionnaires: delegation.is_some(),
@@ -736,7 +741,6 @@ fn run_cell(
                                     id: request,
                                     output,
                                     failed,
-                                    structured: false,
                                     on_stop: None,
                                 });
                             });
@@ -767,10 +771,6 @@ fn run_cell(
                                 let mut attachments = Vec::new();
                                 let mut web_metadata = None;
                                 let mut display = None;
-                                let structured = matches!(
-                                    name.as_str(),
-                                    "browser" | "view_image" | "image_gen__imagegen"
-                                );
                                 let result = match started {
                                     Err(error) => Err(error),
                                     Ok(()) if token.is_cancelled() || cancellation.is_cancelled() => {
@@ -882,7 +882,6 @@ fn run_cell(
                                     id: request,
                                     output,
                                     failed,
-                                    structured,
                                     on_stop: None,
                                 });
                             });
@@ -901,50 +900,46 @@ fn run_cell(
                                     media: vec![],
                                     web: None,
                                 }));
+                                let mut display = None;
                                 let mut command_failed = false;
                                 let result = started.and_then(|()| {
                                     if token.is_cancelled() || cancellation.is_cancelled() {
                                         bail!("Tool call cancelled before dispatch");
                                     }
-                                    match name.as_str() {
-                                        "exec_command" => serde_json::from_str(&args)
-                                            .map_err(anyhow::Error::from)
-                                            .and_then(|a| {
-                                                let observer = observer.clone();
-                                                let id = request.clone();
-                                                let command = live.take();
-                                                shell.exec_observed(
-                                                    a,
-                                                    &cancellation,
-                                                    Some((
-                                                        &token,
-                                                        Arc::new(move |status| {
-                                                            let _keep_alive = &command;
-                                                            observer(Event::ExecutionStatus {
-                                                                id: id.clone(),
-                                                                status,
-                                                            })
-                                                        }),
-                                                    )),
-                                                )
-                                            })
-                                            .map(|result| {
-                                                command_failed = result.failed;
-                                                result.text
-                                            }),
-                                        "write_stdin" => serde_json::from_str(&args)
-                                            .map_err(anyhow::Error::from)
-                                            .and_then(|a| shell.write(a, &token))
-                                            .map(|result| {
-                                                command_failed = result.failed;
-                                                result.text
-                                            }),
-                                        _ => delegation
+                                    let command = match name.as_str() {
+                                        "exec_command" => {
+                                            let observer = observer.clone();
+                                            let id = request.clone();
+                                            let command = live.take();
+                                            shell.exec_observed(
+                                                serde_json::from_str(&args)?,
+                                                &cancellation,
+                                                Some((
+                                                    &token,
+                                                    Arc::new(move |status| {
+                                                        let _keep_alive = &command;
+                                                        observer(Event::ExecutionStatus {
+                                                            id: id.clone(),
+                                                            status,
+                                                        })
+                                                    }),
+                                                )),
+                                            )?
+                                        }
+                                        "write_stdin" => shell.write(serde_json::from_str(&args)?, &token)?,
+                                        "apply_patch" => {
+                                            display = Some(apply_patch::apply(shell.cwd(), &args, &token)?);
+                                            return Ok("{}".into());
+                                        }
+                                        _ => return delegation
                                             .as_ref()
                                             .expect("validated delegation tool")(
                                             &name, &args, &request, &token,
                                         ),
-                                    }
+                                    };
+                                    command_failed = command.failed;
+                                    display = Some(command.to_string());
+                                    Ok(serde_json::to_string(&command)?)
                                 });
                                 drop(live);
                                 let failed = result.is_err();
@@ -954,7 +949,7 @@ fn run_cell(
                                     parent,
                                     name,
                                     input: args,
-                                    output: Some(output.clone()),
+                                    output: Some(display.unwrap_or_else(|| output.clone())),
                                     failed: failed || command_failed,
                                     media: vec![],
                                     web: None,
@@ -972,7 +967,6 @@ fn run_cell(
                                     id: request,
                                     output,
                                     failed,
-                                    structured: false,
                                     on_stop,
                                 });
                             })
@@ -1025,7 +1019,7 @@ fn run_cell(
                 }
             });
             if let Some(reply) = completion {
-                deliver.call::<_,()>((reply.id.as_str(),reply.output.as_str(),reply.failed,reply.structured)).map_err(|e|exception(&ctx,e))?;
+                deliver.call::<_,()>((reply.id.as_str(),reply.output.as_str(),reply.failed)).map_err(|e|exception(&ctx,e))?;
                 delivering = Some(reply);
             }
             tick.call::<_,()>(()).map_err(|e|exception(&ctx,e))?;
@@ -1070,11 +1064,19 @@ mod tests {
             }),
         );
         let cancel = CancellationToken::new();
-        let result = mode.exec_output("try { await tools.exec_command({bad:true}); } catch(e) {} text(await tools.exec_command({cmd:'exit 7',login:false}));", "outer", &cancel).unwrap();
+        let result = mode.exec_output("try { await tools.exec_command({bad:true}); } catch(e) {} text(await tools.exec_command({cmd:'printf payload; exit 7',login:false}));", "outer", &cancel).unwrap();
         assert!(
             !result.failed,
             "caught native failure and nonzero shell exit do not change JS semantics"
         );
+        let Part::InputText { text } = result.parts.last().unwrap() else {
+            panic!()
+        };
+        let command: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(command["output"], "payload");
+        assert_eq!(command["exit_code"], 7);
+        assert!(command["wall_time_seconds"].is_number());
+        assert!(command.get("session_id").is_none());
         let observed = events.lock().unwrap();
         let finished: Vec<_> = observed
             .iter()
@@ -1287,7 +1289,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let cell = mode.exec_output(r#"await yield_control();
 const start = await tools.exec_command({cmd:"cat release >/dev/null; printf handoff",login:false,yield_time_ms:0});
-text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[1]),yield_time_ms:300000}));
+text(await tools.write_stdin({session_id:start.session_id,yield_time_ms:300000}));
 "#, "outer", &cancel).unwrap().cell_id.unwrap();
         let result = read.recv().unwrap();
         assert!(result.ends_with("handoff"));
@@ -1302,7 +1304,11 @@ text(await tools.write_stdin({session_id:Number(start.match(/session ID (\d+)/)[
             assert!(futures_util::poll!(&mut settled).is_pending());
             resume.send(()).unwrap();
             settled.await;
-            assert!(recovered.try_recv().unwrap().ends_with(&result));
+            let notification = recovered.try_recv().unwrap();
+            let command: Value =
+                serde_json::from_str(notification.lines().last().unwrap()).unwrap();
+            assert_eq!(command["output"], "handoff");
+            assert_eq!(command["exit_code"], 0);
         });
     }
 
