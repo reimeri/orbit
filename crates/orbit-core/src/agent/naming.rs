@@ -155,6 +155,10 @@ mod tests {
             if scenario == "delete" {
                 assert!(store.load_session(&id).is_err());
                 assert!(h.summaries().is_empty());
+                let report = crate::test_support::activity(&store);
+                assert_eq!(report.totals.prompts, 1);
+                assert_eq!(report.totals.tokens.output, main_output);
+                assert!(report.sessions[&id].title.is_none());
             } else {
                 let saved = store.load_session(&id).unwrap();
                 let expected =

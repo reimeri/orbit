@@ -1,5 +1,7 @@
 use super::*;
 use crate::priority_mutex::PriorityGuard;
+use crate::store::activity::{Outcome, Sample};
+use chrono::Utc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Activity {
@@ -104,7 +106,8 @@ pub(super) struct State {
     generation: u64,
     submissions: u64,
     usage: TurnUsage,
-    samples: Vec<crate::store::activity::Sample>,
+    turn_id: Option<String>,
+    samples: Vec<Sample>,
     naming: bool,
     residency: Residency,
 }
@@ -119,6 +122,7 @@ impl State {
             generation: 0,
             submissions: 0,
             usage: TurnUsage::default(),
+            turn_id: None,
             samples: Vec::new(),
             naming: false,
             residency: Residency::Loaded,
@@ -190,12 +194,26 @@ impl State {
         response: &crate::provider::Response,
     ) {
         self.usage.record_response(response);
-        self.samples
-            .push(crate::store::activity::Sample::new(snapshot, response));
+        self.samples.push(Sample::response(
+            self.turn_id.clone(),
+            snapshot,
+            response,
+            false,
+        ));
         self.session().usage.record_response(response.usage.clone());
     }
 
-    pub(super) fn record_compaction(&mut self, response: &crate::provider::Response) {
+    pub(super) fn record_compaction(
+        &mut self,
+        snapshot: &Session,
+        response: &crate::provider::Response,
+    ) {
+        self.samples.push(Sample::response(
+            self.turn_id.clone(),
+            snapshot,
+            response,
+            true,
+        ));
         if !matches!(self.phase, Phase::Compacting(_)) {
             self.usage.record_response(response);
         }
@@ -203,6 +221,32 @@ impl State {
         session.usage.total_input += response.usage.input;
         session.usage.total_cached += response.usage.cached;
         session.usage.total_output += response.usage.output;
+    }
+
+    pub(super) fn start_tool(&mut self, call: &str, name: &str, parent: Option<&str>) {
+        self.samples.push(Sample::Tool {
+            call: call.into(),
+            name: name.into(),
+            parent: parent.map(str::to_owned),
+            turn: self.turn_id.clone(),
+            started: Utc::now().timestamp_millis(),
+        });
+    }
+
+    pub(super) fn finish_tool(&mut self, call: &str, stopped: bool, failed: bool) {
+        self.samples.push(Sample::EndTool {
+            call: call.into(),
+            finished: Utc::now().timestamp_millis(),
+            outcome: Outcome::finished(stopped, failed),
+        });
+    }
+
+    fn end_turn(&mut self, outcome: Outcome) {
+        self.samples.push(Sample::EndTurn {
+            id: self.turn_id.take().expect("active turn"),
+            finished: Utc::now().timestamp_millis(),
+            outcome,
+        });
     }
 
     fn begin(&mut self, settings: Settings) -> Turn {
@@ -219,8 +263,20 @@ impl State {
         session.start_budget(chrono::Utc::now());
         session.unchecked_completion = false;
         session.filing = None;
+        let child = session.child.is_some();
+        let id = crate::store::id();
+        let sample = Sample::Turn {
+            id: id.clone(),
+            started: Utc::now().timestamp_millis(),
+            anchor: session.pending_submissions.first().cloned(),
+            model: session.model.clone(),
+            effort: session.effort.clone(),
+            fast: session.fast,
+        };
+        self.turn_id = Some(id);
+        self.samples.push(sample);
         Turn {
-            child: session.child.is_some(),
+            child,
             generation: self.generation,
             cancel,
             after_stop,
@@ -355,6 +411,9 @@ impl Conversation {
                 return;
             };
             if state.generation == generation && !matches!(state.phase, Phase::Idle(_)) {
+                if state.turn_id.is_some() {
+                    state.end_turn(Outcome::Interrupted);
+                }
                 state.session().needs_attention = true;
                 state.session().entries.push(Entry::new(
                     EntryKind::Notice,
@@ -497,6 +556,7 @@ impl Conversation {
                 Phase::Running { .. } => (ConversationStatus::NeedsAttention, None),
                 _ => unreachable!("only a running or stopping turn can finish"),
             };
+            state.end_turn(Outcome::finished(cancelled, text.is_err()));
             state.phase = Phase::Finishing { outcome, restart };
             Some((text, cancelled))
         })
@@ -603,7 +663,10 @@ impl Conversation {
     }
 
     pub fn stop_tool(&self, entry: &str) {
-        self.live_calls.stop(entry);
+        let mut state = self.state();
+        if self.live_calls.stop(entry) {
+            state.finish_tool(entry, true, false);
+        }
     }
 
     pub(super) fn mark_deleted(&self) {
@@ -675,7 +738,7 @@ impl Writer<'_> {
         &mut self,
         session: Arc<Session>,
         checkpoint: Checkpoint<'_>,
-        samples: Vec<crate::store::activity::Sample>,
+        samples: Vec<Sample>,
     ) -> Result<()> {
         if let Err(error) = self.owner.store.save_session_transaction(
             self.persistence.saved.as_deref(),
@@ -684,7 +747,7 @@ impl Writer<'_> {
             &samples,
             self.priority,
         ) {
-            self.owner.state().samples.extend(samples);
+            self.owner.state().samples.splice(..0, samples);
             return Err(error);
         }
         self.persistence.saved = Some(session);

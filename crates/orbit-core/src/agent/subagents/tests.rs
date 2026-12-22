@@ -480,6 +480,10 @@ text(listed.session_id);
         "one main response and one child response; waking the parent does not recount the child"
     );
     assert_eq!(wake.body["prompt_cache_key"], f.parent);
+    let report = crate::test_support::activity(&f.h.store);
+    assert_eq!(report.subagents.tokens.output, explore_output);
+    assert_eq!(report.totals.prompts, 1);
+    assert_eq!(report.subagents.prompts, 0);
     assert!(wake.body["input"].to_string().contains(&explore.run_id));
     assert!(
         !wake.body["input"]

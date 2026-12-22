@@ -327,6 +327,7 @@ async fn execute_call(
     };
     let deadline = conversation.update(|state| {
         state.progress(ConversationStatus::RunningTool(label.clone()));
+        state.start_tool(&call_id, &label, None);
         let session = state.session();
         session.entries.push(Entry {
             id: call_id.clone(),
@@ -356,11 +357,15 @@ async fn execute_call(
     } else {
         let conv = conversation.clone();
         let parent = call_id.clone();
+        let tool_cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
             conv.code
-                .invoke(&name, &input, &parent, &cancel, &conv.live_calls)
+                .invoke(&name, &input, &parent, &tool_cancel, &conv.live_calls)
         })
-        .await?
+        .await
+        .inspect_err(|_| {
+            conversation.update(|state| state.finish_tool(&call_id, cancel.is_cancelled(), true))
+        })?
     };
     let output = result.unwrap_or_else(|error| {
         let mut output = crate::media::Output::text(format!("Tool error: {error:#}"));
@@ -371,7 +376,9 @@ async fn execute_call(
     let media_items = output.media();
     let history = json!({"type":if custom { "custom_tool_call_output" } else { "function_call_output" },
                 "call_id":call_id,"output":output.history()});
-    conversation.edit(|session| {
+    conversation.update(|state| {
+        state.finish_tool(&call_id, cancel.is_cancelled(), output.failed);
+        let session = state.session();
         let entry = session
             .entries
             .by_id_mut(&call_id)

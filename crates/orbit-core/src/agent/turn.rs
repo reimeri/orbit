@@ -420,7 +420,7 @@ impl Harness {
         let (input, omitted) = self
             .provider
             .compact(snapshot, instructions, cancel, &|response| {
-                conversation.update(|state| state.record_compaction(response));
+                conversation.update(|state| state.record_compaction(snapshot, response));
             })
             .await?;
         let mut history = retained_user_history(snapshot);

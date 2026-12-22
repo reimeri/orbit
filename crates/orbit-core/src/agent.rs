@@ -240,6 +240,7 @@ impl Harness {
                         input,
                         cancel,
                     } => {
+                        conversation.update(|state| state.start_tool(&id, "ask_user_async", Some(&parent)));
                         let entry = |error: Option<String>| Entry {
                             id: id.clone(),
                             text: String::new(),
@@ -265,6 +266,7 @@ impl Harness {
                                 id: id.clone(),
                                 request: Arc::new(crate::questionnaire::Request::parse(&input)?),
                             };
+                            conversation.update(|state| state.finish_tool(&id, false, false));
                             writer
                                 .commit(Checkpoint::Save, |s| {
                                     s.entries.push(entry(None));
@@ -273,6 +275,7 @@ impl Harness {
                                 .context("Questionnaire not posted. Fix storage and try again")
                         })();
                         if let Err(error) = result {
+                            conversation.update(|state| state.finish_tool(&id, cancel.is_cancelled(), true));
                             conversation.edit(|s| s.entries.push(entry(Some(format!("{error:#}")))));
                             return Err(error);
                         }
@@ -307,9 +310,10 @@ impl Harness {
                             return Ok(());
                         }
                     }
-                    CodeEvent::Tool(event) => conversation.edit(|session| {
+                    CodeEvent::Tool(event) => conversation.update(|state| {
                         if let Some(result) = event.output {
-                            if let Some(entry) = session.entries.by_id_mut(&event.id)
+                            state.finish_tool(&event.id, event.cancelled, event.failed);
+                            if let Some(entry) = state.session().entries.by_id_mut(&event.id)
                                 && let EntryKind::Tool {
                                     output,
                                     complete,
@@ -326,7 +330,8 @@ impl Harness {
                                 *failed = event.failed;
                             }
                         } else {
-                            session.entries.push(Entry {
+                            state.start_tool(&event.id, &event.name, Some(&event.parent));
+                            state.session().entries.push(Entry {
                                 id: event.id,
                                 text: String::new(),
                                 kind: EntryKind::Tool {
@@ -980,7 +985,7 @@ impl Harness {
             let name = view.needs_title();
             let checkpoint = !view.activity.is_running() && view.in_progress_response.is_none();
             let accepted_at = crate::store::now();
-            writer.commit(Checkpoint::Save, |session| {
+            writer.commit(Checkpoint::Submit, |session| {
                 if checkpoint {
                     session.checkpoint();
                 }

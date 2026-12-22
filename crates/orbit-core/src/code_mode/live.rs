@@ -44,11 +44,13 @@ impl Calls {
             })
     }
 
-    pub(crate) fn stop(&self, id: &str) {
+    pub(crate) fn stop(&self, id: &str) -> bool {
         if let Some(token) = self.tokens.lock().expect("live calls").get(id) {
             token.cancel();
             self.changes.send_replace(());
+            return true;
         }
+        false
     }
 }
 

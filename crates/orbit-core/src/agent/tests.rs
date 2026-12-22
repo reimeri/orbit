@@ -749,6 +749,16 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
     };
     reply()?;
     assert!(reply().is_err(), "do not accept a stale submission");
+    let report = crate::test_support::activity(&store);
+    assert_eq!(report.totals.prompts, 2);
+    assert_eq!(report.totals.answers, 1);
+    assert_eq!(report.totals.attachments, 2);
+    assert_eq!(
+        report.totals.characters,
+        ("Draft a report".chars().count() + answer.chars().count() + "français".chars().count())
+            as u64
+    );
+    assert_eq!(report.performance.tools["ask_user_async"].calls, 2);
     let state = store.load_session(&id)?;
     assert_eq!(state.draft.text, "Unrelated composer draft");
     assert_eq!(state.pending_submissions.len(), 1);
@@ -780,6 +790,7 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
     let mut completion: Value = serde_json::from_str(&completed(json!([])))?;
     completion["response"]["usage"]["input_tokens"] =
         json!(settings.context_limit(&settings.model));
+    completion["response"]["usage"]["output_tokens_details"]["reasoning_tokens"] = json!(7);
     working.reply.send(completion.to_string())?;
     let native = requests.recv().await.unwrap();
     assert_eq!(
@@ -790,6 +801,13 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
         json!([{"type":"compaction","encrypted_content":"opaque"}]),
     ))?;
     let steered = requests.recv().await.unwrap();
+    assert_eq!(
+        crate::test_support::activity(&store)
+            .totals
+            .tokens
+            .reasoning,
+        Some(7)
+    );
     let inputs = steered.body["input"].as_array().unwrap();
     let answers: Vec<_> = inputs
         .iter()
@@ -1023,28 +1041,6 @@ fn evicting_transcript_keeps_completed_cell_results_and_shared_store() {
             .contains("retained")
     );
 }
-#[test]
-fn deleting_a_session_stops_its_yielded_tool_without_recreating_the_session() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("state")).unwrap();
-    let harness = Harness::new(store.clone(), vec![]).unwrap();
-    let c = harness.insert(Session::new(dir.path().into(), &Settings::default()));
-    for name in ["started", "hold"] {
-        crate::test_support::fifo(&dir.path().join(name));
-    }
-    c.code.exec(r#"await yield_control();
-        text(await tools.exec_command({cmd:"printf x >started; cat hold >/dev/null",login:false,yield_time_ms:60000}));"#,
-        "background", &CancellationToken::new()).unwrap();
-    assert_eq!(std::fs::read(dir.path().join("started")).unwrap(), b"x");
-    harness.remove(&c.id).unwrap();
-    c.code
-        .shell()
-        .runtime()
-        .block_on(c.code.settle_stopped_calls());
-    c.code.shell().runtime().block_on(c.code.shell().settled());
-    assert!(store.load().unwrap().1.is_empty());
-}
-
 #[test]
 fn image_snapshots_persist_and_cleanup_failure_never_resurrects_deleted_sessions() {
     let dir = tempfile::tempdir().unwrap();

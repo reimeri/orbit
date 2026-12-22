@@ -65,6 +65,7 @@ pub enum Delta {
 }
 #[derive(Debug)]
 pub struct Response {
+    pub reasoning_tokens: Option<u64>,
     pub reasoning_drops: Vec<ReasoningDrop>,
     pub first_output_latency: Option<Duration>,
     pub request_time: Duration,
@@ -670,6 +671,8 @@ impl ResponseStream<'_> {
                     })
                     .collect();
                 return Ok(Some(Response {
+                    reasoning_tokens:
+                        response["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64(),
                     reasoning_drops,
                     first_output_latency: self.first_token.map(|first| first - self.sent_at),
                     request_time: now - self.sent_at,

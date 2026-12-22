@@ -783,6 +783,35 @@ async fn attached_tagged_and_emitted_audio_survive_model_switches() -> Result<()
 }
 
 #[tokio::test]
+async fn deleting_a_session_stops_its_yielded_tool_without_recreating_the_session() {
+    let mut f = Fixture::new().await;
+    for name in ["started", "hold"] {
+        crate::test_support::fifo(&f.dir.path().join(name));
+    }
+    let js = r#"await yield_control();
+        text(await tools.exec_command({cmd:"printf x >started; cat hold >/dev/null",login:false,yield_time_ms:60000}));"#;
+    f.request()
+        .await
+        .reply
+        .send(completed(json!([call("background", js)])))
+        .unwrap();
+    f.finish().await;
+    let started = f.dir.path().join("started");
+    assert_eq!(
+        tokio::task::spawn_blocking(move || std::fs::read(started))
+            .await
+            .unwrap()
+            .unwrap(),
+        b"x"
+    );
+    f.h.remove(&f.c.id).unwrap();
+    f.settled().await;
+    assert!(f.h.store.load().unwrap().1.is_empty());
+    let report = crate::test_support::activity(&f.h.store);
+    assert_eq!(report.performance.tools["exec_command"].stopped, 1);
+}
+
+#[tokio::test]
 async fn next_turn_leaves_yielded_nested_tool_live_until_it_finishes() {
     let mut f = Fixture::new().await;
     crate::test_support::fifo(&f.dir.path().join("release"));
@@ -822,6 +851,29 @@ text(await tools.exec_command({cmd:"cat release >/dev/null; printf done",login:f
     assert!(
         matches!(nested(&f.saved()).unwrap().kind, EntryKind::Tool{complete:true,failed:false,output,..} if output.ends_with("done"))
     );
+    let report = crate::test_support::activity(&f.h.store);
+    assert_eq!(report.performance.tools["exec_command"].calls, 1);
+    assert_eq!(report.performance.turns.len(), 2);
+    for turn in report.performance.turns {
+        let spans = f.h.store.turn_timeline(&turn.id).unwrap();
+        use crate::store::activity::{Outcome, SpanKind};
+        for span in &spans {
+            if let SpanKind::Tool {
+                parent: Some(parent),
+                ..
+            } = &span.kind
+            {
+                assert!(spans.iter().any(|outer| matches!(&outer.kind,
+                    SpanKind::Tool { call, .. } if call == parent)));
+            }
+        }
+        let has_command = spans.iter().any(|span| {
+            matches!(&span.kind,
+            SpanKind::Tool { name, outcome: Outcome::Completed, .. }
+            if name == "exec_command")
+        });
+        assert_eq!(has_command, turn.anchor.as_deref() != Some("follow"));
+    }
 }
 
 #[tokio::test]
@@ -894,6 +946,16 @@ async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
         turn_output,
         "compaction updates session totals, not picker activity"
     );
+    let report = crate::test_support::activity(&f.h.store);
+    assert_eq!(
+        report.totals.compactions.output,
+        saved.usage.total_output - before.usage.total_output
+    );
+    assert_eq!(
+        report.totals.tokens.output,
+        turn_output + report.totals.compactions.output
+    );
+    assert_eq!(report.totals.turns, 1);
     assert_eq!(f.c.view().turn_usage.output, turn_output);
     assert_eq!(saved.entries.len(), before.entries.len() + 1);
     assert!(
@@ -1348,6 +1410,17 @@ async fn dropped_partial_output_retries_from_history_until_stopped_or_exhausted(
         until(f.h.subscribe(), || !f.c.is_turn_active()).await;
         assert!(f.requests.try_recv().is_err());
         assert_eq!(retries, if stop { 0 } else { MAX_RECOVERIES });
+        use crate::store::activity::Outcome;
+        let report = crate::test_support::activity(&f.h.store);
+        assert_eq!(report.performance.turns.len(), 1);
+        assert_eq!(
+            report.performance.turns[0].outcome,
+            if stop {
+                Outcome::Stopped
+            } else {
+                Outcome::Failed
+            }
+        );
         let saved = f.saved();
         assert_eq!(saved.needs_attention, !stop);
         if !stop {
@@ -1546,6 +1619,9 @@ async fn panel_stop_wait_leaves_yielded_cell_and_its_unread_output_intact() {
     .await;
     f.c.stop_tool("just-waiting");
     poll_until(|| result(&f.saved(), "just-waiting").is_some()).await;
+    let report = crate::test_support::activity(&f.h.store);
+    assert_eq!(report.performance.tools["wait"].stopped, 1);
+    assert_eq!(report.performance.tools["wait"].failed, 0);
     assert!(result(&f.saved(), "just-waiting").unwrap().contains(cell));
     assert_eq!(f.c.tool_stop_state("owner"), Some(ToolStop::Available));
     f.c.stop_tool("owner");

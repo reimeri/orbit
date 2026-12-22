@@ -101,6 +101,31 @@ a crash could leave a completed answer in the transcript but report an
 interrupted assignment to its parent. Delivering the notice to the parent
 is a separate step that can be retried without running the child again.
 
+## Activity belongs to the work, not the transcript
+
+Record prompts at acceptance and save turn, response and tool events with
+the conversation checkpoint. Replaying a transcript, retrying a submission
+or inheriting entries in a fork must not count the same work again. A tool
+started by a yielded code cell belongs to the original invocation, even if a
+new turn is running when the tool starts or finishes. On restart, unfinished
+work is interrupted; time spent offline isn't an execution duration.
+
+[Activity reports](../../crates/orbit-core/src/store/activity/analysis.rs)
+group events by local date, using submission time for prompts, start time
+for turn and tool counts, and completion time for responses. Working time
+is split at local midnight and summed across overlapping agents. Duration percentiles
+use completed turns only. Compactions contribute tokens but not generation
+speed samples.
+
+Activity history outlives sessions but expires after one year. Startup and
+hourly maintenance remove old records, keeping active work and any turn
+still needed by a retained tool or response. This doesn't delete transcripts.
+Activity stores project and agent attribution,
+counts and timings, not prompt bodies, tool arguments or results. Titles
+and navigation come from surviving sessions. Responses recorded before
+attribution was available contribute only to unfiltered project and agent
+totals.
+
 ## Concurrency in the current implementation
 
 When nested, locks in [the agent](../../crates/orbit-core/src/agent.rs) follow

@@ -64,6 +64,7 @@ Use media helpers, not text, for image/audio results. Reply images use ![descrip
 
 #[derive(Clone, Debug)]
 pub struct ToolEvent {
+    pub cancelled: bool,
     pub id: String,
     pub parent: String,
     pub name: String,
@@ -754,6 +755,7 @@ fn run_cell(
                             runtime.spawn(async move {
                                 let _permit = permit;
                                 let start_event = Event::Tool(ToolEvent {
+                                    cancelled: false,
                                     id: request.clone(),
                                     parent: parent.clone(),
                                     name: name.clone(),
@@ -855,6 +857,7 @@ fn run_cell(
                                 let failed = result.is_err();
                                 let output = result.unwrap_or_else(|e| format!("{e:#}"));
                                 let finish_event = Event::Tool(ToolEvent {
+                                    cancelled: token.is_cancelled() || cancellation.is_cancelled(),
                                     id: request.clone(),
                                     parent,
                                     name,
@@ -891,6 +894,7 @@ fn run_cell(
                             .spawn(move || {
                                 let _permit = permit;
                                 let started = observer(Event::Tool(ToolEvent {
+                                    cancelled: false,
                                     id: request.clone(),
                                     parent: parent.clone(),
                                     name: name.clone(),
@@ -945,6 +949,7 @@ fn run_cell(
                                 let failed = result.is_err();
                                 let output = result.unwrap_or_else(|e| format!("{e:#}"));
                                 let saved = observer(Event::Tool(ToolEvent {
+                                    cancelled: token.is_cancelled() || cancellation.is_cancelled(),
                                     id: request.clone(),
                                     parent,
                                     name,

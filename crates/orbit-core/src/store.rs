@@ -888,6 +888,7 @@ impl From<&Session> for SessionSummary {
 
 pub(crate) enum Checkpoint<'a> {
     Save,
+    Submit,
     ConsumeDraft,
     StartRun(&'a crate::agent::subagents::RunInfo),
     FinishRun(&'a crate::agent::subagents::Completion),
@@ -932,6 +933,10 @@ pub struct Store {
 }
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self> {
+        Self::open_at(root, chrono::Utc::now())
+    }
+
+    fn open_at(root: PathBuf, at: chrono::DateTime<chrono::Utc>) -> Result<Self> {
         fs::create_dir_all(&root).context("Create orbit storage")?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         let file = OpenOptions::new()
@@ -964,7 +969,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS fork_changes (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, history TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(session,history,position)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS fork_points (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, position INTEGER NOT NULL, state TEXT NOT NULL, entries TEXT NOT NULL, input TEXT NOT NULL, PRIMARY KEY(session,position));
             CREATE TABLE IF NOT EXISTS context (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, position INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session,position));")?;
-        activity::initialize(&db)?;
+        activity::initialize(&db, at)?;
         use crate::agent::subagents::{ORDINAL, PENDING, UNACKNOWLEDGED};
         db.execute_batch(&format!("
             CREATE INDEX IF NOT EXISTS subagent_child_assignment ON subagent_runs(session, {ORDINAL} DESC);
@@ -1315,8 +1320,9 @@ impl Store {
                 ],
             )?;
         }
-        for sample in samples {
-            sample.insert(&tx)?;
+        let submitted = matches!(checkpoint, Checkpoint::Submit | Checkpoint::ConsumeDraft);
+        if submitted || !samples.is_empty() {
+            activity::write(self, &tx, session, submitted, samples)?;
         }
         if !delivered_runs.is_empty() {
             let mut update =
@@ -1331,7 +1337,7 @@ impl Store {
         crate::send_trace::phase("SQLite commit");
         tx.commit()?;
         crate::send_trace::phase("after commit");
-        if !samples.is_empty() {
+        if submitted || !samples.is_empty() {
             self.activity_changes.send_replace(());
         }
         Ok(())
@@ -1350,6 +1356,10 @@ impl Store {
                 candidates.insert(row?);
             }
             tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+            tx.execute(
+                "UPDATE activity_tool SET outcome='stopped', finished=?2 WHERE session=?1 AND outcome='running'",
+                params![id, chrono::Utc::now().timestamp_millis()],
+            )?;
         }
         if let Some(path) = deleted_project {
             tx.execute(
@@ -1365,6 +1375,7 @@ impl Store {
             }
         }
         tx.commit()?;
+        self.activity_changes.send_replace(());
         Ok(unused)
     }
     pub fn api_key(&self) -> Result<Option<String>> {

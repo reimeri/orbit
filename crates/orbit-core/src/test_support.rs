@@ -8,6 +8,15 @@ use tokio::{
 
 pub type ClockStep = (Duration, tokio::sync::oneshot::Sender<()>);
 
+pub fn activity(store: &Store) -> crate::store::activity::Report {
+    let today = chrono::Local::now().date_naive();
+    store
+        .activity_report(&crate::store::activity::Filter::new(
+            today.pred_opt().unwrap()..=today,
+        ))
+        .unwrap()
+}
+
 #[derive(Clone, Default)]
 pub struct FixtureClock(pub Option<mpsc::UnboundedSender<ClockStep>>);
 impl FixtureClock {
