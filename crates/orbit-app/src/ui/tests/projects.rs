@@ -153,49 +153,22 @@ async fn welcome_sign_in_remains_clickable_with_side_panels_open() {
 }
 
 #[tokio::test]
-async fn new_session_shows_projects_and_activity_only_while_connected() {
+async fn new_session_shows_projects_only_while_connected() {
     let mut app = app();
     let project = "observatory";
-    let activity = "fixture activity read error";
     app.catalog.projects.push(Project {
         path: PathBuf::from(project),
         display_name: None,
         favorite: false,
         stashed: false,
     });
-    dispatch(&mut app, Message::UsageSummary(Err(activity.into()))).await;
-
-    let mut renderer = header_renderer();
-    let mut check = |app: &App, connected, expanded| {
-        for width in [570., 1100.] {
-            let view = displayed_text(app.new_session(), Size::new(width, 520.));
-            assert_eq!(view.contains(project), connected);
-            assert_eq!(view.contains(activity), expanded);
-
-            let mut ui = iced_runtime::UserInterface::build(
-                app.picker_footer(),
-                Size::new(width, FOOTER_HEIGHT),
-                Default::default(),
-                &mut renderer,
-            );
-            let mut bounds = UiBounds::default();
-            ui.operate(&renderer, &mut bounds);
-            let can_toggle = bounds.labels.iter().any(|(_, label)| {
-                matches!(
-                    click_at(&mut ui, &mut renderer, label.center()).as_slice(),
-                    [Message::ToggleUsagePanel]
-                )
-            });
-            assert_eq!(can_toggle, connected);
-        }
-    };
-    check(&app, false, false);
+    let visible =
+        |app: &App| displayed_text(app.new_session(), Size::new(570., 520.)).contains(project);
+    assert!(!visible(&app));
     dispatch(&mut app, Message::LoggedIn(Ok("fixture account".into()))).await;
-    check(&app, true, false);
-    dispatch(&mut app, Message::ToggleUsagePanel).await;
-    check(&app, true, true);
+    assert!(visible(&app));
     dispatch(&mut app, Message::Account(None)).await;
-    check(&app, false, false);
+    assert!(!visible(&app));
 }
 
 #[tokio::test]
@@ -353,40 +326,6 @@ async fn compact_project_rows_route_clicks_and_restore_stashed_projects() {
     .await;
     assert!(app.context_menu.is_none());
     assert!(!app.catalog.projects[2].stashed);
-}
-
-#[tokio::test]
-async fn first_activity_expands_once_and_manual_folding_persists() {
-    use iced::futures::{StreamExt, stream};
-    use iced_runtime::futures::subscription;
-
-    let mut app = app();
-    dispatch(&mut app, Message::Account(Some("fixture account".into()))).await;
-    let store = app.harness.as_ref().unwrap().store.clone();
-
-    let mut updates = stream::select_all(
-        subscription::into_recipes(app.usage_subscription())
-            .into_iter()
-            .map(|recipe| recipe.stream(stream::pending().boxed())),
-    );
-    let first = updates.next().await.expect("waiting for first activity");
-    assert!(matches!(&first, Message::UsageSummary(Ok(s)) if s.is_empty()));
-    dispatch(&mut app, first).await;
-    assert!(app.usage_collapsed());
-
-    let mut summary = store.activity_summary().unwrap();
-    summary.tokens[2].input = 42;
-    let activity = Message::UsageSummary(Ok(Arc::new(summary)));
-    dispatch(&mut app, activity.clone()).await;
-    assert!(!app.usage_collapsed());
-    assert_eq!(store.load().unwrap().0.usage_collapsed, Some(false));
-
-    for collapsed in [true, false] {
-        dispatch(&mut app, Message::ToggleUsagePanel).await;
-        dispatch(&mut app, activity.clone()).await;
-        assert_eq!(app.usage_collapsed(), collapsed);
-        assert_eq!(store.load().unwrap().0.usage_collapsed, Some(collapsed));
-    }
 }
 
 #[tokio::test]

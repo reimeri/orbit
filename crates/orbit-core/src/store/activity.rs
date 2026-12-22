@@ -1,15 +1,12 @@
 mod analysis;
 pub use analysis::*;
 
-use super::{Connection, EntryKind, Session, Store, now};
+use super::{Connection, EntryKind, Session, Store};
 use crate::provider::Response;
 use anyhow::Result;
-use chrono::{DateTime, Days, Local, Months, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Months, Utc};
 use rusqlite::params;
 use std::{collections::BTreeMap, os::unix::ffi::OsStrExt};
-
-const DAY: u64 = 86_400;
-pub const DAYS: usize = 30;
 
 pub(super) fn initialize(db: &Connection, at: DateTime<Utc>) -> Result<()> {
     let tx = db.unchecked_transaction()?;
@@ -392,13 +389,6 @@ impl Tokens {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Day {
-    pub date: NaiveDate,
-    pub total: u64,
-    pub models: BTreeMap<String, u64>,
-}
-
 #[derive(Debug)]
 pub struct Generation {
     pub model: String,
@@ -406,19 +396,6 @@ pub struct Generation {
     pub generated_tokens: u64,
     pub tokens_per_second: Option<f64>,
     pub latency_seconds: Option<f64>,
-}
-
-#[derive(Debug)]
-pub struct Summary {
-    pub tokens: [Tokens; 3],
-    pub days: [Day; DAYS],
-    pub generation: Vec<Generation>,
-}
-
-impl Summary {
-    pub fn is_empty(&self) -> bool {
-        self.tokens[2].total() == 0 && self.days.iter().all(|day| day.models.is_empty())
-    }
 }
 
 #[derive(Default)]
@@ -479,10 +456,6 @@ fn median_sorted(values: &[f64]) -> Option<f64> {
     })
 }
 
-fn local_date(seconds: u64) -> NaiveDate {
-    Local.timestamp_opt(seconds as i64, 0).unwrap().date_naive()
-}
-
 impl Store {
     pub fn prune_activity(&self) -> Result<()> {
         let mut db = self.writer(super::Priority::Background);
@@ -498,60 +471,12 @@ impl Store {
     pub fn subscribe_activity(&self) -> tokio::sync::watch::Receiver<()> {
         self.activity_changes.subscribe()
     }
-
-    pub fn activity_summary(&self) -> Result<Summary> {
-        self.activity_at(now(), local_date)
-    }
-
-    fn activity_at(&self, at: u64, date_at: impl Fn(u64) -> NaiveDate) -> Result<Summary> {
-        let today = date_at(at);
-        let first = today - Days::new(DAYS as u64 - 1);
-        let mut summary = Summary {
-            tokens: Default::default(),
-            days: std::array::from_fn(|i| Day {
-                date: first + Days::new(i as u64),
-                ..Day::default()
-            }),
-            generation: Vec::new(),
-        };
-        let mut samples = Rates::default();
-        {
-            let db = self.read_connection()?;
-            let mut stmt = db.prepare("SELECT completed/1000, model, fast, input, output, cached, reasoning, seconds, latency
-                FROM activity_response WHERE completed >= ?1 AND completed < ?2 AND NOT compaction")?;
-            let mut rows = stmt.query(params![
-                (at as i64 - (DAYS as i64 + 1) * DAY as i64) * 1000,
-                (at + 1) * 1000
-            ])?;
-            while let Some(row) = rows.next()? {
-                let completed: u64 = row.get(0)?;
-                let age = ((at - completed) / DAY) as usize;
-                let model: String = row.get(1)?;
-                let usage = Tokens::read(row)?;
-                for (tokens, window) in summary.tokens.iter_mut().zip([1, 7, DAYS]) {
-                    if age < window {
-                        *tokens += usage;
-                    }
-                }
-                let date = date_at(completed);
-                if let Ok(i) = summary.days.binary_search_by_key(&date, |day| day.date) {
-                    let day = &mut summary.days[i];
-                    day.total += usage.total();
-                    *day.models.entry(model.clone()).or_default() += usage.total();
-                }
-                if age < 7 {
-                    samples.record(model, row.get(2)?, usage.output, row.get(7)?, row.get(8)?);
-                }
-            }
-        }
-        summary.generation = samples.finish();
-        Ok(summary)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Days, Local, NaiveDate, TimeZone};
     use std::time::Duration;
 
     #[test]
@@ -667,13 +592,13 @@ mod tests {
     }
 
     #[test]
-    fn rolling_windows_model_breakdowns_and_per_response_medians() {
+    fn report_windows_model_breakdowns_and_per_response_medians() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().into()).unwrap();
-        let at = Local
-            .with_ymd_and_hms(2025, 1, 16, 0, 0, 0)
-            .unwrap()
-            .timestamp() as u64;
+        const DAY: u64 = 86_400;
+        let noon = Local.with_ymd_and_hms(2025, 1, 16, 12, 0, 0).unwrap();
+        let date = noon.date_naive();
+        let at = noon.timestamp() as u64;
         let session = Session::new(dir.path().into(), &super::super::Settings::default());
         let add = |age, model: &str, fast, input, output, cached, stream, latency: Option<f64>| {
             write(
@@ -703,30 +628,45 @@ mod tests {
         add(0, "alpha", false, 90, 18, 45, 2., Some(1.));
         add(1, "beta", false, 5, 7, 0, 0., None);
         add(DAY, "alpha", true, 71, 20, 40, 0.5, Some(0.125));
-        add(7 * DAY - 1, "alpha", false, 8, 30, 1, 1., Some(2.));
+        add(6 * DAY, "alpha", false, 8, 30, 1, 1., Some(2.));
         add(7 * DAY, "alpha", false, 9, 10, 4, 0.1, Some(0.01));
-        add(30 * DAY - 1, "beta", false, 24, 2, 0, 0., None);
+        add(29 * DAY, "beta", false, 24, 2, 0, 0., None);
         add(30 * DAY, "outside", true, 55, 55, 0, 1., None);
         add(31 * DAY, "older", true, 1000, 999, 100, 1., None);
-        let s = store.activity_at(at, local_date).unwrap();
+        let report = |days: u64| {
+            store
+                .activity_report(&Filter::new(date - Days::new(days - 1)..=date))
+                .unwrap()
+        };
         assert_eq!(
-            s.tokens.map(|t| (t.input, t.output, t.cached)),
-            [(95, 25, 45), (174, 75, 86), (207, 87, 90),]
+            [1, 7, 30].map(|days| {
+                let t = report(days).totals.tokens;
+                (t.input, t.output, t.cached)
+            }),
+            [(95, 25, 45), (174, 75, 86), (207, 87, 90)]
+        );
+        let s = report(7);
+        assert_eq!(
+            s.calendar[&date.pred_opt().unwrap()].totals.tokens.total(),
+            91
+        );
+        assert_eq!(s.calendar[&date].totals.tokens.total(), 108 + 12);
+        let month = report(30);
+        assert_eq!(
+            month.calendar[&NaiveDate::from_ymd_opt(2024, 12, 18).unwrap()]
+                .totals
+                .tokens
+                .total(),
+            26
         );
         assert_eq!(
-            s.days[0].date,
-            NaiveDate::from_ymd_opt(2024, 12, 18).unwrap()
+            month
+                .calendar
+                .values()
+                .map(|d| d.totals.tokens.total())
+                .sum::<u64>(),
+            294
         );
-        assert_eq!(
-            s.days[29].date,
-            NaiveDate::from_ymd_opt(2025, 1, 16).unwrap()
-        );
-        assert_eq!(
-            s.days[28].models,
-            BTreeMap::from([("alpha".into(), 91), ("beta".into(), 12)])
-        );
-        assert_eq!(s.days[29].models, BTreeMap::from([("alpha".into(), 108)]));
-        assert_eq!(s.days.iter().map(|d| d.total).sum::<u64>(), 268);
         assert_eq!(
             s.generation
                 .iter()
@@ -745,24 +685,21 @@ mod tests {
             ]
         );
         drop(store);
-        let store =
-            Store::open_at(dir.path().into(), Utc.timestamp_opt(at as i64, 0).unwrap()).unwrap();
-        let date = local_date(at);
+        let store = Store::open_at(dir.path().into(), noon.to_utc()).unwrap();
         let mut filter = Filter::new(date..=date);
         filter.model = Some("alpha".into());
         let report = store.activity_report(&filter).unwrap();
         assert_eq!(report.totals.tokens.total(), 108);
         assert_eq!(report.previous.tokens.total(), 91);
         assert_eq!(report.projects[dir.path()].tokens.cached, 45);
-        assert!(
-            store
-                .activity_at(at - 2 * DAY, local_date)
-                .unwrap()
-                .days
-                .iter()
-                .any(|d| d.models.contains_key("older"))
+        let all = Filter::new(date - Days::new(32)..=date);
+        assert_eq!(
+            store.activity_report(&all).unwrap().models["older"]
+                .tokens
+                .total(),
+            1999
         );
-        let anniversary = Utc.timestamp_opt(at as i64, 0).unwrap() + Months::new(12);
+        let anniversary = noon.to_utc() + Months::new(12);
         prune(&store.db.foreground(), anniversary).unwrap();
         let report = store
             .activity_report(&Filter::new(date - Days::new(32)..=date))

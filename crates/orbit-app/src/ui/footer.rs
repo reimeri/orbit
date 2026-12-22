@@ -97,8 +97,13 @@ impl App {
         size: f32,
     ) -> (String, Element<'static, Message>) {
         let path = self.catalog.project_origin(checkout);
-        let name = self
-            .catalog
+        let name = self.project_name(path);
+        let badge = project_badge_sized(path, &name, size);
+        (name, badge)
+    }
+
+    pub(super) fn project_name(&self, path: &Path) -> String {
+        self.catalog
             .projects
             .iter()
             .find(|p| p.path == path)
@@ -108,41 +113,24 @@ impl App {
                     .unwrap_or(path.as_os_str())
                     .to_string_lossy()
                     .into_owned()
-            });
-        let badge = project_badge_sized(path, &name, size);
-        (name, badge)
+            })
     }
 
     pub(super) fn picker_footer(&self) -> Element<'_, Message> {
-        widget::responsive(|size| {
-            let connected = self.account.is_some();
-            let activity = (connected && usage_panel::fits(size.width))
-                .then(|| usage_panel::toggle(self.usage_collapsed()));
-            let status = if connected {
-                "ChatGPT connected"
-            } else {
-                "Not signed in"
-            };
-            let footer = row![
-                activity,
-                space().width(Fill),
-                text(status)
-                    .size(11)
-                    .style(theme::muted)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .align_y(iced::Center);
-            container(footer)
-                .padding(
-                    iced::Padding::ZERO
-                        .left(usage_panel::INSET - 8.)
-                        .right(usage_panel::INSET)
-                        .bottom(4),
-                )
-                .center_y(FOOTER_HEIGHT)
-                .into()
-        })
-        .height(FOOTER_HEIGHT)
+        let status = if self.account.is_some() {
+            "ChatGPT connected"
+        } else {
+            "Not signed in"
+        };
+        container(
+            text(status)
+                .size(11)
+                .style(theme::muted)
+                .wrapping(text::Wrapping::None),
+        )
+        .padding(iced::Padding::ZERO.right(14).bottom(4))
+        .align_right(Fill)
+        .center_y(FOOTER_HEIGHT)
         .into()
     }
 

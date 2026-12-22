@@ -262,6 +262,7 @@ pub enum PanelShortcut {
     Changes,
     Worktrees,
     Agents,
+    Activity,
     Forks,
     Settings,
 }
@@ -272,8 +273,6 @@ pub struct Catalog {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub worktree_origins: BTreeMap<PathBuf, PathBuf>,
     pub selected: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage_collapsed: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pinned_panels: BTreeSet<PanelShortcut>,
     pub settings: Settings,
@@ -1679,7 +1678,10 @@ mod tests {
             scope.spawn(move || {
                 let snapshot = (|| -> Result<Session> {
                     assert!(store.contains_session(id)?);
-                    assert_eq!(store.activity_summary()?.tokens[0].total(), 0);
+                    assert_eq!(
+                        crate::test_support::activity(store).totals.tokens.total(),
+                        0
+                    );
                     assert_eq!(store.load_project_note(project)?, "saved note");
                     assert_eq!(store.load_new_draft()?.message, "saved draft");
                     store.load_session(id)

@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Agents {
     #[default]
     All,
@@ -17,6 +17,7 @@ pub enum Agents {
     Subagents,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Filter {
     pub dates: RangeInclusive<NaiveDate>,
     pub project: Option<PathBuf>,

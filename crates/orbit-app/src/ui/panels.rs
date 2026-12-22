@@ -1,8 +1,10 @@
 use super::*;
+use iced::widget::column;
 use std::time::Instant;
 
 #[derive(PartialEq, Eq)]
 pub(super) enum RightPanel {
+    Activity,
     Preview,
     Agents,
     Browser,
@@ -61,6 +63,42 @@ pub(super) struct PanelButton {
     pub toggle: Message,
 }
 
+pub(super) fn tabs<T: Copy + Eq>(
+    current: T,
+    items: impl IntoIterator<Item = (T, &'static str)>,
+    size: u32,
+    select: impl Fn(T) -> Message,
+) -> Element<'static, Message> {
+    let mut tabs = row![].spacing(4);
+    for (tab, label) in items {
+        let selected = current == tab;
+        let button = theme::button(text(label).size(size).width(Fill).align_x(iced::Center))
+            .width(Fill)
+            .padding([8, 0])
+            .on_press(select(tab))
+            .style(move |theme, status| {
+                let mut style = theme::text_button(theme, status);
+                if selected {
+                    style.text_color = theme::colors(theme).accent;
+                }
+                style
+            });
+        let underline = container(space().width(Fill).height(2)).style(move |theme| {
+            let colors = theme::colors(theme);
+            container::background(if selected {
+                colors.accent
+            } else {
+                colors.border
+            })
+        });
+        tabs = tabs.push(column![button, underline].width(Fill));
+    }
+
+    container(tabs)
+        .padding(iced::Padding::ZERO.right(crate::scrollbar::GUTTER))
+        .into()
+}
+
 impl App {
     pub(super) fn panel_buttons(&self) -> impl Iterator<Item = PanelButton> {
         use PanelShortcut as P;
@@ -99,6 +137,13 @@ impl App {
                 Icon::Bot,
                 self.right_panel == Some(RightPanel::Agents),
                 Message::ToggleAgents,
+            ),
+            (
+                P::Activity,
+                "Activity",
+                Icon::Activity,
+                self.right_panel == Some(RightPanel::Activity),
+                Message::Activity(activity_panel::Action::Toggle),
             ),
             (
                 P::Forks,
@@ -295,6 +340,7 @@ impl App {
         match outgoing {
             Some(RightPanel::Preview) => self.preview = None,
             Some(RightPanel::Changes) => self.changes.clear(),
+            Some(RightPanel::Activity) => self.activity_panel.clear_report(),
             _ => {}
         }
     }

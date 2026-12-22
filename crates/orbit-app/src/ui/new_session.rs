@@ -13,7 +13,6 @@ const TITLE_NAME: f32 = 24.;
 
 const PICKER_ICON_MIN_WIDTH: f32 = 224.;
 const PICKER_INSET: u16 = 4;
-const ACTIVITY_LANE: f32 = usage_panel::INSET + usage_panel::WIDTH + 12.;
 
 impl App {
     pub(super) fn new_session(&self) -> Element<'_, Message> {
@@ -23,37 +22,15 @@ impl App {
         widget::responsive(|size| {
             const MAX_PICKER: f32 = 500.;
             let gutter = crate::scrollbar::GUTTER;
-            let picker_width =
-                (size.width - 2. * usage_panel::INSET - gutter).clamp(0., MAX_PICKER);
-            let picker = container(
+            let picker_width = (size.width - 28. - gutter).clamp(0., MAX_PICKER);
+            container(
                 scroll(self.project_picker(picker_width))
                     .id(crate::pointer_input::PROJECT_PICKER)
                     .width(picker_width + gutter),
             )
-            .center_y(Fill)
-            .padding([24, 0]);
-            let activity = (usage_panel::fits(size.width) && !self.usage_collapsed()).then(|| {
-                container(
-                    scroll(usage_panel::view(self.usage_summary.as_ref()))
-                        .width(usage_panel::WIDTH + gutter),
-                )
-                .padding(iced::Padding::new(usage_panel::INSET).right(0.))
-            });
-            if size.width >= ACTIVITY_LANE + MAX_PICKER + gutter + usage_panel::INSET {
-                let mut left = (size.width - picker_width) / 2.;
-                if activity.is_some() {
-                    left = left.max(ACTIVITY_LANE);
-                }
-                row![container(activity).width(left).align_bottom(Fill), picker].into()
-            } else {
-                column![
-                    container(picker)
-                        .center_x(Fill)
-                        .padding(iced::Padding::ZERO.left(gutter)),
-                    activity.map(|panel| panel.max_height(size.height / 2.)),
-                ]
-                .into()
-            }
+            .padding(iced::Padding::from([24, 0]).left(gutter))
+            .center(Fill)
+            .into()
         })
         .into()
     }

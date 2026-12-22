@@ -1,4 +1,5 @@
 mod account_limits;
+mod activity_panel;
 mod add_project;
 mod browser;
 mod capture;
@@ -28,7 +29,6 @@ mod settings;
 mod sidebar;
 #[cfg(any(test, feature = "staged-capture"))]
 mod smoke;
-mod usage_panel;
 mod worktrees;
 
 use sidebar::{CollapsedList, CollapsedSection, SidebarRow};
@@ -259,7 +259,7 @@ pub struct App {
     acknowledging_completion: HashSet<String>,
     checkpoint_pending: bool,
     transcript_migration: CancellationToken,
-    usage_summary: Option<Result<Arc<orbit_core::store::activity::Summary>, String>>,
+    activity_panel: activity_panel::State,
     transcript: crate::virtual_list::List<ActivityRow>,
     activity: activity::Projection,
     details: Disclosures,
@@ -492,8 +492,7 @@ pub enum Message {
     Changed,
     GitTick,
     SaveDraft,
-    ToggleUsagePanel,
-    UsageSummary(Result<Arc<orbit_core::store::activity::Summary>, String>),
+    Activity(activity_panel::Action),
     Press(Press),
     SessionMenu(String, iced::Point),
     ProjectMenu(PathBuf, iced::Point),
@@ -713,7 +712,7 @@ impl App {
             acknowledging_completion: HashSet::new(),
             checkpoint_pending: false,
             transcript_migration: CancellationToken::new(),
-            usage_summary: None,
+            activity_panel: activity_panel::State::default(),
             transcript: crate::virtual_list::List::with_overscan(CHAT_OVERSCAN),
             activity: activity::Projection::default(),
             details: Default::default(),
@@ -1644,7 +1643,6 @@ impl App {
                     | Message::Favorite(_)
                     | Message::StashProject(_)
                     | Message::TogglePanelPin(_)
-                    | Message::ToggleUsagePanel
                     | Message::ApplySettings
                     | Message::Theme(_)
                     | Message::Font(_)
@@ -2224,19 +2222,7 @@ impl App {
                     self.error = Some(error);
                 }
             },
-            Message::ToggleUsagePanel => {
-                self.catalog.usage_collapsed = Some(!self.usage_collapsed());
-                self.save_catalog();
-            }
-            Message::UsageSummary(result) => {
-                if self.catalog.usage_collapsed.is_none()
-                    && result.as_ref().is_ok_and(|summary| !summary.is_empty())
-                {
-                    self.catalog.usage_collapsed = Some(false);
-                    self.save_catalog();
-                }
-                self.usage_summary = Some(result);
-            }
+            Message::Activity(action) => return self.activity_action(action),
             Message::SaveDraft => {
                 self.imports.retry_on_save = false;
                 self.save_draft();
@@ -3673,7 +3659,7 @@ impl App {
         let mut subscriptions = vec![
             window_events(),
             window::open_events().map(Message::WindowOpened),
-            self.usage_subscription(),
+            self.activity_subscription(),
         ];
         if self.panel_motion.is_some() || self.project_motion.is_some() {
             subscriptions.push(window::frames().map(Message::AnimationFrame));
@@ -4004,6 +3990,7 @@ impl App {
                 RightPanel::Changes => self.changes_panel(),
                 RightPanel::Worktrees => self.worktrees_panel(),
                 RightPanel::Agents => self.agents_panel(),
+                RightPanel::Activity => self.activity_panel(),
                 RightPanel::Notes => self.notes_panel(),
                 RightPanel::Forks(panel) => self.forks_panel(panel),
             };
@@ -4659,11 +4646,20 @@ fn footer_tip<'a, M: 'a>(content: impl Into<Element<'a, M>>, details: String) ->
 }
 fn panel_tip<'a>(
     control: impl Into<Element<'a, Message>>,
-    label: &'a str,
+    label: impl text::IntoFragment<'a>,
     position: tooltip::Position,
 ) -> Element<'a, Message> {
     tooltip(control, text(label).size(12), position)
-        .style(card)
+        .gap(6)
+        .padding(8)
+        .style(|theme| {
+            let c = theme::colors(theme);
+            container::background(c.background).color(c.text).border(
+                iced::border::rounded(theme::RADIUS_CONTROL)
+                    .width(theme::BORDER_WIDTH)
+                    .color(iced::theme::palette::mix(c.border, c.text, 0.25)),
+            )
+        })
         .into()
 }
 

@@ -120,7 +120,7 @@ mod tests {
             until(&h, || !c.is_turn_active()).await;
             assert!(!c.idle_body());
             assert_eq!(c.status(), ConversationStatus::Completed);
-            let main_output = store.activity_summary().unwrap().tokens[0].output;
+            let main_output = crate::test_support::activity(&store).totals.tokens.output;
             assert!(main_output > 0);
             let fallback = c.snapshot().title;
             assert_eq!(fallback, "Diagnose λ cache corruption");
@@ -148,7 +148,7 @@ mod tests {
                 .unwrap();
             until(&h, || c.idle_body()).await;
             assert_eq!(
-                store.activity_summary().unwrap().tokens[0].output,
+                crate::test_support::activity(&store).totals.tokens.output,
                 main_output,
                 "count only the ordinary response, even after deletion"
             );
@@ -157,7 +157,6 @@ mod tests {
                 assert!(h.summaries().is_empty());
                 let report = crate::test_support::activity(&store);
                 assert_eq!(report.totals.prompts, 1);
-                assert_eq!(report.totals.tokens.output, main_output);
                 assert!(report.sessions[&id].title.is_none());
             } else {
                 let saved = store.load_session(&id).unwrap();

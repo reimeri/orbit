@@ -455,7 +455,10 @@ text(listed.session_id);
         !f.h.get(&f.parent).unwrap().is_executing()
     })
     .await;
-    let after_main = f.h.store.activity_summary().unwrap().tokens[0].output;
+    let after_main = crate::test_support::activity(&f.h.store)
+        .totals
+        .tokens
+        .output;
     assert!(after_main > 0);
     assert!(
         f.h.take_notifications().is_empty(),
@@ -474,13 +477,13 @@ text(listed.session_id);
             .usage
             .total_output;
     assert!(explore_output > 0);
+    let report = crate::test_support::activity(&f.h.store);
     assert_eq!(
-        f.h.store.activity_summary().unwrap().tokens[0].output,
+        report.totals.tokens.output,
         after_main + explore_output,
         "one main response and one child response; waking the parent does not recount the child"
     );
     assert_eq!(wake.body["prompt_cache_key"], f.parent);
-    let report = crate::test_support::activity(&f.h.store);
     assert_eq!(report.subagents.tokens.output, explore_output);
     assert_eq!(report.totals.prompts, 1);
     assert_eq!(report.subagents.prompts, 0);

@@ -941,11 +941,6 @@ async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
     assert_eq!(saved.input[0]["content"], "Run the task");
     assert_eq!(saved.input[1], compacted);
     assert!(saved.usage.total_output > before.usage.total_output);
-    assert_eq!(
-        f.h.store.activity_summary().unwrap().tokens[0].output,
-        turn_output,
-        "compaction updates session totals, not picker activity"
-    );
     let report = crate::test_support::activity(&f.h.store);
     assert_eq!(
         report.totals.compactions.output,

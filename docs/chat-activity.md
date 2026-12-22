@@ -5,6 +5,25 @@ of progress, and during quiet gaps. With an empty composer, click **Stop** to
 interrupt the turn. Typing or attaching a file changes the button to **Steer**
 so you can send more instructions without stopping.
 
+## Activity panel
+
+Open **Panels** (F4) and choose **Activity**. Pin it there for a shortcut
+on the right. Project, model and agent filters carry across the three tabs.
+
+- **Overview** compares usage with the previous period and shows project
+  totals, generation speed and token details. Change the metric, select a
+  project to filter, or click a bar to explore its dates in Calendar.
+- **Calendar** shows activity by local date. Select a day for hourly prompts
+  and session links. Use the month arrows to browse, or click the month to
+  return to today.
+- **Performance** shows completed turn durations and tool statistics.
+  Expand a turn to see model, tool and subagent timing and jump to the
+  conversation. Overlapping agents contribute separately to total work time.
+
+Orbit retains activity for one year. Deleting a session removes its
+navigation link but keeps its statistics. Older token records without a
+known session appear as unattributed usage.
+
 ## Reading and searching
 
 - Select text and right-click **Copy** or press Ctrl+C, including across messages and

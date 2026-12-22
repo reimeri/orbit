@@ -123,40 +123,18 @@ fn status(label: &'static str, active: bool) -> Element<'static, Message> {
 
 impl App {
     pub(super) fn settings_panel(&self) -> Element<'_, Message> {
-        let colors = &self.preset().colors;
-        let mut tabs = row![].spacing(4);
-        for (tab, label) in [
-            (SettingsTab::Account, "Account"),
-            (SettingsTab::General, "General"),
-            (SettingsTab::Models, "Models"),
-            (SettingsTab::Images, "Images"),
-        ] {
-            let selected = self.settings_tab == tab;
-            let button = theme::button(text(label).size(13).width(Fill).align_x(Center))
-                .width(Fill)
-                .padding([8, 2])
-                .on_press(Message::SettingsTab(tab))
-                .style(move |theme, status| {
-                    let mut style = theme::text_button(theme, status);
-                    if selected {
-                        style.text_color = colors.accent;
-                    }
-                    style
-                });
-            let underline = container(space().width(Fill).height(2)).style(move |_| {
-                container::background(if selected {
-                    colors.accent
-                } else {
-                    colors.border
-                })
-            });
-            tabs = tabs.push(column![button, underline].width(Fill));
-        }
-        let header = column![
-            right_panel_header("Settings"),
-            container(tabs).padding(iced::Padding::ZERO.right(crate::scrollbar::GUTTER))
-        ]
-        .spacing(12);
+        let tabs = super::panels::tabs(
+            self.settings_tab,
+            [
+                (SettingsTab::Account, "Account"),
+                (SettingsTab::General, "General"),
+                (SettingsTab::Models, "Models"),
+                (SettingsTab::Images, "Images"),
+            ],
+            13,
+            Message::SettingsTab,
+        );
+        let header = column![right_panel_header("Settings"), tabs].spacing(12);
         let settings = match self.settings_tab {
             SettingsTab::Account => self.account_settings(),
             SettingsTab::General => self.general_settings(),
