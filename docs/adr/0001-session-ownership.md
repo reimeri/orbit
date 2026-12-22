@@ -52,6 +52,21 @@ text on an existing streaming row belongs to the next normal checkpoint,
 just like text arriving immediately after acceptance. The writer keeps the
 actual saved snapshot as its baseline so those deltas are not lost.
 
+Transcript storage has a compressed prefix and an individually writable
+tail. On append, older rows reaching 256 KiB of JSON are packed in order
+into an array compressed with Zstandard level 1. The newest entry stays
+writable for streaming. Late tool results can still update earlier entries:
+the same save rewrites only the affected chunks from the candidate snapshot.
+Fork change tracking uses the original positions, independent of chunks.
+
+Existing transcripts start as all tail. A background upgrade writes one
+chunk per transaction, yielding the writer between chunks. It delays
+deleting the original rows until all sessions have been packed so SQLite
+doesn't immediately reuse their scattered pages for the next chunk.
+Readers start the tail after the last chunk in the same snapshot, so a
+session can open during conversion and an interrupted upgrade can resume
+on restart.
+
 While a response is in progress, completed tool results are stored by
 output index, separately from the response metadata. Later checkpoints
 don't rewrite earlier tool output. Moving results into provider history

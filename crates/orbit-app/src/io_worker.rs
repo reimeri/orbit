@@ -63,6 +63,7 @@ pub enum Lane {
     Catalog,
     ApiKey,
     Maintenance,
+    TranscriptMigration,
 }
 
 #[derive(Default)]

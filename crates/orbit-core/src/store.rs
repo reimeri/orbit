@@ -1,4 +1,5 @@
 pub mod activity;
+mod chunks;
 mod forks;
 mod note_images;
 mod reasoning_drops;
@@ -933,6 +934,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS browser_policy (session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, isolated INTEGER NOT NULL, user_control INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS session_order ON sessions(updated DESC, id);
             CREATE TABLE IF NOT EXISTS entries (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, position INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session,position));
+            CREATE TABLE IF NOT EXISTS entry_chunks (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, position INTEGER NOT NULL, end_position INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(session,position));
             CREATE TABLE IF NOT EXISTS response_results (session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, position INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session,position));
             CREATE TABLE IF NOT EXISTS subagent_runs (id TEXT PRIMARY KEY, parent TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, request TEXT NOT NULL, metadata TEXT NOT NULL, result TEXT, error TEXT, UNIQUE(parent,request));
             CREATE INDEX IF NOT EXISTS subagent_parent ON subagent_runs(parent);
@@ -1240,7 +1242,11 @@ impl Store {
         Uuid::parse_str(&session.id)?;
         let summary_json = serde_json::to_string(&SessionSummary::from(session))?;
         let metadata_json = serde_json::to_string(session)?;
-        let entries = prepare_history(before.map(|s| &s.entries), &session.entries)?;
+        let previous = before.map(|s| &s.entries);
+        let entries = prepare_history(
+            previous.filter(|old| old.len() <= session.entries.len()),
+            &session.entries,
+        )?;
         let context = prepare_history(before.map(|s| &s.input), &session.input)?;
         let results = prepare_results(before, session)?;
         let forks = forks::prepare(self, before, session, &entries, &context)?;
@@ -1267,7 +1273,7 @@ impl Store {
         let tx = db.transaction()?;
         tx.execute("INSERT INTO sessions VALUES (?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,summary=excluded.summary,metadata=excluded.metadata",
             params![session.id,session.updated as i64,summary_json,metadata_json])?;
-        write_prepared_history(&tx, "entries", &session.id, &entries)?;
+        chunks::write(&tx, session, previous.map_or(0, History::len), entries)?;
         write_prepared_history(&tx, "context", &session.id, &context)?;
         write_prepared_history(&tx, "response_results", &session.id, &results)?;
         forks::write(&tx, &session.id, &forks)?;
@@ -1360,14 +1366,33 @@ fn read_history<T: Record + serde::de::DeserializeOwned + Send>(
     const BATCH: usize = 4 * 1024 * 1024;
     const BYTES_PER_WORKER: usize = 256 * 1024;
     const MAX_ROWS: usize = 4096;
-    let mut query = db.prepare(&format!(
-        "SELECT position,data FROM {table} WHERE session=?1 ORDER BY position"
-    ))?;
-    let mut rows = query.query([id])?;
+    enum Row {
+        Json(String),
+        Chunk { count: usize, data: Vec<u8> },
+    }
+    let mut query;
+    let mut rows = match table {
+        "entries" => {
+            query = db.prepare(
+                "SELECT position,end_position,data FROM entry_chunks WHERE session=?1
+                 UNION ALL SELECT position,NULL,data FROM entries WHERE session=?1 AND position>=?2
+                 ORDER BY position",
+            )?;
+            query.query(params![id, chunks::tail_start(db, id)?])?
+        }
+        "context" => {
+            query = db.prepare(
+                "SELECT position,NULL,data FROM context WHERE session=?1 ORDER BY position",
+            )?;
+            query.query([id])?
+        }
+        _ => unreachable!(),
+    };
     let mut history = History::default();
     let mut batch = Vec::new();
     loop {
         let mut bytes = 0;
+        let mut position = history.len();
         let mut at_end = false;
         while bytes < BATCH && batch.len() < MAX_ROWS {
             let Some(row) = rows.next()? else {
@@ -1375,12 +1400,23 @@ fn read_history<T: Record + serde::de::DeserializeOwned + Send>(
                 break;
             };
             anyhow::ensure!(
-                row.get::<_, i64>(0)? == (history.len() + batch.len()) as i64,
+                row.get::<_, usize>(0)? == position,
                 "Invalid {table} position in session {id}; database preserved"
             );
-            let json: String = row.get(1)?;
-            bytes += json.len();
-            batch.push(json);
+            if let Some(end) = row.get::<_, Option<usize>>(1)? {
+                anyhow::ensure!(end > position, "Invalid transcript chunk in session {id}");
+                batch.push(Row::Chunk {
+                    count: end - position,
+                    data: row.get(2)?,
+                });
+                position = end;
+                bytes += chunks::TARGET;
+            } else {
+                let json: String = row.get(2)?;
+                bytes += json.len();
+                batch.push(Row::Json(json));
+                position += 1;
+            }
         }
         let workers = if bytes > BYTES_PER_WORKER && batch.len() > 1 {
             std::thread::available_parallelism()
@@ -1390,13 +1426,26 @@ fn read_history<T: Record + serde::de::DeserializeOwned + Send>(
         } else {
             1
         };
+        let decode = |rows: &[Row]| -> Result<Vec<T>> {
+            let mut values = Vec::with_capacity(rows.len());
+            for row in rows {
+                match row {
+                    Row::Json(json) => values.push(serde_json::from_str(json)?),
+                    Row::Chunk { count, data } => {
+                        let raw = zstd::decode_all(data.as_slice())?;
+                        let entries: Vec<T> = serde_json::from_str(std::str::from_utf8(&raw)?)?;
+                        anyhow::ensure!(
+                            entries.len() == *count,
+                            "Invalid transcript chunk in session {id}"
+                        );
+                        values.extend(entries);
+                    }
+                }
+            }
+            Ok(values)
+        };
         if workers > 1 {
             std::thread::scope(|scope| -> Result<()> {
-                let decode = |rows: &[String]| {
-                    rows.iter()
-                        .map(|row| serde_json::from_str(row))
-                        .collect::<serde_json::Result<Vec<T>>>()
-                };
                 let (first, rest) = batch.split_at(batch.len().div_ceil(workers));
                 let chunks = rest.chunks(first.len());
                 let handles: Vec<_> = chunks
@@ -1405,9 +1454,7 @@ fn read_history<T: Record + serde::de::DeserializeOwned + Send>(
                         std::thread::Builder::new().spawn_scoped(scope, move || decode(chunk))
                     })
                     .collect();
-                for json in first {
-                    history.push(serde_json::from_str(json)?);
-                }
+                history.extend(decode(first)?);
                 for (chunk, handle) in chunks.zip(handles) {
                     let values = match handle {
                         Ok(worker) => worker.join().expect("history decoder"),
@@ -1418,9 +1465,7 @@ fn read_history<T: Record + serde::de::DeserializeOwned + Send>(
                 Ok(())
             })?;
         } else {
-            for json in &batch {
-                history.push(serde_json::from_str(json)?);
-            }
+            history.extend(decode(&batch)?);
         }
         if at_end {
             return Ok(history);
@@ -1539,23 +1584,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn large_history_reopens_in_order() -> Result<()> {
+    fn large_history_reopens_in_order_after_late_updates_and_appends() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::open(root.path().into())?;
         let mut session = Session::new(root.path().into(), &Settings::default());
-        for i in 1..=96 {
+        for i in 1..=32 {
             session.entries.push(Entry::new(
                 EntryKind::Notice,
-                format!("row {i}: {}", "海".repeat(500 * i)),
+                format!("row {i}: {}", "海".repeat(chunks::TARGET / 24 + i)),
             ));
         }
         session
             .input
             .extend((0..10_000).map(serde_json::Value::from));
         store.save_session(&session)?;
+        drop(store);
+        let store = Store::open(root.path().into())?;
         let loaded = store.load_session(&session.id)?;
         assert_eq!(loaded.entries, session.entries);
         assert_eq!(loaded.input, session.input);
+        let mut next = loaded.clone();
+        next.entries[0].text = "command finished".into();
+        next.entries[1].text.push_str("\nlate output");
+        next.entries[12].text = "interrupted".into();
+        next.entries.last_mut().unwrap().text.push_str(" complete");
+        next.entries
+            .push(Entry::new(EntryKind::Notice, "continued"));
+        store.save_changes(Some(&loaded), &next)?;
+        drop(store);
+        let store = Store::open(root.path().into())?;
+        assert_eq!(store.load_session(&session.id)?.entries, next.entries);
         Ok(())
     }
 

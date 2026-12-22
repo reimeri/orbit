@@ -258,6 +258,7 @@ pub struct App {
     saving_session_drafts: HashMap<String, DraftSave>,
     acknowledging_completion: HashSet<String>,
     checkpoint_pending: bool,
+    transcript_migration: CancellationToken,
     usage_summary: Option<Result<Arc<orbit_core::store::activity::Summary>, String>>,
     transcript: crate::virtual_list::List<ActivityRow>,
     activity: activity::Projection,
@@ -711,6 +712,7 @@ impl App {
             saving_session_drafts: HashMap::new(),
             acknowledging_completion: HashSet::new(),
             checkpoint_pending: false,
+            transcript_migration: CancellationToken::new(),
             usage_summary: None,
             transcript: crate::virtual_list::List::with_overscan(CHAT_OVERSCAN),
             activity: activity::Projection::default(),
@@ -837,6 +839,13 @@ impl App {
             notification_selection: None,
         };
         if let Some(h) = &app.harness {
+            let store = h.store.clone();
+            let cancel = app.transcript_migration.clone();
+            app.tasks.push(app.io.run_in([Lane::TranscriptMigration], move || {
+                Message::External(store.migrate_transcripts(&cancel).map_err(|e| {
+                    storage_error("Could not finish compressing transcripts. Sessions are preserved. Check disk space and restart Orbit to resume.", e)
+                }))
+            }));
             let h = h.clone();
             app.tasks.push(app.io.run_in([Lane::ApiKey], move || {
                 Message::ApiKeyStatus(
@@ -3547,6 +3556,7 @@ impl App {
         if self.closing {
             return Task::none();
         }
+        self.transcript_migration.cancel();
         self.dictation = None;
         self.imports.retry_on_save = false;
         self.pending_selection = None;
