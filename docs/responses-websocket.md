@@ -5,6 +5,14 @@ Orbit sends Responses requests over TLS WebSockets to
 HTTP POST/SSE fallback. If the upgrade is blocked, check the connection and
 proxy. OAuth and web search use separate endpoints.
 
+Opening a draft or an idle conversation starts a background WebSocket
+handshake if there is no parked connection and the login is current. This
+sends no Responses request, tools or conversation history. Only the selected
+chat can have a speculative connection. The first regular request can claim
+the handshake even while it is in progress. A failed handshake, changed
+credentials, model or service tier causes a normal connection instead.
+Idle sockets expire after five minutes.
+
 Each active conversation has its own socket with one request in flight.
 After a validated completion, the client keeps the response ID, logical input,
 output and request properties in memory. If the next input extends that input
@@ -13,6 +21,13 @@ includes `previous_response_id` and only the new items. Full requests start
 with Orbit’s developer message; continuations inherit it rather than resending
 it. Tools and settings still travel with each request. Orbit chooses the suffix before reading
 and encoding media, so unchanged images are not uploaded again.
+
+For sticky routing, Orbit takes the first `x-codex-turn-state` value from
+`response.metadata` headers and echoes it in `client_metadata` on subsequent
+agent requests in the same turn, including tool results and retries. The
+token lives only in memory. A new turn starts without it, even on the same
+socket, and a change of account clears it. Titles and compaction do not
+participate in the agent's routing state.
 
 At turn start Orbit reads `AGENTS.md` directly from the selected project directory.
 It sends the file as user-role project guidance, separate from Orbit’s own

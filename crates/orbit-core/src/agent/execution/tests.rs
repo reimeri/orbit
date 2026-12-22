@@ -453,6 +453,57 @@ fn result(session: &Session, id: &str) -> Option<String> {
 const HOLD: &str = "while (!load('release')) await new Promise(r => setTimeout(r, 1));";
 
 #[tokio::test]
+async fn routing_follows_tool_calls_and_retries_but_not_the_next_turn() -> Result<()> {
+    let mut f = Fixture::new().await;
+    let first = f.request().await;
+    assert!(
+        first.body["client_metadata"]
+            .get("x-codex-turn-state")
+            .is_none()
+    );
+    let metadata = json!({"type":"response.metadata","headers":{"X-Codex-Turn-State":["route-a"]}});
+    let tool = call("inspect", "text('inspected')");
+    let complete = json!({"type":"response.completed","response":{
+        "id":"tool-step","status":"completed","output":[tool]
+    }});
+    first.reply.send(format!("{metadata}\n{complete}"))?;
+    let followup = f.request().await;
+    assert_eq!(followup.body["previous_response_id"], "tool-step");
+    assert_eq!(
+        followup.body["client_metadata"]["x-codex-turn-state"],
+        "route-a"
+    );
+    let replacement =
+        json!({"type":"response.metadata","headers":{"x-codex-turn-state":"route-b"}});
+    let busy = json!({"type":"error","status":503,"error":{"message":"Unavailable"}});
+    followup.reply.send(format!("{replacement}\n{busy}"))?;
+    let retry = f.request().await;
+    assert!(retry.body.get("previous_response_id").is_none());
+    assert_eq!(
+        retry.body["client_metadata"]["x-codex-turn-state"],
+        "route-a"
+    );
+    retry.reply.send(
+        json!({"type":"response.completed","response":{
+            "id":"recovered","status":"completed","output":[]
+        }})
+        .to_string(),
+    )?;
+    f.settled().await;
+    f.h.send(&f.c.id, "next", "Continue".into(), Settings::default())?;
+    let next = f.request().await;
+    assert_eq!(next.body["previous_response_id"], "recovered");
+    assert!(
+        next.body["client_metadata"]
+            .get("x-codex-turn-state")
+            .is_none()
+    );
+    next.reply.send(completed(json!([])))?;
+    f.settled().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn transient_recovery_preserves_partial_reasoning_and_reuses_completed_tool_results()
 -> Result<()> {
     let mut f = Fixture::new().await;
@@ -465,9 +516,16 @@ async fn transient_recovery_preserves_partial_reasoning_and_reuses_completed_too
     first.reply.send(failure.to_string())?;
     let request = f.request().await;
     assert_eq!(request.body["input"], first.body["input"]);
-    request.reply.send(format!("{summary}\n{failure}"))?;
+    let metadata = json!({"type":"response.metadata","headers":{"x-codex-turn-state":"route"}});
+    request
+        .reply
+        .send(format!("{metadata}\n{summary}\n{failure}"))?;
 
     let resumed = f.request().await;
+    assert_eq!(
+        resumed.body["client_metadata"]["x-codex-turn-state"],
+        "route"
+    );
     assert!(
         f.saved()
             .entries

@@ -103,18 +103,24 @@ impl Harness {
                     }
                 }
                 let mut recovery = execution::Recovery::default();
+                let mut routing = crate::provider::TurnRouting::default();
                 loop {
                     let submission = conversation.submissions();
-                    let result =
-                        futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                            harness.run(&conversation, &settings, &cancel, &mut recovery),
+                    let result = futures_util::FutureExt::catch_unwind(
+                        std::panic::AssertUnwindSafe(harness.run(
+                            &conversation,
+                            &settings,
+                            &cancel,
+                            &mut recovery,
+                            &mut routing,
+                        )),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!(
+                            "Turn worker panicked. Inspect tool results before retrying."
                         ))
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(anyhow::anyhow!(
-                                "Turn worker panicked. Inspect tool results before retrying."
-                            ))
-                        });
+                    });
                     if result.is_err() || cancel.is_cancelled() {
                         harness.provider.discard_continuation(&conversation.id);
                         recovery.stopped(&conversation, cancel.is_cancelled());
@@ -269,6 +275,7 @@ impl Harness {
         settings: &Settings,
         cancel: &CancellationToken,
         recovery: &mut execution::Recovery,
+        routing: &mut crate::provider::TurnRouting,
     ) -> Result<(String, Option<String>)> {
         conversation.edit(|s| {
             repair_calls(s);
@@ -329,7 +336,14 @@ impl Harness {
             }
             conversation.update(|state| state.progress(ConversationStatus::Thinking));
             let result = self
-                .respond_and_execute(conversation, &snapshot, &instructions, cancel, recovery)
+                .respond_and_execute(
+                    conversation,
+                    &snapshot,
+                    &instructions,
+                    cancel,
+                    recovery,
+                    routing,
+                )
                 .await;
             let (response, last_answer) = match result {
                 Ok(response) => {

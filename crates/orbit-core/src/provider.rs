@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+pub(crate) use websocket::TurnRouting;
 
 const MAX_TRANSIENT_RETRIES: u8 = 5;
 
@@ -196,10 +197,11 @@ impl Provider {
         body["parallel_tool_calls"] = json!(true);
         body
     }
-    pub async fn respond(
+    pub(crate) async fn respond(
         &self,
         session: &Session,
         instructions: &str,
+        routing: &mut TurnRouting,
         cancel: &CancellationToken,
         emit: &(dyn Fn(Delta) + Send + Sync),
     ) -> Result<Response> {
@@ -207,7 +209,7 @@ impl Provider {
         self.request(
             &session.id,
             body,
-            Some(&session.input),
+            Some((&session.input, routing)),
             session.persistent_deadline,
             cancel,
             emit,
@@ -295,7 +297,7 @@ impl Provider {
         &self,
         session_id: &str,
         body: Value,
-        history: Option<&History<Value>>,
+        turn: Option<(&History<Value>, &mut TurnRouting)>,
         deadline: Option<chrono::DateTime<chrono::Utc>>,
         cancel: &CancellationToken,
         emit: &(dyn Fn(Delta) + Send + Sync),
@@ -303,7 +305,7 @@ impl Provider {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!("Turn cancelled"),
-            result = self.websocket_request(session_id, body, history, deadline, emit) => result,
+            result = self.websocket_request(session_id, body, turn, deadline, emit) => result,
         }
     }
 }
@@ -753,6 +755,67 @@ mod tests {
         (dir, store, provider, requests, task)
     }
     #[tokio::test]
+    async fn failed_prewarm_does_not_fail_the_user_request() -> Result<()> {
+        let (dir, _, provider, mut requests, server) = fixture([
+            (403, "rejected".into()),
+            (200, crate::test_support::completed(json!([]))),
+        ])
+        .await;
+        let session = Session::new(dir.path().into(), &crate::store::Settings::default());
+        provider.prewarm(Some(&session), &tokio::runtime::Handle::current());
+        let upgrade = requests.recv().await.unwrap();
+        assert_eq!(
+            crate::test_support::header(&upgrade, "session-id"),
+            Some(session.id.as_str())
+        );
+        let mut routing = TurnRouting::default();
+        let cancel = CancellationToken::new();
+        provider
+            .respond(&session, "fixture", &mut routing, &cancel, &|_| {})
+            .await?;
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn routing_survives_token_rotation_but_not_a_user_change_in_the_same_account()
+    -> Result<()> {
+        let metadata = json!({"type":"response.metadata","headers":{"x-codex-turn-state":"route"}});
+        let done = crate::test_support::completed(json!([]));
+        let (dir, store, mut provider, mut requests, server) = fixture([
+            (200, format!("{metadata}\n{done}")),
+            (200, done.clone()),
+            (200, done),
+        ])
+        .await;
+        let session = Session::new(dir.path().into(), &crate::store::Settings::default());
+        let mut routing = TurnRouting::default();
+        let cancel = CancellationToken::new();
+        let mut credentials = provider.auth.token(None).await?;
+        for (access, email, expected) in [
+            ("original", "first@example.org", None),
+            ("rotated", "first@example.org", Some("route")),
+            ("other", "second@example.org", None),
+        ] {
+            credentials.access_token = access.into();
+            credentials.email = Some(email.into());
+            store.write("auth.json", &credentials)?;
+            provider.auth = Auth::new(store.clone())?;
+            provider
+                .respond(&session, "fixture", &mut routing, &cancel, &|_| {})
+                .await?;
+            let request = requests.recv().await.unwrap();
+            let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1)?;
+            assert_eq!(
+                body["client_metadata"]["x-codex-turn-state"].as_str(),
+                expected
+            );
+        }
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unauthorized_has_one_refresh_independent_of_transient_retries() {
         use crate::test_support::{completed, header, server};
         for final_status in [200, 401] {
@@ -775,7 +838,13 @@ mod tests {
             provider.auth = Auth::fixture(store, issuer);
             let session = Session::new(dir.path().into(), &crate::store::Settings::default());
             let result = provider
-                .respond(&session, "fixture", &CancellationToken::new(), &|_| {})
+                .respond(
+                    &session,
+                    "fixture",
+                    &mut TurnRouting::default(),
+                    &CancellationToken::new(),
+                    &|_| {},
+                )
                 .await;
             if final_status == 200 {
                 result.unwrap();
@@ -827,8 +896,9 @@ mod tests {
         .await;
         let session = Session::new(dir.path().into(), &crate::store::Settings::default());
         let cancel = CancellationToken::new();
+        let mut routing = TurnRouting::default();
         provider
-            .respond(&session, "fixture", &cancel, &|_| {})
+            .respond(&session, "fixture", &mut routing, &cancel, &|_| {})
             .await
             .unwrap();
         let original = requests.recv().await.unwrap();
@@ -840,14 +910,14 @@ mod tests {
             );
         }
         let error = provider
-            .respond(&session, "fixture", &cancel, &|_| {})
+            .respond(&session, "fixture", &mut routing, &cancel, &|_| {})
             .await
             .unwrap_err();
         assert!(FailureKind::Interrupted.matches(&error), "{error:#}");
         assert_eq!(error_code(&error), Some("server_error"));
         requests.recv().await.unwrap();
         let error = provider
-            .respond(&session, "fixture", &cancel, &|_| {})
+            .respond(&session, "fixture", &mut routing, &cancel, &|_| {})
             .await
             .unwrap_err();
         assert!(FailureKind::Interrupted.matches(&error), "{error:#}");
@@ -874,7 +944,13 @@ mod tests {
         let (dir, _, provider, _requests, server) = fixture(replies).await;
         let session = Session::new(dir.path().into(), &crate::store::Settings::default());
         let error = provider
-            .respond(&session, "fixture", &CancellationToken::new(), &|_| {})
+            .respond(
+                &session,
+                "fixture",
+                &mut TurnRouting::default(),
+                &CancellationToken::new(),
+                &|_| {},
+            )
             .await
             .unwrap_err();
         assert_eq!(error_code(&error), Some("server_error"));

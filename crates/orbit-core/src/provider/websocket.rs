@@ -3,13 +3,53 @@ use crate::history::History;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::HeaderMap;
 use std::{collections::HashMap, sync::Mutex};
-use tokio::time::timeout;
+use tokio::{sync::oneshot, time::timeout};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{Error, Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
 type Socket = WebSocketStream<reqwest::Upgraded>;
+const TURN_STATE: &str = "x-codex-turn-state";
+
+#[derive(Default)]
+pub(crate) struct TurnRouting {
+    account: Option<String>,
+    user: Option<String>,
+    token: Option<String>,
+}
+
+impl TurnRouting {
+    fn apply(&mut self, credentials: &crate::auth::Credentials, frame: &mut Value) {
+        let user = credentials
+            .email
+            .as_ref()
+            .unwrap_or(&credentials.access_token);
+        if self.account != credentials.account_id || self.user.as_ref() != Some(user) {
+            self.account.clone_from(&credentials.account_id);
+            self.user = Some(user.clone());
+            self.token = None;
+        }
+        if let Some(token) = &self.token {
+            frame["client_metadata"][TURN_STATE] = json!(token);
+        }
+    }
+
+    fn capture(&mut self, event: &Value) {
+        if self.token.is_none()
+            && event["type"] == "response.metadata"
+            && let Some(headers) = event["headers"].as_object()
+            && let Some((_, value)) = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(TURN_STATE))
+        {
+            self.token = value
+                .as_str()
+                .or_else(|| value[0].as_str())
+                .map(str::to_owned);
+        }
+    }
+}
 
 fn interrupted(code: Option<String>) -> anyhow::Error {
     ProviderError {
@@ -40,36 +80,79 @@ struct Checkpoint {
     access_token: String,
 }
 
-type Checkout = tokio::sync::oneshot::Sender<Checkpoint>;
+type Checkout = oneshot::Sender<Checkpoint>;
+
+async fn wait_for_checkout<T>(
+    socket: &mut Socket,
+    checkout: &mut oneshot::Receiver<T>,
+) -> Option<T> {
+    let expiry = tokio::time::sleep(Duration::from_secs(300));
+    tokio::pin!(expiry);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut expiry => return None,
+            event = socket.next() => {
+                if !matches!(event, Some(Ok(Message::Ping(_) | Message::Pong(_)))) { return None; }
+            }
+            request = &mut *checkout => return request.ok(),
+        }
+    }
+}
+
+struct Prewarm {
+    id: String,
+    hint: String,
+    claim: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Option<(Socket, crate::auth::Credentials)>>,
+}
+
 #[derive(Default)]
-pub(super) struct Sockets(Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Checkout>>>>);
+pub(super) struct Sockets {
+    parked: Arc<Mutex<HashMap<String, oneshot::Sender<Checkout>>>>,
+    prewarm: Mutex<Option<Prewarm>>,
+}
 impl Sockets {
+    async fn take_prewarm(
+        &self,
+        id: &str,
+        hint: &str,
+        credentials: &crate::auth::Credentials,
+    ) -> Option<Socket> {
+        let warm = self
+            .prewarm
+            .lock()
+            .expect("prewarm")
+            .take_if(|warm| warm.id == id)?;
+        if warm.hint != hint {
+            warm.task.abort();
+            return None;
+        }
+        warm.claim.send(()).ok()?;
+        let (socket, login) = warm.task.await.ok()??;
+        (login.account_id == credentials.account_id
+            && login.access_token == credentials.access_token)
+            .then_some(socket)
+    }
+
     async fn take(&self, id: &str) -> Option<Checkpoint> {
-        let checkout = self.0.lock().expect("socket pool").remove(id)?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let checkout = self.parked.lock().expect("socket pool").remove(id)?;
+        let (tx, rx) = oneshot::channel();
         checkout.send(tx).ok()?;
         rx.await.ok()
     }
     fn park(&self, session_id: &str, mut checkpoint: Checkpoint) {
         let id = session_id.to_owned();
-        let (tx, mut checkout) = tokio::sync::oneshot::channel::<Checkout>();
-        self.0.lock().expect("socket pool").insert(id.clone(), tx);
-        let pool = Arc::downgrade(&self.0);
+        let (tx, mut checkout) = oneshot::channel::<Checkout>();
+        self.parked
+            .lock()
+            .expect("socket pool")
+            .insert(id.clone(), tx);
+        let pool = Arc::downgrade(&self.parked);
         tokio::spawn(async move {
-            let expiry = tokio::time::sleep(Duration::from_secs(300));
-            tokio::pin!(expiry);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut expiry => break,
-                    event = checkpoint.socket.next() => {
-                        if !matches!(event, Some(Ok(Message::Ping(_) | Message::Pong(_)))) { break; }
-                    }
-                    request = &mut checkout => {
-                        if let Ok(tx) = request { let _ = tx.send(checkpoint); }
-                        return;
-                    }
-                }
+            if let Some(tx) = wait_for_checkout(&mut checkpoint.socket, &mut checkout).await {
+                let _ = tx.send(checkpoint);
+                return;
             }
             checkout.close();
             if let Some(pool) = pool.upgrade() {
@@ -115,13 +198,98 @@ impl Attempts {
         Ok(false)
     }
 }
+fn routing_hint(model: &str, tier: Option<&str>) -> String {
+    match tier {
+        Some(tier) => format!("model={model};tier={tier}"),
+        None => format!("model={model}"),
+    }
+}
+
 impl Provider {
     pub(crate) fn discard_continuation(&self, session_id: &str) {
+        if let Some(warm) = self
+            .sockets
+            .prewarm
+            .lock()
+            .expect("prewarm")
+            .take_if(|w| w.id == session_id)
+        {
+            warm.task.abort();
+        }
         self.sockets
-            .0
+            .parked
             .lock()
             .expect("socket pool")
             .remove(session_id);
+    }
+
+    pub(crate) fn prewarm(&self, session: Option<&Session>, runtime: &tokio::runtime::Handle) {
+        let mut slot = self.sockets.prewarm.lock().expect("prewarm");
+        if let Some(previous) = slot.take() {
+            previous.task.abort();
+        }
+        let Some(session) = session else { return };
+        if self
+            .sockets
+            .parked
+            .lock()
+            .expect("socket pool")
+            .contains_key(&session.id)
+        {
+            return;
+        }
+        let Some(credentials) = self.auth.unexpired_credentials() else {
+            return;
+        };
+        let hint = routing_hint(&session.model, session.fast.then_some("priority"));
+        let Ok((upgrade, accept)) = self.upgrade(&session.id, &hint, &credentials) else {
+            return;
+        };
+        let (claim, mut checkout) = oneshot::channel();
+        let task = runtime.spawn(async move {
+            let response = upgrade.timeout(Duration::from_secs(5)).send().await.ok()?;
+            let mut socket = Self::handshake(response, &accept).await.ok()?;
+            wait_for_checkout(&mut socket, &mut checkout).await?;
+            Some((socket, credentials))
+        });
+        *slot = Some(Prewarm {
+            id: session.id.clone(),
+            hint,
+            claim,
+            task,
+        });
+    }
+
+    fn upgrade(
+        &self,
+        session_id: &str,
+        hint: &str,
+        credentials: &crate::auth::Credentials,
+    ) -> Result<(reqwest::RequestBuilder, String)> {
+        use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+        let mut url = reqwest::Url::parse(&self.endpoint)?;
+        let scheme = match url.scheme() {
+            "wss" => "https",
+            "ws" => "http",
+            _ => bail!("Invalid WebSocket endpoint"),
+        };
+        url.set_scheme(scheme).expect("WebSocket upgrade scheme");
+        let (parts, _) = self.endpoint.as_str().into_client_request()?.into_parts();
+        let accept = derive_accept_key(parts.headers["sec-websocket-key"].as_bytes());
+        let mut upgrade = self
+            .upgrade_client
+            .get(url)
+            .headers(parts.headers)
+            .bearer_auth(&credentials.access_token)
+            .header("originator", "orbit")
+            .header("openai-beta", "responses_websockets=2026-02-06")
+            .header("session-id", session_id)
+            .header("x-codex-routing-hint", hint)
+            .timeout(Duration::from_secs(90));
+        if let Some(account) = &credentials.account_id {
+            upgrade = upgrade.header("chatgpt-account-id", account);
+        }
+        Ok((upgrade, accept))
     }
 
     async fn connect(
@@ -132,30 +300,8 @@ impl Provider {
         attempts: &mut Attempts,
         emit: &(dyn Fn(Delta) + Send + Sync),
     ) -> Result<Socket> {
-        use tokio_tungstenite::tungstenite::{handshake::derive_accept_key, protocol::Role};
-        let mut url = reqwest::Url::parse(&self.endpoint)?;
-        let scheme = match url.scheme() {
-            "wss" => "https",
-            "ws" => "http",
-            _ => bail!("Invalid WebSocket endpoint"),
-        };
-        url.set_scheme(scheme).expect("WebSocket upgrade scheme");
         loop {
-            let (parts, _) = self.endpoint.as_str().into_client_request()?.into_parts();
-            let accept = derive_accept_key(parts.headers["sec-websocket-key"].as_bytes());
-            let mut upgrade = self
-                .upgrade_client
-                .get(url.clone())
-                .headers(parts.headers)
-                .bearer_auth(&credentials.access_token)
-                .header("originator", "orbit")
-                .header("openai-beta", "responses_websockets=2026-02-06")
-                .header("session-id", session_id)
-                .header("x-codex-routing-hint", hint)
-                .timeout(Duration::from_secs(90));
-            if let Some(account) = &credentials.account_id {
-                upgrade = upgrade.header("chatgpt-account-id", account);
-            }
+            let (upgrade, accept) = self.upgrade(session_id, hint, credentials)?;
             let response = match upgrade.send().await {
                 Ok(r) => r,
                 Err(e)
@@ -214,30 +360,34 @@ impl Provider {
                     message: format!("ChatGPT WebSocket upgrade failed ({status}): {error}. Check your connection or proxy."),
                 }.into());
             }
-            let h = response.headers();
-            if !header_token(h, "connection", "upgrade")
-                || !header_token(h, "upgrade", "websocket")
-                || !h.get("sec-websocket-accept").is_some_and(|v| v == &accept)
-                || h.contains_key("sec-websocket-protocol")
-                || h.contains_key("sec-websocket-extensions")
-            {
-                bail!("Invalid ChatGPT WebSocket handshake. Check your network or proxy.");
-            }
-            let config = WebSocketConfig::default().max_message_size(Some(16 * 1024 * 1024));
-            return Ok(WebSocketStream::from_raw_socket(
-                response.upgrade().await?,
-                Role::Client,
-                Some(config),
-            )
-            .await);
+            return Self::handshake(response, &accept).await;
         }
+    }
+
+    async fn handshake(response: reqwest::Response, accept: &str) -> Result<Socket> {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let h = response.headers();
+        if response.status() != StatusCode::SWITCHING_PROTOCOLS
+            || !header_token(h, "connection", "upgrade")
+            || !header_token(h, "upgrade", "websocket")
+            || !h.get("sec-websocket-accept").is_some_and(|v| v == accept)
+            || h.contains_key("sec-websocket-protocol")
+            || h.contains_key("sec-websocket-extensions")
+        {
+            bail!("Invalid ChatGPT WebSocket handshake. Check your network or proxy.");
+        }
+        let config = WebSocketConfig::default().max_message_size(Some(16 * 1024 * 1024));
+        Ok(
+            WebSocketStream::from_raw_socket(response.upgrade().await?, Role::Client, Some(config))
+                .await,
+        )
     }
 
     pub(super) async fn websocket_request(
         &self,
         session_id: &str,
         properties: Value,
-        history: Option<&History<Value>>,
+        turn: Option<(&History<Value>, &mut TurnRouting)>,
         deadline: Option<chrono::DateTime<chrono::Utc>>,
         emit: &(dyn Fn(Delta) + Send + Sync),
     ) -> Result<Response> {
@@ -249,6 +399,7 @@ impl Provider {
             Ok(())
         };
         check_deadline()?;
+        let (history, mut routing) = turn.unzip();
         let mut credentials = self.auth.token(None).await?;
         let mut cached = if history.is_some() {
             self.sockets.take(session_id).await
@@ -262,10 +413,14 @@ impl Provider {
         });
         let model = properties["model"].as_str().expect("request model");
         let audio = crate::models::model(model).is_some_and(|m| m.audio_input);
-        let mut hint = format!("model={model}");
-        if let Some(tier) = properties["service_tier"].as_str() {
-            hint.push_str(&format!(";tier={tier}"));
-        }
+        let hint = routing_hint(model, properties["service_tier"].as_str());
+        let mut warm = if history.is_some() && cached.is_none() {
+            self.sockets
+                .take_prewarm(session_id, &hint, &credentials)
+                .await
+        } else {
+            None
+        };
         let mut attempts = Attempts::default();
         'attempt: loop {
             let mut frame = properties.clone();
@@ -286,18 +441,23 @@ impl Provider {
                     .extend(history.range(start).map(crate::project_guidance::wire_item));
             }
             let chained = frame.get("previous_response_id").is_some();
+            let reused = checkpoint.is_some() || warm.is_some();
+            let mut socket = if let Some(c) = checkpoint {
+                c.socket
+            } else if let Some(socket) = warm.take() {
+                socket
+            } else {
+                self.connect(session_id, &hint, &mut credentials, &mut attempts, emit)
+                    .await?
+            };
+            if let Some(routing) = routing.as_deref_mut() {
+                routing.apply(&credentials, &mut frame);
+            }
             let frame = tokio::task::spawn_blocking(move || {
                 crate::media::project(&mut frame, audio)?;
                 Ok::<_, anyhow::Error>(serde_json::to_string(&frame)?)
             })
             .await??;
-            let reused = checkpoint.is_some();
-            let mut socket = if let Some(c) = checkpoint {
-                c.socket
-            } else {
-                self.connect(session_id, &hint, &mut credentials, &mut attempts, emit)
-                    .await?
-            };
             check_deadline()?;
             let sent_at = Instant::now();
             let sent = timeout(Duration::from_secs(90), send_create(&mut socket, frame))
@@ -342,6 +502,9 @@ impl Provider {
                     Message::Ping(_) | Message::Pong(_) => continue,
                     _ => bail!("Unexpected non-text ChatGPT WebSocket message"),
                 };
+                if let Some(routing) = routing.as_deref_mut() {
+                    routing.capture(&event);
+                }
                 if chained
                     && before_output
                     && event["type"] == "error"
@@ -482,6 +645,50 @@ mod tests {
     use crate::test_support::{authenticated_store, gated_server, header};
 
     #[tokio::test]
+    async fn prewarm_follows_selection_and_carries_only_the_first_real_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let provider = Provider::fixture(
+            authenticated_store(dir.path().join("state")),
+            format!("ws://{}", listener.local_addr()?),
+        );
+        let runtime = tokio::runtime::Handle::current();
+        let old = Session::new(dir.path().into(), &crate::store::Settings::default());
+        provider.prewarm(Some(&old), &runtime);
+        let (stream, _) = listener.accept().await?;
+        let mut old_socket = tokio_tungstenite::accept_async(stream).await?;
+        let mut session = Session::new(dir.path().into(), &crate::store::Settings::default());
+        provider.prewarm(Some(&session), &runtime);
+        assert!(matches!(
+            old_socket.next().await,
+            None | Some(Err(_) | Ok(Message::Close(_)))
+        ));
+        let (stream, _) = listener.accept().await?;
+        drop(listener);
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let prompt = json!({"role":"user","content":"new input after opening"});
+        session.input.push(prompt.clone());
+        let server = async {
+            let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let body: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(body["type"], "response.create");
+            assert!(body.get("generate").is_none());
+            assert!(body.get("previous_response_id").is_none());
+            assert_eq!(body["input"].as_array().unwrap().last(), Some(&prompt));
+            socket
+                .send(Message::text(crate::test_support::completed(json!([]))))
+                .await
+                .unwrap();
+        };
+        let mut routing = TurnRouting::default();
+        let cancel = CancellationToken::new();
+        let request = provider.respond(&session, "fixture", &mut routing, &cancel, &|_| {});
+        let (result, ()) = tokio::join!(request, server);
+        result?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn image_chain_projects_only_new_items_and_recovers_a_rejected_id_once() {
         let dir = tempfile::tempdir().unwrap();
         let store = authenticated_store(dir.path().join("state"));
@@ -575,22 +782,24 @@ mod tests {
         };
         let client = async {
             let cancel = CancellationToken::new();
+            let mut routing = TurnRouting::default();
             let response = provider
-                .respond(&session, "fixture", &cancel, &|_| {})
+                .respond(&session, "fixture", &mut routing, &cancel, &|_| {})
                 .await
                 .unwrap();
             session.input.extend(response.output);
             session.input.push(result.clone());
             std::fs::rename(&image_path, &parked).unwrap();
             provider
-                .respond(&session, "fixture", &cancel, &|_| {})
+                .respond(&session, "fixture", &mut routing, &cancel, &|_| {})
                 .await
                 .unwrap();
             std::fs::rename(&parked, &image_path).unwrap();
             session.input.push(question.clone());
+            let mut routing = TurnRouting::default();
             for _ in 0..3 {
                 provider
-                    .respond(&session, "fixture", &cancel, &|_| {})
+                    .respond(&session, "fixture", &mut routing, &cancel, &|_| {})
                     .await
                     .unwrap();
             }

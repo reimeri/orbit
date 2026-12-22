@@ -77,6 +77,7 @@ impl Harness {
         instructions: &str,
         cancel: &CancellationToken,
         recovery: &mut Recovery,
+        routing: &mut crate::provider::TurnRouting,
     ) -> Result<(Response, Option<String>)> {
         conversation.edit(|s| s.in_progress_response = Some(InProgressResponse::default()));
         let work_cancel = cancel.child_token();
@@ -104,7 +105,7 @@ impl Harness {
         let request = async {
             futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
                 self.provider
-                    .respond(snapshot, instructions, &work_cancel, &emit),
+                    .respond(snapshot, instructions, routing, &work_cancel, &emit),
             ))
             .await
             .unwrap_or_else(|_| {

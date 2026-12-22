@@ -29,6 +29,11 @@ pub struct Credentials {
     pub account_id: Option<String>,
     pub email: Option<String>,
 }
+impl Credentials {
+    fn is_fresh(&self) -> bool {
+        self.expires_at > now() + 90
+    }
+}
 #[derive(Default)]
 struct LoginState {
     current: Option<Credentials>,
@@ -105,6 +110,16 @@ impl Auth {
             .as_ref()
             .map(|c| c.email.clone().unwrap_or_else(|| "ChatGPT account".into()))
     }
+    pub(crate) fn unexpired_credentials(&self) -> Option<Credentials> {
+        self.credentials
+            .lock()
+            .expect("credentials lock")
+            .current
+            .as_ref()
+            .filter(|c| c.is_fresh())
+            .cloned()
+    }
+
     pub async fn token(self: &Arc<Self>, rejected: Option<&str>) -> Result<Credentials> {
         let auth = self.clone();
         let rejected = rejected.map(str::to_owned);
@@ -121,7 +136,7 @@ impl Auth {
                 .clone();
             (current, state.needs_save)
         };
-        if current.expires_at > now() + 90 && rejected != Some(current.access_token.as_str()) {
+        if current.is_fresh() && rejected != Some(current.access_token.as_str()) {
             if needs_save {
                 self.save_credentials(current.clone()).await?;
             }

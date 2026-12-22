@@ -151,6 +151,11 @@ pub struct Harness {
     weak: std::sync::Weak<Self>,
 }
 impl Harness {
+    pub fn prewarm(&self, session: Option<&Session>) {
+        let runtime = self.runtime.as_ref().expect("live runtime");
+        self.provider.prewarm(session, runtime.handle());
+    }
+
     pub fn new(store: Store, sessions: Vec<SessionSummary>) -> Result<Arc<Self>> {
         let auth = Auth::new(store.clone())?;
         let provider = Provider::new(auth)?;

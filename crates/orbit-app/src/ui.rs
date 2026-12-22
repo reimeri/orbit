@@ -2012,6 +2012,15 @@ impl App {
                             self.auto_scroll = true;
                         }
                         self.refresh();
+                        if self.smoke_dir.is_none()
+                            && let Some(h) = &self.harness
+                        {
+                            h.prewarm(
+                                self.current().filter(|s| {
+                                    s.child.is_none() && !self.running() && !self.io_busy
+                                }),
+                            );
+                        }
                         self.acknowledge_selected_attention();
                         self.acknowledge_selected_completion();
                         self.restore_draft();
@@ -2304,6 +2313,9 @@ impl App {
                     .as_ref()
                     .is_some_and(|p| self.catalog.project_origin(p) == path);
                 let draft_deleted = library_deleted && self.draft_session.is_some() && detach;
+                if draft_deleted && let Some(h) = &self.harness {
+                    h.prewarm(None);
+                }
                 if library_deleted {
                     self.forget_note(&path);
                     if detach {
@@ -3243,6 +3255,9 @@ impl App {
                 }
             }
             Message::LoggedOut(result) => {
+                if let Some(h) = &self.harness {
+                    h.prewarm(None);
+                }
                 self.io_busy = false;
                 self.fail(result);
                 return self.update_inner(Message::Account(None));
