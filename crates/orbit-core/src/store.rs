@@ -70,12 +70,15 @@ impl Project {
 pub struct ModelDefaults {
     pub effort: String,
     pub fast: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u64>,
 }
 impl ModelDefaults {
     fn for_model(model: &crate::models::Model) -> Self {
         Self {
             effort: model.preferred_effort("medium").into(),
             fast: false,
+            context_limit: None,
         }
     }
 }
@@ -125,7 +128,6 @@ pub struct Settings {
     pub model: String,
     pub models: BTreeMap<String, ModelDefaults>,
     pub subagents: BTreeMap<Profile, SubagentSettings>,
-    pub context_limit: u64,
     pub compact_percent: u8,
     pub sidebar_width: f32,
     pub settings_width: f32,
@@ -143,8 +145,7 @@ impl Default for Settings {
             model: DEFAULT_MODEL.into(),
             models: model_defaults(),
             subagents: subagent_defaults(),
-            context_limit: 272_000,
-            compact_percent: 80,
+            compact_percent: 90,
             sidebar_width: 240.,
             settings_width: 320.,
             font_size: 15.,
@@ -155,6 +156,13 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub fn context_limit(&self, id: &str) -> u64 {
+        let model = model(id).expect("current catalog model");
+        self.models[model.family]
+            .context_limit
+            .unwrap_or(model.context_limit)
+    }
+
     fn refresh_models(&mut self) {
         let mut stored = std::mem::take(&mut self.models);
         for m in MODELS {
@@ -210,6 +218,11 @@ impl Settings {
             if !m.efforts.contains(&defaults.effort.as_str()) {
                 bail!("Choose a supported reasoning effort for {}.", m.name);
             }
+            if let Some(limit) = defaults.context_limit
+                && !(8_000..=2_000_000).contains(&limit)
+            {
+                bail!("{} context limit must be 8,000–2,000,000 tokens.", m.name);
+            }
         }
         for profile in Profile::ALL {
             let config = self
@@ -228,10 +241,8 @@ impl Settings {
                 );
             }
         }
-        if !(8_000..=2_000_000).contains(&self.context_limit)
-            || !(30..=95).contains(&self.compact_percent)
-        {
-            bail!("Context limit must be 8,000–2,000,000; compaction threshold must be 30–95%.");
+        if !(30..=95).contains(&self.compact_percent) {
+            bail!("Compaction threshold must be 30–95%.");
         }
         if !(160.0..=600.0).contains(&self.sidebar_width)
             || !(260.0..=f32::MAX).contains(&self.settings_width)
@@ -459,6 +470,16 @@ pub struct Usage {
     pub total_output: u64,
 }
 impl Usage {
+    pub fn last_response_tokens(&self) -> u64 {
+        self.input + self.output
+    }
+
+    pub(crate) fn reset_context(&mut self) {
+        self.input = 0;
+        self.output = 0;
+        self.cached = 0;
+    }
+
     pub(crate) fn record_response(&mut self, response: Self) {
         let total_input = self.total_input + response.input;
         let total_output = self.total_output + response.output;
@@ -1047,6 +1068,9 @@ impl Store {
         })?;
         if session.id != id {
             bail!("Session metadata identity mismatch; database preserved");
+        }
+        if session.usage.input == 0 {
+            session.usage.reset_context();
         }
         if let Some(progress) = &mut session.in_progress_response {
             progress.inline_results = !progress.results.is_empty();
@@ -1883,6 +1907,7 @@ mod tests {
         let prefs = ModelDefaults {
             effort: "high".into(),
             fast: true,
+            context_limit: Some(128_000),
         };
         expected.insert(ASTRA.family.into(), prefs.clone());
         catalog.settings.models.remove(ASTRA.family);
@@ -1892,6 +1917,7 @@ mod tests {
             ModelDefaults {
                 effort: "max".into(),
                 fast: true,
+                context_limit: None,
             },
         );
         let invalid_effort_model = &SOL;
@@ -1914,7 +1940,6 @@ mod tests {
         subagent.effort = "low".into();
         subagent.fast = true;
         catalog.settings.model = previous_astra.into();
-        catalog.settings.context_limit = 128_000;
         store.write("settings.json", &catalog).unwrap();
         let (loaded, _, _) = store.load().unwrap();
         assert_eq!(loaded.settings.model, ASTRA.id);
@@ -1924,7 +1949,7 @@ mod tests {
             (ASTRA.id, "low", true)
         );
         assert_eq!(loaded.settings.models, expected);
-        assert_eq!(loaded.settings.context_limit, 128_000);
+        assert_eq!(loaded.settings.context_limit(ASTRA.id), 128_000);
         loaded.settings.validate().unwrap();
         store.save_catalog(&loaded).unwrap();
         drop(store);

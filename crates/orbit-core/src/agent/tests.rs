@@ -100,7 +100,9 @@ async fn selected_skill_is_user_content_and_catalog_changes_append_after_reload(
     assert!(!req.body.to_string().contains("New workflow body"));
     req.reply.send(completed(json!([]))).unwrap();
     until(h.subscribe(), || !h.get(&id).unwrap().is_turn_active()).await;
-    h.edit(&id, |s| s.usage.input = Settings::default().context_limit)?;
+    h.edit(&id, |s| {
+        s.usage.input = Settings::default().context_limit(&s.model)
+    })?;
     h.send(&id, "third", "Now use $release".into(), Settings::default())?;
     let req = requests.recv().await.unwrap();
     assert_eq!(
@@ -163,7 +165,7 @@ async fn project_guidance_changes_append_and_compaction_keeps_only_the_current_v
             std::fs::remove_file(&path).unwrap();
         }
         if step == 2 {
-            h.edit(&id, |s| s.usage.input = settings.context_limit)
+            h.edit(&id, |s| s.usage.input = settings.context_limit(&s.model))
                 .unwrap();
         }
         let submission = format!("turn-{step}");
@@ -230,15 +232,22 @@ async fn project_guidance_changes_append_and_compaction_keeps_only_the_current_v
 
 #[tokio::test]
 async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> {
+    use crate::models::{LUNA, SOL};
     use crate::test_support::{authenticated_store, completed, streaming_server, until};
     let dir = tempfile::tempdir()?;
     let store = authenticated_store(dir.path().join("state"));
     let (url, mut requests, server) = streaming_server().await;
     let h = Harness::with_provider(store.clone(), vec![], Provider::fixture(store, url))?;
-    let settings = Settings::default();
+    let mut settings = Settings {
+        model: SOL.id.into(),
+        compact_percent: 75,
+        ..Settings::default()
+    };
+    settings.models.get_mut(LUNA.family).unwrap().context_limit = Some(20_000);
+    settings.models.get_mut(SOL.family).unwrap().context_limit = Some(50_000);
     let mut s = Session::new(dir.path().into(), &settings);
     s.rename("Effort fixture".into());
-    s.model = crate::models::LUNA.id.into();
+    s.model = LUNA.id.into();
     s.effort = "low".into();
     let id = h.insert(s).id.clone();
     let update = json!({"type":"configuration_update","reasoning":{"effort":"none"}});
@@ -246,16 +255,24 @@ async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> 
     let user =
         |turn: usize| json!({"type":"message","role":"user","content":format!("turn {turn}")});
     let answer = |turn: usize| json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":format!("Answer {turn}")}]});
+    let response = |turn: usize, output_tokens: u64| {
+        json!({
+            "type":"response.completed", "response":{
+                "status":"completed","id":format!("response-{turn}"),"output":[answer(turn)],
+                "usage":{"input_tokens":14_700,"output_tokens":output_tokens}
+            }
+        })
+        .to_string()
+    };
     for turn in 0..4 {
         let msg = format!("turn {turn}");
         if turn == 1 {
             h.edit(&id, |s| s.effort = "none".into())?;
         } else if turn == 2 {
             h.evict_inactive(None)?;
-            h.edit(&id, |s| s.usage.input = settings.context_limit)?;
         } else if turn == 3 {
             h.edit(&id, |s| {
-                s.model = crate::models::SOL.id.into();
+                s.model = SOL.id.into();
                 s.effort = "high".into();
             })?;
         }
@@ -270,10 +287,10 @@ async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> 
             0 => {
                 assert_eq!(input.len(), 2);
                 assert_eq!(input[1]["content"], msg);
-                req.reply.send(json!({"type":"response.completed","response":{"status":"completed","id":"first","output":[answer(turn)]}}).to_string())?;
+                req.reply.send(response(turn, 299))?;
             }
             1 => {
-                assert_eq!(req.body["previous_response_id"], "first");
+                assert_eq!(req.body["previous_response_id"], "response-0");
                 assert_eq!(
                     input,
                     &[
@@ -281,7 +298,7 @@ async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> 
                         json!({"type":"message","role":"user","content":msg})
                     ]
                 );
-                req.reply.send(completed(json!([answer(turn)])))?;
+                req.reply.send(response(turn, 300))?;
             }
             2 => {
                 assert!(req.body.get("previous_response_id").is_none());
@@ -300,7 +317,7 @@ async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> 
                     next.body["input"],
                     json!([input[0], user(0), user(1), compact, update, user(2)])
                 );
-                next.reply.send(completed(json!([answer(turn)])))?;
+                next.reply.send(response(turn, 300))?;
             }
             _ => {
                 assert_eq!(
@@ -761,7 +778,8 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
     assert!(rebuilt_text.contains(&early.id) && rebuilt_text.contains(answer));
     assert!(!rebuilt_text.contains("not an attachment"));
     let mut completion: Value = serde_json::from_str(&completed(json!([])))?;
-    completion["response"]["usage"]["input_tokens"] = json!(settings.context_limit);
+    completion["response"]["usage"]["input_tokens"] =
+        json!(settings.context_limit(&settings.model));
     working.reply.send(completion.to_string())?;
     let native = requests.recv().await.unwrap();
     assert_eq!(
@@ -827,7 +845,7 @@ async fn async_questionnaire_answers_steer_and_resume_without_replaying_the_tool
         c.snapshot().async_questions.as_slice(),
         std::slice::from_ref(late)
     );
-    h.edit(&id, |s| s.usage.input = settings.context_limit)?;
+    h.edit(&id, |s| s.usage.input = settings.context_limit(&s.model))?;
     let prior = c.snapshot().input.len();
     h.answer_question(&id, &late.id, vec!["Two pages".into()], settings.clone())?;
     let compact = requests.recv().await.unwrap();

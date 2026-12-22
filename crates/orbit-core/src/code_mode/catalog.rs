@@ -249,7 +249,7 @@ pub(super) fn definitions(capabilities: Capabilities, workspace: &Path) -> Vec<T
                 description: "Start or resume an asynchronous read-only subagent.".into(),
                 input_schema: json!({"type":"object","properties":{
                     "type":{"type":"string","enum":["review","explore"],"description":"Required for new children. Omit when resuming with session_id."},
-                    "task":{"type":"string","description":"Children cannot see the parent conversation. State the question you need answered and include any case-specific evidence or constraints needed to answer it. If work is split, say what this child should verify and what others are handling."},
+                    "task":{"type":"string","description":"Children cannot see the parent conversation. Give a self-contained assignment: goal, relevant user constraints and corrections, scope, and evidence needed. For reviews, specify the diff and expected behavior without suggesting a verdict."},
                     "title":{"type":"string","description":"Short assignment title."},
                     "session_id":{"type":"string","description":"Resume this parent's idle child, retaining its profile."}
                 },"required":["task"],"anyOf":[{"required":["type"]},{"required":["session_id"]}],"additionalProperties":false}),

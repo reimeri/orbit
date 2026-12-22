@@ -170,16 +170,19 @@ impl App {
         } else {
             0.
         };
-        let used = session.usage.input;
+        let used = session.usage.last_response_tokens();
+        let limit = self.catalog.settings.context_limit(&session.model);
         let tokens = format!(
             "{} / {} tokens",
             compact_tokens(used),
-            compact_tokens(self.catalog.settings.context_limit)
+            compact_tokens(limit)
         );
         let token_details = format!(
-            "Input: {}\nOutput: {}",
-            compact_tokens(session.usage.total_input),
-            compact_tokens(session.usage.total_output),
+            "Last response: {used} / {limit} tokens\nInput: {} · Output: {}\nSession input: {}\nSession output: {}",
+            session.usage.input,
+            session.usage.output,
+            session.usage.total_input,
+            session.usage.total_output,
         );
         let rate_details = format!(
             "Latest turn: {} output tokens\nModel request time: {seconds:.1}s",

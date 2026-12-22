@@ -89,8 +89,9 @@ Current capability reference links (refreshed 2026-12-11):
   `x-codex-routing-hint: model=<id>;tier=priority`. Normal mode omits the body tier
   and sends only `model=<id>` in the hint. Preserve body/header consistency on
   retries and compaction; do not invent additional headers.
-- The context limit is currently user-configured, not inferred per model. Do not
-  silently change users' limits based on a model's advertised total window.
+- Check each model's default `context_limit` against the [Codex model catalog](https://github.com/openai/codex/blob/main/codex-rs/models-manager/models.json)
+  `context_window`, not the advertised maximum. Preserve user overrides by
+  family and update [context limits](../../../docs/responses-websocket.md#context-limits).
 - Update this skill's reference links, README, and affected tests.
 
 Image references:

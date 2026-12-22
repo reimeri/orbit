@@ -7,7 +7,7 @@ use spellcheck::Field;
 pub enum Input {
     Modal,
     Key,
-    Context,
+    Context(&'static str),
     Threshold,
     Model,
     Search,
@@ -36,7 +36,7 @@ impl Input {
         match self {
             Self::Modal => "modal-input",
             Self::Key => "api-key",
-            Self::Context => "context-limit",
+            Self::Context(id) => id,
             Self::Threshold => "auto-compact",
             Self::Model => "image-model",
             Self::Search => "session-search",
@@ -50,7 +50,7 @@ impl Input {
         match self {
             Self::Modal => Some(&app.modal_input),
             Self::Key => Some(&app.api_key_draft),
-            Self::Context => Some(&app.context_text),
+            Self::Context(id) => Some(&app.context_limits[id]),
             Self::Threshold => Some(&app.threshold_text),
             Self::Model => Some(&app.settings.images.model),
             Self::Search => app.search_active.then_some(&app.search),
@@ -64,7 +64,7 @@ impl Input {
         match self {
             Self::Modal => Message::ModalInput(value),
             Self::Key => Message::ApiKey(value),
-            Self::Context => Message::Context(value),
+            Self::Context(id) => Message::ModelContext(id, value),
             Self::Threshold => Message::Threshold(value),
             Self::Model => Message::ImageModel(value),
             Self::Search => Message::Search(value),

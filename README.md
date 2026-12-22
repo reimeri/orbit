@@ -8,7 +8,7 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
 - Native rust executable (uses [iced](https://github.com/iced-rs/iced) under the hood)
   - Extremely fast
   - Light on system resources
-- Very light base system instructions (~50 tokens)
+- Very light base system instructions (~100 tokens)
 - Code mode with essential tools
   - [Shell and file editing](docs/code-mode.md)
   - [Async questionnaires](docs/questionnaires.md)

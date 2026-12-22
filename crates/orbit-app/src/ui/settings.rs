@@ -9,7 +9,22 @@ use orbit_core::{
     agent::subagents::Profile,
     image_tools::{Backend, DEFAULT_API_MODEL, QUALITIES},
     models::{MODELS, model},
+    store::Settings,
 };
+use std::collections::HashMap;
+
+pub(super) fn context_limits(settings: &Settings) -> HashMap<&'static str, String> {
+    MODELS
+        .iter()
+        .map(|model| {
+            let value = settings.models[model.family].context_limit;
+            (
+                model.id,
+                value.map_or_else(String::new, |limit| limit.to_string()),
+            )
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct EffortChoice<'a>(&'a str);
@@ -176,29 +191,50 @@ impl App {
 
     fn model_settings_table<'a>(&'a self) -> Column<'a, Message> {
         let colors = &self.preset().colors;
-        let effort_width = (self.panel_width() * 0.30).clamp(108., 140.);
-        let tracks = |name: Element<'a, Message>, effort, fast| {
+        let control_width = (self.panel_width() * 0.28).clamp(108., 140.);
+        let compact = self.panel_width() - 2. * control_width < 182.;
+        let tracks = |name: Element<'a, Message>, control: Element<'a, Message>, effort, fast| {
             row![
                 container(name).width(Fill),
-                container(effort).width(effort_width),
+                container(control).width(control_width),
+                container(effort).width(control_width),
                 container(fast).center_x(44),
             ]
             .spacing(6)
             .align_y(Center)
         };
-        let table_row = |name, effort, fast| tracks(name, effort, fast).padding([8, SECTION_INSET]);
-        let header = |name, effort, fast| section_bar(tracks(name, effort, fast));
+        let compact_row = |name: Element<'a, Message>,
+                           controls: iced::widget::Row<'a, Message>,
+                           fast: Element<'a, Message>| {
+            column![
+                row![
+                    container(name).width(Fill),
+                    text("Fast").size(12).style(theme::muted),
+                    container(fast).center_x(44)
+                ]
+                .align_y(Center)
+                .spacing(6),
+                controls.spacing(6),
+            ]
+            .spacing(7)
+            .padding([8, SECTION_INSET])
+        };
         let name_cell = |icon: Element<'a, Message>, label: &'static str| {
             row![container(icon).center_x(16), text(label).size(16)]
                 .spacing(6)
                 .align_y(Center)
         };
         let heading = |label| caption(label).into();
-        let mut table = column![header(
-            heading("MODEL"),
-            heading("DEFAULT EFFORT"),
-            heading("FAST"),
-        )];
+        let mut table = column![if compact {
+            section("MODEL DEFAULTS")
+        } else {
+            section_bar(tracks(
+                heading("MODEL"),
+                heading("CONTEXT"),
+                heading("DEFAULT EFFORT"),
+                heading("FAST"),
+            ))
+        }];
         for model in MODELS {
             let defaults = &self.settings.models[model.family];
             let (mark, color) = match *model {
@@ -213,39 +249,49 @@ impl App {
                 ellipsized_text(model.id, 11., Some(colors.muted))
             ]
             .spacing(2);
-            table = table
-                .push(table_row(
+            let context = Input::Context(model.id)
+                .view(
+                    &model.context_limit.to_string(),
+                    &self.context_limits[model.id],
+                )
+                .size(13)
+                .padding([7, 6])
+                .style(theme::input);
+            let effort = effort_dropdown(model, &defaults.effort, move |effort| {
+                Message::ModelEffort(model.family.into(), effort)
+            });
+            let fast = theme::switch(defaults.fast).on_toggle_maybe(
+                model
+                    .supports_fast
+                    .then_some(move |on| Message::ModelFast(model.family.into(), on)),
+            );
+            table = if compact {
+                table.push(compact_row(
                     name.into(),
-                    effort_dropdown(model, &defaults.effort, move |effort| {
-                        Message::ModelEffort(model.family.into(), effort)
-                    }),
-                    theme::switch(defaults.fast)
-                        .on_toggle_maybe(
-                            model
-                                .supports_fast
-                                .then_some(move |on| Message::ModelFast(model.family.into(), on)),
-                        )
-                        .into(),
+                    row![
+                        column![caption("CONTEXT"), context].spacing(3).width(Fill),
+                        column![caption("DEFAULT EFFORT"), effort]
+                            .spacing(3)
+                            .width(Fill)
+                    ],
+                    fast.into(),
                 ))
-                .push(rule::horizontal(1));
+            } else {
+                table.push(
+                    tracks(name.into(), context.into(), effort, fast.into())
+                        .padding([8, SECTION_INSET]),
+                )
+            }
+            .push(rule::horizontal(1));
         }
-        let compact = self.panel_width() - 2. * effort_width < 182.;
-        let role_and_model = |role: Element<'a, Message>, model: Element<'a, Message>| {
-            row![
-                container(role).width(Fill),
-                container(model).width(effort_width)
-            ]
-            .spacing(6)
-            .align_y(Center)
-            .into()
-        };
         table = table.push(space().height(12));
         if !compact {
-            table = table.push(header(
-                role_and_model(heading("SUBAGENT"), heading("MODEL")),
+            table = table.push(section_bar(tracks(
+                heading("SUBAGENT"),
+                heading("MODEL"),
                 heading("EFFORT"),
                 heading("FAST"),
-            ));
+            )));
         }
         for profile in Profile::ALL {
             let config = &self.settings.subagents[&profile];
@@ -267,27 +313,12 @@ impl App {
                     .then_some(move |on| Message::SubagentFast(profile, on)),
             );
             table = if compact {
-                table.push(
-                    column![
-                        row![
-                            name,
-                            space().width(Fill),
-                            text("Fast").size(12).style(theme::muted),
-                            container(fast).center_x(44)
-                        ]
-                        .align_y(Center)
-                        .spacing(6),
-                        row![model, effort].spacing(6),
-                    ]
-                    .spacing(7)
-                    .padding([8, SECTION_INSET]),
-                )
+                table.push(compact_row(name.into(), row![model, effort], fast.into()))
             } else {
-                table.push(table_row(
-                    role_and_model(name.into(), model.into()),
-                    effort,
-                    fast.into(),
-                ))
+                table.push(
+                    tracks(name.into(), model.into(), effort, fast.into())
+                        .padding([8, SECTION_INSET]),
+                )
             }
             .push(rule::horizontal(1));
         }
@@ -503,13 +534,6 @@ impl App {
     }
 
     fn general_settings<'a>(&'a self) -> Column<'a, Message> {
-        let number = |placeholder, value, input: Input| {
-            input
-                .view(placeholder, value)
-                .size(13)
-                .padding(8)
-                .style(theme::input)
-        };
         let appearance = &self.catalog.settings;
         let measure = |label, control: Element<'a, Message>, value| {
             row![
@@ -537,13 +561,12 @@ impl App {
             ),
             rule::horizontal(1),
             self.preference_row(
-                "Context limit (tokens)",
-                number("272000", &self.context_text, Input::Context)
-            ),
-            rule::horizontal(1),
-            self.preference_row(
                 "Auto-compact at (%)",
-                number("80", &self.threshold_text, Input::Threshold)
+                Input::Threshold
+                    .view("%", &self.threshold_text)
+                    .size(13)
+                    .padding(8)
+                    .style(theme::input)
             ),
             rule::horizontal(1),
             self.preference_row(

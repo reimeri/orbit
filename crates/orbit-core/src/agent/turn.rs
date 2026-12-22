@@ -205,7 +205,7 @@ impl Harness {
                 s.input = plaintext_context(s).into();
                 s.reported_drops = Default::default();
                 s.effort_baseline = None;
-                s.usage.input = 0;
+                s.usage.reset_context();
                 s.entries.push(Entry::new(
                     EntryKind::Notice,
                     "Account changed. Context rebuilt from chat history.",
@@ -240,14 +240,17 @@ impl Harness {
                 .apply(&mut s.input, project_guidance.as_deref());
         });
         let mut instructions = format!(
-            "You are a Codex, an agent based on GPT. You and the user share a workspace: {}. Return a concise explanation of changes and tests.\n",
+            "You are Codex, a coding agent sharing the user's workspace: {}.\n",
             cwd.display()
         );
         if let Some(profile) = profile {
             instructions.push_str(profile.instructions());
         } else {
             instructions.push_str(
-                "Answer narrow codebase questions directly when a targeted search and a few reads are likely to suffice. \
+                "Follow the user's goal and corrections through to completion. Work through recoverable failures. \
+                 Keep changes simple, maintainable and in scope. Follow existing patterns and preserve unrelated user work. \
+                 Verify the requested behavior with relevant checks. Report changes, tests and remaining gaps concisely.\n\
+                 Answer narrow codebase questions directly when a targeted search and a few reads are likely to suffice. \
                  Use an explore subagent for a distinct investigation. Once delegated, don't investigate the same question in parallel: \
                  work on something independent, or wait for the result. Follow up on specific gaps rather than repeating the search.\n",
             );
@@ -307,10 +310,10 @@ impl Harness {
                     .range(size)
                     .any(|item| !crate::project_guidance::is_fragment(item))
             });
-            if snapshot.usage.input
-                > settings.context_limit * u64::from(settings.compact_percent) / 100
-                && can_compact
-            {
+            let threshold = (settings.context_limit(&snapshot.model)
+                * u64::from(settings.compact_percent))
+            .div_ceil(100);
+            if can_compact && snapshot.usage.last_response_tokens() >= threshold {
                 conversation.update(|state| state.progress(ConversationStatus::CompactingContext));
                 compacted_size = Some(
                     self.compact_context(
@@ -434,7 +437,7 @@ impl Harness {
                         .expect("accepted submission")
                         .user_input()
                 }));
-            session.usage.input = 0;
+            session.usage.reset_context();
             let mut notice = if manual {
                 String::from("Context compacted.")
             } else {

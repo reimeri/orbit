@@ -14,14 +14,14 @@ async fn dismissing_settings_discards_drafts_but_keeps_saved_values() {
         for saved_fast in [false, true] {
             dispatch(&mut app, Message::ToggleSettings).await;
             dispatch(&mut app, Message::ModelFast(model.into(), saved_fast)).await;
-            dispatch(&mut app, Message::Context("128000".into())).await;
+            dispatch(&mut app, Message::ModelContext(ASTRA.id, "128000".into())).await;
             dispatch(&mut app, Message::Threshold("75".into())).await;
             dispatch(&mut app, Message::ApplySettings).await;
             assert!(app.right_panel != Some(RightPanel::Settings));
 
             dispatch(&mut app, Message::ToggleSettings).await;
             dispatch(&mut app, Message::ModelFast(model.into(), !saved_fast)).await;
-            dispatch(&mut app, Message::Context("invalid".into())).await;
+            dispatch(&mut app, Message::ModelContext(ASTRA.id, "invalid".into())).await;
             dispatch(&mut app, Message::Threshold("42".into())).await;
             dispatch(&mut app, Message::ApiKey("unsaved-key".into())).await;
             dispatch(&mut app, Message::Font(19.)).await;
@@ -33,7 +33,7 @@ async fn dismissing_settings_discards_drafts_but_keeps_saved_values() {
             dispatch(&mut app, Message::ToggleSettings).await;
             assert!(app.right_panel == Some(RightPanel::Settings));
             assert_eq!(app.settings.models[model].fast, saved_fast);
-            assert_eq!(app.context_text, "128000");
+            assert_eq!(app.context_limits[ASTRA.id], "128000");
             assert_eq!(app.threshold_text, "75");
             assert_eq!(app.settings.font_size, 19.);
             let saved = app.harness.as_ref().unwrap().store.load().unwrap().0;
@@ -50,12 +50,15 @@ async fn save_closes_settings_only_after_success_and_autosave_keeps_it_open() {
     app.right_panel = Some(RightPanel::Settings);
     dispatch(&mut app, Message::Font(17.)).await;
     assert!(app.right_panel == Some(RightPanel::Settings));
-    dispatch(&mut app, Message::Context("invalid".into())).await;
-    dispatch(&mut app, Message::ApplySettings).await;
-    assert!(app.right_panel == Some(RightPanel::Settings));
-    assert!(app.error.is_some());
-    dispatch(&mut app, Message::Context("128000".into())).await;
-    dispatch(&mut app, Message::ErrorDismiss).await;
+    dispatch(&mut app, Message::ModelContext(LUNA.id, "240000".into())).await;
+    for invalid in ["invalid", "0"] {
+        dispatch(&mut app, Message::ModelContext(ASTRA.id, invalid.into())).await;
+        dispatch(&mut app, Message::ApplySettings).await;
+        assert!(app.right_panel == Some(RightPanel::Settings));
+        assert!(app.error.is_some());
+        dispatch(&mut app, Message::ErrorDismiss).await;
+    }
+    dispatch(&mut app, Message::ModelContext(ASTRA.id, "128000".into())).await;
     let save = app.update(Message::ApplySettings);
     assert!(
         app.right_panel == Some(RightPanel::Settings),
@@ -64,18 +67,17 @@ async fn save_closes_settings_only_after_success_and_autosave_keeps_it_open() {
     drain(&mut app, save).await;
     assert!(app.right_panel != Some(RightPanel::Settings));
     assert!(app.error.is_none());
-    assert_eq!(
-        app.harness
-            .as_ref()
-            .unwrap()
-            .store
-            .load()
-            .unwrap()
-            .0
-            .settings
-            .context_limit,
-        128000
-    );
+    let h = app.harness.as_ref().unwrap().clone();
+    let saved = h.store.load().unwrap().0.settings;
+    assert_eq!(saved.context_limit(ASTRA.id), 128_000);
+    assert_eq!(saved.context_limit(LUNA.id), 240_000);
+
+    dispatch(&mut app, Message::ToggleSettings).await;
+    dispatch(&mut app, Message::ModelContext(ASTRA.id, String::new())).await;
+    dispatch(&mut app, Message::ApplySettings).await;
+    let saved = h.store.load().unwrap().0.settings;
+    assert_eq!(saved.context_limit(ASTRA.id), ASTRA.context_limit);
+    assert_eq!(saved.context_limit(LUNA.id), 240_000);
 }
 
 #[tokio::test]

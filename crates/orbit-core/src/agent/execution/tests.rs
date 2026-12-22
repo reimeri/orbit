@@ -138,7 +138,7 @@ async fn persistent_clock_wakes_for_steering_and_survives_compaction() -> Result
     assert!(!deadline.is_empty());
 
     first.reply.send(json!({"type":"response.completed", "response":{
-        "status":"completed", "usage":{"input_tokens":settings.context_limit},
+        "status":"completed", "usage":{"input_tokens":settings.context_limit(ASTRA.id)},
         "output":[
             {"type":"function_call","namespace":"clock","name":"curr_time","arguments":"{}","call_id":"read"},
             {"type":"function_call","namespace":"clock","name":"sleep","arguments":r#"{"duration_ms":3600000}"#,"call_id":"nap"}

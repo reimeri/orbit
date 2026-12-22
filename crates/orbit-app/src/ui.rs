@@ -342,7 +342,7 @@ pub struct App {
     notice: Option<(String, std::time::Instant)>,
     settings: Settings,
     pending_settings: Option<PendingSettings>,
-    context_text: String,
+    context_limits: HashMap<&'static str, String>,
     threshold_text: String,
     modal: Option<Modal>,
     modal_input: String,
@@ -563,6 +563,7 @@ pub enum Message {
     Model(String),
     ModelEffort(String, String),
     ModelFast(String, bool),
+    ModelContext(&'static str, String),
     SubagentModel(Profile, orbit_core::models::Model),
     SubagentEffort(Profile, String),
     SubagentFast(Profile, bool),
@@ -572,7 +573,6 @@ pub enum Message {
     NoticeTick,
     SessionModel(String),
     SessionEffort(String),
-    Context(String),
     Threshold(String),
     Theme(&'static str),
     Font(f32),
@@ -795,7 +795,7 @@ impl App {
             chat_positions: HashMap::new(),
             settings_tab: SettingsTab::Account,
             notice: None,
-            context_text: settings.context_limit.to_string(),
+            context_limits: settings::context_limits(&settings),
             threshold_text: settings.compact_percent.to_string(),
             settings,
             modal: None,
@@ -1200,7 +1200,7 @@ impl App {
         }
     }
     fn reset_settings_editor(&mut self, settings: Settings) {
-        self.context_text = settings.context_limit.to_string();
+        self.context_limits = settings::context_limits(&settings);
         self.threshold_text = settings.compact_percent.to_string();
         self.settings = settings;
     }
@@ -1664,7 +1664,7 @@ impl App {
                     | Message::SubagentModel(_, _)
                     | Message::SubagentEffort(_, _)
                     | Message::SubagentFast(_, _)
-                    | Message::Context(_)
+                    | Message::ModelContext(_, _)
                     | Message::Threshold(_)
                     | Message::SpellcheckEnabled(_)
                     | Message::SpellcheckLanguage(_)
@@ -2652,10 +2652,21 @@ impl App {
                     return Task::none();
                 }
                 let result = (|| {
-                    self.settings.context_limit = self
-                        .context_text
-                        .parse()
-                        .map_err(|_| "Enter a numeric context limit".to_string())?;
+                    for model in MODELS {
+                        let text = self.context_limits[model.id].trim();
+                        let limit = if text.is_empty() {
+                            None
+                        } else {
+                            Some(text.parse().map_err(|_| {
+                                format!("Enter a numeric context limit for {} or clear it to use the default.", model.name)
+                            })?)
+                        };
+                        self.settings
+                            .models
+                            .get_mut(model.family)
+                            .expect("catalog model")
+                            .context_limit = limit;
+                    }
                     self.settings.compact_percent = self
                         .threshold_text
                         .parse()
@@ -2774,7 +2785,9 @@ impl App {
                     self.notice = None;
                 }
             }
-            Message::Context(value) => self.context_text = value,
+            Message::ModelContext(id, value) => {
+                self.context_limits.insert(id, value);
+            }
             Message::Threshold(value) => self.threshold_text = value,
             Message::Theme(name) => {
                 self.settings.theme = name.to_owned();

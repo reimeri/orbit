@@ -74,6 +74,8 @@ struct ContextState {
     reported_drops: ReportedDrops,
     input_tokens: u64,
     #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
     input_len: Option<usize>,
 }
 
@@ -141,6 +143,7 @@ impl Session {
                 account: self.context_account.clone(),
                 reported_drops: self.reported_drops.clone(),
                 input_tokens: self.usage.input,
+                output_tokens: self.usage.output,
                 input_len: Some(input_len),
             },
         }
@@ -188,6 +191,7 @@ impl Session {
         fork.reported_drops
             .clone_from(&point.context.reported_drops);
         fork.usage.input = point.context.input_tokens;
+        fork.usage.output = point.context.output_tokens;
         fork.points.records = self
             .points
             .records
@@ -635,10 +639,13 @@ mod tests {
                 id: Some("rs_seen".into()),
                 reason: None,
             }]);
+            source.usage.input = 3_120;
+            source.usage.output = 184;
             source.checkpoint();
             source.accept_submission("second".into(), "different".into(), false);
             source.consume_pending();
             source.input = vec![json!({"content":"future"})].into();
+            source.usage.output = 73;
             source.checkpoint();
             source.accept_submission("third".into(), "latest".into(), false);
             source.consume_pending();
@@ -668,6 +675,7 @@ mod tests {
                 .is_empty()
         );
         let mut fork = db.load_session(&fork.id)?;
+        assert_eq!(fork.usage.last_response_tokens(), 3_304);
         assert_eq!(fork.input.len(), 1);
         assert_eq!(fork.input[0], compact);
         assert_eq!(fork.context_account.as_deref(), Some("prior"));

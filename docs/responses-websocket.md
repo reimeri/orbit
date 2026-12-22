@@ -38,6 +38,20 @@ agent's chain. For a drop *during* generation see
 [tool execution and recovery](code-mode.md#early-execution-and-recovery);
 the provider does not simply resend a request that may have caused side effects.
 
+## Context limits
+
+**Settings → Models** sets each model's context limit (8,000–2,000,000 tokens).
+Clear a field and save to use its [catalog default](../crates/orbit-core/src/models.rs).
+Defaults follow the [Codex catalog](https://github.com/openai/codex/blob/df2b8094829c2417ceefeff4a79f193d9be1d5d0/codex-rs/models-manager/models.json):
+500,000 for Sol and Terra, 272,000 for Astra and Luna. Subagents use their own
+selected model's limit. These settings control Orbit, not the server's capacity.
+
+The footer and automatic compaction use the last completed response's reported
+input plus output tokens. Cached input is already included. Orbit doesn't estimate
+new messages, tool results or media. It checks before the next request and compacts
+at or above the shared percentage in **Settings → General** (90% by default).
+Compaction resets the reading until the next response, without clearing session totals.
+
 Manual and automatic compaction both send the full provider history with a
 `compaction_trigger`. Only a server context-limit error triggers a shorter
 request: Orbit keeps the newest 90%, 80%, and so on by **input item count**, not
