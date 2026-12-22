@@ -92,7 +92,7 @@
         cargoLock.lockFile = ./Cargo.lock;
         strictDeps = true;
         nativeBuildInputs = with pkgs; [ pkg-config mold makeWrapper ];
-        buildInputs = runtimeLibraries ++ [ pkgs.sqlite ];
+        buildInputs = runtimeLibraries ++ [ pkgs.sqlite pkgs.zstd ];
       };
       # Cache both dependency graphs: workspace tests enable extra features
       # (notably tokio/test-util) that the shipped binary must not enable.
@@ -296,7 +296,7 @@
             weston wayland-utils
             imagemagick
           ];
-          buildInputs = runtimeLibraries ++ [ pkgs.sqlite ];
+          inherit (rustArgs) buildInputs;
           LD_LIBRARY_PATH = runtimePath;
           FONTCONFIG_FILE = fontConfig;
           # Expose the test driver path, but do not select it for cargo run/the app.
