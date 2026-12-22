@@ -19,8 +19,14 @@ It sends the file as user-role project guidance, separate from Orbit’s own
 instructions. If the file changes, Orbit appends the new guidance; if removed or
 emptied, it appends a removal notice. Unchanged guidance is not appended again.
 After compaction, only the latest guidance item is carried forward explicitly.
-Automatic compaction also carries unanswered user submissions forward verbatim, in order,
-so a history summary cannot replace the current request.
+Compaction keeps user messages from the active task, including their attachments
+and steering, until a final reply. A tool call alone doesn't finish the task.
+Already processed messages precede the summary; unanswered submissions follow it
+in order. Orbit also keeps the most recent completed instructions before the
+summary (up to eight messages and 16 KiB of text, without old attachments).
+If the server still rejects the compacted request for length, Orbit can retry
+with saved file paths instead of inline files and media from before the summary.
+New submissions and the original transcript are unchanged.
 
 A changed prefix, compaction, socket loss, cancellation, restart or account
 change invalidates continuation. The next request sends full current input.

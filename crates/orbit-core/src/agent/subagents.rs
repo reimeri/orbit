@@ -162,7 +162,7 @@ fn wait_output(mut runs: Vec<Value>) -> Result<String> {
     }
     let mut result = serde_json::to_value(&saved)?;
     result["runs"] = Value::Array(runs);
-    result["notice"] = json!(saved.notice(full.as_bytes(), budget));
+    result["notice"] = json!(saved.notice(full.as_bytes(), full.as_bytes(), budget));
     Ok(serde_json::to_string(&result)?)
 }
 

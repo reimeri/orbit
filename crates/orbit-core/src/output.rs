@@ -93,7 +93,7 @@ impl SavedOutput {
         Ok(spill.metadata(Reason::Budget))
     }
 
-    pub(crate) fn notice(&self, prefix: &[u8], characters: usize) -> String {
+    pub(crate) fn notice(&self, prefix: &[u8], suffix: &[u8], characters: usize) -> String {
         let reason = match self.output_reason {
             Reason::NonUtf8 => format!(
                 "Invalid UTF-8 at byte offset {} (zero-based). Increasing the budget won't help. Inspect bytes with od -Ax -tx1 or decode explicitly.",
@@ -112,12 +112,31 @@ impl SavedOutput {
             .utf8_chunks()
             .next()
             .map_or("", |chunk| chunk.valid());
-        let preview: String = valid.chars().take(characters).collect();
-        if !preview.is_empty() && !preview.contains('\0') {
-            notice.push_str(
-                "\nPartial preview from the start only (full output at the path above):\n",
-            );
-            notice.push_str(&preview);
+        if characters == 0 || valid.is_empty() || valid.contains('\0') {
+            return notice;
+        }
+        notice.push_str("\nPartial preview (full output at the path above):\n");
+        if self.invalid_utf8_offset.is_some()
+            || (valid.len() as u64 == self.output_bytes && valid.chars().count() <= characters)
+        {
+            notice.extend(valid.chars().take(characters));
+            return notice;
+        }
+        notice.extend(valid.chars().take(characters.div_ceil(2)));
+        let suffix = &suffix[suffix.len().saturating_sub(PREVIEW_BYTES)..];
+        let tail = suffix
+            .utf8_chunks()
+            .last()
+            .expect("nonempty output")
+            .valid();
+        if characters > 1 && !tail.contains('\0') {
+            let start = tail
+                .char_indices()
+                .rev()
+                .nth(characters / 2 - 1)
+                .map_or(0, |(i, _)| i);
+            notice.push_str("\n…\n");
+            notice.push_str(&tail[start..]);
         }
         notice
     }
@@ -134,6 +153,7 @@ struct SpillStats {
     checked: u64,
     invalid_utf8_offset: Option<u64>,
     prefix: Vec<u8>,
+    suffix: Vec<u8>,
 }
 
 struct Spill {
@@ -199,6 +219,11 @@ impl Spill {
         })();
         let preview = written.min(PREVIEW_BYTES - stats.prefix.len());
         stats.prefix.extend_from_slice(&pending[..preview]);
+        let tail = &pending[written.saturating_sub(PREVIEW_BYTES)..written];
+        stats
+            .suffix
+            .drain(..(stats.suffix.len() + tail.len()).saturating_sub(PREVIEW_BYTES));
+        stats.suffix.extend_from_slice(tail);
         stats.bytes += written as u64;
         pending.drain(..written);
         result.with_context(|| format!("Could not save complete output to {}", self.path.display()))
@@ -302,7 +327,7 @@ impl OutputBuffer {
         let spill = self.spill.as_ref().expect("flushed spill file");
         let saved = spill.metadata(reason);
         Ok(Prepared {
-            text: saved.notice(&spill.stats.prefix, characters),
+            text: saved.notice(&spill.stats.prefix, &spill.stats.suffix, characters),
             saved: Some(saved),
         })
     }
@@ -320,7 +345,7 @@ pub(crate) fn preserve_bytes(bytes: &[u8], characters: usize) -> String {
         return text.to_owned();
     }
     match SavedOutput::save(bytes) {
-        Ok(saved) => saved.notice(&[], 0),
+        Ok(saved) => saved.notice(&[], &[], 0),
         Err(error) => {
             let complete = match std::str::from_utf8(bytes) {
                 Ok(text) => text.to_owned(),
@@ -399,12 +424,13 @@ mod tests {
         for part in [b"start\xe7".as_slice(), b"\x95", b"\x8c-end"] {
             buffer.append(part, 0);
         }
-        let result = buffer.read(6, true).unwrap();
+        let result = buffer.read(9, true).unwrap();
         let saved = serde_json::to_value(result.saved).unwrap();
         assert_eq!(saved["output_reason"], "spooled");
         assert!(saved.get("invalid_utf8_offset").is_none());
-        assert!(result.text.contains("start界"));
-        assert!(!result.text.contains("-end"));
+        assert!(result.text.contains("start"));
+        assert!(!result.text.contains('界'));
+        assert!(result.text.ends_with("-end"));
         assert_eq!(saved_output(&result.text), "start界-end".as_bytes());
 
         buffer.append(b"previous\xe7", 0);

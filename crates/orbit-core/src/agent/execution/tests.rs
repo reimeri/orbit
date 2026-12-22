@@ -91,8 +91,25 @@ async fn persistent_clock_wakes_for_steering_and_survives_compaction() -> Result
         s.select_model(ASTRA.id, &settings);
         s.effort = PERSISTENT.into();
     })?;
-    f.h.send(&id, "monitor", "Monitor the job".into(), settings.clone())?;
+    std::fs::write(f.dir.path().join("job.txt"), "Finish when the queue drains")?;
+    std::fs::write(f.dir.path().join("queue.png"), crate::media::tests::png())?;
+    let instruction = "Monitor @job.txt using @queue.png";
+    f.h.send(&id, "monitor", instruction.into(), settings.clone())?;
     let first = f.request().await;
+    let task = first.body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["role"] == "user" && item["content"].is_array())
+        .unwrap();
+    assert!(task.to_string().contains("Finish when the queue drains"));
+    assert!(
+        task["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|part| part["type"] == "input_image")
+    );
     fn clock(body: &Value) -> Option<&Value> {
         body["tools"]
             .as_array()
@@ -158,16 +175,43 @@ async fn persistent_clock_wakes_for_steering_and_survives_compaction() -> Result
     assert!(clock(&resumed.body).is_some());
     assert_eq!(resumed.body["reasoning"]["effort"], "disabled");
     assert_eq!(cutoff(&resumed.body), deadline);
-    assert!(
-        resumed.body["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["content"] == "Check now")
-    );
-    resumed
-        .reply
-        .send(json!({"type":"error","error":{"code":"context_length_exceeded"}}).to_string())?;
+    let messages: Vec<_> = resumed.body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["role"] == "user" || item["type"] == "compaction")
+        .collect();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["content"], "Run the task");
+    assert_eq!(messages[1], task);
+    assert_eq!(messages[2]["type"], "compaction");
+    assert_eq!(messages[3]["content"], "Check now");
+    let too_large = json!({"type":"error","error":{"code":"context_length_exceeded"}}).to_string();
+    resumed.reply.send(too_large.clone())?;
+    let reduced = f.request().await;
+    let input = reduced.body["input"].as_array().unwrap();
+    let task = input
+        .iter()
+        .find(|item| item["content"].is_array() && item["role"] == "user")
+        .unwrap();
+    let parts = task["content"].as_array().unwrap();
+    assert_eq!(parts[0]["text"], instruction);
+    assert!(parts.iter().all(|part| part["type"] == "input_text"));
+    let saved = f.saved();
+    let EntryKind::User { tagged_files, .. } = &saved.entries.by_id("monitor").unwrap().kind else {
+        panic!()
+    };
+    let references: String = parts
+        .iter()
+        .skip(1)
+        .map(|part| part["text"].as_str().unwrap())
+        .collect();
+    for file in tagged_files {
+        assert!(references.contains(file.snapshot.to_str().unwrap()));
+    }
+    assert!(!references.contains("Finish when the queue drains"));
+    assert!(input.iter().any(|item| item["content"] == "Check now"));
+    reduced.reply.send(too_large)?;
     tokio::select! {
         _ = until(f.h.subscribe(), || !f.c.is_turn_active()) => {},
         _ = f.requests.recv() => panic!("recompacted without new work"),
@@ -503,6 +547,15 @@ async fn provider_codes_survive_repeated_failures_without_entering_chat_or_repla
 async fn context_limit_recovery_keeps_the_request_and_later_steering_in_order() {
     let mut f = Fixture::new().await;
     f.finish().await;
+    std::fs::write(f.dir.path().join("notes.txt"), "Old attachment").unwrap();
+    f.h.send(
+        &f.c.id,
+        "notes",
+        "Read @notes.txt".into(),
+        Settings::default(),
+    )
+    .unwrap();
+    f.finish().await;
     f.h.send(
         &f.c.id,
         "one",
@@ -566,6 +619,8 @@ async fn context_limit_recovery_keeps_the_request_and_later_steering_in_order() 
     assert_eq!(
         messages,
         [
+            "Run the task",
+            "Read @notes.txt",
             "Stop editing and show the diff.",
             "Retry.",
             "Only the Rust files."
@@ -773,7 +828,8 @@ async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
     until(f.h.subscribe(), || !f.c.is_turn_active()).await;
 
     let saved = f.saved();
-    assert_eq!(saved.input[0], compacted);
+    assert_eq!(saved.input[0]["content"], "Run the task");
+    assert_eq!(saved.input[1], compacted);
     assert!(saved.usage.total_output > before.usage.total_output);
     assert_eq!(
         f.h.store.activity_summary().unwrap().tokens[0].output,

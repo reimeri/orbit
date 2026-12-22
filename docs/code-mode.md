@@ -135,15 +135,17 @@ These are current [cell](../crates/orbit-core/src/code_mode.rs) and
 
 ## Output and cancellation
 
-Shell and cell budgets are independent. `max_output_tokens` on a shell call
-limits the text returned to JavaScript. The `@exec` pragma or `max_tokens`
-on `wait` limits what the cell emits inline. Budgets use four Unicode
-characters per approximate token, capped at 100,000 tokens.
+By default, `exec_command` and `write_stdin` return buffered UTF-8 output to
+JavaScript (up to 1 MiB per read). Filter it or parse it before calling
+`text()`. Set `max_output_tokens` on a shell call to request a smaller result.
+The `@exec` pragma or `max_tokens` on `wait` independently limits what the cell
+emits inline. Token budgets use four Unicode characters per approximate token,
+capped at 100,000 tokens.
 
 - Oversized results, including nonempty results with a zero budget, return
   an absolute path and exact byte count for a complete private file under
   `/tmp`. Shell and cell notices can include a **partial preview** of the
-  beginning, within the requested budget. A zero budget still returns the
+  beginning and end, within the requested budget. A zero budget still returns the
   file reference, without a preview. A later `wait` won't replay that output.
 - Check `output_file` before parsing a shell result. If present, `output` is
   the notice, not the command's raw text. `output_bytes` counts all original

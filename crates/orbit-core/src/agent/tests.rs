@@ -243,6 +243,8 @@ async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> 
     let id = h.insert(s).id.clone();
     let update = json!({"type":"configuration_update","reasoning":{"effort":"none"}});
     let compact = json!({"type":"compaction","encrypted_content":"opaque"});
+    let user =
+        |turn: usize| json!({"type":"message","role":"user","content":format!("turn {turn}")});
     let answer = |turn: usize| json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":format!("Answer {turn}")}]});
     for turn in 0..4 {
         let msg = format!("turn {turn}");
@@ -296,14 +298,22 @@ async fn effort_changes_chain_and_survive_replay_and_compaction() -> Result<()> 
                 assert_eq!(next.body["reasoning"]["effort"], "low");
                 assert_eq!(
                     next.body["input"],
-                    json!([input[0], compact, update, input[6]])
+                    json!([input[0], user(0), user(1), compact, update, user(2)])
                 );
                 next.reply.send(completed(json!([answer(turn)])))?;
             }
             _ => {
                 assert_eq!(
                     req.body["input"],
-                    json!([input[0],compact,{"type":"message","role":"user","content":"turn 2"},answer(2),{"type":"message","role":"user","content":msg}])
+                    json!([
+                        input[0],
+                        user(0),
+                        user(1),
+                        compact,
+                        user(2),
+                        answer(2),
+                        user(turn)
+                    ])
                 );
                 req.reply.send(completed(json!([answer(turn)])))?;
             }

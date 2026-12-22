@@ -46,7 +46,7 @@ pub fn tools(child: bool, workspace: &std::path::Path) -> Value {
 const DESCRIPTION: &str = r#"Run JavaScript tool calls in a fresh async QuickJS module; no Node, filesystem, network or console APIs.
 Only emitted output is returned. Await tool calls; unawaited work ends with the cell. Independent calls can use Promise.all.
 Optional first line: // @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}
-Shell max_output_tokens limits what exec_command or write_stdin returns to JavaScript; @exec max_output_tokens separately limits what the cell emits inline. Raise both for larger inline shell output.
+Shell calls return buffered text to JavaScript by default. Set shell max_output_tokens to limit it. Filter large results before text(); @exec max_output_tokens separately limits what the cell emits inline.
 Saved output: previews are partial; read selected lines or search the complete file under /tmp. Shell output_file, output_bytes and output_reason identify spills. For non_utf8 inspect raw bytes or decode explicitly; raising the budget will not help. wait does not replay output.
 Shell calls resolve with output and exit_code (even nonzero) or a running session_id. Poll with write_stdin; use wait for a running cell_id.
 Globals:
@@ -1366,6 +1366,36 @@ text(await tools.write_stdin({session_id:start.session_id,yield_time_ms:300000})
         assert!(result.contains("fixture persistence failure"));
         assert!(!dir.path().join("marker").exists());
     }
+    #[test]
+    fn shell_json_can_be_filtered_before_the_cell_output_budget_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = json!({
+            "log": "a".repeat(character_budget(crate::output::DEFAULT_OUTPUT_TOKENS)),
+            "result": "failure at end"
+        })
+        .to_string();
+        std::fs::write(dir.path().join("report.json"), &data).unwrap();
+        let mode = CodeMode::new(
+            Arc::new(Shell::new(dir.path().into())),
+            Arc::new(|_| Ok(())),
+        );
+        let cancel = CancellationToken::new();
+        let result = mode
+            .exec_output(
+                r#"const {output} = await tools.exec_command({cmd:"cat report.json", login:false});
+               store("report", output);
+               text(JSON.parse(output).result);"#,
+                "filter",
+                &cancel,
+            )
+            .unwrap();
+        assert!(!result.failed);
+        assert!(result.summary().ends_with("failure at end"));
+        let notice = mode.exec("text(load('report'));", "emit", &cancel).unwrap();
+        assert!(notice.contains("failure at end"));
+        assert_eq!(crate::test_support::saved_output(&notice), data.as_bytes());
+    }
+
     #[test]
     fn outer_exec_and_wait_budgets_spill_instead_of_hiding_text() {
         let mode = mode();

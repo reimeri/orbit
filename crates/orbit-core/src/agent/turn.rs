@@ -1,5 +1,60 @@
 use super::*;
 
+fn retained_user_history(snapshot: &Session) -> Vec<Value> {
+    let mut recent_bytes = 16 * 1024;
+    let mut recent_messages = 8;
+    let mut active = true;
+    let mut history = Vec::new();
+    for entry in snapshot.entries.iter().rev() {
+        match entry.kind {
+            EntryKind::Reply { final_at: Some(_) } => active = false,
+            EntryKind::User { .. } if snapshot.unanswered_submissions.contains(&entry.id) => {}
+            EntryKind::User { .. } if active => history.push(entry.user_input()),
+            EntryKind::User { .. } if !entry.text.is_empty() => {
+                if recent_messages == 0 || entry.text.len() > recent_bytes {
+                    break;
+                }
+                recent_bytes -= entry.text.len();
+                recent_messages -= 1;
+                history.push(json!({"type":"message","role":"user","content":entry.text}));
+            }
+            _ => {}
+        }
+    }
+    history.reverse();
+    history
+}
+
+fn reference_retained_attachments(session: &mut Session) -> bool {
+    let mut changed = false;
+    for i in 0..session.input.len() {
+        let item = &mut session.input[i];
+        if item["type"] == "compaction" {
+            break;
+        }
+        let Some(parts) = item["content"].as_array_mut() else {
+            continue;
+        };
+        for part in parts {
+            match part["type"].as_str() {
+                Some("orbit_file") if part["file"]["inline"].is_string() => {
+                    part["file"]["inline"] = Value::Null;
+                }
+                Some("orbit_media") => {
+                    let media = &part["media"];
+                    let path = media["path"].as_str().expect("saved media path");
+                    *part = json!({"type":"input_text", "text":format!(
+                        "Complete media snapshot ({} bytes): {path}", media["bytes"]
+                    )});
+                }
+                _ => continue,
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
 impl Harness {
     pub fn start(self: &Arc<Self>, id: &str, settings: Settings) -> Result<()> {
         crate::send_trace::phase("lifecycle lock");
@@ -294,13 +349,18 @@ impl Harness {
                             .session()
                             .in_progress_response
                             .as_ref()
-                            .is_some_and(|response| response.items.is_empty())
-                        && can_compact =>
+                            .is_some_and(|response| response.items.is_empty()) =>
                 {
                     conversation.update(|state| {
                         state.session().in_progress_response = None;
                         state.progress(ConversationStatus::RecoveringContext);
                     });
+                    if !can_compact {
+                        if conversation.edit(reference_retained_attachments) {
+                            continue;
+                        }
+                        return Err(error);
+                    }
                     compacted_size = Some(
                         self.compact_context(
                             conversation,
@@ -346,10 +406,12 @@ impl Harness {
                 conversation.update(|state| state.record_compaction(response));
             })
             .await?;
+        let mut history = retained_user_history(snapshot);
+        history.extend(input);
         let size = conversation.update(|state| -> Result<_> {
             let session = state.session();
             anyhow::ensure!(!cancel.is_cancelled(), "Compaction cancelled");
-            session.input = input.into();
+            session.input = history.into();
             session.reported_drops = Default::default();
             if let Some(update) = snapshot.latest_effort_update() {
                 session.input.push(update.clone());

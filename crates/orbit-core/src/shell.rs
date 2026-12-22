@@ -153,7 +153,7 @@ impl Process {
         &self,
         id: i32,
         wait: u64,
-        tokens: usize,
+        max_output_tokens: Option<usize>,
         cancel: &CancellationToken,
         read: Read<'_>,
     ) -> Result<CommandOutput> {
@@ -187,7 +187,10 @@ impl Process {
         let buffered = output.buffer.byte_len();
         let body = output
             .buffer
-            .read(character_budget(tokens), complete)
+            .read(
+                max_output_tokens.map_or(usize::MAX, character_budget),
+                complete,
+            )
             .with_context(|| {
                 format!("Could not return command output. Retry write_stdin with session_id {id}")
             })?;
@@ -520,8 +523,7 @@ impl Shell {
         let result = process.read(
             id,
             args.yield_time_ms,
-            args.max_output_tokens
-                .unwrap_or(crate::output::DEFAULT_OUTPUT_TOKENS),
+            args.max_output_tokens,
             cancel,
             Read::Start(stop),
         );
@@ -579,8 +581,7 @@ impl Shell {
         let output = process.read(
             args.session_id,
             args.yield_time_ms,
-            args.max_output_tokens
-                .unwrap_or(crate::output::DEFAULT_OUTPUT_TOKENS),
+            args.max_output_tokens,
             cancel,
             if args.chars.is_empty() {
                 Read::Poll
@@ -783,7 +784,7 @@ mod tests {
     fn command_and_poll_preserve_oversized_output_after_session_closes() {
         let dir = tempfile::tempdir().unwrap();
         let cancel = CancellationToken::new();
-        let text = "start\nλ中λ中λ中\nend";
+        let text = "αβ start\nλ中λ中λ中\nend 界Ω";
         std::fs::write(dir.path().join("text"), text).unwrap();
         let shell = Shell::new(dir.path().into());
         let first = shell
@@ -804,7 +805,8 @@ mod tests {
             std::fs::read(saved["output_file"].as_str().unwrap()).unwrap(),
             text.as_bytes()
         );
-        assert!(first.output.ends_with("star"));
+        assert!(first.output.contains("αβ"));
+        assert!(first.output.ends_with("界Ω"));
         assert!(!first.output.contains("λ中"));
         assert_eq!(
             crate::test_support::saved_output(&first.output),
