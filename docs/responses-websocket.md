@@ -6,20 +6,26 @@ HTTP POST/SSE fallback. If the upgrade is blocked, check the connection and
 proxy. OAuth and web search use separate endpoints.
 
 Opening a draft or an idle conversation starts a background WebSocket
-handshake if there is no parked connection and the login is current. This
-sends no Responses request, tools or conversation history. Only the selected
-chat can have a speculative connection. The first regular request can claim
-the handshake even while it is in progress. A failed handshake, changed
-credentials, model or service tier causes a normal connection instead.
-Idle sockets expire after five minutes.
+handshake if there is no parked connection and the login is current. Only
+the selected chat can have a speculative connection. Unless the first
+regular request has already claimed it, Orbit sends a
+[`generate: false` warmup](https://developers.openai.com/api/docs/guides/websocket-mode)
+with the model settings, tools and an empty `input`. No developer or project
+instructions, conversation history, attachments or draft text are uploaded.
+
+The first regular request can reuse the warmup response ID and routing token,
+but still sends the developer message and full input. A failed or timed-out
+warmup, changed credentials or incompatible settings or tools cause a normal
+request on a fresh socket. Idle sockets expire after five minutes.
 
 Each active conversation has its own socket with one request in flight.
 After a validated completion, the client keeps the response ID, logical input,
 output and request properties in memory. If the next input extends that input
 **and output**, and the properties still match, the next `response.create`
 includes `previous_response_id` and only the new items. Full requests start
-with Orbit’s developer message; continuations inherit it rather than resending
-it. Tools and settings still travel with each request. Orbit chooses the suffix before reading
+with Orbit’s developer message; continuations of generated responses inherit
+it rather than resending it. Tools and settings still travel with each request.
+Orbit chooses the suffix before reading
 and encoding media, so unchanged images are not uploaded again.
 
 For sticky routing, Orbit takes the first `x-codex-turn-state` value from

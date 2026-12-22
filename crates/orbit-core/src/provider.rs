@@ -186,15 +186,13 @@ impl Provider {
     }
 
     fn turn_request(session: &Session, instructions: &str) -> Value {
-        let mut body = request_base(session, instructions);
-        body["tools"] = code_mode::tools(session.child.is_some(), &session.project);
-        if session.effort == crate::models::PERSISTENT {
-            body["tools"]
-                .as_array_mut()
-                .expect("tool list")
-                .push(crate::agent::persistent::clock_tools());
-        }
-        body["parallel_tool_calls"] = json!(true);
+        let mut body = request_base(session);
+        body["tools"] = turn_tools(
+            &session.project,
+            session.child.is_some(),
+            session.effort == crate::models::PERSISTENT,
+        );
+        body["input"] = json!([developer_message(instructions)]);
         body
     }
     pub(crate) async fn respond(
@@ -355,8 +353,19 @@ fn compaction_retry_starts(history: &History<Value>) -> Vec<usize> {
     starts
 }
 
-fn request_base(session: &Session, instructions: &str) -> Value {
-    let mut body = json!({"model":session.model,"input":[developer_message(instructions)],"stream":true,"store":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":session.id});
+fn turn_tools(project: &std::path::Path, child: bool, persistent: bool) -> Value {
+    let mut tools = code_mode::tools(child, project);
+    if persistent {
+        tools
+            .as_array_mut()
+            .expect("tool list")
+            .push(crate::agent::persistent::clock_tools());
+    }
+    tools
+}
+
+fn request_base(session: &Session) -> Value {
+    let mut body = json!({"model":session.model,"parallel_tool_calls":true,"stream":true,"store":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":session.id});
     if session.fast {
         body["service_tier"] = json!("priority");
     }

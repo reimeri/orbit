@@ -104,7 +104,40 @@ struct Prewarm {
     id: String,
     hint: String,
     claim: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<Option<(Socket, crate::auth::Credentials)>>,
+    task: tokio::task::JoinHandle<Option<PreparedSocket>>,
+}
+
+struct PreparedSocket {
+    socket: Socket,
+    credentials: crate::auth::Credentials,
+    properties: Value,
+    response_id: Option<String>,
+    routing: TurnRouting,
+}
+
+impl PreparedSocket {
+    async fn warmup(&mut self, frame: String) -> Result<()> {
+        send_create(&mut self.socket, frame).await?;
+        let mut stream = ResponseStream::new(Instant::now());
+        while let Some(message) = self.socket.next().await {
+            let event: Value = match message? {
+                Message::Text(text) => serde_json::from_str(&text)?,
+                Message::Ping(_) | Message::Pong(_) => continue,
+                _ => bail!("Unexpected WebSocket message during warmup"),
+            };
+            self.routing.capture(&event);
+            let id = response_id(&event);
+            if let Some(response) = stream.event(event, &|_| {}, Instant::now())? {
+                anyhow::ensure!(
+                    response.output.is_empty() && stream.before_output(),
+                    "Unexpected warmup output"
+                );
+                self.response_id = Some(id.context("Missing warmup response ID")?);
+                return Ok(());
+            }
+        }
+        Err(interrupted(None))
+    }
 }
 
 #[derive(Default)]
@@ -117,8 +150,8 @@ impl Sockets {
         &self,
         id: &str,
         hint: &str,
-        credentials: &crate::auth::Credentials,
-    ) -> Option<Socket> {
+        properties: &Value,
+    ) -> Option<PreparedSocket> {
         let warm = self
             .prewarm
             .lock()
@@ -128,11 +161,19 @@ impl Sockets {
             warm.task.abort();
             return None;
         }
+        let mut task = scopeguard::guard(warm.task, |task| task.abort());
         warm.claim.send(()).ok()?;
-        let (socket, login) = warm.task.await.ok()??;
-        (login.account_id == credentials.account_id
-            && login.access_token == credentials.access_token)
-            .then_some(socket)
+        let prepared = (&mut *task).await.ok()??;
+        if prepared.response_id.is_some()
+            && properties
+                .as_object()
+                .expect("request properties")
+                .iter()
+                .any(|(key, value)| key != "input" && prepared.properties[key] != *value)
+        {
+            return None;
+        }
+        Some(prepared)
     }
 
     async fn take(&self, id: &str) -> Option<Checkpoint> {
@@ -246,11 +287,45 @@ impl Provider {
             return;
         };
         let (claim, mut checkout) = oneshot::channel();
+        let properties = request_base(session);
+        let project = session.project.clone();
+        let child = session.child.is_some();
+        let persistent = session.effort == crate::models::PERSISTENT;
         let task = runtime.spawn(async move {
             let response = upgrade.timeout(Duration::from_secs(5)).send().await.ok()?;
-            let mut socket = Self::handshake(response, &accept).await.ok()?;
-            wait_for_checkout(&mut socket, &mut checkout).await?;
-            Some((socket, credentials))
+            let socket = Self::handshake(response, &accept).await.ok()?;
+            let mut prepared = PreparedSocket {
+                socket,
+                credentials,
+                properties,
+                response_id: None,
+                routing: TurnRouting::default(),
+            };
+            let build_tools = async {
+                tokio::task::spawn_blocking(move || turn_tools(&project, child, persistent)).await
+            };
+            prepared.properties["tools"] = tokio::select! {
+                biased;
+                claimed = &mut checkout => return claimed.ok().map(|()| prepared),
+                tools = build_tools => tools.ok()?,
+            };
+            let mut frame = prepared.properties.clone();
+            frame["type"] = json!("response.create");
+            frame["input"] = json!([]);
+            frame["generate"] = json!(false);
+            prepared.routing.apply(&prepared.credentials, &mut frame);
+            let frame = serde_json::to_string(&frame).ok()?;
+            match checkout.try_recv() {
+                Ok(()) => return Some(prepared),
+                Err(oneshot::error::TryRecvError::Closed) => return None,
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+            timeout(Duration::from_secs(5), prepared.warmup(frame))
+                .await
+                .ok()?
+                .ok()?;
+            wait_for_checkout(&mut prepared.socket, &mut checkout).await?;
+            Some(prepared)
         });
         *slot = Some(Prewarm {
             id: session.id.clone(),
@@ -400,8 +475,22 @@ impl Provider {
         };
         check_deadline()?;
         let (history, mut routing) = turn.unzip();
+        let model = properties["model"].as_str().expect("request model");
+        let audio = crate::models::model(model).is_some_and(|m| m.audio_input);
+        let hint = routing_hint(model, properties["service_tier"].as_str());
+        let warm = if routing.as_ref().is_some_and(|r| r.user.is_none()) {
+            self.sockets
+                .take_prewarm(session_id, &hint, &properties)
+                .await
+        } else {
+            None
+        };
         let mut credentials = self.auth.token(None).await?;
-        let mut cached = if history.is_some() {
+        let mut warm = warm.filter(|w| {
+            w.credentials.account_id == credentials.account_id
+                && w.credentials.access_token == credentials.access_token
+        });
+        let mut cached = if history.is_some() && warm.is_none() {
             self.sockets.take(session_id).await
         } else {
             None
@@ -411,16 +500,6 @@ impl Provider {
                 && c.access_token == credentials.access_token
                 && properties == c.properties
         });
-        let model = properties["model"].as_str().expect("request model");
-        let audio = crate::models::model(model).is_some_and(|m| m.audio_input);
-        let hint = routing_hint(model, properties["service_tier"].as_str());
-        let mut warm = if history.is_some() && cached.is_none() {
-            self.sockets
-                .take_prewarm(session_id, &hint, &credentials)
-                .await
-        } else {
-            None
-        };
         let mut attempts = Attempts::default();
         'attempt: loop {
             let mut frame = properties.clone();
@@ -440,12 +519,15 @@ impl Provider {
                     .expect("request input")
                     .extend(history.range(start).map(crate::project_guidance::wire_item));
             }
-            let chained = frame.get("previous_response_id").is_some();
             let reused = checkpoint.is_some() || warm.is_some();
             let mut socket = if let Some(c) = checkpoint {
                 c.socket
-            } else if let Some(socket) = warm.take() {
-                socket
+            } else if let Some(prepared) = warm.take() {
+                if let Some(id) = prepared.response_id {
+                    frame["previous_response_id"] = json!(id);
+                    *routing.as_deref_mut().expect("agent turn") = prepared.routing;
+                }
+                prepared.socket
             } else {
                 self.connect(session_id, &hint, &mut credentials, &mut attempts, emit)
                     .await?
@@ -453,6 +535,7 @@ impl Provider {
             if let Some(routing) = routing.as_deref_mut() {
                 routing.apply(&credentials, &mut frame);
             }
+            let chained = frame.get("previous_response_id").is_some();
             let frame = tokio::task::spawn_blocking(move || {
                 crate::media::project(&mut frame, audio)?;
                 Ok::<_, anyhow::Error>(serde_json::to_string(&frame)?)
@@ -507,8 +590,9 @@ impl Provider {
                 }
                 if chained
                     && before_output
-                    && event["type"] == "error"
-                    && event["error"]["code"] == "previous_response_not_found"
+                    && matches!(event["type"].as_str(), Some("error" | "response.failed"))
+                    && diagnostic_code(&event).or_else(|| diagnostic_code(&event["response"]))
+                        == Some("previous_response_not_found")
                 {
                     continue 'attempt;
                 }
@@ -549,10 +633,7 @@ impl Provider {
                         }
                     }
                 }
-                let id = event["response"]["id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned);
+                let id = response_id(&event);
                 match stream.event(event, emit, Instant::now()) {
                     Ok(Some(response)) => {
                         if let (Some(input), Some(response_id)) = (history, id) {
@@ -588,6 +669,13 @@ impl Provider {
             }
         }
     }
+}
+
+fn response_id(event: &Value) -> Option<String> {
+    event["response"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
 }
 
 async fn send_create(socket: &mut Socket, frame: String) -> Result<(), Error> {
@@ -645,7 +733,7 @@ mod tests {
     use crate::test_support::{authenticated_store, gated_server, header};
 
     #[tokio::test]
-    async fn prewarm_follows_selection_and_carries_only_the_first_real_request() -> Result<()> {
+    async fn prewarm_follows_selection_and_chains_without_uploading_history() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let provider = Provider::fixture(
@@ -657,34 +745,170 @@ mod tests {
         provider.prewarm(Some(&old), &runtime);
         let (stream, _) = listener.accept().await?;
         let mut old_socket = tokio_tungstenite::accept_async(stream).await?;
+        let old_frame: Value = serde_json::from_str(old_socket.next().await.unwrap()?.to_text()?)?;
+        assert_eq!(old_frame["generate"], false);
         let mut session = Session::new(dir.path().into(), &crate::store::Settings::default());
+        let earlier = json!({"role":"user","content":"earlier private history"});
+        session.input.push(earlier.clone());
         provider.prewarm(Some(&session), &runtime);
         assert!(matches!(
             old_socket.next().await,
             None | Some(Err(_) | Ok(Message::Close(_)))
         ));
         let (stream, _) = listener.accept().await?;
-        drop(listener);
         let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let warm: Value = serde_json::from_str(socket.next().await.unwrap()?.to_text()?)?;
+        assert_eq!(warm["type"], "response.create");
+        assert_eq!(warm["generate"], false);
+        assert_eq!(warm["input"], json!([]));
+        assert_eq!(warm["store"], false);
+        assert!(warm.get("instructions").is_none());
+        assert!(!warm["tools"].as_array().unwrap().is_empty());
+        let metadata =
+            json!({"type":"response.metadata","headers":{"x-codex-turn-state":"warm-route"}});
+        let completed = json!({"type":"response.completed","response":{
+            "id":"warm-id","status":"completed","output":[]
+        }});
+        socket.send(Message::text(metadata.to_string())).await?;
+        socket.send(Message::text(completed.to_string())).await?;
         let prompt = json!({"role":"user","content":"new input after opening"});
         session.input.push(prompt.clone());
         let server = async {
-            let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
-            let body: Value = serde_json::from_str(&frame).unwrap();
+            let body: Value = serde_json::from_str(socket.next().await.unwrap()?.to_text()?)?;
             assert_eq!(body["type"], "response.create");
             assert!(body.get("generate").is_none());
-            assert!(body.get("previous_response_id").is_none());
-            assert_eq!(body["input"].as_array().unwrap().last(), Some(&prompt));
+            assert_eq!(body["previous_response_id"], "warm-id");
+            assert_eq!(body["client_metadata"]["x-codex-turn-state"], "warm-route");
+            assert_eq!(body["input"][0]["role"], "developer");
+            assert_eq!(&body["input"].as_array().unwrap()[1..], &[earlier, prompt]);
+            for key in [
+                "tools",
+                "reasoning",
+                "model",
+                "service_tier",
+                "prompt_cache_key",
+            ] {
+                assert_eq!(warm[key], body[key]);
+            }
+            let rejected = json!({"type":"response.failed","response":{
+                "status":"failed","error":{"code":"previous_response_not_found"}
+            }});
+            socket.send(Message::text(rejected.to_string())).await?;
+            let (stream, _) = listener.accept().await?;
+            let mut socket = tokio_tungstenite::accept_async(stream).await?;
+            let retry: Value = serde_json::from_str(socket.next().await.unwrap()?.to_text()?)?;
+            assert!(retry.get("previous_response_id").is_none());
+            assert_eq!(retry["input"], body["input"]);
             socket
                 .send(Message::text(crate::test_support::completed(json!([]))))
-                .await
-                .unwrap();
+                .await?;
+            Ok(())
         };
         let mut routing = TurnRouting::default();
         let cancel = CancellationToken::new();
         let request = provider.respond(&session, "fixture", &mut routing, &cancel, &|_| {});
-        let (result, ()) = tokio::join!(request, server);
-        result?;
+        tokio::try_join!(request, server)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_warmup_then_early_submission_skips_speculative_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let provider = Provider::fixture(
+            authenticated_store(dir.path().join("state")),
+            format!("ws://{}", listener.local_addr()?),
+        );
+        let runtime = tokio::runtime::Handle::current();
+        let session = Session::new(dir.path().into(), &crate::store::Settings::default());
+        provider.prewarm(Some(&session), &runtime);
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let warm: Value = serde_json::from_str(socket.next().await.unwrap()?.to_text()?)?;
+        assert_eq!(warm["generate"], false);
+        let mut routing = TurnRouting::default();
+        let cancel = CancellationToken::new();
+        let mut request =
+            std::pin::pin!(provider.respond(&session, "fixture", &mut routing, &cancel, &|_| {}));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        cancel.cancel();
+        assert!(request.await.is_err());
+        assert!(matches!(
+            socket.next().await,
+            None | Some(Err(_) | Ok(Message::Close(_)))
+        ));
+
+        provider.prewarm(Some(&session), &runtime);
+        let (stream, _) = listener.accept().await?;
+        drop(listener);
+        let mut routing = TurnRouting::default();
+        let cancel = CancellationToken::new();
+        let request = provider.respond(&session, "fixture", &mut routing, &cancel, &|_| {});
+        let server = async {
+            let mut socket = tokio_tungstenite::accept_async(stream).await?;
+            let body: Value = serde_json::from_str(socket.next().await.unwrap()?.to_text()?)?;
+            assert!(body.get("generate").is_none());
+            assert!(body.get("previous_response_id").is_none());
+            assert_eq!(body["input"][0]["role"], "developer");
+            socket
+                .send(Message::text(crate::test_support::completed(json!([]))))
+                .await?;
+            Ok(())
+        };
+        tokio::try_join!(biased; request, server)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_or_incompatible_warmup_starts_a_clean_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (url, mut requests, server) = gated_server().await;
+        let provider = Provider::fixture(authenticated_store(dir.path().join("state")), url);
+        for (effort, end) in [
+            (
+                "medium",
+                json!({"type":"error","status":400,"error":{"message":"Warmup unsupported"}}),
+            ),
+            (
+                "medium",
+                json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+            ),
+            (
+                "high",
+                json!({"type":"response.completed","response":{"status":"completed","id":"warm","output":[]}}),
+            ),
+        ] {
+            let mut session = Session::new(dir.path().into(), &crate::store::Settings::default());
+            session.effort = "medium".into();
+            provider.prewarm(Some(&session), &tokio::runtime::Handle::current());
+            let (warm, reply) = requests.recv().await.unwrap();
+            let metadata =
+                json!({"type":"response.metadata","headers":{"x-codex-turn-state":"unused"}});
+            session.effort = effort.into();
+            reply.send((200, format!("{metadata}\n{end}"))).unwrap();
+            let fixture = async {
+                let (request, reply) = requests.recv().await.unwrap();
+                assert_ne!(
+                    header(&warm, "sec-websocket-key"),
+                    header(&request, "sec-websocket-key")
+                );
+                let body: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert!(body.get("previous_response_id").is_none());
+                assert!(body["client_metadata"].get("x-codex-turn-state").is_none());
+                assert_eq!(body["reasoning"]["effort"], session.effort);
+                assert_eq!(body["input"][0]["role"], "developer");
+                reply
+                    .send((200, crate::test_support::completed(json!([]))))
+                    .unwrap();
+            };
+            let mut routing = TurnRouting::default();
+            let cancel = CancellationToken::new();
+            let request = provider.respond(&session, "fixture", &mut routing, &cancel, &|_| {});
+            let (result, ()) = tokio::join!(request, fixture);
+            result?;
+        }
+        server.abort();
         Ok(())
     }
 
