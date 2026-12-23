@@ -42,6 +42,7 @@ pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 pub const APP_ID: &str = "orbit";
+pub const APP_ICON: &[u8] = include_bytes!("orbit.png");
 
 pub fn config_dir(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     xdg_config_home

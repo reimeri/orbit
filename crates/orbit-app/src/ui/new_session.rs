@@ -42,7 +42,7 @@ impl App {
         }
 
         static LOGO: std::sync::LazyLock<widget::image::Handle> = std::sync::LazyLock::new(|| {
-            widget::image::Handle::from_bytes(include_bytes!("../icons/orbit.png").as_slice())
+            widget::image::Handle::from_bytes(orbit_core::APP_ICON)
         });
         let intro = column![
             widget::image(LOGO.clone()).width(56).height(56),

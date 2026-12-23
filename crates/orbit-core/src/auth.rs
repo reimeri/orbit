@@ -2,7 +2,10 @@ pub mod limits;
 mod transcription;
 use crate::store::{Store, now};
 use anyhow::{Context, Result, bail};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use rand::RngCore;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
@@ -380,13 +383,9 @@ impl Auth {
             guard.needs_save = true;
         }
         self.save_credentials(credentials).await?;
-        write_http_response(
-            &mut socket,
-            "200 OK",
-            "text/html; charset=utf-8",
-            "<h1>Signed in to Orbit</h1><p>You can close this tab and return to Orbit.</p>",
-        )
-        .await;
+        let page = include_str!("auth-success.html")
+            .replace("{{icon}}", &STANDARD.encode(crate::APP_ICON));
+        write_http_response(&mut socket, "200 OK", "text/html; charset=utf-8", &page).await;
         Ok(label)
     }
 }
