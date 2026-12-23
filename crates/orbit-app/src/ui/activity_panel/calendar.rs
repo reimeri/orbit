@@ -3,53 +3,85 @@ use chrono::TimeZone;
 use iced::theme::palette::mix;
 use iced::widget::column;
 
-fn arrow(icon: Icon, day: Option<NaiveDate>) -> Element<'static, Message> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    CurrentMonth,
+    Month(NaiveDate),
+    Day(NaiveDate),
+}
+
+impl Scope {
+    pub(super) fn first(self, today: NaiveDate) -> NaiveDate {
+        match self {
+            Self::CurrentMonth => today,
+            Self::Month(date) | Self::Day(date) => date,
+        }
+        .with_day(1)
+        .unwrap()
+    }
+
+    pub(super) fn month(date: NaiveDate, today: NaiveDate) -> Self {
+        if date.with_day(1) == today.with_day(1) {
+            Self::CurrentMonth
+        } else {
+            Self::Month(date.with_day(1).unwrap())
+        }
+    }
+}
+
+fn arrow(icon: Icon, action: Option<Action>) -> Element<'static, Message> {
     theme::button(icon.view(14.))
         .padding(4)
         .style(theme::text_button)
-        .on_press_maybe(day.map(|date| msg(Action::Day(date))))
+        .on_press_maybe(action.map(msg))
         .into()
 }
 
-pub(super) fn month_controls(selected: NaiveDate, today: NaiveDate) -> Element<'static, Message> {
+pub(super) fn month_controls(start: NaiveDate, today: NaiveDate) -> Element<'static, Message> {
     let earliest = today - Months::new(12);
-    let start = selected.with_day(1).unwrap();
     row![
         arrow(
             Icon::ArrowLeft,
-            (start > earliest).then_some((selected - Months::new(1)).max(earliest))
+            (start > earliest).then_some(Action::Month(start - Months::new(1)))
         ),
         panel_tip(
             theme::button(
-                text(selected.format("%b %Y").to_string())
+                text(start.format("%b %Y").to_string())
                     .size(12)
                     .width(Fill)
                     .center()
             )
             .width(Fill)
             .padding([6, 0])
-            .on_press(msg(Action::Day(today)))
+            .on_press(msg(Action::Month(today)))
             .style(theme::text_button),
-            "Today",
+            "Current month",
             tooltip::Position::Bottom
         ),
         arrow(
             Icon::ArrowRight,
-            (start + Months::new(1) <= today).then_some((selected + Months::new(1)).min(today))
+            (start + Months::new(1) <= today).then_some(Action::Month(start + Months::new(1)))
         )
     ]
     .align_y(Center)
     .into()
 }
 
-pub(super) fn view(
-    app: &App,
-    report: &Report,
-    selected: NaiveDate,
-    today: NaiveDate,
-) -> Element<'static, Message> {
+pub(super) fn top_sessions(report: &Report, metric: Metric) -> Vec<(&String, u64)> {
+    let mut ranked: Vec<_> = report
+        .sessions
+        .iter()
+        .map(|(id, session)| (id, metric.value(&session.totals)))
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    ranked
+}
+
+pub(super) fn view(app: &App, report: &Report, today: NaiveDate) -> Element<'static, Message> {
     let metric = app.activity_panel.calendar;
-    let first = selected.with_day(1).unwrap();
+    let scope = app.activity_panel.scope;
+    let first = scope.first(today);
     let last = first + Months::new(1) - Days::new(1);
     let earliest = today - Months::new(12);
     let value = |date| {
@@ -71,13 +103,9 @@ pub(super) fn view(
         .filter(|d| metric.value(&d.totals) > 0)
         .count();
     let title = row![
-        text(format!(
-            "{} {}",
-            metric.format(metric.value(&report.totals)),
-            metric.label().to_lowercase()
-        ))
-        .size(15)
-        .width(Fill),
+        text(metric.describe(metric.value(&report.totals)))
+            .size(15)
+            .width(Fill),
         muted(format!("{active} active days"))
     ]
     .align_y(Center);
@@ -105,7 +133,7 @@ pub(super) fn view(
                 let enabled = (earliest..=today).contains(&date);
                 let color =
                     theme::contrasting_ink(if v == 0 { c.muted } else { c.text }, background);
-                let day = if selected == date {
+                let day = if scope == Scope::Day(date) {
                     text(date.day()).font(iced::Font {
                         weight: iced::font::Weight::Bold,
                         ..iced::Font::DEFAULT
@@ -126,11 +154,13 @@ pub(super) fn view(
                             color.scale_alpha(0.45)
                         };
                         style.border = iced::border::rounded(theme::RADIUS_SMALL);
-                        if selected == date || matches!(status, widget::button::Status::Hovered) {
+                        if scope == Scope::Day(date)
+                            || matches!(status, widget::button::Status::Hovered)
+                        {
                             style.border = style
                                 .border
-                                .width(if selected == date { 2. } else { 1. })
-                                .color(if selected == date {
+                                .width(if scope == Scope::Day(date) { 2. } else { 1. })
+                                .color(if scope == Scope::Day(date) {
                                     theme::colors(theme).text
                                 } else {
                                     color
@@ -138,15 +168,7 @@ pub(super) fn view(
                         }
                         style
                     });
-                week = week.push(tip(
-                    button,
-                    format!(
-                        "{} · {} {}",
-                        date.format("%b %-d"),
-                        metric.format(v),
-                        metric.label().to_lowercase()
-                    ),
-                ));
+                week = week.push(tip(button, metric.describe(v)));
             }
             date = date.succ_opt().unwrap();
         }
@@ -163,59 +185,98 @@ pub(super) fn view(
         );
     }
     scale = scale.push(muted("More"));
-    let nav = row![
-        text(selected.format("%A, %b %-d").to_string())
-            .size(15)
-            .width(Fill),
-        arrow(
-            Icon::ArrowLeft,
-            (selected > earliest).then_some(selected - Days::new(1))
-        ),
-        arrow(
-            Icon::ArrowRight,
-            (selected < today).then_some(selected + Days::new(1))
-        ),
-    ]
-    .align_y(Center)
-    .spacing(6);
-    let mut body = column![title, grid, scale, rule::horizontal(1), nav].spacing(12);
-    let Some(day) = report.calendar.get(&selected) else {
-        return body.push(muted("No activity on this day.")).into();
+    let mut body = column![title, grid, scale, rule::horizontal(1)].spacing(12);
+    let selected = if let Scope::Day(date) = scope {
+        let nav = row![
+            text(date.format("%A, %b %-d").to_string())
+                .size(15)
+                .width(Fill),
+            arrow(
+                Icon::ArrowLeft,
+                (date > earliest).then_some(Action::Day(date - Days::new(1)))
+            ),
+            arrow(
+                Icon::ArrowRight,
+                (date < today).then_some(Action::Day(date + Days::new(1)))
+            ),
+            panel_tip(
+                arrow(Icon::X, Some(Action::Month(date))),
+                "Show full month",
+                tooltip::Position::Top
+            )
+        ]
+        .spacing(4)
+        .align_y(Center);
+        body = body.push(nav);
+        let Some(day) = report.calendar.get(&date) else {
+            return body.push(muted("No activity on this day.")).into();
+        };
+        let totals = &day.totals;
+        body = body.push(muted(format!(
+            "{} · {} · {}",
+            Metric::Prompts.describe(totals.prompts),
+            Metric::Turns.describe(totals.turns),
+            Metric::Tokens.describe(totals.tokens.total())
+        )));
+        Some(day)
+    } else if report.calendar.is_empty() {
+        return body.push(muted("No activity this month.")).into();
+    } else {
+        None
     };
-    body = body.push(muted(format!(
-        "{} prompts · {} turns · {} tokens",
-        day.totals.prompts,
-        day.totals.turns,
-        compact_tokens(day.totals.tokens.total())
-    )));
-    if day.totals.prompts > 0 {
+    let (hours, unknown, sessions) = if let Some(day) = selected {
+        let mut rows: Vec<_> = day
+            .sessions
+            .iter()
+            .map(|(id, usage)| (id, metric.value(&usage.totals)))
+            .collect();
+        rows.sort_by_cached_key(|(id, _)| day.sessions[*id].first_ms);
+        (&day.hourly_prompts, &day.unattributed, rows)
+    } else {
+        (
+            &report.hourly_prompts,
+            &report.unattributed,
+            top_sessions(report, metric),
+        )
+    };
+    if hours.iter().any(|&count| count > 0) {
         body = body
             .push(heading("Prompts by hour", "Local time"))
-            .push(charts::hourly(app, &day.hourly_prompts));
+            .push(charts::hourly(app, hours));
     }
-    let mut sessions: Vec<_> = day.sessions.iter().collect();
-    sessions.sort_by_key(|(_, usage)| usage.first_ms);
-    if !sessions.is_empty() {
-        body = body.push(heading("Sessions", metric.label()));
+    if sessions.is_empty() && unknown.responses == 0 {
+        body = body.push(muted("No sessions for this metric."));
+    } else if !sessions.is_empty() {
+        let label = if selected.is_some() {
+            "Sessions"
+        } else {
+            "Top sessions"
+        };
+        body = body.push(heading(label, metric.label()));
     }
     let mut list = column![].spacing(2);
     let shown = app.activity_panel.shown;
     let more_sessions = sessions.len() > shown;
-    for (id, usage) in sessions.into_iter().take(shown) {
+    for (id, count) in sessions.into_iter().take(shown) {
         let session = &report.sessions[id];
-        let time = Local
-            .timestamp_millis_opt(usage.first_ms)
-            .unwrap()
-            .format("%H:%M")
-            .to_string();
+        let time = selected.map(|day| {
+            let at = day.sessions[id].first_ms;
+            muted(
+                Local
+                    .timestamp_millis_opt(at)
+                    .unwrap()
+                    .format("%H:%M")
+                    .to_string(),
+            )
+        });
         let (project, badge) = app.session_project_label(&session.project, 16.);
         let title = session.title.as_deref().unwrap_or("Deleted session");
         let line = row![
-            muted(time),
+            time,
             badge,
             session.child.as_ref().map(|_| Icon::Bot.view(14.)),
             ellipsized_text(title, 12., None),
-            muted(metric.format(metric.value(&usage.totals))),
+            muted(metric.format(count)),
             session.title.as_ref().map(|_| Icon::ChevronRight.view(12.))
         ]
         .spacing(6)
@@ -232,10 +293,10 @@ pub(super) fn view(
     if more_sessions {
         list = list.push(more());
     }
-    if day.unattributed.responses > 0 {
+    if unknown.responses > 0 {
         list = list.push(muted(format!(
             "{} tokens without session data",
-            compact_tokens(day.unattributed.tokens.total())
+            compact_tokens(unknown.tokens.total())
         )));
     }
     body.push(list).into()

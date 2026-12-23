@@ -215,15 +215,8 @@ impl App {
         }];
         for model in MODELS {
             let defaults = &self.settings.models[model.family];
-            let (mark, color) = match *model {
-                orbit_core::models::ASTRA => ("✦", colors.accent),
-                orbit_core::models::SOL => ("☼", colors.warning),
-                orbit_core::models::TERRA => ("◎", colors.success),
-                orbit_core::models::LUNA => ("☾", colors.accent),
-                _ => ("·", colors.muted),
-            };
             let name = column![
-                name_cell(text(mark).size(16).color(color).into(), model.name),
+                name_cell(super::model_icon(model, colors).into(), model.name),
                 ellipsized_text(model.id, 11., Some(colors.muted))
             ]
             .spacing(2);

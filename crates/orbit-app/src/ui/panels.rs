@@ -297,7 +297,9 @@ impl App {
         }
         if matches!(
             self.context_menu,
-            Some(ContextMenu::Panels(_) | ContextMenu::Preview)
+            Some(
+                ContextMenu::Panels(_) | ContextMenu::Preview | ContextMenu::ActivityFilters { .. }
+            )
         ) {
             self.context_menu = None;
         }

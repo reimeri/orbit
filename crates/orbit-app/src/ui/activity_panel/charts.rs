@@ -11,17 +11,43 @@ pub(super) fn block(color: Color, height: f32) -> Element<'static, Message> {
         .into()
 }
 
-pub(super) fn legend(label: String, color: Color) -> Element<'static, Message> {
-    row![container(block(color, 8.)).width(8), muted(label)]
-        .spacing(6)
-        .align_y(Center)
-        .into()
-}
-
-pub(super) fn stat(value: String, label: &'static str) -> Element<'static, Message> {
+pub(super) fn stat(value: String, label: &'static str) -> widget::Column<'static, Message> {
     column![text(value).size(19), muted(label)]
         .spacing(2)
         .width(Fill)
+}
+
+pub(super) fn metric_strip(
+    items: [(Icon, String, &'static str); 3],
+    accent: Color,
+) -> Element<'static, Message> {
+    let mut strip = row![].align_y(Center);
+    for (i, (icon, value, label)) in items.into_iter().enumerate() {
+        if i > 0 {
+            strip = strip.push(container(rule::vertical(1)).height(32));
+        }
+        let value = row![icon.colored(15., accent), text(value).size(16)]
+            .spacing(5)
+            .align_y(Center);
+        strip = strip.push(
+            column![value, muted(label).size(11)]
+                .align_x(Center)
+                .spacing(3)
+                .width(Fill),
+        );
+    }
+    strip.into()
+}
+
+pub(super) fn meter(value: f64, peak: f64, color: Color) -> Element<'static, Message> {
+    let ratio = if peak > 0. { (value / peak) as f32 } else { 0. };
+    widget::progress_bar(0.0..=1., ratio)
+        .girth(4)
+        .style(move |theme| widget::progress_bar::Style {
+            background: theme::colors(theme).border.into(),
+            bar: color.into(),
+            border: iced::border::rounded(2),
+        })
         .into()
 }
 

@@ -19,7 +19,7 @@ pub(super) fn view<'a>(app: &'a App, report: &Report) -> Element<'a, Message> {
         heading("Turn duration", format!("{count} completed")),
         row![
             stat(duration(perf.median), "Median"),
-            stat(duration(perf.p90), "90th percentile")
+            stat(duration(perf.p90), "90th percentile").align_x(Right)
         ],
     ]
     .spacing(14);
@@ -79,8 +79,15 @@ pub(super) fn view<'a>(app: &'a App, report: &Report) -> Element<'a, Message> {
         body = body.push(bars);
     }
     if !perf.turns.is_empty() {
-        let mut list = column![heading("Longest turns", "Duration")].spacing(5);
-        for turn in perf.turns.iter().take(state.shown) {
+        let mut list = column![heading(
+            "Longest turns",
+            format!("{} turns", perf.turns.len())
+        )]
+        .spacing(6);
+        for (i, turn) in perf.turns.iter().take(state.shown).enumerate() {
+            if i > 0 {
+                list = list.push(rule::horizontal(1));
+            }
             list = list.push(turn_row(app, report, turn));
         }
         if perf.turns.len() > state.shown {
@@ -137,56 +144,120 @@ fn turn_row<'a>(app: &'a App, report: &Report, turn: &Turn) -> Element<'a, Messa
         .detail
         .as_ref()
         .filter(|(id, _)| id == &turn.id);
-    let status = match turn.outcome {
-        Outcome::Running => "Running",
-        Outcome::Completed => "Completed",
-        Outcome::Stopped => "Stopped",
-        Outcome::Failed => "Failed",
-        Outcome::Interrupted => "Interrupted",
+    let c = &app.preset().colors;
+    let (status, color) = match turn.outcome {
+        Outcome::Running => ("Running", c.accent),
+        Outcome::Completed => ("Completed", c.success),
+        Outcome::Stopped => ("Stopped", c.muted),
+        Outcome::Failed => ("Failed", c.danger),
+        Outcome::Interrupted => ("Interrupted", c.warning),
     };
     let title = session.title.as_deref().unwrap_or("Deleted session");
     let time = Local
         .timestamp_millis_opt(turn.started_ms)
         .unwrap()
         .format("%b %-d, %H:%M");
+    let (name, badge) = app.session_project_label(&session.project, 18.);
+    let meta = row![
+        ellipsized_text(&name, 11., Some(c.muted)),
+        muted(time.to_string()).size(11)
+    ]
+    .align_y(Center)
+    .spacing(6);
+    let primary = row![
+        session.child.as_ref().map(|_| Icon::Bot.view(14.)),
+        ellipsized_text(title, 13., Some(c.text)),
+        text(turn.duration.map_or_else(|| status.to_owned(), elapsed))
+            .size(13)
+            .color(if detail.is_some() { c.accent } else { c.text })
+    ]
+    .spacing(6)
+    .align_y(Center);
     let button = theme::button(
         row![
-            chevron_icon(detail.is_some()),
-            session.child.as_ref().map(|_| Icon::Bot.view(14.)),
-            ellipsized_text(title, 13., None),
-            text(turn.duration.map_or_else(|| status.to_owned(), elapsed)).size(12)
+            badge,
+            column![primary, meta].spacing(4).width(Fill),
+            chevron_icon(detail.is_some())
         ]
-        .spacing(6)
-        .align_y(Center),
+        .align_y(Center)
+        .spacing(8),
     )
     .width(Fill)
-    .padding([7, 4])
+    .padding([6, 3])
     .on_press(msg(Action::Expand(turn.id.clone())))
     .style(|t, s| theme::menu_button(t, s, false));
     let Some((_, timeline)) = detail else {
-        return tip(button, format!("{title}\n{time} · {status}"));
+        return tip(button, format!("{title}\n{name} · {time} · {status}"));
     };
-    let name = app.project_name(&session.project);
-    let config = format!(
-        "{} · {}{}",
-        turn.model,
-        turn.effort,
-        if turn.fast { " · Fast" } else { "" }
-    );
-    let mut inner = column![muted(format!("{name} · {time} · {status}")), muted(config)].spacing(7);
+    let colors = theme::badge_colors(c.panel, color);
+    let status = container(text(status).size(11))
+        .padding([3, 7])
+        .style(move |_| {
+            container::background(colors.color)
+                .color(colors.text)
+                .border(iced::border::rounded(theme::RADIUS_SMALL))
+        });
+    let model = model(&turn.model);
+    let model_name = model.map_or(turn.model.as_str(), |m| m.name);
+    let config = row![
+        model.map(|m| model_icon(m, c)),
+        text(format!("{model_name} · {}", turn.effort)).size(12),
+        turn.fast
+            .then(|| row![Icon::Zap.colored(12., c.warning), muted("Fast")]
+                .spacing(3)
+                .align_y(Center))
+    ]
+    .spacing(6)
+    .align_y(Center);
+    let mut inner = column![
+        row![status, tip(config, turn.model.clone())]
+            .spacing(12)
+            .align_y(Center)
+            .wrap()
+            .vertical_spacing(6)
+    ]
+    .spacing(12);
+    let mut stats = row![].align_y(Center).spacing(14).width(Fill);
     match timeline {
         None => inner = inner.push(muted("Loading timeline…")),
         Some(Err(error)) => inner = inner.push(muted(error.as_str())),
         Some(Ok(timeline)) => {
-            inner = inner
-                .push(charts::timeline(turn, timeline))
-                .push(muted(format!(
-                    "{} tokens · {} tool calls",
+            inner = inner.push(charts::timeline(turn, timeline));
+            let value = |icon: Icon, color, number: String, label: &'static str| {
+                row![
+                    icon.colored(14., color),
+                    text(number).size(13),
+                    muted(label)
+                ]
+                .spacing(4)
+                .align_y(Center)
+            };
+            stats = stats
+                .push(value(
+                    Icon::Activity,
+                    c.accent,
                     compact_tokens(timeline.tokens),
-                    timeline.calls
-                )));
+                    if timeline.tokens == 1 {
+                        "token"
+                    } else {
+                        "tokens"
+                    },
+                ))
+                .push(value(
+                    Icon::Wrench,
+                    c.warning,
+                    timeline.calls.to_string(),
+                    if timeline.calls == 1 {
+                        "tool call"
+                    } else {
+                        "tool calls"
+                    },
+                ));
         }
     }
+    let mut footer = row![stats.wrap().vertical_spacing(6)]
+        .align_y(Center)
+        .spacing(8);
     if session.title.is_some() {
         let (label, open) = if let Some(anchor) = &turn.anchor {
             let jump = if app.selected.as_ref() == Some(&turn.session) {
@@ -198,19 +269,19 @@ fn turn_row<'a>(app: &'a App, report: &Report, turn: &Turn) -> Element<'a, Messa
         } else {
             ("Open session", Message::Select(turn.session.clone()))
         };
-        inner = inner.push(
+        footer = footer.push(
             theme::button(
-                row![text(label).size(12), Icon::ArrowRight.view(14.)]
-                    .spacing(6)
+                row![text(label).size(12), Icon::ArrowUpRight.view(14.)]
+                    .spacing(5)
                     .align_y(Center),
             )
             .style(theme::text_button)
-            .padding([3, 0])
+            .padding([5, 2])
             .on_press(open),
         );
     }
-    container(column![button, container(inner).padding([6, 10])])
+    inner = inner.push(footer);
+    column![button, container(inner).padding([6, 3])]
         .width(Fill)
-        .style(theme::panel_card)
         .into()
 }

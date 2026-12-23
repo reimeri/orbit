@@ -40,13 +40,13 @@ impl Metric {
             Self::Prompts => totals.prompts,
             Self::Turns => totals.turns,
             Self::Tools => totals.tools,
-            Self::Time => totals.working_time.as_secs(),
+            Self::Time => totals.working_time.as_millis() as u64,
         }
     }
 
     fn format(self, value: u64) -> String {
         match self {
-            Self::Time => elapsed(Duration::from_secs(value)),
+            Self::Time => elapsed(Duration::from_millis(value)),
             _ => compact_tokens(value),
         }
     }
@@ -61,6 +61,16 @@ impl Metric {
             Self::Time => "Work time",
         }
     }
+
+    fn describe(self, value: u64) -> String {
+        let label = self.label().to_lowercase();
+        let unit = if value == 1 {
+            label.trim_end_matches('s')
+        } else {
+            &label
+        };
+        format!("{} {unit}", self.format(value))
+    }
 }
 
 type Loaded<T> = Result<Arc<T>, String>;
@@ -70,11 +80,14 @@ pub enum Action {
     Toggle,
     Tab(Tab),
     Period(u64),
+    Filters,
+    Reset,
     Projects,
     Project(Option<PathBuf>),
     Agents(Agents),
     Model(Option<String>),
     Metric(Metric),
+    Month(NaiveDate),
     Day(NaiveDate),
     Expand(String),
     More,
@@ -88,12 +101,11 @@ pub(super) struct State {
     tab: Tab,
     period: u64,
     project: Option<PathBuf>,
-    projects_open: bool,
     agents: Agents,
     model: Option<String>,
     overview: Metric,
     calendar: Metric,
-    day: Option<NaiveDate>,
+    scope: calendar::Scope,
     report: Option<(Filter, Loaded<Report>)>,
     detail: Option<(String, Option<Loaded<Timeline>>)>,
     shown: usize,
@@ -107,12 +119,11 @@ impl Default for State {
             tab: Tab::Overview,
             period: 30,
             project: None,
-            projects_open: false,
             agents: Agents::All,
             model: None,
             overview: Metric::Tokens,
             calendar: Metric::Prompts,
-            day: None,
+            scope: calendar::Scope::CurrentMonth,
             report: None,
             detail: None,
             shown: PAGE,
@@ -123,14 +134,13 @@ impl Default for State {
 impl State {
     pub(super) fn clear_report(&mut self) {
         self.report = None;
-        self.projects_open = false;
         self.detail = None;
         self.shown = PAGE;
     }
 
     fn filter(&self, today: NaiveDate) -> Filter {
         let dates = if self.tab == Tab::Calendar {
-            let start = self.day.unwrap_or(today).with_day(1).unwrap();
+            let start = self.scope.first(today);
             start..=start + Months::new(1) - Days::new(1)
         } else {
             today - Days::new(self.period - 1)..=today
@@ -240,21 +250,57 @@ impl App {
                 self.toggle_right_panel(RightPanel::Activity);
                 return Task::none();
             }
-            Action::Tab(next) => state.tab = next,
+            Action::Tab(next) => {
+                if next == Tab::Calendar && tab != next {
+                    state.scope = calendar::Scope::CurrentMonth;
+                }
+                state.tab = next;
+            }
+            Action::Filters => {
+                self.context_menu = Some(ContextMenu::ActivityFilters { projects: false })
+            }
+            Action::Reset => {
+                state.shown = PAGE;
+                state.detail = None;
+                state.project = None;
+                state.agents = Agents::All;
+                state.model = None;
+                match tab {
+                    Tab::Overview => state.overview = Metric::Tokens,
+                    Tab::Calendar => state.calendar = Metric::Prompts,
+                    Tab::Performance => {}
+                }
+                self.context_menu = None;
+            }
             Action::Period(period) => state.period = period,
-            Action::Projects => state.projects_open = !state.projects_open,
+            Action::Projects => {
+                if let Some(ContextMenu::ActivityFilters { projects }) = &mut self.context_menu {
+                    *projects = !*projects;
+                }
+            }
             Action::Project(project) => {
-                state.projects_open = false;
                 state.project = project;
+                if let Some(ContextMenu::ActivityFilters { projects }) = &mut self.context_menu {
+                    *projects = false;
+                }
             }
             Action::Agents(agents) => state.agents = agents,
             Action::Model(model) => state.model = model,
             Action::Metric(metric) => {
+                state.shown = PAGE;
                 if tab == Tab::Calendar {
                     state.calendar = metric;
                 } else {
                     state.overview = metric;
                 }
+            }
+            Action::Month(date) => {
+                if tab == Tab::Overview {
+                    state.calendar = state.overview;
+                    state.tab = Tab::Calendar;
+                }
+                state.scope = calendar::Scope::month(date, today);
+                state.shown = PAGE;
             }
             Action::Day(day) => {
                 if tab == Tab::Overview {
@@ -262,7 +308,11 @@ impl App {
                 }
                 state.tab = Tab::Calendar;
                 state.shown = PAGE;
-                state.day = Some(day);
+                state.scope = if tab == Tab::Calendar && state.scope == calendar::Scope::Day(day) {
+                    calendar::Scope::month(day, today)
+                } else {
+                    calendar::Scope::Day(day)
+                };
             }
             Action::More => state.shown += PAGE,
             Action::Expand(id) => {
@@ -301,7 +351,6 @@ impl App {
             state.report = None;
         }
         if tab != state.tab || changed {
-            state.projects_open = false;
             state.detail = None;
             state.shown = PAGE;
             return widget::operation::snap_to("activity", scrollable::RelativeOffset::START);
@@ -313,9 +362,8 @@ impl App {
         let state = &self.activity_panel;
         let today = Local::now().date_naive();
         let filter = state.filter(today);
-        let selected = state.day.unwrap_or(today);
         let controls = if state.tab == Tab::Calendar {
-            calendar::month_controls(selected, today)
+            calendar::month_controls(*filter.dates.start(), today)
         } else {
             dropdown(
                 [7, 30, 90, 365].map(|n| (n, format!("Last {n} days"))),
@@ -323,11 +371,27 @@ impl App {
                 Action::Period,
             )
         };
+        let filters_label = self.activity_filter_label();
+        let open = matches!(self.context_menu, Some(ContextMenu::ActivityFilters { .. }));
+        let filters = panel_tip(
+            theme::button(Icon::SlidersHorizontal.view(16.))
+                .padding(6)
+                .style(if filters_label.is_some() || open {
+                    theme::primary
+                } else {
+                    theme::text_button
+                })
+                .on_press(msg(Action::Filters)),
+            "Activity filters",
+            tooltip::Position::Bottom,
+        );
         let header = container(
             row![
                 right_panel_header("Activity"),
-                container(controls).width(125)
+                container(controls).width(119),
+                filters
             ]
+            .spacing(4)
             .align_y(Center),
         )
         .padding(iced::Padding::ZERO.right(crate::scrollbar::GUTTER));
@@ -346,15 +410,34 @@ impl App {
             .as_ref()
             .filter(|(key, _)| *key == filter)
             .map(|(_, report)| report);
-        let report = result.and_then(|r| r.as_deref().ok());
-        let mut content = column![self.activity_filters(report)].spacing(16);
+        let mut content = column![].spacing(12);
+        if let Some(label) = filters_label {
+            content = content.push(
+                row![
+                    tip(
+                        ellipsized_text(&label, 12., Some(self.preset().colors.accent)),
+                        label
+                    ),
+                    panel_tip(
+                        theme::button(Icon::X.view(14.))
+                            .padding(3)
+                            .style(theme::text_button)
+                            .on_press(msg(Action::Reset)),
+                        "Reset filters",
+                        tooltip::Position::Bottom
+                    )
+                ]
+                .align_y(Center)
+                .spacing(6),
+            );
+        }
         let body: Element<_> = match result {
             None if self.harness.is_none() => muted("Activity storage is unavailable.").into(),
             None => muted("Loading activity…").into(),
             Some(Err(error)) => muted(format!("{error} Retrying automatically.")).into(),
             Some(Ok(report)) => match state.tab {
                 Tab::Overview => overview::view(self, report, &filter),
-                Tab::Calendar => calendar::view(self, report, selected, today),
+                Tab::Calendar => calendar::view(self, report, today),
                 Tab::Performance => performance::view(self, report),
             },
         };
@@ -364,8 +447,38 @@ impl App {
         )
     }
 
-    fn activity_filters(&self, report: Option<&Report>) -> Element<'static, Message> {
+    fn activity_filter_label(&self) -> Option<String> {
         let state = &self.activity_panel;
+        let mut labels = Vec::new();
+        if let Some(path) = &state.project {
+            labels.push(self.project_name(path));
+        }
+        if let Some(id) = &state.model {
+            labels.push(model(id).map_or(id.as_str(), |m| m.name).to_owned());
+        }
+        match state.agents {
+            Agents::All => {}
+            Agents::Main => labels.push("Main only".into()),
+            Agents::Subagents => labels.push("Subagents".into()),
+        }
+        match state.tab {
+            Tab::Overview if state.overview != Metric::Tokens => {
+                labels.push(state.overview.label().into())
+            }
+            Tab::Calendar if state.calendar != Metric::Prompts => {
+                labels.push(state.calendar.label().into())
+            }
+            _ => {}
+        }
+        (!labels.is_empty()).then(|| labels.join(" · "))
+    }
+
+    pub(super) fn activity_filters(&self, projects: bool) -> Element<'static, Message> {
+        let state = &self.activity_panel;
+        let report = state
+            .report
+            .as_ref()
+            .and_then(|(_, result)| result.as_deref().ok());
         let project_name = state
             .project
             .as_ref()
@@ -373,7 +486,7 @@ impl App {
         let project = theme::button(
             row![
                 ellipsized_text(&project_name, 12., None),
-                chevron_icon(state.projects_open)
+                chevron_icon(projects)
             ]
             .align_y(Center)
             .spacing(4),
@@ -421,13 +534,44 @@ impl App {
             Action::Agents,
         );
         let model = dropdown(models, state.model.clone(), Action::Model);
-        column![
-            row![project, scope].spacing(6),
-            state.projects_open.then(|| self.activity_projects(report)),
-            row![model, (state.tab != Tab::Performance).then_some(metric)].spacing(6)
+        let mut options = column![
+            row![
+                theme::primary_label("Filters").size(14).width(Fill),
+                theme::button(text("Reset").size(12))
+                    .on_press(msg(Action::Reset))
+                    .style(theme::text_button),
+                theme::button(Icon::X.view(15.))
+                    .on_press(Message::CloseMenu)
+                    .padding(4)
+                    .style(theme::text_button)
+            ]
+            .align_y(Center)
+            .spacing(6),
+            muted("Project"),
+            project,
+            projects.then(|| self.activity_projects(report)),
+            muted("Agents"),
+            scope,
+            muted("Model"),
+            model,
         ]
-        .spacing(6)
-        .into()
+        .spacing(7);
+        if state.tab != Tab::Performance {
+            options = options.push(muted("Metric")).push(metric);
+        }
+        let menu = container(scroll(options))
+            .padding(12)
+            .width(244)
+            .style(theme::panel_card);
+        container(opaque(menu))
+            .align_right(Fill)
+            .padding(
+                iced::Padding::ZERO
+                    .top(RIGHT_PANEL_PADDING + 34.)
+                    .right(RAIL_WIDTH + crate::scrollbar::GUTTER)
+                    .bottom(10),
+            )
+            .into()
     }
 
     fn activity_projects(&self, report: Option<&Report>) -> Element<'static, Message> {

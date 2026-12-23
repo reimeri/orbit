@@ -19,6 +19,11 @@ use iced::{
 #[derive(Clone, Copy, Debug)]
 pub enum Icon {
     Activity,
+    SlidersHorizontal,
+    CalendarDays,
+    MessagesSquare,
+    MessageSquare,
+    Wrench,
     File,
     FileText,
     Clapperboard,
@@ -103,6 +108,11 @@ impl Icon {
         }
         Glyph::Svg(match self {
             Self::Activity => asset!("icons/activity.svg"),
+            Self::SlidersHorizontal => asset!("icons/sliders-horizontal.svg"),
+            Self::CalendarDays => asset!("icons/calendar-days.svg"),
+            Self::MessagesSquare => asset!("icons/messages-square.svg"),
+            Self::MessageSquare => asset!("icons/message-square.svg"),
+            Self::Wrench => asset!("icons/wrench.svg"),
             Self::File => asset!("icons/file.svg"),
             Self::FileText => asset!("icons/file-text.svg"),
             Self::Clapperboard => asset!("icons/clapperboard.svg"),

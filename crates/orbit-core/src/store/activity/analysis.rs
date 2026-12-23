@@ -53,6 +53,7 @@ pub struct ActivitySession {
     pub project: PathBuf,
     pub child: Option<Child>,
     pub title: Option<String>,
+    pub totals: Totals,
 }
 
 #[derive(Debug, Default)]
@@ -88,6 +89,7 @@ pub struct SessionDay {
 #[derive(Debug, Default)]
 pub struct Report {
     pub totals: Totals,
+    pub hourly_prompts: [u64; 24],
     pub previous: Totals,
     pub subagents: Totals,
     pub unattributed: Totals,
@@ -205,6 +207,7 @@ impl Reader<'_> {
                 project: std::ffi::OsString::from_vec(project).into(),
                 child: child.as_deref().map(serde_json::from_str).transpose()?,
                 title,
+                totals: Totals::default(),
             },
         );
         Ok(())
@@ -220,8 +223,10 @@ impl Reader<'_> {
         if let Some(id) = &sid {
             self.session(id)?;
         }
-        let session = sid.as_ref().map(|id| &self.sessions[id]);
-        if !self.filter.includes(session) {
+        let session = sid
+            .as_ref()
+            .map(|id| self.sessions.get_mut(id).expect("loaded session"));
+        if !self.filter.includes(session.as_deref()) {
             return Ok(false);
         }
         let report = &mut self.report;
@@ -230,12 +235,15 @@ impl Reader<'_> {
             return Ok(false);
         }
         let day = report.calendar.entry(date).or_default();
-        let prompts = day.totals.prompts;
+        let before = day.totals.prompts;
         count(&mut day.totals);
-        day.hourly_prompts[time.hour() as usize] += day.totals.prompts - prompts;
+        let prompts = day.totals.prompts - before;
+        day.hourly_prompts[time.hour() as usize] += prompts;
+        report.hourly_prompts[time.hour() as usize] += prompts;
         count(&mut report.totals);
         count(report.models.entry(row.get("model")?).or_default());
         if let (Some(id), Some(session)) = (sid, session) {
+            count(&mut session.totals);
             count(report.projects.entry(session.project.clone()).or_default());
             if session.child.is_some() {
                 count(&mut report.subagents);

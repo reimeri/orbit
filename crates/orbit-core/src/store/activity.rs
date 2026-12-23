@@ -500,6 +500,15 @@ mod tests {
             None,
         );
         store.commit_new_session(&session)?;
+        let mut earlier = Session::new(session.project.clone(), &Default::default());
+        earlier.accept_submission_at(
+            "previous".into(),
+            "Check the queue".into(),
+            false,
+            (noon - Days::new(1)).timestamp() as u64,
+            None,
+        );
+        store.commit_new_session(&earlier)?;
         let midnight = date
             .and_hms_opt(0, 0, 0)
             .unwrap()
@@ -566,6 +575,7 @@ mod tests {
             Duration::from_secs(1500 + 17 + 44 + 361 + 58)
         );
         assert_eq!(day.hourly_prompts[12], 1);
+        assert_eq!(report.hourly_prompts[12], 1);
         assert_eq!(day.sessions[&session.id].totals.characters, 2);
         let perf = report.performance;
         assert_eq!(perf.turns[0].duration, Some(Duration::from_secs(361)));
@@ -577,6 +587,14 @@ mod tests {
         filter.agents = Agents::Subagents;
         assert!(store.activity_report(&filter)?.calendar.is_empty());
         filter.agents = Agents::All;
+        filter.dates = date.pred_opt().unwrap()..=date;
+        let both = store.activity_report(&filter)?;
+        assert_eq!(both.hourly_prompts[12], 2);
+        assert_eq!(both.sessions[&session.id].totals.prompts, 1);
+        assert_eq!(
+            both.sessions[&session.id].totals.working_time,
+            Duration::from_secs(1800 + 17 + 44 + 361 + 58)
+        );
         filter.project = Some(dir.path().join("another"));
         assert!(store.activity_report(&filter)?.calendar.is_empty());
         assert_eq!(store.turn_timeline("overnight")?.len(), 1);

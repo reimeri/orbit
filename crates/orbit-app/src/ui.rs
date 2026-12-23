@@ -399,6 +399,7 @@ enum FooterControl {
 #[derive(Clone, Debug)]
 enum ContextMenu {
     Preview,
+    ActivityFilters { projects: bool },
     At(MenuTarget, iced::Point),
     Panels(Option<usize>),
 }
@@ -1550,7 +1551,11 @@ impl App {
         if self.modal.is_some()
             && matches!(
                 self.context_menu,
-                Some(ContextMenu::Panels(_) | ContextMenu::Preview)
+                Some(
+                    ContextMenu::Panels(_)
+                        | ContextMenu::Preview
+                        | ContextMenu::ActivityFilters { .. }
+                )
             )
         {
             self.context_menu = None;
@@ -3783,7 +3788,11 @@ impl App {
                 || self.text_menu_open()
                 || matches!(
                     self.context_menu,
-                    Some(ContextMenu::Panels(_) | ContextMenu::Preview)
+                    Some(
+                        ContextMenu::Panels(_)
+                            | ContextMenu::Preview
+                            | ContextMenu::ActivityFilters { .. }
+                    )
                 ),
             self.chat_selection.clone(),
         );
@@ -4086,6 +4095,11 @@ impl App {
             layers
                 .push(dismiss_layer(Message::CloseMenu))
                 .push(positioned)
+                .into()
+        } else if let Some(ContextMenu::ActivityFilters { projects }) = self.context_menu {
+            layers
+                .push(opaque(dismiss_layer(Message::CloseMenu)))
+                .push(self.activity_filters(projects))
                 .into()
         } else if let Some(ContextMenu::Preview) = self.context_menu {
             layers
@@ -4852,6 +4866,17 @@ async fn open_external(destination: OsString) -> Result<(), String> {
         failures.join("; "),
         destination.to_string_lossy()
     ))
+}
+
+fn model_icon(model: &orbit_core::models::Model, colors: &theme::Colors) -> widget::Text<'static> {
+    let (mark, color) = match *model {
+        orbit_core::models::ASTRA => ("✦", colors.accent),
+        orbit_core::models::SOL => ("☼", colors.warning),
+        orbit_core::models::TERRA => ("◎", colors.success),
+        orbit_core::models::LUNA => ("☾", colors.accent),
+        _ => ("·", colors.muted),
+    };
+    text(mark).size(16).color(color)
 }
 
 fn effort_name(effort: &str) -> &'static str {

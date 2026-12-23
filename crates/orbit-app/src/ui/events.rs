@@ -26,6 +26,7 @@ impl App {
                     Some(
                         ContextMenu::Panels(_)
                             | ContextMenu::Preview
+                            | ContextMenu::ActivityFilters { .. }
                             | ContextMenu::At(MenuTarget::Spelling(..) | MenuTarget::Text(_), _)
                     )
                 ) {
@@ -127,7 +128,11 @@ impl App {
                 if let Some(ContextMenu::Panels(cursor)) = self.context_menu {
                     return self.panel_menu_key(cursor, key, modifiers, repeat);
                 }
-                if self.text_menu_open() || matches!(self.context_menu, Some(ContextMenu::Preview))
+                if self.text_menu_open()
+                    || matches!(
+                        self.context_menu,
+                        Some(ContextMenu::Preview | ContextMenu::ActivityFilters { .. })
+                    )
                 {
                     if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
                         self.context_menu = None;
