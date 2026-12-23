@@ -99,6 +99,26 @@ pub(super) fn tabs<T: Copy + Eq>(
         .into()
 }
 
+pub(super) fn caption<'a>(label: impl text::IntoFragment<'a>) -> widget::Text<'a> {
+    text(label)
+        .size(10)
+        .style(theme::muted)
+        .font(iced::Font::MONOSPACE)
+}
+
+pub(super) const SECTION_INSET: u16 = 10;
+
+pub(super) fn section_bar<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .width(Fill)
+        .padding([6, SECTION_INSET])
+        .style(|t| {
+            container::background(theme::colors(t).secondary)
+                .border(iced::border::rounded(theme::RADIUS_SMALL))
+        })
+        .into()
+}
+
 impl App {
     pub(super) fn panel_buttons(&self) -> impl Iterator<Item = PanelButton> {
         use PanelShortcut as P;

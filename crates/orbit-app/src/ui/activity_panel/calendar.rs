@@ -277,7 +277,7 @@ pub(super) fn view(app: &App, report: &Report, today: NaiveDate) -> Element<'sta
             session.child.as_ref().map(|_| Icon::Bot.view(14.)),
             ellipsized_text(title, 12., None),
             muted(metric.format(count)),
-            session.title.as_ref().map(|_| Icon::ChevronRight.view(12.))
+            session.title.as_ref().map(|_| Icon::ArrowUpRight.view(14.))
         ]
         .spacing(6)
         .align_y(Center);

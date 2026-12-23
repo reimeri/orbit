@@ -12,7 +12,9 @@ on the right. Use the sliders button beside the date to change or reset
 filters. Project, model and agent filters carry across the three tabs.
 
 - **Overview** compares usage with the previous period and shows project
-  totals, generation speed and token details. Change the metric, select a
+  totals, generation speed and token details. Each token counts once toward
+  the total: cached input, reasoning and compaction are separate from the
+  remaining input and output. Change the metric, select a
   project to filter, or click a bar to explore its dates in Calendar.
 - **Calendar** starts with the month's hourly prompt distribution and top
   sessions ranked by the selected metric. Select a day to see its hours and

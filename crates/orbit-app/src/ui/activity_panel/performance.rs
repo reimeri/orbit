@@ -3,6 +3,7 @@ use charts::{block, stat};
 use chrono::TimeZone;
 use iced::widget::column;
 use orbit_core::store::activity::{Outcome, TURN_BUCKETS_SECONDS, Turn};
+use panels::{SECTION_INSET, caption, section_bar};
 
 fn duration(d: Option<Duration>) -> String {
     d.map_or_else(|| "—".into(), elapsed)
@@ -98,12 +99,12 @@ pub(super) fn view<'a>(app: &'a App, report: &Report) -> Element<'a, Message> {
     if !perf.tools.is_empty() {
         let mut list = column![
             heading("Tool calls", format!("{} total", report.totals.tools)),
-            row![
-                muted("Tool").width(Fill),
-                muted("Calls").align_x(Right).width(40),
-                muted("Errors").align_x(Right).width(45),
-                muted("Median").align_x(Right).width(58)
-            ]
+            section_bar(row![
+                caption("TOOL").width(Fill),
+                caption("CALLS").align_x(Right).width(40),
+                caption("ERRORS").align_x(Right).width(45),
+                caption("MEDIAN").align_x(Right).width(58)
+            ])
         ]
         .spacing(10);
         let mut tools: Vec<_> = perf.tools.iter().collect();
@@ -121,6 +122,7 @@ pub(super) fn view<'a>(app: &'a App, report: &Report) -> Element<'a, Message> {
                     .align_x(Right)
                     .width(58)
             ]
+            .padding([0, SECTION_INSET])
             .align_y(Center);
             list = list.push(tip(
                 line,

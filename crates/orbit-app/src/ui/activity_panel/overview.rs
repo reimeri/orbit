@@ -181,12 +181,20 @@ fn generation(rows: &[Generation], c: &theme::Colors) -> Element<'static, Messag
 }
 
 fn tokens(totals: &Totals, c: &theme::Colors) -> Element<'static, Message> {
-    let t = totals.tokens;
-    let share = |label: &'static str, value: u64, base: u64, color| {
-        let percent = if base == 0 {
+    let tokens = totals.tokens;
+    let total = tokens.total();
+    let compaction = totals.compactions;
+    let cached = tokens.cached - compaction.cached;
+    let reasoning = tokens
+        .reasoning
+        .map(|n| n - compaction.reasoning.unwrap_or(0));
+    let input = tokens.input - compaction.input - cached;
+    let output = tokens.output - compaction.output - reasoning.unwrap_or(0);
+    let share = |label: &'static str, value: u64, color| {
+        let percent = if total == 0 {
             "—".to_owned()
         } else {
-            format!("{:.1}%", 100. * value as f64 / base as f64)
+            format!("{:.1}%", 100. * value as f64 / total as f64)
         };
         column![
             row![
@@ -195,35 +203,24 @@ fn tokens(totals: &Totals, c: &theme::Colors) -> Element<'static, Message> {
                 muted(percent).width(56).align_x(Right)
             ]
             .align_y(Center),
-            meter(value as f64, base as f64, color)
+            meter(value as f64, total as f64, color)
         ]
         .spacing(5)
     };
     let mut list = column![
-        heading("Tokens", compact_tokens(t.total())),
-        share("Input", t.input, t.total(), c.accent),
-        share("Output", t.output, t.total(), c.success),
+        heading("Tokens", compact_tokens(total)),
+        share("Input", input, c.accent),
     ]
     .spacing(11);
-    if t.input > 0 {
-        list = list.push(tip(
-            share("Cached input", t.cached, t.input, c.accent),
-            "Cache hit rate · cached / input".into(),
-        ));
+    if tokens.input > 0 {
+        list = list.push(share("Cached input", cached, c.accent));
     }
-    if let Some(reasoning) = t.reasoning {
-        list = list.push(tip(
-            share("Reported reasoning", reasoning, t.output, c.success),
-            "Reported reasoning / output".into(),
-        ));
+    list = list.push(share("Output", output, c.success));
+    if let Some(reasoning) = reasoning {
+        list = list.push(share("Reasoning", reasoning, c.success));
     }
-    if totals.compactions.total() > 0 {
-        list = list.push(share(
-            "Compaction",
-            totals.compactions.total(),
-            t.total(),
-            c.warning,
-        ));
+    if compaction.total() > 0 {
+        list = list.push(share("Compaction", compaction.total(), c.warning));
     }
     list.into()
 }

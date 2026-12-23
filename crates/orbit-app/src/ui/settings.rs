@@ -1,3 +1,4 @@
+use super::panels::{SECTION_INSET, caption, section_bar};
 use super::{App, Message, SettingsTab, right_panel_header, text_menu::Input};
 use crate::{ellipsized_text::ellipsized_text, icons::Icon, scrollbar::scroll, theme};
 use iced::theme::Base;
@@ -69,28 +70,8 @@ impl std::fmt::Display for DictionaryChoice<'_> {
     }
 }
 
-fn caption<'a>(label: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
-    text(label)
-        .size(10)
-        .style(theme::muted)
-        .font(iced::Font::MONOSPACE)
-}
-
 fn section(label: &'static str) -> Element<'static, Message> {
     section_bar(caption(label))
-}
-
-const SECTION_INSET: u16 = 10;
-
-fn section_bar<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content)
-        .width(Fill)
-        .padding([6, SECTION_INSET])
-        .style(|t| {
-            container::background(theme::colors(t).secondary)
-                .border(iced::border::rounded(theme::RADIUS_SMALL))
-        })
-        .into()
 }
 
 fn reset_expiry(remaining: chrono::TimeDelta) -> String {
