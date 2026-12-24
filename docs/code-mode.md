@@ -11,6 +11,12 @@ the descriptions and TypeScript signatures in `exec`, the JavaScript
 output schemas there. Shell, browser and subagent calls return native
 JavaScript values. Use the declared return types directly, without `JSON.parse`.
 
+The main agent's `exec` description includes a short [Sound](images.md#sound-generation)
+discovery hint instead of individual Sound declarations. Run
+`text(ALL_TOOLS.filter(t => t.name.startsWith("sound__")))` to read their descriptions
+and JSON schemas. The tools are already callable; discovery doesn't activate them
+or contact OpenAI. Subagents receive neither the hint nor the tools.
+
 The shell entry suggests `rg`, `fd`/`fdfind`, `locate`/`plocate`, and `jq` only
 when their executables are on the inherited `PATH` in the project directory.
 Discovery does not run commands or shell startup files. A login profile or a
@@ -220,7 +226,8 @@ are not transport retries. Restart repair never automatically starts work.
 ## Other built-in tools
 
 See [subagents](subagents.md), [questionnaires](questionnaires.md),
-[web access](web-search.md), and [image tools](images.md) for their schemas,
+[web access](web-search.md), [image tools](images.md), and
+[Sound](images.md#sound-generation) for their schemas,
 permissions and lifecycles.
 
 ## Reference provenance

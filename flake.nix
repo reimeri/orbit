@@ -19,6 +19,8 @@
       mediaTools = pkgs.runCommand "orbit-media-tools" { } ''
         mkdir -p "$out/bin"
         ln -s ${pkgs.pipewire}/bin/pw-record "$out/bin/"
+        ln -s ${pkgs.pipewire}/bin/pw-play "$out/bin/"
+        ln -s ${pkgs.ffmpeg-headless}/bin/ffmpeg "$out/bin/"
         ln -s ${pkgs.ffmpeg-headless}/bin/ffprobe "$out/bin/"
         ln -s ${pkgs.coreutils}/bin/timeout "$out/bin/"
       '';

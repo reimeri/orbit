@@ -77,6 +77,10 @@ pub struct ToolEvent {
 #[derive(Clone, Debug)]
 pub enum Event {
     Tool(ToolEvent),
+    SoundTask {
+        id: String,
+        task_id: String,
+    },
     PostQuestion {
         id: String,
         parent: String,
@@ -157,6 +161,7 @@ impl CodeMode {
                 delegation,
                 editing,
                 images: None,
+                sound: None,
                 web: None,
                 browser: None,
             },
@@ -169,6 +174,10 @@ impl CodeMode {
     }
     pub fn with_images(mut self, images: Arc<ImageTools>) -> Self {
         self.services.images = Some(images);
+        self
+    }
+    pub(crate) fn with_sound(mut self, sound: Option<Arc<crate::sound::Sound>>) -> Self {
+        self.services.sound = sound;
         self
     }
     pub(crate) fn with_browser(mut self, browser: Option<crate::browser::AgentTab>) -> Self {
@@ -522,6 +531,7 @@ struct Services {
     delegation: Option<Delegation>,
     editing: bool,
     images: Option<Arc<ImageTools>>,
+    sound: Option<Arc<crate::sound::Sound>>,
     web: Option<Arc<crate::web_search::WebSearch>>,
 }
 struct Completion {
@@ -555,6 +565,7 @@ fn run_cell(
         delegation,
         editing,
         images,
+        sound,
         web,
     }: Services,
     stored: Arc<Mutex<Stored>>,
@@ -680,6 +691,7 @@ fn run_cell(
             questionnaires: delegation.is_some(),
             images: images.is_some(),
             image_generation: images.as_ref().is_some_and(|i| i.generation),
+            sound: sound.is_some(),
         }, shell.cwd());
         ctx.globals().set("__tools", serde_json::to_string(&definitions)?).map_err(js_error)?;
         let stop = cell.cancel.clone();
@@ -709,6 +721,7 @@ fn run_cell(
                         let shell = shell.clone();
                         let delegation = delegation.clone();
                         let images = images.clone();
+                        let sound = sound.clone();
                         let browser = browser.clone();
                         let web = web.clone();
                         let tx = tx.clone();
@@ -750,7 +763,7 @@ fn run_cell(
                         if matches!(
                             name.as_str(),
                             "browser" | "web__run" | "view_image" | "image_gen__imagegen"
-                        ) {
+                        ) || name.starts_with("sound__") {
                             let runtime = shell.runtime().clone();
                             runtime.spawn(async move {
                                 let _permit = permit;
@@ -839,6 +852,15 @@ fn run_cell(
                                                 {
                                                     web_metadata = Some(failure.metadata.clone());
                                                 }
+                                            }),
+                                        name if name.starts_with("sound__") => sound
+                                            .as_ref()
+                                            .expect("validated Sound tool")
+                                            .call(name, &args, &token, &request, &observer)
+                                            .await
+                                            .map(|(value, media)| {
+                                                attachments.extend(media);
+                                                value.to_string()
                                             }),
                                         "view_image" | "image_gen__imagegen" => images
                                             .as_ref()

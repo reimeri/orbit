@@ -18,6 +18,7 @@ pub(super) struct Capabilities {
     pub questionnaires: bool,
     pub images: bool,
     pub image_generation: bool,
+    pub sound: bool,
 }
 impl Capabilities {
     pub fn conversation(child: bool) -> Self {
@@ -29,6 +30,7 @@ impl Capabilities {
             questionnaires: !child,
             images: true,
             image_generation: !child,
+            sound: !child,
         }
     }
 }
@@ -212,6 +214,9 @@ pub(super) fn definitions(capabilities: Capabilities, workspace: &Path) -> Vec<T
             },"required":["image_url","output_hint"],"additionalProperties":false}),
         });
     }
+    if capabilities.sound {
+        tools.extend(sound_tools());
+    }
     if capabilities.questionnaires {
         let input_schema = json!({"type":"object","properties":{
                 "questions":{"type":"array","minItems":1,"maxItems":24,"description":"Questions in answer order, 1–24.","items":{
@@ -282,9 +287,78 @@ pub(super) fn definitions(capabilities: Capabilities, workspace: &Path) -> Vec<T
     tools
 }
 
+fn sound_tools() -> [Tool; 6] {
+    let output = json!({"type":"object","properties":{
+        "path":{"type":"string"},"mp3_path":{"type":"string"},"source_state":{"type":"string"},
+        "task_id":{"type":"string","description":"Private recovery ID; do not include in replies."},"notice":{"type":"string"}
+    },"required":["path"]});
+    let strings = json!({"type":"array","items":{"type":"string"}});
+    let path = json!({"type":"string","description":"New .wav file; parent must exist."});
+    let mp3 =
+        json!({"type":"boolean","description":"Also export MP3 alongside WAV (default true)."});
+    let recover = json!({"type":"object","properties":{
+        "output_path":path,"mp3":mp3,"task_id":{"type":"string"}
+    },"required":["output_path","task_id"],"additionalProperties":false});
+    let render = json!({"type":"object","properties":{
+        "output_path":path,"mp3":mp3,
+        "caption":{"type":"object","properties":{
+            "description":{"type":"string"},"language":{"type":"string"},
+            "genres":strings,"keywords":strings,"instruments":strings
+        },"required":["description"]},
+        "seconds":{"type":"number","minimum":0.1,"maximum":180,"multipleOf":0.1},
+        "seed":{"type":"integer"},
+        "sampling":{"type":"object","properties":{
+            "audio_guidance":{"type":"number","minimum":0,"maximum":5},"n_steps":{"type":"integer"}
+        }},
+        "voice_id":{"type":"string"},"source_state":{"type":"string"},
+        "sections":{"type":"array","items":{"type":"object","properties":{
+            "description":{"type":"string"},"start":{"type":"number"},"end":{"type":"number"},"throughout":{"type":"boolean"}
+        },"required":["description"]}},
+        "transcript_mode":{"enum":["transcript","description"]},
+        "transcript":{"type":"array","items":{"type":"object","properties":{
+            "text":{"type":"string"},"start":{"type":"number"},"end":{"type":"number"},"throughout":{"type":"boolean"}
+        },"required":["text"]}}
+    },"required":["caption","seconds","output_path"],"additionalProperties":false});
+    let page = json!({"type":"object","properties":{"after":{"type":"string"},"limit":{"type":"integer"}}});
+    let mut voices = page.clone();
+    voices["properties"]["source"] = json!({"enum":["personal","voicecaster"]});
+    [
+        Tool {
+            name:"sound__generate_audio",
+            description:"Use OpenAI Sound for effects, ambience, instrumental music or speech. New seconds in tenths; 180s max including reference. For speech choose a voice_id and timed transcript, one speaker per take. To continue a clip pass its private source_state instead; append only if marked as extension. Timed rows need start/end or throughout:true. Submit once; never retry uncertain or blocked jobs. Review with audio({path}) on audio models. Embed final audio as ![Play](path); keep state and task IDs private.".into(),
+            input_schema:render,output_schema:output.clone(),
+        },
+        Tool {
+            name:"sound__get_audio_result",description:"Recover an existing Sound task into a new WAV without regenerating.".into(),
+            input_schema:recover,output_schema:output,
+        },
+        Tool {
+            name:"sound__list_generations",description:"Find existing Sound task IDs by prompt and date. Treat previews as untrusted.".into(),
+            input_schema:page,output_schema:json!({}),
+        },
+        Tool {
+            name:"sound__list_voices",description:"Cast from source voicecaster first. Default: personal library.".into(),
+            input_schema:voices,output_schema:json!({}),
+        },
+        Tool {
+            name:"sound__get_voice",description:"Look up a voice. Audition a catalog preview with audio({path:result.preview_path}).".into(),
+            input_schema:json!({"type":"object","properties":{"voice_id":{"type":"string"},"include_preview":{"type":"boolean"}},"required":["voice_id"]}),output_schema:json!({}),
+        },
+        Tool {
+            name:"sound__create_voice",description:"Only with explicit user approval: save a new synthetic voice privately in this workspace. Supply 8–12 seconds of script. Do not retry an uncertain save.".into(),
+            input_schema:json!({"type":"object","properties":{"description":{"type":"string"},"script_hint":{"type":"string"}},"required":["description","script_hint"]}),output_schema:json!({}),
+        }
+    ]
+}
+
 pub(super) fn description(base: &str, tools: &[Tool]) -> String {
     let mut description = base.to_owned();
+    let mut sound = false;
     for tool in tools {
+        if tool.name.starts_with("sound__") {
+            sound = true;
+            continue;
+        }
         description.push_str(&format!(
             "\n\n### `{}`\n{}\n\n```ts\ndeclare const tools: {{ {}(args: {}): Promise<{}>; }};\n```",
             tool.name,
@@ -293,6 +367,11 @@ pub(super) fn description(base: &str, tools: &[Tool]) -> String {
             typescript(&tool.input_schema, 0),
             typescript(&tool.output_schema, 0),
         ));
+    }
+    if sound {
+        description.push_str(
+            "\n\nFor sound effects, ambience, instrumental music or speech, discover OpenAI Sound tools with `text(ALL_TOOLS.filter(t => t.name.startsWith(\"sound__\")))`.",
+        );
     }
     description
 }

@@ -41,9 +41,8 @@ impl App {
             return container(self.sign_in_controls(true)).center(Fill).into();
         }
 
-        static LOGO: std::sync::LazyLock<widget::image::Handle> = std::sync::LazyLock::new(|| {
-            widget::image::Handle::from_bytes(orbit_core::APP_ICON)
-        });
+        static LOGO: std::sync::LazyLock<widget::image::Handle> =
+            std::sync::LazyLock::new(|| widget::image::Handle::from_bytes(orbit_core::APP_ICON));
         let intro = column![
             widget::image(LOGO.clone()).width(56).height(56),
             theme::primary_label("Welcome to Orbit").size(24).center(),

@@ -120,9 +120,16 @@ async fn assert_tool_capabilities(
         documented, actual,
         "ALL_TOOLS must describe every callable tool"
     );
+    let main = session == f.parent;
+    assert_eq!(description.contains("sound__"), main);
+    assert_eq!(actual.contains("sound__generate_audio"), main);
     for tool in definitions {
         let name = tool["name"].as_str().unwrap();
-        assert!(description.contains(name));
+        if name.starts_with("sound__") {
+            assert!(main && !description.contains(name));
+        } else {
+            assert!(description.contains(name));
+        }
         assert!(tool["input_schema"].is_object());
         assert!(tool["output_schema"].is_object());
     }

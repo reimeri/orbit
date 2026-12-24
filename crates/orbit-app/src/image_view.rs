@@ -303,23 +303,32 @@ impl Viewer {
         &self,
         attachment: &ChatAttachment,
         muted: iced::Color,
+        audio: &crate::ui::audio::Player,
     ) -> Element<'_, crate::ui::Message> {
         match attachment {
             ChatAttachment::Image(image) => self.thumbnail(image),
-            ChatAttachment::File(file) => theme::button(file_row(
-                &file.name,
-                file.mime.as_deref(),
-                file.recording.as_ref(),
-                format!("{} · {} bytes", file.name, file.bytes),
-                muted,
-            ))
-            .padding(0)
-            .style(theme::text_button)
-            .on_press(crate::ui::Message::PreviewAttachment(
-                file.snapshot.clone(),
-                file.name.clone().into(),
-            ))
-            .into(),
+            ChatAttachment::File(file) => {
+                let file_button = theme::button(file_row(
+                    &file.name,
+                    file.mime.as_deref(),
+                    file.recording.as_ref(),
+                    format!("{} · {} bytes", file.name, file.bytes),
+                    muted,
+                ))
+                .padding(0)
+                .style(theme::text_button)
+                .on_press(crate::ui::Message::PreviewAttachment(
+                    file.snapshot.clone(),
+                    file.name.clone().into(),
+                ));
+                if crate::ui::audio::supported(Path::new(&file.name)) {
+                    column![file_button, audio.controls(&file.snapshot)]
+                        .spacing(4)
+                        .into()
+                } else {
+                    file_button.into()
+                }
+            }
         }
     }
 
@@ -330,7 +339,12 @@ impl Viewer {
     ) -> Element<'_, crate::ui::Message> {
         let base: Element<'_, crate::ui::Message> = match attachment {
             ChatAttachment::File(file) => {
-                let icon = file_icon(&file.name, file.mime.as_deref());
+                let playable = crate::ui::audio::supported(Path::new(&file.name));
+                let icon = if playable {
+                    Icon::Play
+                } else {
+                    file_icon(&file.name, file.mime.as_deref())
+                };
                 let label =
                     crate::ellipsized_text::shrinking_ellipsized_text(&file.name, 11., None);
                 let label = iced::widget::tooltip(
@@ -346,15 +360,25 @@ impl Viewer {
                     iced::widget::tooltip::Position::Top,
                 )
                 .style(theme::footer_surface);
-                container(
+                let tile = container(
                     column![icon.view(24.), label]
                         .spacing(4)
                         .align_x(iced::Center),
                 )
                 .padding([4, 5])
-                .center(ATTACHMENT_SIDE)
-                .style(theme::card)
-                .into()
+                .center(ATTACHMENT_SIDE);
+                if playable {
+                    theme::button(tile)
+                        .padding(0)
+                        .style(theme::attachment_button)
+                        .on_press(crate::ui::Message::PreviewAttachment(
+                            file.snapshot.clone(),
+                            file.name.clone().into(),
+                        ))
+                        .into()
+                } else {
+                    tile.style(theme::card).into()
+                }
             }
             ChatAttachment::Image(media) => {
                 let thumbnail = media

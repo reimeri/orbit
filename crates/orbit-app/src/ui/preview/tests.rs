@@ -294,6 +294,63 @@ async fn newer_preview_wins_and_deleted_file_can_be_reloaded() {
 }
 
 #[tokio::test]
+async fn audio_link_opens_without_autoplay_and_replacing_the_preview_stops_playback() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../orbit-core/tests/fixtures/tone.wav");
+    let mut app = app();
+    dispatch(
+        &mut app,
+        Message::Link(url::Url::from_file_path(&path).unwrap().into()),
+    )
+    .await;
+    let audio_duration = |app: &App| {
+        let file = current(app).loaded.as_ref().unwrap().as_ref().unwrap();
+        let Content::Audio { duration } = file.content else {
+            panic!("expected audio preview")
+        };
+        duration
+    };
+    let duration = audio_duration(&app);
+    assert!(!app.audio.active());
+    let clip = current(&app).path.clone();
+    let _ = app.update(Message::Audio(audio::Action::Seek {
+        path: clip.clone(),
+        duration,
+        seconds: duration / 2.,
+    }));
+    let _ = app.update(Message::Audio(audio::Action::Release));
+    assert!(!app.audio.active());
+    assert!((app.audio.position(&clip) - duration / 2.).abs() < f32::EPSILON);
+    let _play = app.update(Message::Audio(audio::Action::Toggle(clip, Some(duration))));
+    assert!(app.audio.active());
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = dir.path().join("snapshot");
+    let encoded = tokio::process::Command::new(orbit_core::recording::executable("ffmpeg"))
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(&path)
+        .args(["-f", "mp3"])
+        .arg(&snapshot)
+        .status()
+        .await
+        .unwrap();
+    assert!(encoded.success());
+    dispatch(
+        &mut app,
+        Message::PreviewAttachment(snapshot, "effect.MP3".into()),
+    )
+    .await;
+    assert!(!app.audio.active());
+    let duration = audio_duration(&app);
+    let _play = app.update(Message::Audio(audio::Action::Toggle(
+        current(&app).path.clone(),
+        Some(duration),
+    )));
+    assert!(app.audio.active());
+    dispatch(&mut app, Message::CloseRightPanel).await;
+    assert!(!app.audio.active());
+}
+
+#[tokio::test]
 async fn extensionless_attachment_uses_its_name_for_static_svg_or_tsv() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot");

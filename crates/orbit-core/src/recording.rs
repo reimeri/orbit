@@ -42,7 +42,7 @@ impl Recording {
     }
 }
 
-fn executable(name: &str) -> PathBuf {
+pub fn executable(name: &str) -> PathBuf {
     match std::env::var_os("ORBIT_MEDIA_TOOLS") {
         Some(dir) => PathBuf::from(dir).join(name),
         None => name.into(),

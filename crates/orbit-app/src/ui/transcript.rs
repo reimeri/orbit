@@ -728,6 +728,8 @@ impl App {
                     for item in media {
                         if item.thumbnail.is_some() {
                             details = details.push(self.image_view.thumbnail(item));
+                        } else if item.mime.starts_with("audio/") {
+                            details = details.push(self.audio.view(&item.path));
                         }
                     }
                     if let Some(view) = self.outputs.get(&entry.id) {
@@ -818,7 +820,7 @@ impl App {
                             theme::markdown_style(&self.preset().theme),
                         ),
                         &chat_selection::Viewer::new(self.chat_selection.clone(), index)
-                            .with_images(&self.markdown_images)
+                            .with_media(&self.markdown_images, &self.audio)
                             .with_fences(&markdown.fences)
                             .with_controls(&self.equations, self.transcript_copy.entry(&entry.id)),
                     )
@@ -852,12 +854,16 @@ impl App {
                 {
                     if questionnaire.is_none() {
                         for media in attachments.iter().filter(|a| a.image().is_none()) {
-                            content =
-                                content.push(self.image_view.chat_attachment(media, colors.muted));
+                            content = content.push(self.image_view.chat_attachment(
+                                media,
+                                colors.muted,
+                                &self.audio,
+                            ));
                         }
                     }
                     for file in tagged_files {
                         let name = file.filename();
+                        let playable = audio::supported(Path::new(&name));
                         content = content.push(
                             theme::button(crate::image_view::file_row(
                                 &name.to_string_lossy(),
@@ -872,6 +878,8 @@ impl App {
                         );
                         if let Some(image) = &file.image {
                             content = content.push(self.image_view.thumbnail(image));
+                        } else if playable {
+                            content = content.push(self.audio.controls(&file.snapshot));
                         }
                     }
                 }
@@ -884,7 +892,7 @@ impl App {
                 if let Some(markdown) = self.markdown.get(&entry.id) {
                     let mut viewer =
                         chat_selection::Viewer::new(self.chat_selection.clone(), index)
-                            .with_images(&self.markdown_images)
+                            .with_media(&self.markdown_images, &self.audio)
                             .with_fences(&markdown.fences)
                             .with_controls(&self.equations, self.transcript_copy.entry(&entry.id));
                     viewer.find = paint;
@@ -902,8 +910,11 @@ impl App {
                         };
                         content = content.push(prompt.view(
                             |i| {
-                                self.image_view
-                                    .chat_attachment(&attachments[i], colors.muted)
+                                self.image_view.chat_attachment(
+                                    &attachments[i],
+                                    colors.muted,
+                                    &self.audio,
+                                )
                             },
                             crate::message_window::PromptView {
                                 expanded: self.details.prompts.contains(&entry.id),

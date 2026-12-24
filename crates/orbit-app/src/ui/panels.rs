@@ -293,6 +293,10 @@ impl App {
         let width = self.revealed_panel_width();
         let velocity = self.panel_motion.as_ref().map_or(0., |m| m.velocity);
         let previous = std::mem::replace(&mut self.right_panel, next);
+        if previous == Some(RightPanel::Preview) {
+            self.audio
+                .clear_for(&self.preview.as_ref().expect("mounted preview").current.path);
+        }
         if previous == Some(RightPanel::Settings) {
             self.discard_settings_edits();
         }

@@ -51,7 +51,7 @@ pub(super) struct State {
 pub(super) struct Preview {
     pub(super) id: u64,
     pub(super) copied_until: Option<std::time::Instant>,
-    path: PathBuf,
+    pub(super) path: PathBuf,
     name: Option<OsString>,
     mode: Mode,
     loaded: Option<Result<Arc<file::File>, String>>,
@@ -420,6 +420,7 @@ impl App {
 
     fn swap_preview(&mut self) {
         let panel = self.preview.as_mut().expect("mounted preview");
+        self.audio.clear_for(&panel.current.path);
         panel.current = panel.opening.take().expect("pending preview");
         self.panel_mount += 1;
         if matches!(self.context_menu, Some(ContextMenu::Preview)) {
@@ -500,6 +501,7 @@ impl App {
                 }
                 Content::Picture(handle) => p.picture(Some(handle)),
                 Content::Animation(_) => p.picture(None),
+                Content::Audio { duration } => self.audio.transport(&p.path, *duration).into(),
                 Content::Unsupported => text("No built-in preview for this file.")
                     .size(13)
                     .style(theme::muted)
@@ -610,7 +612,7 @@ impl App {
                                     self.catalog.settings.font_size,
                                     theme::markdown_style(&self.preset().theme),
                                 ),
-                                &DocumentViewer(&p.inline),
+                                &DocumentViewer(p),
                             ).map(msg))
                             .height(Fill)
                             .into(),
@@ -803,7 +805,7 @@ impl Preview {
     }
 }
 
-struct DocumentViewer<'a>(&'a HashMap<String, InlineImage>);
+struct DocumentViewer<'a>(&'a Preview);
 impl<'a> markdown::Viewer<'a, Action> for DocumentViewer<'a> {
     fn on_link_click(url: String) -> Action {
         Action::Follow(url)
@@ -815,7 +817,15 @@ impl<'a> markdown::Viewer<'a, Action> for DocumentViewer<'a> {
         _: &'a str,
         alt: &markdown::Text,
     ) -> Element<'a, Action> {
-        let active = self.0.get(url);
+        if let Ok(LinkDestination::File(path, _)) = link_destination(url, self.0.path.parent())
+            && audio::supported(&path)
+        {
+            return theme::button(Icon::Music.label(text(format!("Preview audio: {url}")), 12.))
+                .style(theme::text_button)
+                .on_press(Action::Follow(url.clone()))
+                .into();
+        }
+        let active = self.0.inline.get(url);
         let action = Action::ShowImage(url.clone());
         let body: Element<'_, Action> = match active.map(|i| &i.result) {
             Some(Some(Ok(handle))) => {

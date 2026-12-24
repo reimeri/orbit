@@ -518,6 +518,11 @@ pub fn tool_preview(name: &str, input: &str) -> String {
         ),
         "view_image" => string("path").to_owned(),
         "image_gen__imagegen" => string("prompt").to_owned(),
+        "sound__generate_audio" => value["caption"]["description"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned(),
+        "sound__get_audio_result" => string("output_path").to_owned(),
         _ => value.to_string(),
     };
     preview.chars().take(500).collect()

@@ -256,8 +256,10 @@ inside the dev shell.
 
 Audio inspection runs FFmpeg’s `ffprobe` under `timeout` from `ORBIT_MEDIA_TOOLS` (Nix shell
 and package) or `PATH` (install FFmpeg and coreutils on the AppImage host).
-Dictation uses PipeWire’s `pw-record` from the same directory or `PATH`. The
-Nix shell and package supply the executable; AppImage users need it on the host.
+Dictation uses PipeWire’s `pw-record`; playback pipes `ffmpeg` into `pw-play`.
+MP3 export uses FFmpeg's `libmp3lame` encoder. These use the same directory or
+`PATH`. The Nix shell and package supply the executables; AppImage users need
+them on the host.
 PDF previews run Poppler’s `pdfinfo` and `pdftoppm` from `ORBIT_PDF_TOOLS`
 (the packaged tool directory; otherwise resolved on `PATH`). The Nix package and dev shell supply both tools.
 The AppImage uses the host’s Poppler installation, including its matching fonts

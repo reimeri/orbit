@@ -478,13 +478,13 @@ pub fn animation_notice(media: &Media) -> &'static str {
     }
 }
 
-struct Destination {
-    path: PathBuf,
+pub(crate) struct Destination {
+    pub path: PathBuf,
     parent_path: PathBuf,
     name: std::ffi::OsString,
 }
 impl Destination {
-    fn new(path: &Path, store_root: &Path) -> Result<Self> {
+    pub fn new(path: &Path, store_root: &Path) -> Result<Self> {
         let parent_path = path
             .parent()
             .context("output_path needs a parent directory")?
@@ -531,9 +531,9 @@ impl Destination {
             name,
         })
     }
-    fn publish(&self, bytes: &[u8]) -> Result<()> {
+    pub fn publish(&self, bytes: &[u8]) -> Result<()> {
         let parent = File::open(&self.parent_path)?;
-        let name = format!(".orbit-image-{}.tmp", crate::store::id());
+        let name = format!(".orbit-media-{}.tmp", crate::store::id());
         let temp = self.parent_path.join(&name);
         let result = (|| {
             let mut file = OpenOptions::new()

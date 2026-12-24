@@ -62,6 +62,7 @@ pub struct Cache {
     session: Option<String>,
     generation: u64,
     slots: HashMap<String, Slot>,
+    pub audio: HashMap<String, std::path::PathBuf>,
     dimensions: VecDeque<(orbit_core::markdown_image::Source, (u32, u32))>,
 }
 impl Cache {
@@ -75,8 +76,10 @@ impl Cache {
         if self.session.as_deref() != id {
             recent.clear_markdown();
             self.slots.clear();
+            self.audio.clear();
             self.session = id.map(str::to_owned);
         }
+        self.audio.retain(|url, _| urls.contains_key(url));
         for (_, slot) in self.slots.extract_if(|url, _| !urls.contains_key(url)) {
             if let Some(Ok(image)) = slot.result {
                 recent.store_markdown(image);
@@ -87,7 +90,9 @@ impl Cache {
         };
         let mut tasks = Vec::new();
         for (url, link) in urls {
-            if self.slots.get(&url).is_some_and(|slot| slot.link >= link) {
+            if self.audio.contains_key(&url)
+                || self.slots.get(&url).is_some_and(|slot| slot.link >= link)
+            {
                 continue;
             }
             self.generation = self.generation.wrapping_add(1);
@@ -113,6 +118,12 @@ impl Cache {
             }
             let source = orbit_core::markdown_image::Source::resolve(workspace, &url)
                 .map_err(|e| format!("{e:#}"));
+            if let Ok(orbit_core::markdown_image::Source::File(path)) = &source
+                && crate::ui::audio::supported(path)
+            {
+                self.audio.insert(url, path.clone());
+                continue;
+            }
             let dimensions = source.as_ref().ok().and_then(|key| {
                 let index = self
                     .dimensions

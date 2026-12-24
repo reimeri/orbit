@@ -29,6 +29,9 @@ pub enum Content {
     },
     Picture(Handle),
     Animation(Arc<[gif::Frame]>),
+    Audio {
+        duration: f32,
+    },
     Document {
         source: Arc<str>,
         partial: bool,
@@ -49,6 +52,7 @@ pub enum View {
 
 enum Prepared {
     Pdf(PathBuf, u64),
+    Audio(PathBuf, u64),
     Ready(File),
     Image {
         reader: BufReader<std::fs::File>,
@@ -62,10 +66,8 @@ pub async fn load(path: PathBuf, name: Option<OsString>) -> Result<File> {
         let file = orbit_core::open_regular(&path)?;
         let bytes = file.metadata()?.len();
         let mut reader = BufReader::new(file);
-        let ext = name
-            .as_deref()
-            .map(Path::new)
-            .unwrap_or(&path)
+        let filename = name.as_deref().map(Path::new).unwrap_or(&path);
+        let ext = filename
             .extension()
             .and_then(OsStr::to_str)
             .unwrap_or("")
@@ -83,6 +85,9 @@ pub async fn load(path: PathBuf, name: Option<OsString>) -> Result<File> {
                 svg: !raster,
             });
         }
+        if crate::ui::audio::supported(filename) {
+            return Ok(Prepared::Audio(path, bytes));
+        }
         let mut data = Vec::new();
         reader.take(TEXT_BYTES as u64 + 1).read_to_end(&mut data)?;
         let content = document(&data, &ext, TEXT_BYTES)?;
@@ -90,6 +95,12 @@ pub async fn load(path: PathBuf, name: Option<OsString>) -> Result<File> {
     })
     .await??;
     match prepared {
+        Prepared::Audio(path, bytes) => Ok(File {
+            bytes,
+            content: Content::Audio {
+                duration: crate::ui::audio::duration(path).await?,
+            },
+        }),
         Prepared::Pdf(path, bytes) => Ok(File {
             bytes,
             content: Content::Pdf {

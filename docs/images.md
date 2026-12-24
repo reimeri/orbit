@@ -252,6 +252,50 @@ documentation. Updating that constant does **not** replace saved IDs, including
 IDs that once matched the default. Subscription defaults must be checked against
 Codex separately, not inferred from public API availability.
 
+## Sound generation
+
+Ask Orbit to create sound effects, ambience, instrumental music or synthetic
+speech. For example: “Save two seconds of rain as `rain.wav`.” The main agent
+uses [OpenAI Sound](https://help.openai.com/en/articles/20001764-generating-sound-in-chatgpt-and-codex)
+with the signed-in ChatGPT account, independently of the image backend. This
+requires an eligible subscription and workspace access to Sound. No API key
+or Codex installation is needed. Generation uses your Sound allowance.
+ChatGPT may save prompts and recordings in your private Sound history.
+
+```js
+const clip = await tools.sound__generate_audio({
+  caption: {description: "Soft rain on the roof of a tent."},
+  seconds: 2,
+  output_path: "rain.wav"
+})
+text(clip.path)
+```
+
+- Choose a **new** WAV path in an existing directory. Orbit also exports
+  an MP3 beside it unless `mp3: false`. It won't overwrite existing files.
+  The original WAV and the signed `.dat` continuation are kept in session
+  media. Use the returned `source_state` to continue a clip in this session;
+  ordinary uploaded audio isn't a valid reference. The reference and new
+  recording together can last up to 180 seconds, in tenths of a second.
+- For speech, use `sound__list_voices` and `sound__get_voice` to select a
+  `voice_id` and provide timed `transcript` rows. Orbit instructs the agent
+  to ask for approval before saving a new voice with `sound__create_voice`.
+- On interruption, check the tool entry, local files and
+  `sound__list_generations`. Recover an existing clip with
+  `sound__get_audio_result({task_id, output_path})` rather than submitting
+  a second generation. Stopping local work may not stop the remote task.
+- Chat renders local Markdown audio such as `![Play rain](rain.wav)`
+  with play/pause, seeking and an external-open button. An ordinary link
+  like `[Rain](rain.mp3)` opens the [file preview](file-previews.md) with
+  playback controls. You can also click an audio tile before sending it.
+  Only a chat model with audio input can listen via `audio({path: clip.path})`.
+
+The integration follows the hosted
+[Codex Apps transport](https://github.com/openai/codex/blob/c38deaad741577294d6fc4769532ec6c3d07dc79/codex-rs/codex-mcp/src/mcp/mod.rs#L700-L752)
+and Sound 1.0.24. This isn't a public generation API. For a live acceptance
+check, use one authorized short clip, verify the WAV and continuation, then
+retrieve that same task without generating again. Automated tests use fixtures.
+
 ## Helpers, persistence and UI
 
 - `image(url | {image_url} | ImageContent)` emits an image.

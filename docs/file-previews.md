@@ -23,6 +23,12 @@ opens **Reload** and the source/preview switch for Markdown, SVG, and tables.
 - **PNG, JPEG, WebP, GIF:** images fit the panel. Multi-frame GIFs play
   automatically; other raster formats show a still image. Inline chat thumbnails
   stay still. Click one to open the full-size viewer.
+- **Audio:** click a local link such as `[Rain](rain.wav)` or an audio tile
+  in the composer. The preview opens paused with the full controls and
+  duration visible. Press **Play** or seek to a starting point first.
+  Closing or replacing the preview stops that clip.
+  WAV, MP3, M4A, Ogg, Opus, WebM, FLAC and AAC use FFmpeg and PipeWire.
+  For playback directly in chat, use `![Play rain](rain.wav)`.
 - **PDF:** use **←** and **→** in the header to move between pages. Orbit fits
   the selected page to the panel and renders only that page. Links such as
   `[chart](report.pdf#page=3)` open a specific page. **Reload** refreshes the

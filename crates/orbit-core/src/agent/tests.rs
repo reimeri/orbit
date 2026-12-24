@@ -620,6 +620,14 @@ fn restart_marks_only_live_command_tracking_interrupted() {
             web: None,
         },
     });
+    let mut sound = session.entries.by_id("web-abandoned").unwrap().clone();
+    sound.id = "sound-abandoned".into();
+    let EntryKind::Tool { name, output, .. } = &mut sound.kind else {
+        unreachable!()
+    };
+    *name = "sound__generate_audio".into();
+    *output = "audiogen_fixture".into();
+    session.entries.push(sound);
     session.interrupted = true;
     store.save_session(&session).unwrap();
     let h = Harness::new(store.clone(), store.load().unwrap().1).unwrap();
@@ -642,6 +650,10 @@ fn restart_marks_only_live_command_tracking_interrupted() {
     assert!(matches!(
         &saved.entries.by_id("web-abandoned").unwrap().kind,
         EntryKind::Tool { output, complete: true, failed: true, .. } if !output.is_empty()
+    ));
+    assert!(matches!(
+        &saved.entries.by_id("sound-abandoned").unwrap().kind,
+        EntryKind::Tool { output, complete: true, failed: true, .. } if output.contains("audiogen_fixture")
     ));
     assert!(!saved.interrupted);
     assert_eq!(

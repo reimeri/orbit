@@ -1,3 +1,4 @@
+pub(crate) mod apps;
 pub mod limits;
 mod transcription;
 use crate::store::{Store, now};

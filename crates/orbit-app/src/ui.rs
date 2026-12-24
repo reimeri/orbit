@@ -1,6 +1,7 @@
 mod account_limits;
 mod activity_panel;
 mod add_project;
+pub(crate) mod audio;
 mod browser;
 mod capture;
 mod changes;
@@ -298,6 +299,7 @@ pub struct App {
     recent_previews: crate::recent_previews::RecentPreviews,
     image_view: crate::image_view::Viewer,
     markdown_images: crate::markdown_images::Cache,
+    audio: audio::Player,
     equations: crate::equations::Cache,
     code_highlights: crate::code_highlight::Cache,
     transcript_copy: copy::Feedback,
@@ -450,6 +452,7 @@ pub enum Message {
     Image(crate::image_view::Message),
     OpenImage(ImageTarget, Option<crate::image_transition::Source>),
     MarkdownImage(crate::markdown_images::Message),
+    Audio(audio::Action),
     RequestEquation(String),
     CodeHighlight(crate::code_highlight::Event),
     CopyTranscript {
@@ -755,6 +758,7 @@ impl App {
             recent_previews: Default::default(),
             image_view: Default::default(),
             markdown_images: Default::default(),
+            audio: Default::default(),
             equations: Default::default(),
             code_highlights: Default::default(),
             transcript_copy: Default::default(),
@@ -1042,6 +1046,7 @@ impl App {
             if self.current_session.take().is_some() {
                 self.details = Default::default();
                 self.equations.leave_session();
+                self.audio.clear();
                 self.transcript_copy = Default::default();
                 self.sync_questionnaires();
                 self.find = None;
@@ -1119,6 +1124,7 @@ impl App {
             }
         } else {
             self.equations.leave_session();
+            self.audio.clear();
             self.transcript_copy = Default::default();
             self.hold_prompt_at_bottom = false;
             self.outputs.clear();
@@ -1450,6 +1456,7 @@ impl App {
         if matches!(
             message,
             Message::Tick
+                | Message::Audio(audio::Action::Tick)
                 | Message::AnimationFrame(_)
                 | Message::Image(
                     crate::image_view::Message::Tick(_) | crate::image_view::Message::Frame(..)
@@ -1788,6 +1795,7 @@ impl App {
                 return self.equations.update(result).map(Message::EquationRendered);
             }
             Message::MarkdownImage(message) => self.markdown_images.update(message),
+            Message::Audio(action) => return self.audio.update(action, &mut self.error),
             Message::RetryMarkdownImage(url) => {
                 self.markdown_images.retry(&url);
                 self.prepare_visible();
@@ -3777,6 +3785,12 @@ impl App {
                 .map(Message::FileCompletion),
         );
         subscriptions.push(self.image_view.subscription().map(Message::Image));
+        if self.audio.active() {
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(100))
+                    .map(|_| Message::Audio(audio::Action::Tick)),
+            );
+        }
         Subscription::batch(subscriptions)
     }
     pub fn view(&self) -> Element<'_, Message> {

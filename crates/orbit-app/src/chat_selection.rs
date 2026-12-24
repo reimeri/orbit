@@ -311,7 +311,10 @@ pub fn copy_blocks(
 
 pub struct Viewer<'a> {
     pub find: Paint,
-    images: Option<&'a crate::markdown_images::Cache>,
+    media: Option<(
+        &'a crate::markdown_images::Cache,
+        &'a crate::ui::audio::Player,
+    )>,
     controls: Option<(&'a crate::equations::Cache, EntryCopy<'a>)>,
     fences: Option<&'a crate::code_highlight::Fences>,
     next_code: Cell<usize>,
@@ -325,7 +328,7 @@ impl<'a> Viewer<'a> {
     pub fn new(selection: Shared, entry: usize) -> Self {
         Self {
             find: Paint::default(),
-            images: None,
+            media: None,
             controls: None,
             fences: None,
             next_code: Cell::new(0),
@@ -358,8 +361,12 @@ impl<'a> Viewer<'a> {
         self.controls = Some((equations, entry));
         self
     }
-    pub fn with_images(mut self, images: &'a crate::markdown_images::Cache) -> Self {
-        self.images = Some(images);
+    pub fn with_media(
+        mut self,
+        images: &'a crate::markdown_images::Cache,
+        audio: &'a crate::ui::audio::Player,
+    ) -> Self {
+        self.media = Some((images, audio));
         self
     }
     fn block(
@@ -598,8 +605,11 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
             "\n\n",
         );
         let mut body = column![].spacing(4);
-        if let Some(images) = self.images {
-            body = body.push(images.view(url));
+        if let Some((images, audio)) = self.media {
+            body = body.push(match images.audio.get(url) {
+                Some(path) => audio.view(path),
+                None => images.view(url),
+            });
         }
         body = body.push(caption);
         let content = container(body)
@@ -2237,8 +2247,9 @@ mod tests {
         let selection = Shared::default();
         let content = markdown::Content::parse("Before\n\n![Caption](image.png)\n\nAfter");
         let images = crate::markdown_images::Cache::default();
+        let audio = crate::ui::audio::Player::default();
         let visible = Viewer::new(selection.clone(), 0)
-            .with_images(&images)
+            .with_media(&images, &audio)
             .with_blocks();
         let copy = Viewer::new(selection.clone(), 0).with_blocks();
         let settings = markdown::Settings::from(iced::Theme::Dark);

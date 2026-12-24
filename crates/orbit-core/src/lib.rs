@@ -21,6 +21,7 @@ pub mod recording;
 pub mod send_trace;
 pub mod shell;
 pub mod skills;
+mod sound;
 pub mod store;
 pub mod web_search;
 

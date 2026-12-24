@@ -13,6 +13,7 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
   - [Shell and file editing](docs/code-mode.md)
   - [Async questionnaires](docs/questionnaires.md)
   - Image viewing and generation
+  - [Sound generation and playback](docs/images.md#sound-generation)
   - Web search
   - [Integrated browser](docs/browser.md)
   - Subagents
@@ -22,7 +23,7 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
   minutes, even through dialogs or while using another app. Press Stop to transcribe.
 - Spell checking
 - Markdown and LaTeX rendering, with syntax highlighting for language-tagged code blocks
-- [File previews](docs/file-previews.md) for PDF, text/code, Markdown, images, SVG, and CSV
+- [File previews](docs/file-previews.md) for audio, PDF, text/code, Markdown, images, SVG, and CSV
 - Image rendering from local and remote files
 - Git worktrees for parallel sessions
 - Skill support
@@ -43,8 +44,8 @@ chmod +x Orbit-*-x86_64.AppImage
 ./Orbit-*-x86_64.AppImage
 ```
 
-For audio attachments, install FFmpeg (`ffprobe`) and coreutils (`timeout`).
-For dictation, install PipeWire tools (`pw-record`).
+For audio, install FFmpeg (`ffprobe`, `ffmpeg`) and coreutils (`timeout`).
+For playback and dictation, install PipeWire tools (`pw-play`, `pw-record`).
 For PDF previews, the AppImage uses the system’s Poppler utilities
 (`poppler-utils` on Debian/Ubuntu/Fedora, `poppler` on Arch).
 

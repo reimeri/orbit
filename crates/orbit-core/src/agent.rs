@@ -291,6 +291,13 @@ impl Harness {
                             format!("Cell notification: {text}"),
                         ));
                     }),
+                    CodeEvent::SoundTask { id, task_id } => conversation.edit(|session| {
+                        let entry = session.entries.by_id_mut(&id).expect("Sound tool entry");
+                        let EntryKind::Tool { output, .. } = &mut entry.kind else {
+                            unreachable!("Sound receipt belongs to a tool entry");
+                        };
+                        *output = format!("Resume with sound__get_audio_result using task_id {task_id}. Do not regenerate.");
+                    }),
                     CodeEvent::ExecutionStatus { id, status } => {
                         let pending = conversation.edit(|session| {
                             let entry = session.entries.by_id_mut(&id).expect("execution entry");
@@ -416,6 +423,17 @@ impl Harness {
                 }),
                 session.child.is_none(),
             )
+            .with_sound(session.child.is_none().then(|| {
+                Arc::new(crate::sound::Sound {
+                    apps: crate::auth::apps::Apps {
+                        auth: self.auth.clone(),
+                        base: "https://chatgpt.com/backend-api".into(),
+                    },
+                    media: images.media.clone(),
+                    workspace: session.project.clone(),
+                    root: self.store.root().into(),
+                })
+            }))
             .with_images(images)
             .with_web(web)
             .with_browser(session.child.is_none().then(|| crate::browser::AgentTab {
@@ -1072,8 +1090,14 @@ fn recover_after_restart(before: &Session) -> Option<Session> {
         if unfinished {
             *complete = true;
             *failed = true;
+            if name.starts_with("sound__") && !output.is_empty() {
+                abandoned = true;
+                continue;
+            }
             *output = if name == "web__run" {
                 "Web request interrupted by application restart. Remote work may have completed and consumed usage. It was not automatically replayed."
+            } else if name.starts_with("sound__") {
+                "Sound was interrupted. Check the saved files and Sound history before continuing. Do not resubmit an uncertain generation or voice save."
             } else {
                 "Interrupted by application restart; inspect workspace before retrying."
             }.into();

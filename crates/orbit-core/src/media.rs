@@ -135,7 +135,7 @@ impl MediaStore {
         *live = false;
         remove(&self.root)
     }
-    fn save(&self, bytes: &[u8], extension: &str) -> Result<PathBuf> {
+    pub(crate) fn save(&self, bytes: &[u8], extension: &str) -> Result<PathBuf> {
         let live = self.live.lock().expect("media lock");
         if !*live {
             bail!("Session deleted; media will not be recreated");
