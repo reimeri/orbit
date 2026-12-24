@@ -224,7 +224,7 @@
             --set ORBIT_PDF_TOOLS "${pkgs.poppler-utils}/bin" \
             --set ORBIT_BROWSER_HOST "${browser}/libexec/orbit/orbit-browser" \
             --prefix LD_LIBRARY_PATH : ${runtimePath} \
-            --prefix PATH : ${lib.makeBinPath [ pkgs.git pkgs.xdg-utils ]} \
+            --prefix PATH : ${lib.makeBinPath [ pkgs.git pkgs.xdg-utils pkgs.gtk3 ]} \
             --set-default ORBIT_DICTIONARY_DIR "$out/share/orbit/dictionaries" \
             --set-default FONTCONFIG_FILE ${fontConfig}
         '';
@@ -294,7 +294,7 @@
             lintPython
             dbus
             rustc cargo cargo-edit rustfmt clippy rust-analyzer
-            pkg-config mold git just time xdg-utils valgrind
+            pkg-config mold git just time xdg-utils (lib.getBin gtk3) valgrind
             weston wayland-utils
             imagemagick
           ];

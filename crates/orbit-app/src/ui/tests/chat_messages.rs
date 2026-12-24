@@ -240,6 +240,25 @@ fn chat_link_destinations_resolve_local_paths_and_restrict_schemes() {
     }
 }
 
+#[tokio::test]
+async fn file_manager_targets_folders_for_mime_and_original_items_for_dbus() {
+    let project = tempfile::tempdir().unwrap();
+    let folder = project.path().join("my docs");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("notes #1.md");
+    std::fs::write(&file, "Notes").unwrap();
+    let (directory, method, uri) = file_manager_request(&file).await.unwrap();
+    assert_eq!(directory, folder);
+    assert_eq!(method, "ShowItems");
+    assert_eq!(uri.scheme(), "file");
+    assert!(uri.as_str().ends_with("/my%20docs/notes%20%231.md"));
+    let (directory, method, uri) = file_manager_request(&folder).await.unwrap();
+    assert_eq!(directory, folder);
+    assert_eq!(method, "ShowFolders");
+    assert_eq!(uri.to_file_path().unwrap(), folder);
+    assert!(file_manager_request(&folder.join("missing")).await.is_err());
+}
+
 fn ctrl_f() -> Message {
     Message::Event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Character("f".into()),

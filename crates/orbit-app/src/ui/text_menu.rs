@@ -113,6 +113,7 @@ pub enum Action {
     CopyPart,
     CopyOutput,
     OpenLink,
+    OpenInFileManager,
     CopyLink,
     CopyPath,
 }
@@ -176,6 +177,7 @@ fn item(label: &'static str, action: Action, enabled: bool) -> Element<'static, 
         Action::Quote => (Icon::Quote, ""),
         Action::Find => (Icon::Search, ""),
         Action::OpenLink => (Icon::ArrowUpRight, ""),
+        Action::OpenInFileManager => (Icon::FolderOpen, ""),
         Action::CopyMessage
         | Action::CopyPart
         | Action::CopyOutput
@@ -220,6 +222,16 @@ fn paste_actions(items: Items, paste: bool, select_all: bool) -> Items {
         .push(item("Select all", Action::SelectAll, select_all))
 }
 
+fn file_link(url: &str, project: &Path) -> Option<PathBuf> {
+    if url.starts_with('#') {
+        return None;
+    }
+    match link_destination(url, Some(project)) {
+        Ok(LinkDestination::File(path, _)) => Some(path),
+        _ => None,
+    }
+}
+
 fn link_actions(items: Items, file: bool, open: bool) -> Items {
     items
         .push(item(
@@ -227,6 +239,7 @@ fn link_actions(items: Items, file: bool, open: bool) -> Items {
             Action::OpenLink,
             open,
         ))
+        .push(file.then(|| item("Open in file manager", Action::OpenInFileManager, true)))
         .push(item(
             if file {
                 "Copy file path"
@@ -460,11 +473,7 @@ impl App {
                     ];
                 }
                 if let Some(url) = link {
-                    let file = !url.starts_with('#')
-                        && matches!(
-                            link_destination(url, Some(&session.project)),
-                            Ok(LinkDestination::File(..))
-                        );
+                    let file = file_link(url, &session.project).is_some();
                     actions = link_actions(actions, file, true);
                 }
                 if let Some((part, _)) = part {
@@ -571,14 +580,15 @@ impl App {
                     Action::OpenLink => {
                         self.update_inner(Message::Link(link.expect("targeted link")))
                     }
+                    Action::OpenInFileManager => {
+                        let url = link.expect("targeted link");
+                        let path = file_link(&url, &session.project).expect("targeted file link");
+                        Task::perform(open_in_file_manager(path), Message::External)
+                    }
                     Action::CopyLink => {
                         let url = link.expect("targeted link");
-                        let text = match link_destination(&url, Some(&session.project)) {
-                            Ok(LinkDestination::File(path, _)) if !url.starts_with('#') => {
-                                path.display().to_string()
-                            }
-                            _ => url,
-                        };
+                        let text = file_link(&url, &session.project)
+                            .map_or(url, |path| path.display().to_string());
                         iced::clipboard::write(text)
                     }
                     _ => Task::none(),

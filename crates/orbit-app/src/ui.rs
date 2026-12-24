@@ -4861,6 +4861,80 @@ fn external(destination: impl Into<OsString>) -> Task<Message> {
     Task::perform(open_external(destination.into()), Message::External)
 }
 
+async fn file_manager_request(path: &Path) -> Result<(&Path, &'static str, url::Url), String> {
+    let metadata = tokio::fs::metadata(path).await.map_err(|error| {
+        format!(
+            "Could not access {}: {error}. Check the path.",
+            path.display()
+        )
+    })?;
+    let (folder, method) = if metadata.is_dir() {
+        (path, "ShowFolders")
+    } else {
+        (path.parent().expect("absolute file path"), "ShowItems")
+    };
+    let uri = url::Url::from_file_path(path).expect("absolute file link");
+    Ok((folder, method, uri))
+}
+
+async fn open_default_folder_app(folder: &Path) -> bool {
+    use tokio::process::Command;
+    let Ok(output) = Command::new("xdg-mime")
+        .args(["query", "default", "inode/directory"])
+        .output()
+        .await
+    else {
+        return false;
+    };
+    let Ok(id) = std::str::from_utf8(&output.stdout) else {
+        return false;
+    };
+    let id = id.trim();
+    if !output.status.success() || !id.ends_with(".desktop") {
+        return false;
+    }
+    let uri = url::Url::from_file_path(folder).expect("absolute folder path");
+    for launcher in ["gtk-launch", "gtk4-launch"] {
+        match Command::new(launcher)
+            .args([id, uri.as_str()])
+            .status()
+            .await
+        {
+            Ok(status) => return status.success(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+async fn open_in_file_manager(path: PathBuf) -> Result<(), String> {
+    let (folder, method, uri) = file_manager_request(&path).await?;
+    if open_default_folder_app(folder).await {
+        return Ok(());
+    }
+    let name = "org.freedesktop.FileManager1";
+    let failed = |error| {
+        format!(
+            "Could not open the default folder app or reach the file manager: {error}. Open {} manually.",
+            folder.display()
+        )
+    };
+    zbus::Connection::session()
+        .await
+        .map_err(failed)?
+        .call_method(
+            Some(name),
+            "/org/freedesktop/FileManager1",
+            Some(name),
+            method,
+            &(vec![uri.as_str()], ""),
+        )
+        .await
+        .map_err(failed)?;
+    Ok(())
+}
+
 async fn open_external(destination: OsString) -> Result<(), String> {
     let mut failures = Vec::new();
     for (program, subcommand) in [("gio", Some("open")), ("xdg-open", None)] {

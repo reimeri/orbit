@@ -6,6 +6,11 @@ worktree. Absolute paths and local `file://` URLs work too. For example,
 `[implementation](src/main.rs#L12)` opens the source at line 12 if that line
 is in the preview. Web links still ask for confirmation before opening externally.
 
+Right-click a local link in chat and choose **Open in file manager** to open
+the linked folder or a file’s containing folder in your default folder app.
+If Orbit can’t find or launch that app, it asks the desktop’s file manager
+to open the folder or select the linked file.
+
 Hover over the filename in the header to see the full path and file size. Click
 the filename to copy the path. **↗** opens the file in its default app; **⋯**
 opens **Reload** and the source/preview switch for Markdown, SVG, and tables.

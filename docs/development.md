@@ -266,7 +266,11 @@ The AppImage uses the host’s Poppler installation, including its matching font
 and CMap data, and does not change the agent shell’s tool or library paths.
 
 Orbit opens external links and files with the desktop’s `gio open`, falling back
-to `xdg-open`. The Nix wrapper provides Git and `xdg-open`. The desktop provides
+to `xdg-open`. **Open in file manager** instead queries `xdg-mime` for the
+`inode/directory` default and passes that desktop ID to `gtk-launch` or
+`gtk4-launch`. If unavailable or unsuccessful, it uses the session bus’s
+`org.freedesktop.FileManager1` service. The Nix wrapper provides Git,
+`gtk-launch`, and `xdg-utils` (including `xdg-open` and `xdg-mime`). The desktop provides
 the portal for the optional folder chooser. Manual path entry needs no portal.
 
 The Wayland app ID, desktop entry and icon name are all `orbit`. Packaging resizes
