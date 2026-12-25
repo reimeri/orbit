@@ -1,5 +1,8 @@
 use super::panels::{SECTION_INSET, caption, section_bar};
-use super::{App, Message, SettingsTab, right_panel_header, text_menu::Input};
+use super::{
+    App, Message, ResetCheck, ResetOutcome, ResetState, SettingsTab, right_panel_header,
+    text_menu::Input,
+};
 use crate::{ellipsized_text::ellipsized_text, icons::Icon, scrollbar::scroll, theme};
 use iced::theme::Base;
 use iced::{
@@ -337,7 +340,10 @@ impl App {
                 theme::button(Icon::LogOut.label(text("Sign out").size(13), 14.))
                     .padding([7, 9])
                     .style(theme::panel_secondary)
-                    .on_press_maybe(self.resets.pending.is_none().then_some(Message::Logout)),
+                    .on_press_maybe(
+                        (!matches!(self.resets.state, ResetState::Applying(..)))
+                            .then_some(Message::Logout)
+                    ),
             ]
             .spacing(8)
             .align_y(Center)
@@ -362,11 +368,13 @@ impl App {
         let plan = usage.and_then(|limits| limits.plan_type.as_deref());
         let show_limits = self.account.is_some()
             && (usage.is_none_or(|limits| limits.has_windows())
-                || self.resets.feedback.is_some()
+                || !matches!(self.resets.state, ResetState::Idle)
                 || !matches!(&self.resets.list, Some(Ok(credits)) if credits.is_empty()));
         let subscription = column![subscription].spacing(14).push(show_limits.then(|| {
             let mut rows = self.limit_rows();
-            if let Some(Err(reason)) = &self.account_limits {
+            if let Some(Err(reason)) = &self.account_limits
+                && !matches!(self.resets.state, ResetState::Unconfirmed(_))
+            {
                 rows = rows.push(text(reason.as_str()).size(12).style(theme::muted));
             }
             column![
@@ -415,15 +423,107 @@ impl App {
         .spacing(14)
     }
 
+    fn reset_feedback(&self) -> Column<'_, Message> {
+        let colors = &self.preset().colors;
+        let mut rows = column![].spacing(8);
+        let warning = |label| (Icon::CircleAlert, label, colors.warning);
+        let success = |label| (Icon::Check, label, colors.success);
+        let loading = |label| (Icon::LoaderCircle, label, colors.accent);
+        let (icon, label, tint) = match &self.resets.state {
+            ResetState::Idle => return rows,
+            ResetState::Applying(..) => loading("Applying reset…"),
+            ResetState::Reported(outcome) => match outcome {
+                ResetOutcome::Reset => success("Reset applied"),
+                ResetOutcome::AlreadyRedeemed => (Icon::Info, "Reset already used", colors.muted),
+                ResetOutcome::NoCredit => warning("Reset no longer available"),
+                ResetOutcome::NothingToReset => {
+                    (Icon::Info, "No limits eligible for reset", colors.muted)
+                }
+            },
+            ResetState::Unconfirmed(check) => match check.status {
+                ResetCheck::Checking(_) => loading("Confirming reset…"),
+                ResetCheck::Redeemed => success("Reset credit used"),
+                ResetCheck::LikelyApplied => success("Reset likely applied"),
+                ResetCheck::StillAvailable => warning("Reset still available"),
+                ResetCheck::NoLongerAvailable => warning("Reset no longer available"),
+                ResetCheck::Unavailable => warning("Reset not confirmed"),
+            },
+        };
+        let background = iced::theme::palette::mix(colors.panel, tint, 0.065);
+        let foreground = theme::contrasting_ink(tint, background);
+        let mut line = row![
+            container(icon.spinning(16., self.resets.busy())).center_y(26),
+            theme::primary_label(label).size(13).width(Fill),
+        ]
+        .align_y(Center)
+        .spacing(8);
+        if let ResetState::Unconfirmed(attempt) = &self.resets.state {
+            let action = |icon: Icon, hint: &'static str, message| {
+                super::panel_tip(
+                    theme::button(icon.view(15.))
+                        .padding(5)
+                        .style(theme::text_button)
+                        .on_press(message),
+                    hint,
+                    iced::widget::tooltip::Position::Top,
+                )
+            };
+            if attempt.can_recheck() {
+                line = line.push(action(
+                    Icon::RefreshCw,
+                    "Check again",
+                    Message::CheckReset(self.account_generation),
+                ));
+            }
+            let (icon, hint) = if attempt.show_details {
+                (Icon::ChevronUp, "Hide error details")
+            } else {
+                (Icon::Info, "Show error details")
+            };
+            line = line.push(action(icon, hint, Message::ToggleResetDetails));
+        }
+        rows = rows.push(
+            container(line)
+                .padding(iced::Padding::from([5, 8]).left(11))
+                .style(move |_| {
+                    container::background(background)
+                        .color(foreground)
+                        .border(iced::border::rounded(theme::RADIUS_CONTROL))
+                }),
+        );
+        if let ResetState::Unconfirmed(attempt) = &self.resets.state
+            && attempt.show_details
+        {
+            for error in [
+                Some(&attempt.error),
+                self.account_limits.as_ref().and_then(|r| r.as_ref().err()),
+                self.resets.list.as_ref().and_then(|r| r.as_ref().err()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                rows = rows.push(text(error.as_str()).size(12).style(theme::muted));
+            }
+        }
+        rows
+    }
+
     fn reset_rows(&self) -> Column<'_, Message> {
-        let mut rows = column![caption("AVAILABLE RESETS")].spacing(8);
+        let mut rows = self.reset_feedback();
+        if self.resets.busy() {
+            return rows;
+        }
+        rows = rows.push(caption("AVAILABLE RESETS"));
         let detail = |label| text(label).size(12).style(theme::muted);
         match &self.resets.list {
             None => rows = rows.push(detail("Checking for resets…".into())),
             Some(Err(error)) => {
-                rows = rows.push(detail(format!(
-                    "Resets unavailable. Retrying automatically. {error}"
-                )))
+                let message = if matches!(self.resets.state, ResetState::Unconfirmed(_)) {
+                    "Can’t load reset credits. Orbit will check again automatically.".into()
+                } else {
+                    format!("Resets unavailable. Retrying automatically. {error}")
+                };
+                rows = rows.push(detail(message));
             }
             Some(Ok(credits)) if credits.is_empty() => {
                 rows = rows.push(detail("No resets available.".into()))
@@ -435,7 +535,6 @@ impl App {
                         Some(date) => reset_expiry(date - now),
                         None => "No expiration date".into(),
                     };
-                    let pending = self.resets.pending.as_ref() == Some(&credit.id);
                     rows = rows.push(
                         row![
                             column![
@@ -445,16 +544,12 @@ impl App {
                             ]
                             .spacing(3)
                             .width(Fill),
-                            theme::action(if pending { "Applying…" } else { "Use reset" })
+                            theme::action("Use reset")
                                 .padding([6, 9])
                                 .style(theme::panel_secondary)
-                                .on_press_maybe(
-                                    (self.resets.pending.is_none() && credit.available_at(now))
-                                        .then(|| Message::UseReset(
-                                            self.account_generation,
-                                            credit.id.clone()
-                                        ))
-                                )
+                                .on_press_maybe(credit.available_at(now).then(|| {
+                                    Message::UseReset(self.account_generation, credit.id.clone())
+                                }))
                         ]
                         .spacing(8)
                         .align_y(Center),
@@ -462,12 +557,7 @@ impl App {
                 }
             }
         }
-        rows.push(
-            self.resets
-                .feedback
-                .as_ref()
-                .map(|feedback| detail(feedback.clone())),
-        )
+        rows
     }
 
     fn preference_row<'a>(

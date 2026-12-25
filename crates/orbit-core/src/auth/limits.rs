@@ -76,8 +76,31 @@ pub struct ResetCredit {
 }
 
 impl ResetCredit {
+    pub fn redeemed(&self) -> bool {
+        self.status == "redeemed"
+    }
+
     pub fn available_at(&self, now: DateTime<Utc>) -> bool {
         self.status == "available" && self.expires_at.is_none_or(|expiry| expiry > now)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResetCredits {
+    credits: Vec<ResetCredit>,
+}
+
+impl ResetCredits {
+    pub fn get(&self, id: &str) -> Option<&ResetCredit> {
+        self.credits.iter().find(|c| c.id == id)
+    }
+
+    pub fn into_available(mut self) -> Vec<ResetCredit> {
+        let now = Utc::now();
+        self.credits.retain(|credit| credit.available_at(now));
+        self.credits
+            .sort_by_key(|credit| (credit.expires_at.is_none(), credit.expires_at));
+        self.credits
     }
 }
 
@@ -99,24 +122,15 @@ impl Auth {
             .limits()
     }
 
-    pub async fn reset_credits(self: &Arc<Self>) -> Result<Vec<ResetCredit>> {
-        #[derive(Deserialize)]
-        struct Credits {
-            credits: Vec<ResetCredit>,
-        }
-        let mut credits = self
+    pub async fn reset_credits(self: &Arc<Self>) -> Result<ResetCredits> {
+        Ok(self
             .account_request(|| {
                 self.client
                     .get(format!("{}/rate-limit-reset-credits", self.wham))
             })
             .await?
-            .json::<Credits>()
-            .await?
-            .credits;
-        let now = Utc::now();
-        credits.retain(|credit| credit.available_at(now));
-        credits.sort_by_key(|credit| (credit.expires_at.is_none(), credit.expires_at));
-        Ok(credits)
+            .json()
+            .await?)
     }
 
     pub async fn use_reset(
@@ -254,6 +268,9 @@ mod tests {
         let auth = Auth::fixture(authenticated_store(temp.path().into()), url);
         let credits = auth.reset_credits().await.unwrap();
         task.await.unwrap();
+        assert!(credits.get("used").unwrap().redeemed());
+        assert!(!credits.get("expired").unwrap().redeemed());
+        let credits = credits.into_available();
         assert_eq!(
             credits.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
             ["earlier", "later", "permanent"]

@@ -3,6 +3,10 @@ use iced::widget::{column, progress_bar, svg};
 use orbit_core::auth::limits::Window;
 use std::fmt::Write;
 use std::sync::Mutex;
+use tokio::time::Instant;
+
+pub(super) const CONFIRM_DURATION: Duration = Duration::from_secs(10);
+const CONFIRM_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(PartialEq)]
 struct RingsKey {
@@ -68,7 +72,7 @@ fn rings_handle(
 }
 
 #[derive(Clone, Copy, Hash)]
-pub(super) enum Query {
+enum Query {
     Limits,
     Resets,
 }
@@ -76,19 +80,98 @@ pub(super) enum Query {
 #[derive(Default)]
 pub(super) struct Resets {
     pub list: Option<Result<Vec<ResetCredit>, String>>,
-    pub pending: Option<String>,
-    pub feedback: Option<String>,
+    pub state: ResetState,
     request_ids: HashMap<String, String>,
+    redeemed: HashSet<String>,
 }
 
-pub(super) fn poll(
-    data: &(Updates, u64, Query, WindowFocus),
+#[derive(Default)]
+pub(super) enum ResetState {
+    #[default]
+    Idle,
+    Applying(ResetCredit, Option<AccountLimits>),
+    Reported(ResetOutcome),
+    Unconfirmed(Verification),
+}
+
+pub(super) struct Verification {
+    credit: ResetCredit,
+    before: Option<AccountLimits>,
+    pub error: String,
+    pub show_details: bool,
+    pub status: ResetCheck,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResetCheck {
+    Checking(Instant),
+    Redeemed,
+    LikelyApplied,
+    StillAvailable,
+    NoLongerAvailable,
+    Unavailable,
+}
+
+impl Verification {
+    pub(super) fn can_recheck(&self) -> bool {
+        !matches!(self.status, ResetCheck::Checking(_) | ResetCheck::Redeemed)
+    }
+
+    fn usage_restored(&self, limits: &Option<Result<AccountLimits, String>>) -> bool {
+        let (Some(before), Some(Ok(after))) = (&self.before, limits) else {
+            return false;
+        };
+        let now = orbit_core::store::now();
+        let restored = |old: Option<Window>, new: Option<Window>| {
+            old.zip(new).is_some_and(|(old, new)| {
+                old.resets_at.is_some_and(|at| at > now) && new.remaining > old.remaining
+            })
+        };
+        self.credit.available_at(chrono::Utc::now())
+            && (restored(before.five_hour, after.five_hour)
+                || restored(before.weekly, after.weekly))
+    }
+}
+
+impl Resets {
+    pub(super) fn checking_since(&self) -> Option<Instant> {
+        if let ResetState::Unconfirmed(check) = &self.state
+            && let ResetCheck::Checking(start) = check.status
+        {
+            return Some(start);
+        }
+        None
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        matches!(self.state, ResetState::Applying(..)) || self.checking_since().is_some()
+    }
+
+    pub(super) fn update_credits(&mut self, credits: Result<ResetCredits, String>) {
+        self.list = Some(credits.map(|credits| {
+            if let ResetState::Unconfirmed(check) = &mut self.state
+                && let Some(credit) = credits.get(&check.credit.id)
+            {
+                if credit.redeemed() {
+                    check.status = ResetCheck::Redeemed;
+                    self.redeemed.insert(credit.id.clone());
+                    self.request_ids.remove(&credit.id);
+                } else if !credit.available_at(chrono::Utc::now()) {
+                    check.credit = credit.clone();
+                }
+            }
+            let mut available = credits.into_available();
+            available.retain(|c| !self.redeemed.contains(&c.id));
+            available
+        }));
+    }
+}
+
+fn poll(
+    data: &(Updates, u64, Query, WindowFocus, bool),
 ) -> iced::futures::stream::BoxStream<'static, Message> {
-    let (Updates(harness), generation, query, focus) = data;
-    let focus = focus.clone();
-    let query = *query;
+    let (Updates(harness), generation, query, focus, checking) = data.clone();
     let auth = harness.auth.clone();
-    let generation = *generation;
     Box::pin(iced::stream::channel(1, async move |mut output| {
         loop {
             let message = match query {
@@ -104,9 +187,13 @@ pub(super) fn poll(
             if output.send(message).await.is_err() {
                 break;
             }
-            focus
-                .wait(Duration::from_secs(60), Duration::from_secs(300))
-                .await;
+            if checking {
+                tokio::time::sleep(CONFIRM_INTERVAL).await;
+            } else {
+                focus
+                    .wait(Duration::from_secs(60), Duration::from_secs(300))
+                    .await;
+            }
         }
     }))
 }
@@ -125,25 +212,45 @@ fn reset_label(window: Window, now: u64) -> String {
 }
 
 impl App {
+    pub(super) fn usage_subscription(&self, harness: &Arc<Harness>) -> Subscription<Message> {
+        let checking = self.resets.checking_since().is_some();
+        let generation = self.account_generation;
+        let updates = Updates(harness.clone());
+        let focus = &self.focus;
+        let query = |kind| {
+            Subscription::run_with(
+                (updates.clone(), generation, kind, focus.clone(), checking),
+                poll,
+            )
+        };
+        let mut subscriptions = vec![query(Query::Limits)];
+        if self.account_tab_open() || checking {
+            subscriptions.push(query(Query::Resets));
+        }
+        if checking {
+            subscriptions.push(
+                iced::time::every(CONFIRM_DURATION)
+                    .with(generation)
+                    .map(|(generation, _)| Message::ResetCheckElapsed(generation)),
+            );
+        }
+        Subscription::batch(subscriptions)
+    }
+
+    pub(super) fn account_tab_open(&self) -> bool {
+        self.right_panel == Some(RightPanel::Settings) && self.settings_tab == SettingsTab::Account
+    }
+
     pub(super) fn use_reset(&mut self, id: String) -> Task<Message> {
         self.modal = None;
-        let available = self
-            .resets
-            .list
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .is_some_and(|credits| {
-                credits
-                    .iter()
-                    .any(|c| c.id == id && c.available_at(chrono::Utc::now()))
-            });
-        if !available {
-            self.resets.feedback = Some("This reset is no longer available.".into());
+        let credits = self.resets.list.as_ref().and_then(|r| r.as_ref().ok());
+        let Some(credit) = credits.and_then(|list| {
+            list.iter()
+                .find(|c| c.id == id && c.available_at(chrono::Utc::now()))
+        }) else {
+            self.resets.state = ResetState::Reported(ResetOutcome::NoCredit);
             return Task::none();
-        }
-        if self.resets.pending.is_some() {
-            return Task::none();
-        }
+        };
         let auth = self
             .harness
             .as_ref()
@@ -157,8 +264,12 @@ impl App {
             .entry(id.clone())
             .or_insert_with(orbit_core::store::id)
             .clone();
-        self.resets.pending = Some(id.clone());
-        self.resets.feedback = None;
+        let before = self
+            .account_limits
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .cloned();
+        self.resets.state = ResetState::Applying(credit.clone(), before);
         Task::perform(
             async move {
                 auth.use_reset(&id, &request_id)
@@ -170,22 +281,64 @@ impl App {
     }
 
     pub(super) fn reset_used(&mut self, result: Result<ResetOutcome, String>) {
-        let id = self.resets.pending.take().expect("pending reset");
-        if result.is_ok() {
-            self.resets.request_ids.remove(&id);
-        }
-        self.resets.feedback = match result {
-            Ok(ResetOutcome::Reset | ResetOutcome::AlreadyRedeemed) => None,
-            Ok(ResetOutcome::NoCredit) => Some("This reset is no longer available.".into()),
-            Ok(ResetOutcome::NothingToReset) => {
-                Some("No usage limit is eligible for a reset right now.".into())
-            }
-            Err(error) => Some(format!(
-                "Could not confirm the reset: {error}. Check the refreshed list before retrying."
-            )),
+        let ResetState::Applying(credit, before) = std::mem::take(&mut self.resets.state) else {
+            unreachable!("pending reset")
         };
+        self.resets.state = match result {
+            Ok(outcome) => {
+                self.resets.request_ids.remove(&credit.id);
+                if matches!(outcome, ResetOutcome::Reset | ResetOutcome::AlreadyRedeemed) {
+                    self.resets.redeemed.insert(credit.id);
+                }
+                ResetState::Reported(outcome)
+            }
+            Err(error) => ResetState::Unconfirmed(Verification {
+                credit,
+                before,
+                error,
+                show_details: false,
+                status: ResetCheck::Checking(Instant::now()),
+            }),
+        };
+        self.refresh_usage();
+    }
+
+    pub(super) fn refresh_usage(&mut self) {
         self.account_generation += 1;
+        self.account_limits = None;
         self.resets.list = None;
+    }
+
+    pub(super) fn reconcile_reset(&mut self, timeout: bool) {
+        let ResetState::Unconfirmed(check) = &mut self.resets.state else {
+            return;
+        };
+        if matches!(
+            check.status,
+            ResetCheck::Redeemed | ResetCheck::LikelyApplied
+        ) {
+            return;
+        }
+
+        let Some(Ok(credits)) = &self.resets.list else {
+            if timeout {
+                check.status = ResetCheck::Unavailable;
+            }
+            return;
+        };
+        let now = chrono::Utc::now();
+        let available = credits
+            .iter()
+            .any(|c| c.id == check.credit.id && c.available_at(now));
+        if !available && check.usage_restored(&self.account_limits) {
+            check.status = ResetCheck::LikelyApplied;
+        } else if timeout || !matches!(check.status, ResetCheck::Checking(_)) {
+            check.status = if available {
+                ResetCheck::StillAvailable
+            } else {
+                ResetCheck::NoLongerAvailable
+            };
+        }
     }
 
     pub(super) fn settings_control(&self) -> Element<'_, Message> {
@@ -245,16 +398,23 @@ impl App {
 
     pub(super) fn limit_rows(&self) -> widget::Column<'_, Message> {
         let mut details = column![].spacing(15);
-        let limits = match &self.account_limits {
-            None => return details.push(text("Checking limits…").size(13).style(theme::muted)),
-            Some(Err(_)) => {
+        let checking = self.resets.checking_since();
+        let previous = match &self.resets.state {
+            ResetState::Unconfirmed(attempt) if checking.is_some() => attempt.before.as_ref(),
+            _ => None,
+        };
+        let limits = match (&self.account_limits, previous) {
+            (Some(Ok(limits)), _) | (_, Some(limits)) => limits,
+            (None, _) => {
+                return details.push(text("Checking limits…").size(13).style(theme::muted));
+            }
+            (Some(Err(_)), _) => {
                 return details.push(
                     text("Limits unavailable. Retrying automatically.")
                         .size(13)
                         .style(theme::muted),
                 );
             }
-            Some(Ok(limits)) => limits,
         };
         if !limits.has_windows() {
             return details.push(
@@ -278,10 +438,21 @@ impl App {
             let bar = progress_bar(0.0..=100., f32::from(window.remaining))
                 .length(Fill)
                 .girth(4)
-                .style(move |_| progress_bar::Style {
-                    background: track.into(),
-                    bar: color.into(),
-                    border: iced::border::rounded(2),
+                .style(move |_| {
+                    let (track, color) = if let Some(start) = checking {
+                        let pulse = (start.elapsed().as_secs_f32() * 5.).cos() * 0.5 + 0.5;
+                        (
+                            iced::theme::palette::mix(track, color, 0.2 * pulse),
+                            color.scale_alpha(0.5 + 0.5 * pulse),
+                        )
+                    } else {
+                        (track, color)
+                    };
+                    progress_bar::Style {
+                        background: track.into(),
+                        bar: color.into(),
+                        border: iced::border::rounded(2),
+                    }
                 });
             details = details.push(
                 column![

@@ -243,7 +243,7 @@ async fn account_limits_refresh_and_do_not_cross_logins() {
     let mut app = app();
     dispatch(&mut app, Message::Account(Some("first".into()))).await;
     let generation = app.account_generation;
-    dispatch(&mut app, Message::ResetCredits(generation, Ok(vec![]))).await;
+    dispatch(&mut app, credits(generation, &[])).await;
     let limits = AccountLimits {
         plan_type: Some("pro".into()),
         five_hour: None,
@@ -276,39 +276,150 @@ async fn account_limits_refresh_and_do_not_cross_logins() {
     assert!(app.account_limits.is_none());
 }
 
-#[tokio::test]
-async fn selected_reset_credit_cannot_return_from_an_old_poll() {
+fn credits(generation: u64, entries: &[(&str, &str)]) -> Message {
+    let data: Vec<_> = entries
+        .iter()
+        .map(|(id, status)| serde_json::json!({ "id": id, "status": status }))
+        .collect();
+    let list = serde_json::from_value(serde_json::json!({ "credits": data })).unwrap();
+    Message::ResetCredits(generation, Ok(list))
+}
+
+fn usage(generation: u64, five_hour: u8, weekly: u8) -> Message {
+    use orbit_core::auth::limits::Window;
+    let now = orbit_core::store::now();
+    let window = |remaining, at| {
+        Some(Window {
+            remaining,
+            resets_at: Some(at),
+        })
+    };
+    let limits = AccountLimits {
+        five_hour: window(five_hour, now - 60),
+        weekly: window(weekly, now + 3600),
+        ..Default::default()
+    };
+    Message::AccountLimits(generation, Ok(limits))
+}
+
+async fn start_reset() -> (App, Message) {
     let mut app = app();
     dispatch(&mut app, Message::Account(Some("first".into()))).await;
-    let generation = app.account_generation;
-    dispatch(
-        &mut app,
-        Message::AccountLimits(generation, Ok(AccountLimits::default())),
-    )
-    .await;
-    let credits: Vec<ResetCredit> = serde_json::from_value(serde_json::json!([
-        {"id":"first","title":"First credit","status":"available","expires_at": chrono::Utc::now() + chrono::TimeDelta::hours(60)},
-        {"id":"second","title":"Second credit","status":"available","expires_at":null}
-    ]))
-    .unwrap();
-    let poll = Message::ResetCredits(generation, Ok(credits));
-    dispatch(&mut app, poll.clone()).await;
     dispatch(&mut app, Message::ToggleSettings).await;
+    let generation = app.account_generation;
+    dispatch(&mut app, usage(generation, 5, 26)).await;
+    let poll = credits(
+        generation,
+        &[("first", "available"), ("second", "available")],
+    );
+    dispatch(&mut app, poll.clone()).await;
     dispatch(&mut app, Message::UseReset(generation, "second".into())).await;
     assert!(matches!(&app.modal, Some(Modal::UseReset(id)) if id == "second"));
     drop(app.update(Message::Confirm));
-    assert_eq!(app.resets.pending.as_deref(), Some("second"));
+    assert!(matches!(&app.resets.state, ResetState::Applying(c, _) if c.id == "second"));
+    (app, poll)
+}
+
+#[tokio::test]
+async fn selected_reset_credit_cannot_return_from_an_old_poll() {
+    let (mut app, poll) = start_reset().await;
+    let generation = app.account_generation;
     dispatch(
         &mut app,
         Message::ResetUsed(generation, Ok(ResetOutcome::Reset)),
     )
     .await;
-    assert!(app.resets.pending.is_none());
-    assert!(app.resets.feedback.is_none());
+    assert!(matches!(
+        app.resets.state,
+        ResetState::Reported(ResetOutcome::Reset)
+    ));
     dispatch(&mut app, poll.clone()).await;
     assert!(app.resets.list.is_none());
 
     dispatch(&mut app, Message::Account(Some("second account".into()))).await;
     dispatch(&mut app, poll).await;
     assert!(app.resets.list.is_none());
+    assert!(matches!(app.resets.state, ResetState::Idle));
+}
+
+fn status(app: &App) -> ResetCheck {
+    let ResetState::Unconfirmed(check) = &app.resets.state else {
+        panic!("expected reset check")
+    };
+    check.status
+}
+
+#[tokio::test]
+async fn reset_confirmation_requires_fresh_evidence_for_the_selected_credit() {
+    let (mut app, _) = start_reset().await;
+    let old = app.account_generation;
+    dispatch(&mut app, Message::ResetUsed(old, Err("503".into()))).await;
+    let generation = app.account_generation;
+    let missing = credits(generation, &[("first", "redeemed")]);
+    dispatch(&mut app, missing).await;
+    dispatch(&mut app, usage(old, 100, 100)).await;
+    dispatch(&mut app, usage(generation, 100, 26)).await;
+    assert!(app.resets.busy());
+    dispatch(&mut app, Message::ResetCheckElapsed(generation)).await;
+    assert_eq!(status(&app), ResetCheck::NoLongerAvailable);
+
+    dispatch(&mut app, Message::CheckReset(generation)).await;
+    let retry = app.account_generation;
+    let selected = |status| credits(retry, &[("second", status)]);
+    dispatch(&mut app, usage(retry, 100, 99)).await;
+    dispatch(&mut app, Message::ResetCheckElapsed(generation)).await;
+    dispatch(&mut app, selected("available")).await;
+    dispatch(&mut app, Message::UseReset(retry, "second".into())).await;
+    assert!(app.modal.is_none());
+    assert!(app.resets.busy());
+    dispatch(&mut app, credits(retry, &[])).await;
+    assert_eq!(status(&app), ResetCheck::LikelyApplied);
+    dispatch(
+        &mut app,
+        Message::ResetCredits(retry, Err("offline".into())),
+    )
+    .await;
+    assert_eq!(status(&app), ResetCheck::LikelyApplied);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_reset_times_out_even_after_leaving_settings() {
+    use iced::futures::{StreamExt, stream};
+    use iced_runtime::futures::subscription;
+    let (mut app, _) = start_reset().await;
+    let old = app.account_generation;
+    dispatch(&mut app, Message::ResetUsed(old, Err("offline".into()))).await;
+    dispatch(&mut app, Message::ToggleSettings).await;
+    let updates = app.usage_subscription(app.harness.as_ref().unwrap());
+    let mut messages = stream::select_all(
+        subscription::into_recipes(updates)
+            .into_iter()
+            .map(|recipe| recipe.stream(stream::pending().boxed())),
+    );
+    let start = tokio::time::Instant::now();
+    let mut retried = false;
+    while app.resets.busy() {
+        let message = messages.next().await.unwrap();
+        retried |= matches!(message, Message::ResetCredits(..)) && start.elapsed() > Duration::ZERO;
+        dispatch(&mut app, message).await;
+        assert!(start.elapsed() <= account_limits::CONFIRM_DURATION);
+    }
+    assert!(retried);
+    assert_eq!(status(&app), ResetCheck::Unavailable);
+
+    dispatch(&mut app, Message::ToggleSettings).await;
+    let generation = app.account_generation;
+    dispatch(&mut app, credits(generation, &[("second", "available")])).await;
+    assert_eq!(status(&app), ResetCheck::StillAvailable);
+    dispatch(&mut app, Message::CheckReset(generation)).await;
+    let retry = app.account_generation;
+    let selected = |status| credits(retry, &[("second", status)]);
+    dispatch(&mut app, selected("expired")).await;
+    dispatch(&mut app, usage(retry, 100, 100)).await;
+    dispatch(&mut app, credits(retry, &[])).await;
+    assert!(app.resets.busy());
+    dispatch(&mut app, selected("redeemed")).await;
+    assert_eq!(status(&app), ResetCheck::Redeemed);
+    dispatch(&mut app, selected("available")).await;
+    assert!(matches!(&app.resets.list, Some(Ok(list)) if list.is_empty()));
 }

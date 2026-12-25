@@ -32,6 +32,7 @@ mod sidebar;
 mod smoke;
 mod worktrees;
 
+use account_limits::{ResetCheck, ResetState};
 use sidebar::{CollapsedList, CollapsedSection, SidebarRow};
 
 use crate::activity::{self, Role as ActivityRole, Row as ActivityRow};
@@ -68,7 +69,7 @@ use orbit_core::{
     },
     auth::{
         Login,
-        limits::{AccountLimits, ResetCredit, ResetOutcome},
+        limits::{AccountLimits, ResetCredit, ResetCredits, ResetOutcome},
     },
     code_mode::ToolStop,
     models::{MODELS, PERSISTENT, model},
@@ -621,9 +622,12 @@ pub enum Message {
     LoggedOut(Result<(), String>),
     Account(Option<String>),
     AccountLimits(u64, Result<AccountLimits, String>),
-    ResetCredits(u64, Result<Vec<ResetCredit>, String>),
+    ResetCredits(u64, Result<ResetCredits, String>),
     UseReset(u64, String),
     ResetUsed(u64, Result<ResetOutcome, String>),
+    CheckReset(u64),
+    ResetCheckElapsed(u64),
+    ToggleResetDetails,
     CancelLogin,
     Logout,
     SidebarBranch(PathBuf, Option<String>),
@@ -1485,7 +1489,11 @@ impl App {
                 | Message::AttachmentPaths(_)
         );
         let dictating = self.dictation.is_some();
+        let account_open = self.account_tab_open();
         let task = self.update_inner(message);
+        if !account_open && self.account_tab_open() && self.resets.checking_since().is_none() {
+            self.resets.list = None;
+        }
         if adding && !matches!(self.modal, Some(Modal::AddProject)) {
             self.add_project = Default::default();
         }
@@ -3274,21 +3282,43 @@ impl App {
             Message::AccountLimits(generation, limits) => {
                 if generation == self.account_generation {
                     self.account_limits = Some(limits);
+                    self.reconcile_reset(false);
                 }
             }
             Message::ResetCredits(generation, credits) => {
                 if generation == self.account_generation {
-                    self.resets.list = Some(credits);
+                    self.resets.update_credits(credits);
+                    self.reconcile_reset(false);
                 }
             }
             Message::UseReset(generation, id) => {
-                if generation == self.account_generation && self.resets.pending.is_none() {
+                if generation == self.account_generation && !self.resets.busy() {
                     self.modal = Some(Modal::UseReset(id));
                 }
             }
             Message::ResetUsed(generation, result) => {
                 if generation == self.account_generation {
                     self.reset_used(result);
+                }
+            }
+            Message::CheckReset(generation) => {
+                if generation == self.account_generation
+                    && let ResetState::Unconfirmed(attempt) = &mut self.resets.state
+                    && attempt.can_recheck()
+                {
+                    attempt.status = ResetCheck::Checking(tokio::time::Instant::now());
+                    attempt.show_details = false;
+                    self.refresh_usage();
+                }
+            }
+            Message::ResetCheckElapsed(generation) => {
+                if generation == self.account_generation && self.resets.checking_since().is_some() {
+                    self.reconcile_reset(true);
+                }
+            }
+            Message::ToggleResetDetails => {
+                if let ResetState::Unconfirmed(attempt) = &mut self.resets.state {
+                    attempt.show_details = !attempt.show_details;
                 }
             }
             Message::CancelLogin => {
@@ -3682,28 +3712,7 @@ impl App {
         if let Some(harness) = &self.harness {
             subscriptions.push(Subscription::run_with(Updates(harness.clone()), updates));
             if self.account.is_some() {
-                subscriptions.push(Subscription::run_with(
-                    (
-                        Updates(harness.clone()),
-                        self.account_generation,
-                        account_limits::Query::Limits,
-                        self.focus.clone(),
-                    ),
-                    account_limits::poll,
-                ));
-                if self.right_panel == Some(RightPanel::Settings)
-                    && self.settings_tab == SettingsTab::Account
-                {
-                    subscriptions.push(Subscription::run_with(
-                        (
-                            Updates(harness.clone()),
-                            self.account_generation,
-                            account_limits::Query::Resets,
-                            self.focus.clone(),
-                        ),
-                        account_limits::poll,
-                    ));
-                }
+                subscriptions.push(self.usage_subscription(harness));
             }
             if let Some(id) = &self.browser.mounted {
                 subscriptions.push(Subscription::run_with(
