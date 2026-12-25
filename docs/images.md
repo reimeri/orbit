@@ -114,9 +114,17 @@ Orbit-managed worktrees; neither is attached to chat or sent to a model.
 Click a thumbnail to open the full-resolution image viewer. **Copy image** puts the original bytes, at their original resolution and in
 their original PNG, JPEG, WebP or GIF format, on the native Wayland clipboard.
 **Delete image → Confirm** (click the red trash button again) removes that paste's private original
-and thumbnail. Escape disarms the confirmation. If a thumbnail or original is
-unreadable, Notes shows the storage error and **Retry images** without reloading
-your text. Duplicate pastes are independent. Deleting the project also
+and thumbnail. Escape disarms the confirmation.
+
+If an original or thumbnail is unreadable, you can still paste new images and
+use or delete the working ones. **Show error details** lists the affected paths
+and lets you copy them. After restoring files or permissions, use **Retry images**
+to refresh the images without reloading your text. **×** permanently dismisses
+the warning for just those images without deleting anything. Restored images
+still appear the next time Notes loads. If Orbit can’t read the entire image
+directory, retry after fixing access before adding or deleting images.
+
+Duplicate pastes are independent. Deleting the project also
 removes its note images. Deletion does not retract copies already on the
 clipboard or pasted into other apps.
 

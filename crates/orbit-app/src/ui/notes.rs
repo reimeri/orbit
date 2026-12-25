@@ -436,18 +436,11 @@ impl App {
             if let Some(strip) = note.images.view(path, &self.notes.copied_images) {
                 body = body.push(strip);
             }
-            if !note.images.gallery.errors.is_empty() {
-                body = body.push(
-                    column![
-                        text(note.images.gallery.errors.join("\n")).size(13),
-                        theme::button("Retry images")
-                            .on_press_maybe((!note.images.busy()).then(|| Message::Notes(
-                                Action::Images(path.clone(), images::Action::Reload)
-                            )))
-                            .style(theme::panel_secondary)
-                    ]
-                    .padding(RIGHT_PANEL_PADDING),
-                );
+            if let Some(warning) =
+                note.images
+                    .warning(path, self.preset().colors.warning, self.panel_width())
+            {
+                body = body.push(warning);
             }
         }
         match &note.status {

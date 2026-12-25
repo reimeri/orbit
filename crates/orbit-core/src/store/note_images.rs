@@ -15,6 +15,15 @@ pub struct PublishedImage {
 }
 
 impl NoteImage {
+    pub fn warning_dismissed(&self) -> bool {
+        self.dir.join(".warning-dismissed").is_file()
+    }
+
+    pub fn dismiss_warning(&self) -> Result<()> {
+        atomic_write(&self.dir.join(".warning-dismissed"), b"")
+            .with_context(|| format!("Save image warning dismissal in {}", self.dir.display()))
+    }
+
     pub fn thumbnail(&self) -> PathBuf {
         self.dir.join("preview.png")
     }
@@ -24,10 +33,10 @@ impl NoteImage {
     }
 
     pub fn original(&self) -> Result<(&'static str, File)> {
+        let path = self.original_path();
         Ok((
             self.format.to_mime_type(),
-            crate::open_regular(&self.original_path())
-                .with_context(|| format!("Open original in {}", self.dir.display()))?,
+            crate::open_regular(&path).with_context(|| format!("Open {}", path.display()))?,
         ))
     }
 
@@ -55,14 +64,16 @@ impl Store {
     }
 
     pub fn note_images(&self, project: &Path) -> Result<Vec<NoteImage>> {
-        let entries = match fs::read_dir(self.note_image_dir(project)) {
+        let root = self.note_image_dir(project);
+        let context = || format!("Read note images in {}", root.display());
+        let entries = match fs::read_dir(&root) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e).with_context(context),
         };
         let mut images = Vec::new();
         for entry in entries {
-            let entry = entry?;
+            let entry = entry.with_context(context)?;
             let dir = entry.path();
             let Some((stamp, uuid)) = dir
                 .file_stem()
@@ -74,7 +85,7 @@ impl Store {
             if stamp.len() != 32
                 || u128::from_str_radix(stamp, 16).is_err()
                 || Uuid::parse_str(uuid).is_err()
-                || !entry.file_type()?.is_dir()
+                || !entry.file_type().with_context(context)?.is_dir()
             {
                 continue;
             }

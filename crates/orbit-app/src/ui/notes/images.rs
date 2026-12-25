@@ -1,5 +1,6 @@
 use super::*;
 use crate::attachments::{Clipboard, Input as Pasted};
+use crate::ui::panels::{feedback_action, feedback_bar};
 use iced::widget::column;
 use std::collections::VecDeque;
 
@@ -12,6 +13,10 @@ pub enum Action {
     Copy(NoteImage),
     Delete(NoteImage),
     Deleted(u64, NoteImage, Result<(), String>),
+    ToggleDetails,
+    CopyDetails,
+    Dismiss,
+    Dismissed(u64, Result<(), String>),
     Reload,
     Reloaded(u64, Gallery),
 }
@@ -20,14 +25,14 @@ pub enum Action {
 pub struct Tile(NoteImage, widget::image::Handle);
 
 impl Tile {
-    fn load(image: NoteImage) -> anyhow::Result<Self> {
+    fn load(image: &NoteImage) -> anyhow::Result<Self> {
         image.original()?;
         let path = image.thumbnail();
         let bytes = orbit_core::media::read(&path)?;
         let (preview, _) = orbit_core::media::decode_image(&bytes)
             .with_context(|| format!("Read thumbnail {}", path.display()))?;
         let rgba = preview.into_rgba8();
-        Ok(Self::new(image, rgba))
+        Ok(Self::new(image.clone(), rgba))
     }
 
     fn new(image: NoteImage, rgba: ::image::RgbaImage) -> Self {
@@ -41,24 +46,55 @@ impl Tile {
 #[derive(Clone, Debug, Default)]
 pub struct Gallery {
     tiles: Vec<Tile>,
-    pub(super) errors: Vec<String>,
+    issue: Option<Issue>,
+}
+
+#[derive(Clone, Debug)]
+enum Issue {
+    Directory(String),
+    Unavailable {
+        images: Vec<NoteImage>,
+        details: String,
+    },
+}
+
+impl Issue {
+    fn details(&self) -> &str {
+        match self {
+            Self::Directory(details) | Self::Unavailable { details, .. } => details,
+        }
+    }
 }
 
 impl Gallery {
+    fn blocked(&self) -> bool {
+        matches!(self.issue, Some(Issue::Directory(_)))
+    }
+
     pub(super) fn load(store: &Store, path: &Path) -> Self {
         let mut gallery = Self::default();
         match store.note_images(path) {
             Ok(images) => {
+                let mut errors = Vec::new();
+                let mut unavailable = Vec::new();
                 for image in images {
-                    match Tile::load(image) {
+                    match Tile::load(&image) {
                         Ok(tile) => gallery.tiles.push(tile),
-                        Err(e) => gallery.errors.push(format!("{e:#}")),
+                        Err(_) if image.warning_dismissed() => {}
+                        Err(e) => {
+                            unavailable.push(image);
+                            errors.push(format!("{e:#}"));
+                        }
                     }
                 }
+                if !errors.is_empty() {
+                    gallery.issue = Some(Issue::Unavailable {
+                        images: unavailable,
+                        details: errors.join("\n\n"),
+                    });
+                }
             }
-            Err(e) => gallery
-                .errors
-                .push(format!("Load note images for {}: {e:#}", path.display())),
+            Err(e) => gallery.issue = Some(Issue::Directory(format!("{e:#}"))),
         }
         gallery
     }
@@ -73,12 +109,13 @@ struct Paste {
 
 #[derive(Default)]
 pub(super) struct Strip {
-    pub(super) gallery: Gallery,
+    gallery: Gallery,
+    show_details: bool,
     pub(super) confirm: Option<NoteImage>,
     reads: VecDeque<Paste>,
     reader: Option<iced::task::Handle>,
     adding: usize,
-    deleting: bool,
+    modifying: bool,
     reloading: bool,
 }
 
@@ -96,7 +133,7 @@ impl Strip {
     }
 
     pub(super) fn writing(&self) -> bool {
-        self.adding > 0 || self.deleting
+        self.adding > 0 || self.modifying
     }
 
     pub(super) fn cancel_reads(&mut self) {
@@ -121,6 +158,80 @@ impl Strip {
         self.reader = Some(reader.abort_on_drop());
         task
     }
+
+    pub(super) fn warning(
+        &self,
+        path: &Path,
+        tint: Color,
+        width: f32,
+    ) -> Option<Element<'_, Message>> {
+        let issue = self.gallery.issue.as_ref()?;
+        let msg = |a| Message::Notes(super::Action::Images(path.into(), a));
+        let icon = if self.reloading {
+            Icon::LoaderCircle
+        } else {
+            Icon::CircleAlert
+        };
+        let (toggle, hint) = if self.show_details {
+            (Icon::ChevronUp, "Hide error details")
+        } else {
+            (Icon::Info, "Show error details")
+        };
+        let compact = width < 330.;
+        let title = match issue {
+            Issue::Unavailable { images, .. } => match images.len() {
+                n if compact => format!("{n} unavailable"),
+                1 => "1 image unavailable".into(),
+                n => format!("{n} images unavailable"),
+            },
+            Issue::Directory(_) => "Can’t load images".into(),
+        };
+        let mut line = row![
+            icon.spinning(16., self.reloading),
+            theme::primary_label(title)
+                .size(if compact { 12 } else { 13 })
+                .width(Fill),
+            feedback_action(
+                Icon::RefreshCw,
+                "Retry images",
+                (!self.busy()).then(|| msg(Action::Reload))
+            ),
+            feedback_action(toggle, hint, msg(Action::ToggleDetails)),
+        ]
+        .spacing(if compact { 4 } else { 8 })
+        .align_y(iced::Center);
+        if matches!(issue, Issue::Unavailable { .. }) {
+            line = line.push(feedback_action(
+                Icon::X,
+                "Permanently dismiss for these images",
+                (!self.busy()).then(|| msg(Action::Dismiss)),
+            ));
+        }
+        let mut warning = column![feedback_bar(line, tint)].spacing(8);
+        if self.show_details {
+            warning = warning
+                .push(
+                    row![
+                        text("Restore missing files or check permissions, then retry.")
+                            .size(12)
+                            .width(Fill),
+                        feedback_action(Icon::Copy, "Copy error details", msg(Action::CopyDetails)),
+                    ]
+                    .align_y(iced::Center),
+                )
+                .push(
+                    container(scroll(
+                        text(issue.details())
+                            .size(12)
+                            .style(theme::muted)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    ))
+                    .max_height(130),
+                );
+        }
+        Some(warning.padding([10, 12]).into())
+    }
+
     pub(super) fn view<'a>(
         &'a self,
         path: &'a Path,
@@ -170,7 +281,7 @@ impl Strip {
                             theme::panel_secondary
                         })
                         .on_press_maybe(
-                            (!self.busy() && self.gallery.errors.is_empty())
+                            (!self.busy() && !self.gallery.blocked())
                                 .then(|| msg(Action::Delete(image.clone())))
                         ),
                     if confirm { "Confirm" } else { "Delete image" },
@@ -260,6 +371,12 @@ impl App {
                             ))),
                         );
                     }
+                    Ok(Pasted::Attachment(_)) if strip.gallery.blocked() => {
+                        self.notice = Some((
+                            "Image not pasted. Retry loading the note images first.".into(),
+                            Instant::now(),
+                        ));
+                    }
                     Ok(Pasted::Attachment(bytes)) => {
                         strip.adding += 1;
                         let store = self.harness.as_ref().unwrap().store.clone();
@@ -292,21 +409,34 @@ impl App {
                 }
             }
             Action::Deleted(owner, image, result) if owner == generation => {
-                strip.deleting = false;
+                strip.modifying = false;
                 match result {
                     Ok(()) => strip.gallery.tiles.retain(|Tile(i, _)| i != &image),
                     Err(e) => {
-                        strip.gallery.errors.push(e.clone());
                         self.error = Some(e);
                         self.close_requested = false;
                     }
                 }
             }
+            Action::Dismissed(owner, result) if owner == generation => {
+                strip.modifying = false;
+                if let Err(error) = result {
+                    self.error = Some(error);
+                    self.close_requested = false;
+                    return self.load_note_images(path, generation);
+                }
+                strip.gallery.issue = None;
+                strip.show_details = false;
+            }
             Action::Reloaded(owner, gallery) if owner == generation => {
                 strip.reloading = false;
+                strip.show_details &= gallery.issue.is_some();
                 strip.gallery = gallery;
             }
-            Action::Added(..) | Action::Deleted(..) | Action::Reloaded(..) => return Task::none(),
+            Action::Added(..)
+            | Action::Deleted(..)
+            | Action::Dismissed(..)
+            | Action::Reloaded(..) => return Task::none(),
             _ if !interactive || matches!(note.status, Status::Loading | Status::LoadFailed(_)) => {
                 return Task::none();
             }
@@ -331,11 +461,6 @@ impl App {
                         "Loading note images; paste again when ready.".into(),
                         Instant::now(),
                     ));
-                    return Task::none();
-                }
-                if image && !strip.gallery.errors.is_empty() {
-                    self.error =
-                        Some("Retry loading note images before adding another image.".into());
                     return Task::none();
                 }
                 strip.confirm = None;
@@ -370,7 +495,7 @@ impl App {
                 }
             }
             Action::Delete(image) => {
-                if strip.busy() || !strip.gallery.errors.is_empty() {
+                if strip.busy() || strip.gallery.blocked() {
                     return Task::none();
                 }
                 if strip.confirm.as_ref() != Some(&image) {
@@ -378,7 +503,7 @@ impl App {
                     return Task::none();
                 }
                 strip.confirm = None;
-                strip.deleting = true;
+                strip.modifying = true;
                 return self.io.run_in([Lane::NoteImages(path.clone())], move || {
                     let result = image
                         .delete()
@@ -389,10 +514,43 @@ impl App {
                     ))
                 });
             }
+            Action::ToggleDetails => strip.show_details = !strip.show_details,
+            Action::CopyDetails => {
+                if let Some(issue) = &strip.gallery.issue {
+                    return iced::clipboard::write(issue.details().to_owned());
+                }
+            }
+            Action::Dismiss => {
+                if strip.busy() {
+                    return Task::none();
+                }
+                let Some(Issue::Unavailable { images, .. }) = &strip.gallery.issue else {
+                    return Task::none();
+                };
+                let images = images.clone();
+                strip.confirm = None;
+                strip.modifying = true;
+                return self.io.run_in([Lane::NoteImages(path.clone())], move || {
+                    let mut result = Ok(());
+                    for image in images {
+                        if let Err(e) = image.dismiss_warning() {
+                            result = Err(storage_error(
+                                "Couldn’t dismiss all image warnings. Check disk space and permissions, then retry.",
+                                e,
+                            ));
+                        }
+                    }
+                    Message::Notes(super::Action::Images(
+                        path,
+                        Action::Dismissed(generation, result),
+                    ))
+                });
+            }
             Action::Reload => {
                 if strip.busy() {
                     return Task::none();
                 }
+                strip.confirm = None;
                 return self.load_note_images(path, generation);
             }
         }
@@ -522,26 +680,24 @@ mod tests {
         let mut app = app();
         let path = app.smoke_dir.clone().unwrap();
         let store = app.harness.as_ref().unwrap().store.clone();
-        let orbit_core::store::PublishedImage {
-            image: good,
-            synced,
-            ..
-        } = store
-            .paste_note_image(&path, include_bytes!("../../fixtures/media.png"))
-            .unwrap();
-        synced.unwrap();
-        let orbit_core::store::PublishedImage {
-            image: damaged,
-            synced,
-            ..
-        } = store
-            .paste_note_image(&path, include_bytes!("../../fixtures/media.png"))
-            .unwrap();
-        synced.unwrap();
-        std::fs::remove_file(damaged.original_path()).unwrap();
+        let paste = || {
+            let published = store
+                .paste_note_image(&path, include_bytes!("../../fixtures/media.png"))
+                .unwrap();
+            published.synced.unwrap();
+            published.image
+        };
+        let good = paste();
+        let original = paste().original_path();
+        let thumbnail = paste().thumbnail();
+        std::fs::remove_file(&original).unwrap();
+        std::fs::remove_file(&thumbnail).unwrap();
         dispatch(&mut app, Message::Create(path.clone())).await;
         dispatch(&mut app, Message::Notes(Notes::Toggle)).await;
-        assert!(!app.notes.notes[&path].images.gallery.errors.is_empty());
+        let action = |a| Message::Notes(Notes::Images(path.clone(), a));
+        let details = crate::ui::tests::copied_text(app.update(action(Action::CopyDetails))).await;
+        assert!(details.contains(original.to_str().unwrap()));
+        assert!(details.contains(thumbnail.to_str().unwrap()));
         assert_eq!(app.notes.notes[&path].images.gallery.tiles[0].0, good);
         assert_eq!(app.notes.notes[&path].images.gallery.tiles.len(), 1);
         dispatch(
@@ -552,16 +708,72 @@ mod tests {
             )),
         )
         .await;
-        std::fs::copy(good.original_path(), damaged.original_path()).unwrap();
-        dispatch(
-            &mut app,
-            Message::Notes(Notes::Images(path.clone(), Action::Reload)),
-        )
-        .await;
-        assert!(app.notes.notes[&path].images.gallery.errors.is_empty());
+        std::fs::copy(good.original_path(), &original).unwrap();
+        dispatch(&mut app, action(Action::Reload)).await;
+        let details = crate::ui::tests::copied_text(app.update(action(Action::CopyDetails))).await;
+        assert!(!details.contains(original.to_str().unwrap()));
+        assert!(details.contains(thumbnail.to_str().unwrap()));
+        std::fs::copy(good.thumbnail(), thumbnail).unwrap();
+        dispatch(&mut app, action(Action::Reload)).await;
+        assert!(app.notes.notes[&path].images.gallery.issue.is_none());
         assert_eq!(app.notes.notes[&path].content.text(), "x");
-        assert_eq!(app.notes.notes[&path].images.gallery.tiles.len(), 2);
+        assert_eq!(app.notes.notes[&path].images.gallery.tiles.len(), 3);
     }
+
+    #[tokio::test]
+    async fn image_edits_and_permanent_dismissal_with_a_damaged_gallery() {
+        let mut app = app();
+        let path = app.smoke_dir.clone().unwrap();
+        let store = app.harness.as_ref().unwrap().store.clone();
+        let bytes = include_bytes!("../../fixtures/media.png");
+        let damaged = store.paste_note_image(&path, bytes).unwrap();
+        damaged.synced.unwrap();
+        std::fs::remove_file(damaged.image.original_path()).unwrap();
+        dispatch(&mut app, Message::Create(path.clone())).await;
+        dispatch(&mut app, Message::Notes(Notes::Toggle)).await;
+        let action = |a| Message::Notes(Notes::Images(path.clone(), a));
+        let paste = |app: &mut App| {
+            let _native = app.update(action(Action::Paste));
+            action(Action::Read(
+                app.notes.paste_id,
+                Ok(Pasted::Attachment(Arc::new(bytes.to_vec()))),
+            ))
+        };
+        let message = paste(&mut app);
+        dispatch(&mut app, message).await;
+        let added = app.notes.notes[&path].images.gallery.tiles[0].0.clone();
+        dispatch(&mut app, action(Action::Delete(added.clone()))).await;
+        dispatch(&mut app, action(Action::Delete(added.clone()))).await;
+        assert!(!added.original_path().exists());
+        assert!(app.notes.notes[&path].images.gallery.issue.is_some());
+
+        dispatch(&mut app, action(Action::Dismiss)).await;
+        assert!(app.notes.notes[&path].images.gallery.issue.is_none());
+        assert!(Gallery::load(&store, &path).issue.is_none());
+        assert!(damaged.image.thumbnail().is_file());
+
+        let other = store.paste_note_image(&path, bytes).unwrap();
+        other.synced.unwrap();
+        std::fs::remove_file(other.image.thumbnail()).unwrap();
+        let gallery = Gallery::load(&store, &path);
+        assert!(
+            matches!(gallery.issue, Some(Issue::Unavailable { images, .. }) if images == [other.image])
+        );
+        std::fs::write(damaged.image.original_path(), bytes).unwrap();
+        assert_eq!(Gallery::load(&store, &path).tiles[0].0, damaged.image);
+
+        let generation = app.notes.active_note().unwrap().1;
+        let unavailable = Gallery {
+            issue: Some(Issue::Directory("Permission denied".into())),
+            ..Gallery::default()
+        };
+        dispatch(&mut app, action(Action::Reloaded(generation, unavailable))).await;
+        dispatch(&mut app, action(Action::Dismiss)).await;
+        let message = paste(&mut app);
+        dispatch(&mut app, message).await;
+        assert_eq!(store.note_images(&path).unwrap().len(), 2);
+    }
+
     #[tokio::test]
     async fn deleting_a_note_image_requires_confirmation() {
         let mut app = app();

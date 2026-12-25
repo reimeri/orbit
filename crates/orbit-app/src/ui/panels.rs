@@ -106,6 +106,36 @@ pub(super) fn caption<'a>(label: impl text::IntoFragment<'a>) -> widget::Text<'a
         .font(iced::Font::MONOSPACE)
 }
 
+pub(super) fn feedback_bar<'a>(
+    content: impl Into<Element<'a, Message>>,
+    tint: Color,
+) -> Element<'a, Message> {
+    container(content)
+        .padding(iced::Padding::from([5, 8]).left(11))
+        .style(move |t| {
+            let background = iced::theme::palette::mix(theme::colors(t).panel, tint, 0.065);
+            container::background(background)
+                .color(theme::contrasting_ink(tint, background))
+                .border(iced::border::rounded(theme::RADIUS_CONTROL))
+        })
+        .into()
+}
+
+pub(super) fn feedback_action(
+    icon: Icon,
+    hint: &'static str,
+    message: impl Into<Option<Message>>,
+) -> Element<'static, Message> {
+    panel_tip(
+        theme::button(icon.view(15.))
+            .padding(5)
+            .style(theme::text_button)
+            .on_press_maybe(message.into()),
+        hint,
+        tooltip::Position::Top,
+    )
+}
+
 pub(super) const SECTION_INSET: u16 = 10;
 
 pub(super) fn section_bar<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {

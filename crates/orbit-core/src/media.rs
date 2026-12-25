@@ -225,9 +225,13 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
     crate::open_regular(path)
         .map_err(|e| anyhow::anyhow!("Cannot read {}: {e}", path.display()))?
         .take((MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Cannot read {}", path.display()))?;
     if bytes.len() > MAX_BYTES {
-        bail!("Media exceeds the {MAX_BYTES} byte limit; use a smaller file");
+        bail!(
+            "{} exceeds the {MAX_BYTES} byte limit; use a smaller file",
+            path.display()
+        );
     }
     Ok(bytes)
 }

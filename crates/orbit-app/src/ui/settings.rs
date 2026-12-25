@@ -1,4 +1,4 @@
-use super::panels::{SECTION_INSET, caption, section_bar};
+use super::panels::{SECTION_INSET, caption, feedback_action, feedback_bar, section_bar};
 use super::{
     App, Message, ResetCheck, ResetOutcome, ResetState, SettingsTab, right_panel_header,
     text_menu::Input,
@@ -449,8 +449,6 @@ impl App {
                 ResetCheck::Unavailable => warning("Reset not confirmed"),
             },
         };
-        let background = iced::theme::palette::mix(colors.panel, tint, 0.065);
-        let foreground = theme::contrasting_ink(tint, background);
         let mut line = row![
             container(icon.spinning(16., self.resets.busy())).center_y(26),
             theme::primary_label(label).size(13).width(Fill),
@@ -458,18 +456,8 @@ impl App {
         .align_y(Center)
         .spacing(8);
         if let ResetState::Unconfirmed(attempt) = &self.resets.state {
-            let action = |icon: Icon, hint: &'static str, message| {
-                super::panel_tip(
-                    theme::button(icon.view(15.))
-                        .padding(5)
-                        .style(theme::text_button)
-                        .on_press(message),
-                    hint,
-                    iced::widget::tooltip::Position::Top,
-                )
-            };
             if attempt.can_recheck() {
-                line = line.push(action(
+                line = line.push(feedback_action(
                     Icon::RefreshCw,
                     "Check again",
                     Message::CheckReset(self.account_generation),
@@ -480,17 +468,9 @@ impl App {
             } else {
                 (Icon::Info, "Show error details")
             };
-            line = line.push(action(icon, hint, Message::ToggleResetDetails));
+            line = line.push(feedback_action(icon, hint, Message::ToggleResetDetails));
         }
-        rows = rows.push(
-            container(line)
-                .padding(iced::Padding::from([5, 8]).left(11))
-                .style(move |_| {
-                    container::background(background)
-                        .color(foreground)
-                        .border(iced::border::rounded(theme::RADIUS_CONTROL))
-                }),
-        );
+        rows = rows.push(feedback_bar(line, tint));
         if let ResetState::Unconfirmed(attempt) = &self.resets.state
             && attempt.show_details
         {

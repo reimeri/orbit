@@ -217,7 +217,7 @@ pub fn action<'a, Message: 'a>(label: impl Into<widget::Text<'a>>) -> widget::Bu
     button(label.into().size(14)).padding([8, 16])
 }
 
-pub fn primary_label(label: &str) -> widget::Text<'_> {
+pub fn primary_label<'a>(label: impl widget::text::IntoFragment<'a>) -> widget::Text<'a> {
     widget::text(label).font(iced::Font {
         weight: iced::font::Weight::Bold,
         ..iced::Font::DEFAULT
