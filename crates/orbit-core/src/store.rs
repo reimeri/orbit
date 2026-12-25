@@ -104,6 +104,8 @@ fn subagent_defaults() -> BTreeMap<Profile, SubagentSettings> {
 }
 
 pub const DEFAULT_THEME: &str = "Moonfly";
+pub const CONTEXT_LIMIT_RANGE: std::ops::RangeInclusive<u64> = 8_000..=2_000_000;
+pub const COMPACT_PERCENT_RANGE: std::ops::RangeInclusive<u8> = 30..=95;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpellcheckSettings {
@@ -219,7 +221,7 @@ impl Settings {
                 bail!("Choose a supported reasoning effort for {}.", m.name);
             }
             if let Some(limit) = defaults.context_limit
-                && !(8_000..=2_000_000).contains(&limit)
+                && !CONTEXT_LIMIT_RANGE.contains(&limit)
             {
                 bail!("{} context limit must be 8,000–2,000,000 tokens.", m.name);
             }
@@ -241,7 +243,7 @@ impl Settings {
                 );
             }
         }
-        if !(30..=95).contains(&self.compact_percent) {
+        if !COMPACT_PERCENT_RANGE.contains(&self.compact_percent) {
             bail!("Compaction threshold must be 30–95%.");
         }
         if !(160.0..=600.0).contains(&self.sidebar_width)
@@ -1381,11 +1383,15 @@ impl Store {
         self.read_optional::<String>("image-api-key.json")
             .map(|v| v.filter(|s| !s.is_empty()))
     }
-    pub fn save_api_key(&self, key: &str) -> Result<()> {
+    pub fn validate_api_key(key: &str) -> Result<&str, &'static str> {
         let key = key.trim();
         if key.chars().any(char::is_whitespace) {
-            bail!("API key cannot contain whitespace");
+            return Err("Remove whitespace from the API key.");
         }
+        Ok(key)
+    }
+    pub fn save_api_key(&self, key: &str) -> Result<()> {
+        let key = Self::validate_api_key(key).map_err(anyhow::Error::msg)?;
         self.write("image-api-key.json", &key)
     }
     pub fn write(&self, name: &str, value: &impl Serialize) -> Result<()> {

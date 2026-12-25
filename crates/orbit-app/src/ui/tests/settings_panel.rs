@@ -53,12 +53,19 @@ async fn save_closes_settings_only_after_success_and_autosave_keeps_it_open() {
     dispatch(&mut app, Message::ModelContext(LUNA.id, "240000".into())).await;
     for invalid in ["invalid", "0"] {
         dispatch(&mut app, Message::ModelContext(ASTRA.id, invalid.into())).await;
+        dispatch(&mut app, Message::SettingsTab(SettingsTab::Images)).await;
         dispatch(&mut app, Message::ApplySettings).await;
         assert!(app.right_panel == Some(RightPanel::Settings));
-        assert!(app.error.is_some());
-        dispatch(&mut app, Message::ErrorDismiss).await;
+        assert_eq!(app.settings_tab, SettingsTab::Models);
+        assert!(app.show_settings_errors);
+        assert!(app.error.is_none());
     }
     dispatch(&mut app, Message::ModelContext(ASTRA.id, "128000".into())).await;
+    dispatch(&mut app, Message::Threshold("120".into())).await;
+    dispatch(&mut app, Message::ApplySettings).await;
+    assert_eq!(app.settings_tab, SettingsTab::General);
+    assert!(app.error.is_none());
+    dispatch(&mut app, Message::Threshold("75".into())).await;
     let save = app.update(Message::ApplySettings);
     assert!(
         app.right_panel == Some(RightPanel::Settings),
@@ -69,10 +76,12 @@ async fn save_closes_settings_only_after_success_and_autosave_keeps_it_open() {
     assert!(app.error.is_none());
     let h = app.harness.as_ref().unwrap().clone();
     let saved = h.store.load().unwrap().0.settings;
+    assert_eq!(saved.compact_percent, 75);
     assert_eq!(saved.context_limit(ASTRA.id), 128_000);
     assert_eq!(saved.context_limit(LUNA.id), 240_000);
 
     dispatch(&mut app, Message::ToggleSettings).await;
+    assert!(!app.show_settings_errors);
     dispatch(&mut app, Message::ModelContext(ASTRA.id, String::new())).await;
     dispatch(&mut app, Message::ApplySettings).await;
     let saved = h.store.load().unwrap().0.settings;

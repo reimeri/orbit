@@ -13,9 +13,47 @@ use orbit_core::{
     agent::subagents::Profile,
     image_tools::{Backend, DEFAULT_API_MODEL, QUALITIES},
     models::{MODELS, model},
-    store::Settings,
+    store::{COMPACT_PERCENT_RANGE, CONTEXT_LIMIT_RANGE, Settings, Store},
 };
 use std::collections::{HashMap, HashSet};
+
+fn context_limit(raw: &str) -> Result<Option<u64>, &'static str> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let limit = raw
+        .parse()
+        .map_err(|_| "Use digits only (e.g. 128000) or leave blank.")?;
+    if !CONTEXT_LIMIT_RANGE.contains(&limit) {
+        return Err("Enter 8,000–2,000,000 tokens or leave blank.");
+    }
+    Ok(Some(limit))
+}
+
+fn compact_percent(raw: &str) -> Result<u8, &'static str> {
+    raw.trim()
+        .parse()
+        .ok()
+        .filter(|n| COMPACT_PERCENT_RANGE.contains(n))
+        .ok_or("Enter a whole number from 30 to 95.")
+}
+
+fn field_row<'a>(
+    field: Input,
+    content: impl Into<Element<'a, Message>>,
+    error: Option<&'static str>,
+) -> Element<'a, Message> {
+    let mut row = column![content.into()].spacing(4);
+    if let Some(message) = error {
+        row = row.push(
+            container(Icon::CircleAlert.label(message, 12.))
+                .padding(iced::Padding::from([0, SECTION_INSET]).bottom(8))
+                .style(|t| container::Style::default().color(theme::colors(t).danger)),
+        );
+    }
+    container(row).id(format!("row-{}", field.id())).into()
+}
 
 pub(super) fn context_limits(settings: &Settings) -> HashMap<&'static str, String> {
     MODELS
@@ -106,6 +144,25 @@ fn status(label: &'static str, active: bool) -> Element<'static, Message> {
 }
 
 impl App {
+    pub(super) fn settings_to_save(&self) -> Result<Settings, (SettingsTab, Input)> {
+        let mut settings = self.settings.clone();
+        for model in MODELS {
+            let limit = context_limit(&self.context_limits[model.id])
+                .map_err(|_| (SettingsTab::Models, Input::Context(model.id)))?;
+            settings
+                .models
+                .get_mut(model.family)
+                .expect("catalog model")
+                .context_limit = limit;
+        }
+        settings.compact_percent = compact_percent(&self.threshold_text)
+            .map_err(|_| (SettingsTab::General, Input::Threshold))?;
+        if !settings.images.valid_model_id() {
+            return Err((SettingsTab::Images, Input::Model));
+        }
+        Ok(settings)
+    }
+
     pub(super) fn settings_panel(&self) -> Element<'_, Message> {
         let tabs = super::panels::tabs(
             self.settings_tab,
@@ -125,7 +182,8 @@ impl App {
             SettingsTab::Images => self.image_settings(),
             SettingsTab::Models => self.model_settings_table(),
         };
-        let mut panel_content = column![header, scroll(settings).height(Fill)].spacing(14);
+        let mut panel_content =
+            column![header, scroll(settings).id("settings").height(Fill)].spacing(14);
         if self.settings_tab != SettingsTab::Account {
             let save = theme::primary_action(if self.pending_settings.is_some() {
                 "Saving…"
@@ -204,14 +262,17 @@ impl App {
                 ellipsized_text(model.id, 11., Some(colors.muted))
             ]
             .spacing(2);
-            let context = Input::Context(model.id)
-                .view(
-                    &model.context_limit.to_string(),
-                    &self.context_limits[model.id],
-                )
+            let field = Input::Context(model.id);
+            let value = &self.context_limits[model.id];
+            let error = self
+                .show_settings_errors
+                .then(|| context_limit(value).err())
+                .flatten();
+            let context = field
+                .view(&model.context_limit.to_string(), value)
                 .size(13)
                 .padding([7, 6])
-                .style(theme::input);
+                .style(theme::validated_input(error.is_some()));
             let effort = effort_dropdown(model, &defaults.effort, move |effort| {
                 Message::ModelEffort(model.family.into(), effort)
             });
@@ -220,8 +281,8 @@ impl App {
                     .supports_fast
                     .then_some(move |on| Message::ModelFast(model.family.into(), on)),
             );
-            table = if compact {
-                table.push(compact_row(
+            let controls: Element<'_, Message> = if compact {
+                compact_row(
                     name.into(),
                     row![
                         column![caption("CONTEXT"), context].spacing(3).width(Fill),
@@ -230,14 +291,16 @@ impl App {
                             .width(Fill)
                     ],
                     fast.into(),
-                ))
-            } else {
-                table.push(
-                    tracks(name.into(), context.into(), effort, fast.into())
-                        .padding([8, SECTION_INSET]),
                 )
-            }
-            .push(rule::horizontal(1));
+                .into()
+            } else {
+                tracks(name.into(), context.into(), effort, fast.into())
+                    .padding([8, SECTION_INSET])
+                    .into()
+            };
+            table = table
+                .push(field_row(field, controls, error))
+                .push(rule::horizontal(1));
         }
         table = table.push(space().height(12));
         if !compact {
@@ -353,6 +416,8 @@ impl App {
             self.sign_in_controls(false)
         };
         let configured = self.api_key_configured;
+        let draft = Store::validate_api_key(&self.api_key_draft);
+        let key_error = draft.err();
         let key = Input::Key
             .view(
                 if configured {
@@ -362,7 +427,7 @@ impl App {
                 },
                 &self.api_key_draft,
             )
-            .style(theme::input)
+            .style(theme::validated_input(key_error.is_some()))
             .size(13)
             .padding(8);
         let usage = self.account_limits.as_ref().and_then(|r| r.as_ref().ok());
@@ -374,6 +439,26 @@ impl App {
         let subscription = column![subscription]
             .spacing(14)
             .push(show_limits.then(|| self.usage_rows()));
+        let key_row = row![
+            key,
+            theme::primary_action("Save key").on_press_maybe(
+                draft
+                    .is_ok_and(|key| !key.is_empty())
+                    .then_some(Message::SaveApiKey)
+            )
+        ]
+        .push(configured.then(|| {
+            super::panel_tip(
+                theme::button(Icon::Trash2.view(16.))
+                    .padding(8)
+                    .style(theme::danger_text)
+                    .on_press(Message::RemoveApiKey),
+                "Remove saved API key",
+                iced::widget::tooltip::Position::Bottom,
+            )
+        }))
+        .spacing(8)
+        .align_y(Center);
         column![
             section_bar(
                 row![caption("CHATGPT SUBSCRIPTION").width(Fill)]
@@ -388,24 +473,7 @@ impl App {
             ]
             .spacing(8)
             .align_y(Center),
-            row![
-                key,
-                theme::primary_action("Save key").on_press_maybe(
-                    (!self.api_key_draft.trim().is_empty()).then_some(Message::SaveApiKey)
-                )
-            ]
-            .push(configured.then(|| {
-                super::panel_tip(
-                    theme::button(Icon::Trash2.view(16.))
-                        .padding(8)
-                        .style(theme::danger_text)
-                        .on_press(Message::RemoveApiKey),
-                    "Remove saved API key",
-                    iced::widget::tooltip::Position::Bottom,
-                )
-            }))
-            .spacing(8)
-            .align_y(Center)
+            field_row(Input::Key, key_row, key_error)
         ]
         .spacing(14)
     }
@@ -578,6 +646,10 @@ impl App {
 
     fn general_settings<'a>(&'a self) -> Column<'a, Message> {
         let appearance = &self.catalog.settings;
+        let error = self
+            .show_settings_errors
+            .then(|| compact_percent(&self.threshold_text).err())
+            .flatten();
         let measure = |label, control: Element<'a, Message>, value| {
             row![
                 text(label)
@@ -603,13 +675,17 @@ impl App {
                 ))
             ),
             rule::horizontal(1),
-            self.preference_row(
-                "Auto-compact at (%)",
-                Input::Threshold
-                    .view("%", &self.threshold_text)
-                    .size(13)
-                    .padding(8)
-                    .style(theme::input)
+            field_row(
+                Input::Threshold,
+                self.preference_row(
+                    "Auto-compact at (%)",
+                    Input::Threshold
+                        .view("%", &self.threshold_text)
+                        .size(13)
+                        .padding(8)
+                        .style(theme::validated_input(error.is_some()))
+                ),
+                error,
             ),
             rule::horizontal(1),
             self.preference_row(
@@ -799,15 +875,21 @@ impl App {
                 .spacing(10),
             );
         }
+        let error = (self.show_settings_errors && !images.valid_model_id())
+            .then_some("Enter an image model ID without spaces.");
         let mut model_settings = column![
             section("GENERATION & EDITING"),
-            self.preference_row(
-                "API model",
-                Input::Model
-                    .view(DEFAULT_API_MODEL, &images.model)
-                    .style(theme::input)
-                    .size(13)
-                    .padding(8),
+            field_row(
+                Input::Model,
+                self.preference_row(
+                    "API model",
+                    Input::Model
+                        .view(DEFAULT_API_MODEL, &images.model)
+                        .style(theme::validated_input(error.is_some()))
+                        .size(13)
+                        .padding(8),
+                ),
+                error,
             )
         ]
         .spacing(3);

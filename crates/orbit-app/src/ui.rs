@@ -347,6 +347,7 @@ pub struct App {
     pending_settings: Option<PendingSettings>,
     context_limits: HashMap<&'static str, String>,
     threshold_text: String,
+    show_settings_errors: bool,
     modal: Option<Modal>,
     modal_input: String,
     project_request: u64,
@@ -809,6 +810,7 @@ impl App {
             notice: None,
             context_limits: settings::context_limits(&settings),
             threshold_text: settings.compact_percent.to_string(),
+            show_settings_errors: false,
             settings,
             modal: None,
             modal_input: String::new(),
@@ -1215,6 +1217,7 @@ impl App {
         }
     }
     fn reset_settings_editor(&mut self, settings: Settings) {
+        self.show_settings_errors = false;
         self.context_limits = settings::context_limits(&settings);
         self.threshold_text = settings.compact_percent.to_string();
         self.settings = settings;
@@ -2683,35 +2686,24 @@ impl App {
                 if self.pending_settings.is_some() {
                     return Task::none();
                 }
-                let result = (|| {
-                    for model in MODELS {
-                        let text = self.context_limits[model.id].trim();
-                        let limit = if text.is_empty() {
-                            None
-                        } else {
-                            Some(text.parse().map_err(|_| {
-                                format!("Enter a numeric context limit for {} or clear it to use the default.", model.name)
-                            })?)
-                        };
-                        self.settings
-                            .models
-                            .get_mut(model.family)
-                            .expect("catalog model")
-                            .context_limit = limit;
+                let submitted = match self.settings_to_save() {
+                    Ok(settings) => settings,
+                    Err((tab, field)) => {
+                        self.show_settings_errors = true;
+                        let switch = self.update_inner(Message::SettingsTab(tab));
+                        return Task::batch([
+                            switch,
+                            widget::operation::focus(field.id()),
+                            crate::scrollbar::reveal("settings", format!("row-{}", field.id())),
+                        ]);
                     }
-                    self.settings.compact_percent = self
-                        .threshold_text
-                        .parse()
-                        .map_err(|_| "Enter a numeric compaction percentage".to_string())?;
-                    self.settings.validate().map_err(|e| e.to_string())
-                })();
-                if let Err(e) = result {
-                    self.error = Some(e);
+                };
+                if let Err(e) = submitted.validate() {
+                    self.error = Some(e.to_string());
                 } else if let Some(h) = &self.harness {
                     let store = h.store.clone();
-                    let submitted = self.settings.clone();
                     self.pending_settings = Some(PendingSettings {
-                        submitted: self.settings.clone(),
+                        submitted: submitted.clone(),
                         close_on_success: self.right_panel == Some(RightPanel::Settings),
                     });
                     self.tasks.push(self.io.run_catalog(move |writer| {

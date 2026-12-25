@@ -458,19 +458,16 @@ impl Draft {
             self.answers[self.current].recheck = None;
             widget::operation::snap_to(self.scroll_id(), scrollable::RelativeOffset::START)
         } else if reveal && !self.uses_editor() {
-            iced::advanced::widget::operate(Reveal {
-                scroll: self.scroll_id().into(),
-                target: format!(
+            crate::scrollbar::reveal(
+                self.scroll_id(),
+                format!(
                     "questionnaire-option-{}-{}",
                     self.pending.id,
                     self.answers[self.current]
                         .selected
                         .expect("selected option")
-                )
-                .into(),
-                viewport: None,
-                offset: None,
-            })
+                ),
+            )
         } else {
             Task::none()
         };
@@ -790,56 +787,6 @@ pub fn word_delete(event: &text_editor::KeyPress) -> bool {
                     && event.key.to_latin(event.physical_key) == Some('w')
             }
         }
-}
-struct Reveal {
-    scroll: iced::advanced::widget::Id,
-    target: iced::advanced::widget::Id,
-    viewport: Option<(Rectangle, Vector)>,
-    offset: Option<f32>,
-}
-impl Operation<Message> for Reveal {
-    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
-        operate(self);
-    }
-    fn scrollable(
-        &mut self,
-        id: Option<&iced::advanced::widget::Id>,
-        bounds: Rectangle,
-        _: Rectangle,
-        translation: Vector,
-        _: &mut dyn iced::advanced::widget::operation::Scrollable,
-    ) {
-        if id == Some(&self.scroll) {
-            self.viewport = Some((bounds, translation));
-        }
-    }
-    fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: Rectangle) {
-        if id == Some(&self.target)
-            && let Some((viewport, translation)) = self.viewport
-        {
-            let top = bounds.y - translation.y;
-            self.offset = if top < viewport.y || bounds.height > viewport.height {
-                Some(bounds.y - viewport.y)
-            } else if top + bounds.height > viewport.y + viewport.height {
-                Some(bounds.y + bounds.height - viewport.y - viewport.height)
-            } else {
-                None
-            };
-        }
-    }
-    fn finish(&self) -> iced::advanced::widget::operation::Outcome<Message> {
-        use iced::advanced::widget::operation::{Outcome, scrollable};
-        match self.offset {
-            Some(y) => Outcome::Chain(Box::new(scrollable::scroll_to(
-                self.scroll.clone(),
-                scrollable::AbsoluteOffset {
-                    x: None,
-                    y: Some(y),
-                },
-            ))),
-            None => Outcome::None,
-        }
-    }
 }
 
 struct Input<'a> {

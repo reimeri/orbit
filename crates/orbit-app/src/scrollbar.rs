@@ -1,10 +1,75 @@
 use crate::theme;
 use iced::{
-    Element, Padding, Theme, border,
+    Element, Padding, Rectangle, Task, Theme, Vector,
+    advanced::widget::{Id, Operation},
+    border,
     widget::{Scrollable, container, scrollable},
 };
 
 pub const GUTTER: f32 = theme::SCROLLBAR_WIDTH + theme::SCROLLBAR_GAP;
+
+pub fn reveal<Message: Send + 'static>(
+    scroll: impl Into<Id>,
+    target: impl Into<Id>,
+) -> Task<Message> {
+    iced::advanced::widget::operate(Reveal {
+        scroll: scroll.into(),
+        target: target.into(),
+        viewport: None,
+        offset: None,
+    })
+}
+
+struct Reveal {
+    scroll: Id,
+    target: Id,
+    viewport: Option<(Rectangle, Vector)>,
+    offset: Option<f32>,
+}
+impl<Message: 'static> Operation<Message> for Reveal {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+        operate(self);
+    }
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        _: Rectangle,
+        translation: Vector,
+        _: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if id == Some(&self.scroll) {
+            self.viewport = Some((bounds, translation));
+        }
+    }
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&self.target)
+            && let Some((viewport, translation)) = self.viewport
+        {
+            let top = bounds.y - translation.y;
+            self.offset = if top < viewport.y || bounds.height > viewport.height {
+                Some(bounds.y - viewport.y)
+            } else if top + bounds.height > viewport.y + viewport.height {
+                Some(bounds.y + bounds.height - viewport.y - viewport.height)
+            } else {
+                None
+            };
+        }
+    }
+    fn finish(&self) -> iced::advanced::widget::operation::Outcome<Message> {
+        use iced::advanced::widget::operation::{Outcome, scrollable};
+        match self.offset {
+            Some(y) => Outcome::Chain(Box::new(scrollable::scroll_to(
+                self.scroll.clone(),
+                scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(y),
+                },
+            ))),
+            None => Outcome::None,
+        }
+    }
+}
 
 pub fn scroll<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,

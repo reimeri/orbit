@@ -329,6 +329,16 @@ pub fn input(theme: &Theme, status: text_input::Status) -> text_input::Style {
     style
 }
 
+pub fn validated_input(invalid: bool) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |theme, status| {
+        let mut style = input(theme, status);
+        if invalid {
+            style.border.color = colors(theme).danger;
+        }
+        style
+    }
+}
+
 pub fn palette_input(theme: &Theme, status: text_input::Status) -> text_input::Style {
     text_input::Style {
         background: Color::TRANSPARENT.into(),

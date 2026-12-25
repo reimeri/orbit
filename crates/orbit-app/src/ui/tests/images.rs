@@ -98,6 +98,11 @@ async fn image_settings_credentials_and_modal_survive_real_ui_updates() {
     let mut app = app();
     dispatch(&mut app, Message::ToggleSettings).await;
     dispatch(&mut app, Message::SettingsTab(SettingsTab::Images)).await;
+    dispatch(&mut app, Message::ImageModel("invalid id".into())).await;
+    dispatch(&mut app, Message::SettingsTab(SettingsTab::Models)).await;
+    dispatch(&mut app, Message::ApplySettings).await;
+    assert_eq!(app.settings_tab, SettingsTab::Images);
+    assert!(app.error.is_none());
     dispatch(&mut app, Message::ImageModel("custom-image-model".into())).await;
     dispatch(
         &mut app,

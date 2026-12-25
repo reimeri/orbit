@@ -32,7 +32,7 @@ impl Input {
         })
     }
 
-    fn id(self) -> &'static str {
+    pub(super) fn id(self) -> &'static str {
         match self {
             Self::Modal => "modal-input",
             Self::Key => "api-key",
