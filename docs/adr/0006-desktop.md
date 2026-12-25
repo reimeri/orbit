@@ -9,7 +9,7 @@ can give the right kind of object but the wrong contents.
   replacement selection. A drop in progress can outlive the next drag. See
   [Wayland transfers](../../patches/winit/README.md).
 - **Notifications.** A daemon can restart or reuse a notification ID before
-  Orbit handles an old click. The sender, delivery order and matching
+  Radar handles an old click. The sender, delivery order and matching
   activation token matter as well as the ID. A stale action must not open
   another conversation. See [delivery and focus](../notifications.md).
 - **Rendering.** A screenshot requested during an update can otherwise

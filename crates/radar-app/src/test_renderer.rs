@@ -1,0 +1,157 @@
+use std::sync::{LazyLock, Mutex};
+
+use iced::advanced::graphics::{Antialiasing, Shell, color};
+use iced_wgpu::{Engine, wgpu};
+
+static CAPTURE: Mutex<()> = Mutex::new(());
+
+static GPU: LazyLock<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> = LazyLock::new(|| {
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            flags: wgpu::InstanceFlags::empty(),
+            ..Default::default()
+        });
+        let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: None,
+            ..Default::default()
+        }).await.expect("Vulkan test adapter unavailable; run `nix develop --command just test` to use the pinned CPU Vulkan driver");
+        let info = adapter.get_info();
+        eprintln!(
+            "Rendering tests: {} ({:?}) via Vulkan",
+            info.name, info.device_type
+        );
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("Radar rendering tests"),
+                required_limits: wgpu::Limits {
+                    max_bind_groups: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .expect("Create Vulkan test device");
+        (adapter, device, queue)
+    })
+});
+
+fn engine(shell: Shell) -> Engine {
+    let (adapter, device, queue) = &*GPU;
+    Engine::new(
+        adapter,
+        device.clone(),
+        queue.clone(),
+        if color::GAMMA_CORRECTION {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        },
+        Some(Antialiasing::MSAAx4),
+        shell,
+    )
+}
+
+static ENGINE: LazyLock<Engine> = LazyLock::new(|| engine(Shell::headless()));
+
+pub fn new(text_size: f32) -> iced::Renderer {
+    iced::Renderer::new(ENGINE.clone(), iced::Font::DEFAULT, iced::Pixels(text_size))
+}
+
+pub async fn upload<T: 'static>(renderer: &iced::Renderer, task: iced::Task<T>) -> T {
+    use iced::{advanced::image::Renderer as _, futures::StreamExt};
+    use iced_runtime::Action;
+    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+    let Some(Action::Image(iced_runtime::image::Action::Allocate(handle, sender))) =
+        stream.next().await
+    else {
+        panic!("expected image allocation");
+    };
+    sender.send(renderer.load_image(&handle)).unwrap();
+    let Some(Action::Output(message)) = stream.next().await else {
+        panic!("expected image completion");
+    };
+    message
+}
+
+pub fn with_redraw(text_size: f32) -> (iced::Renderer, tokio::sync::watch::Receiver<()>) {
+    struct Redraw(tokio::sync::watch::Sender<()>);
+    impl iced::advanced::graphics::shell::Notifier for Redraw {
+        fn request_redraw(&self) {
+            self.0.send_replace(());
+        }
+        fn invalidate_layout(&self) {
+            self.request_redraw();
+        }
+    }
+    let (tx, rx) = tokio::sync::watch::channel(());
+    (
+        iced::Renderer::new(
+            engine(Shell::new(Redraw(tx))),
+            iced::Font::DEFAULT,
+            iced::Pixels(text_size),
+        ),
+        rx,
+    )
+}
+
+pub fn screenshot(
+    renderer: &mut iced::Renderer,
+    size: iced::Size<u32>,
+    scale: f32,
+    background: iced::Color,
+) -> Vec<u8> {
+    let _capture = CAPTURE.lock().expect("render-test capture lock");
+    iced::advanced::renderer::Headless::screenshot(renderer, size, scale, background)
+}
+
+#[test]
+fn growing_the_glyph_atlas_keeps_earlier_and_later_uploads() {
+    use iced::advanced::{
+        Renderer as _,
+        text::{self, Renderer as _},
+    };
+    use iced::{Color, Font, Point, Rectangle, Size};
+    let glyphs: Vec<char> = ('A'..='Z').chain('a'..='z').chain('0'..='9').collect();
+    let columns = 8;
+    let cell = 112;
+    let render = |renderer: &mut iced::Renderer, glyphs: &[char]| {
+        let size = Size::new(
+            columns as u32 * cell,
+            glyphs.len().div_ceil(columns) as u32 * cell,
+        );
+        let clip = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
+        renderer.reset(clip);
+        for (i, ch) in glyphs.iter().enumerate() {
+            renderer.fill_text(
+                text::Text {
+                    content: ch.to_string(),
+                    bounds: Size::new(cell as f32, cell as f32),
+                    size: 88.into(),
+                    line_height: text::LineHeight::Absolute(100.into()),
+                    font: Font::DEFAULT,
+                    align_x: text::Alignment::Left,
+                    align_y: iced::alignment::Vertical::Top,
+                    shaping: text::Shaping::Advanced,
+                    wrapping: text::Wrapping::None,
+                },
+                Point::new(
+                    (i % columns) as f32 * cell as f32,
+                    (i / columns) as f32 * cell as f32,
+                ),
+                Color::WHITE,
+                clip,
+            );
+        }
+        screenshot(renderer, size, 1., Color::BLACK)
+    };
+    let mut reference = new(16.);
+    let expected: Vec<_> = glyphs
+        .chunks(columns)
+        .flat_map(|row| render(&mut reference, row))
+        .collect();
+    assert!(expected.as_chunks::<4>().0.iter().any(|px| px[0] > 128));
+    let mut cold = iced::Renderer::new(engine(Shell::headless()), Font::DEFAULT, 16.into());
+    let actual = render(&mut cold, &glyphs);
+    assert!(actual == expected, "atlas growth changed rendered glyphs");
+}

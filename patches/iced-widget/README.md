@@ -4,7 +4,7 @@ Base: crates.io `iced_widget` **0.14.2**. See [development](../../docs/developme
 for how Nix prepares the patched sources.
 
 The editor-access.patch adds Content::with_editor, a read-only callback exposing the
-underlying renderer editor. Orbit's composer needs its actual shaped buffer and
+underlying renderer editor. Radar's composer needs its actual shaped buffer and
 scroll offset: logical line counts or accumulated wheel deltas cannot represent
 wrapped lines or cursor-driven scrolling correctly.
 
@@ -33,7 +33,7 @@ construct their own Scrollable and do not expose content layout to the app.
 The patch also sets their rail to 5 px and thumb to 3 px, matching the app.
 The padded row keeps option text, backgrounds and hit targets out of the rail
 without adding a container-theme bound. Menu text is clipped to the list bounds
-so long labels cannot paint into that gutter. Keep this width in sync with Orbit's
+so long labels cannot paint into that gutter. Keep this width in sync with Radar's
 scrollbar::GUTTER. Like the app's scroll wrapper, it deliberately does not use
 Scrollable::spacing, which changes the available width when overflow changes.
 
@@ -52,7 +52,7 @@ horizontally instead. Code blocks and other scrollers remain unbounded.
 Keeping it in the native Markdown widget (which owns the private row cells)
 preserves the same viewer traversal for rendering, selection and copy.
 
-markdown-items.patch exposes read-only table cells so Orbit can index selectable
+markdown-items.patch exposes read-only table cells so Radar can index selectable
 leaves and image URLs without constructing offscreen table widgets. Incremental
 Markdown parsing reports the earliest replaced top-level item (including earlier
 sections reparsed by newly resolved references); this keeps the layout index
@@ -75,4 +75,4 @@ multiline editors. The widgets know their actual padding, alignment, scroll
 offset and selection geometry. An input reports the selected grapheme endpoints
 or the clicked caret, never the field contents. An editor emits a normal caret
 click only outside the visible selection and reports the local text point for
-spelling. Orbit owns the popup, focus transfer and clipboard commands.
+spelling. Radar owns the popup, focus transfer and clipboard commands.

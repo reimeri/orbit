@@ -5,7 +5,7 @@ Replacing the conversation with that snapshot on success would lose newer
 edits. Publishing a submission before saving it would let the agent act on
 a message that might disappear on restart.
 
-Orbit commits a first message and consumes the shared draft together. It
+Radar commits a first message and consumes the shared draft together. It
 applies the accepted change to the live conversation, not the entire saved
 snapshot. A retry of the same submission cannot start a second turn. The
 same distinction matters for Settings: a layout autosave must not publish
@@ -32,7 +32,7 @@ undo newer edits.
 
 ## One owner per conversation
 
-The [conversation](../../crates/orbit-core/src/agent/conversation.rs) owns
+The [conversation](../../crates/radar-core/src/agent/conversation.rs) owns
 the session, turn phase, cancellation and usage together. The UI reads a
 revision, transcript and execution status from one immutable snapshot.
 Streaming can continue while an older snapshot is displayed or saved.
@@ -110,7 +110,7 @@ started by a yielded code cell belongs to the original invocation, even if a
 new turn is running when the tool starts or finishes. On restart, unfinished
 work is interrupted; time spent offline isn't an execution duration.
 
-[Activity reports](../../crates/orbit-core/src/store/activity/analysis.rs)
+[Activity reports](../../crates/radar-core/src/store/activity/analysis.rs)
 group events by local date, using submission time for prompts, start time
 for turn and tool counts, and completion time for responses. Working time
 is split at local midnight and summed across overlapping agents. Duration percentiles
@@ -128,19 +128,19 @@ totals.
 
 ## Concurrency in the current implementation
 
-When nested, locks in [the agent](../../crates/orbit-core/src/agent.rs) follow
+When nested, locks in [the agent](../../crates/radar-core/src/agent.rs) follow
 this order: library, family lifecycle, session load, persistence, then live
 state. Holding live state across I/O blocks UI reads. Waiting for a turn to
 finish while holding family admission can deadlock: the finishing task may
 need admission itself. The safe sequence is to signal, release, wait and
 recheck.
 
-[UI storage jobs](../../crates/orbit-app/src/io_worker.rs) order conflicting
+[UI storage jobs](../../crates/radar-app/src/io_worker.rs) order conflicting
 operations without making a blocked session delay unrelated actions. SQLite
 still has one writer. [Send and switch traces](../performance.md) distinguish
 queue contention from time spent in the database.
 
 A long-running reader can prevent a passive WAL checkpoint from copying
-all committed pages back into the database. [The store](../../crates/orbit-core/src/store.rs)
+all committed pages back into the database. [The store](../../crates/radar-core/src/store.rs)
 tracks completed checkpoints separately from writes so it can retry even
 if no more writes arrive.

@@ -1,6 +1,6 @@
 # Architecture decision records
 
-These notes explain why Orbit handles a few cross-component problems the way
+These notes explain why Radar handles a few cross-component problems the way
 it does. The failure cases matter when evaluating a change. The particular
 locks, data structures, UI components and dependency patches are replaceable.
 

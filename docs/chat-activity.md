@@ -24,7 +24,7 @@ filters. Project, model and agent filters carry across the three tabs.
   Expand a turn to see model, tool and subagent timing and jump to the
   conversation. Overlapping agents contribute separately to total work time.
 
-Orbit retains activity for one year. Deleting a session removes its
+Radar retains activity for one year. Deleting a session removes its
 navigation link but keeps its statistics. Older token records without a
 known session appear as unattributed usage.
 
@@ -47,7 +47,7 @@ known session appear as unattributed usage.
   move between matches. Find can unfold a prompt and scroll within wide
   code. It doesn't search tool activity, the sidebar or files on disk.
 - In a wide chat, use the prompt markers on the left to jump between user
-  messages. If you scroll up and switch sessions, Orbit remembers where you
+  messages. If you scroll up and switch sessions, Radar remembers where you
   were reading while the app stays open. Chats left at the bottom follow
   new messages.
 

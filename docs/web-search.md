@@ -1,6 +1,6 @@
 # Web access in code mode
 
-`tools.web__run` is Orbit's built-in implementation of Codex's
+`tools.web__run` is Radar's built-in implementation of Codex's
 standalone `web.run` tool for main agents and subagents. It uses the ChatGPT
 subscription, not browser cookies or API-key billing.
 
@@ -78,7 +78,7 @@ limits and do not claim a page was inspected based only on a search snippet.
 Image queries return text with image URLs. PDF screenshot calls are supported, but
 the tested standalone endpoint returns only a text reference: **no image bytes or
 structured screenshot result**. As in the inspected Codex standalone handler,
-Orbit does not turn these into model-visible images or claim the model saw pixels.
+Radar does not turn these into model-visible images or claim the model saw pixels.
 This tool is not an interactive browser and does not use browser sessions/cookies.
 
 ## Request identity and privacy
@@ -86,7 +86,7 @@ This tool is not an interactive browser and does not use browser sessions/cookie
 Web search is always live for main agents and subagents. Every search requests
 `external_web_access: true`. Each invocation uses the calling conversation's selected model.
 
-Requests use existing Orbit ChatGPT OAuth and account routing, a stable calling
+Requests use existing Radar ChatGPT OAuth and account routing, a stable calling
 conversation ID, the selected model, explicit commands, and access/output settings.
 They do **not** include user/assistant history, project files or system instructions.
 Separate conversations, including children, do not share IDs. Each subagent uses its
@@ -96,7 +96,7 @@ The remote reference lifetime is not promised; after expiration, open the origin
 
 Backend: `https://chatgpt.com/backend-api/codex/alpha/search`. This is experimental
 Codex backend functionality, not a promised public API. Account/model availability
-can change. Orbit never silently substitutes a different backend, model, access mode,
+can change. Radar never silently substitutes a different backend, model, access mode,
 or billing method.
 
 ## Persistence, output limits and errors
@@ -104,7 +104,7 @@ or billing method.
 JavaScript receives text. The transcript also keeps the request timestamp
 and result metadata, including source links beyond those displayed. URLs
 with embedded credentials aren't clickable. These details and any response
-diagnostics aren't added to model context. Orbit redacts its access and
+diagnostics aren't added to model context. Radar redacts its access and
 refresh tokens.
 
 Long results follow the [code-mode output rules](code-mode.md#output-and-cancellation).
@@ -112,7 +112,7 @@ If the HTTP response is too large to parse, the transcript records the
 path and exact size of the complete redacted response instead. Temporary
 files can disappear during OS cleanup.
 
-A definite first 401 allows one OAuth refresh and retry. Orbit doesn't
+A definite first 401 allows one OAuth refresh and retry. Radar doesn't
 automatically replay connection failures, rate limits, server errors or
 malformed responses. A failed transfer can still leave partial body bytes
 in the diagnostic details. Stop cancels local waiting, not necessarily
@@ -131,12 +131,12 @@ The wire contract follows public OpenAI Codex (Apache-2.0), pinned at
 - `codex-rs/core/src/tools/spec_plan.rs` and `codex-rs/features/src/lib.rs`
 
 Repository: <https://github.com/openai/codex>. The command types in
-`web_search/commands.rs` adapt that source; Orbit independently implements the
+`web_search/commands.rs` adapt that source; Radar independently implements the
 transport, QuickJS integration, persistence and UI. See the accompanying
 [Apache-2.0 license](licenses/codex-Apache-2.0.txt) and
 [upstream notice](licenses/codex-NOTICE.txt).
 
 ## Verification
 
-Run `nix develop --command cargo test --locked -p orbit-core web` for
+Run `nix develop --command cargo test --locked -p radar-core web` for
 credential-free fixture tests. These do not verify live subscription entitlement.

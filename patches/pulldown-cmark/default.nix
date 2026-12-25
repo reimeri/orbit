@@ -3,7 +3,7 @@ let
   version = "0.12.2";
 in
 pkgs.applyPatches {
-  name = "orbit-pulldown-cmark-${version}-patched";
+  name = "radar-pulldown-cmark-${version}-patched";
   src = pkgs.fetchurl {
     name = "pulldown-cmark-${version}.tar.gz";
     url = "https://static.crates.io/crates/pulldown-cmark/pulldown-cmark-${version}.crate";

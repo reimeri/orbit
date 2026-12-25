@@ -60,7 +60,7 @@ layout, and sets metrics and viewport size together. Previously setting metrics
 first caused a new editor to shape its entire document with unbounded dimensions.
 
 `Editor::scroll_to` measures the destination logical line and seeks within its
-height without moving the cursor. It is used by Orbit's estimated-height scrollbar;
+height without moving the cursor. It is used by Radar's estimated-height scrollbar;
 ordinary wheel input and keyboard caret reveal still use native editor actions.
 
 The editor reports visible logical lines from the shaped layout runs. Highlight replay
@@ -78,7 +78,7 @@ preserved. A focused draw regression covers the edit/seek/reflow sequence.
 ## Composer spelling underline patch
 
 `editor-range-spans.patch` exposes the existing caret calculation for a single
-shaped cluster so Orbit can underline spelling ranges with the same cluster and
+shaped cluster so Radar can underline spelling ranges with the same cluster and
 bidirectional geometry. The overlay reads visible native layout runs after
 the editor draws; it does not change shaping, layout, scroll, or selection.
 
@@ -87,7 +87,7 @@ the editor draws; it does not change shaping, layout, scroll, or selection.
 `editor-history.patch` exposes native change recording and replay through the
 existing Content editor callbacks. Replaying invalidates the selection/highlight
 caches and restores the exact native caret and selection (including affinity and
-word/line mode). Grouping, memory bounds and draft ownership live in orbit-app.
+word/line mode). Grouping, memory bounds and draft ownership live in radar-app.
 
 `editor-indent.patch` implements the composer's four-space soft tabs using
 native range edits, so block indentation preserves logical lines, selection
@@ -98,11 +98,11 @@ change how literal tabs are rendered.
 
 `inline-objects.patch` reserves space for each registered object replacement
 character (U+FFFC) using a transparent span with extra advance in ems. The
-glyph participates in native wrapping, cursor movement and selection. Orbit
+glyph participates in native wrapping, cursor movement and selection. Radar
 positions a button over its layout bounds. Highlighting and font changes
 reapply these spans. Unregistered occurrences are just ordinary text.
 
-Orbit detaches the spans before editing so that inserted text cannot inherit
+Radar detaches the spans before editing so that inserted text cannot inherit
 the spacing or transparency. It uses the native change ranges to move or
 remove the objects, then registers them again in document order. Selection
 copy substitutes the selected objects' contents, including for iced's built-in
@@ -116,7 +116,7 @@ outside the normal budget, so a stray Backspace followed by typing is recoverabl
 `layer-merge-target.patch` fixes the merge destination in `Stack::merge`.
 The backward scan accepted the layer at `current - 1` but recorded `current`
 as the destination. When it skipped an empty layer, later primitives could
-therefore be drawn with that empty layer’s unrelated scissor. In Orbit, the
+therefore be drawn with that empty layer’s unrelated scissor. In Radar, the
 composer can open an underline clip but paint nothing while the marked word
 is being typed. The Settings gear could then be clipped out while the ring
 in the base layer was still visible. The regression

@@ -39,17 +39,17 @@ text without blocking the message or its other attachments.
   or parent-relative paths. Relative paths start at the workspace root.
 - Repeated references to the same file version attach once, in first-mention order.
   A fork can include both saved and newer bytes when the original file has changed.
-- Orbit inlines at most **64 KiB per text file**
+- Radar inlines at most **64 KiB per text file**
   and **256 KiB of file text per message**. These are inline budgets, not read limits.
 - Larger files, non-UTF-8 data, and binary files remain complete. Private `/tmp`
   snapshots are identified to the model by absolute path and exact byte size.
-  Accepted attachments also retain durable copies under the `orbit` store's
+  Accepted attachments also retain durable copies under the `radar` store's
   `media/<session>/files/` directory, shared with forks until the last owner is deleted;
   OS temporary-file cleanup does not destroy replay data.
-  Orbit recreates missing temporary copies from those durable bytes when
+  Radar recreates missing temporary copies from those durable bytes when
   preparing the model request.
 - PNG/JPEG/WebP/GIF data uses the [image attachment limits](images.md#attach-files-to-chat).
-  If decoding fails, Orbit attaches the complete original as a file instead.
+  If decoding fails, Radar attaches the complete original as a file instead.
   Image-generation billing is not involved.
 - With Astra, [supported recordings](images.md#native-audio) are sent as native audio
   from the captured snapshot. Other models receive file references, as for other binary files.
@@ -63,32 +63,32 @@ not the attached file contents.
 
 ## Which files appear in the picker?
 
-Orbit searches the active workspace, including when you type a directory
+Radar searches the active workspace, including when you type a directory
 prefix. Exact filenames and prefixes appear before substring matches.
 Search ignores ASCII case but preserves the original filename.
 
 - In a Git workspace, suggestions include tracked files and non-ignored
-  untracked files. Outside Git or without Git installed, Orbit includes
+  untracked files. Outside Git or without Git installed, Radar includes
   hidden files and respects `.gitignore`, `.ignore` and `.rgignore`.
-- Discovery skips `.git`, `.orbit` and Orbit's own filename cache. It
+- Discovery skips `.git`, `.radar` and Radar's own filename cache. It
   doesn't descend through directory symlinks. You can still type an
   [explicit tag](#what-gets-attached) for a file the picker doesn't list.
 - Sessions in the same workspace share suggestions. On return, cached
-  filenames may appear while Orbit refreshes them. The cache under
-  `$XDG_CACHE_HOME/orbit/files` (normally `~/.cache/orbit/files`) contains
+  filenames may appear while Radar refreshes them. The cache under
+  `$XDG_CACHE_HOME/radar/files` (normally `~/.cache/radar/files`) contains
   paths, not file contents. A missing or invalid cache can be rebuilt.
 
 If a newly created file is missing, choose **Refresh**. When directory
 watches are unavailable, automatic updates can take longer. If discovery
-fails, Orbit keeps the last successful index and retries. If the workspace
+fails, Radar keeps the last successful index and retries. If the workspace
 is too large to index, ignore generated trees or open a smaller directory;
-Orbit won't silently replace the index with a partial one.
+Radar won't silently replace the index with a partial one.
 
 ## Verification
 
 Run the current discovery and completion tests from the repository root:
 
 ```sh
-nix develop --command cargo test --locked -p orbit-core file_index::tests
+nix develop --command cargo test --locked -p radar-core file_index::tests
 nix develop --command just test file_completion::tests
 ```

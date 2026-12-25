@@ -1,0 +1,7 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+# Only the administrator-installed CEF helper, not Radar or agent shells.
+profile radar-browser /opt/radar/usr/lib/radar/browser/radar-browser flags=(unconfined) {
+  userns,
+}

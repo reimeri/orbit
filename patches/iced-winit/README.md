@@ -38,7 +38,7 @@ cancels the pending task by dropping its sender (the API has no error result).
 
 ## Regression coverage
 
-The [screenshot fixture](../../crates/orbit-app/src/screenshot_check.rs)
+The [screenshot fixture](../../crates/radar-app/src/screenshot_check.rs)
 requests a capture immediately after a view change, then changes the text
 and marker and requests two more captures. It checks for missing text,
 stale content and lost or inconsistent queued responses.

@@ -1,6 +1,6 @@
 # Async subagents
 
-Orbit's built-in subagents are persistent child conversations. Each assignment has
+Radar's built-in subagents are persistent child conversations. Each assignment has
 its own run ID; continuing a child retains its conversation but creates a new run.
 
 | Type | Default model | Default effort | Instructions |
@@ -70,7 +70,7 @@ JavaScript cell. Await spawning before ending a cell: unawaited JavaScript tool
 calls have the same uncertain-outcome rules as other code-mode side effects.
 
 New children require `type`. Supplying `session_id` continues only an
-**idle child owned by this parent**. Orbit reuses the child's original profile;
+**idle child owned by this parent**. Radar reuses the child's original profile;
 if you also supply `type`, it must match.
 A busy child is rejected, not queued. A new assignment consumes no parent
 history; include all relevant context in the task. Request identity is tied to
@@ -105,7 +105,7 @@ timeout. It returns the status of each requested run and terminal results:
   The `notice` includes a partial preview only. Use e.g.
   `jq -r '.runs[0].final_response' FILE | sed -n '1,30p'` to inspect a section.
 - Results can be retrieved repeatedly, including after continuing the same child
-  or restarting Orbit. Waits identify assignments by run ID, not by the latest
+  or restarting Radar. Waits identify assignments by run ID, not by the latest
   activity in a session.
 - Only the terminal response's final message text is returned. Commentary,
   intermediate responses, reasoning and tool outputs remain in the child
@@ -152,7 +152,7 @@ completion does not cancel children.
   assignment record is malformed, startup identifies it in a warning and skips
   it without changing the row. Other assignments and conversations still open.
 
-If a terminal result can't be saved, **keep Orbit open**. Orbit retains
+If a terminal result can't be saved, **keep Radar open**. Radar retains
 the result in memory and retries the save before accepting more input for
 that parent and on shutdown. This doesn't rerun the assignment or prevent
 other parents from continuing.
@@ -171,4 +171,4 @@ status](chat-activity.md#session-attention). Deleting the parent deletes
 its children and results, not project files. Stop active turns first.
 
 For focused scheduler and recovery tests, run
-`cargo test --locked -p orbit-core agent::subagents` inside `nix develop`.
+`cargo test --locked -p radar-core agent::subagents` inside `nix develop`.

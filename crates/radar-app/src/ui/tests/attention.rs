@@ -1,0 +1,181 @@
+use super::*;
+
+#[tokio::test]
+async fn completion_dot_preserves_background_sessions_and_clears_on_open() {
+    use radar_core::agent::subagents::{Child, Profile};
+    let mut app = app();
+    let path = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, path.clone()).await;
+    let parent = app.selected.clone().unwrap();
+    let h = app.harness.as_ref().unwrap().clone();
+    h.edit(&parent, |s| s.unchecked_completion = true).unwrap();
+    dispatch(&mut app, Message::Changed).await;
+    assert_eq!(
+        sidebar_status(&app, &parent),
+        SessionStatus::Unchecked,
+        "refresh while unfocused must retain the completion flag"
+    );
+
+    let mut child = Session::new(path, &app.catalog.settings);
+    child.child = Some(Child {
+        parent_id: parent.clone(),
+        profile: Profile::Explore,
+    });
+    let child_id = child.id.clone();
+    h.store.save_session(&child).unwrap();
+    h.insert(child);
+    dispatch(&mut app, Message::Select(child_id)).await;
+    dispatch(
+        &mut app,
+        Message::Event(iced::Event::Window(window::Event::Focused)),
+    )
+    .await;
+    assert!(
+        h.store.load_session(&parent).unwrap().unchecked_completion,
+        "opening or focusing a child does not check its parent"
+    );
+    dispatch(
+        &mut app,
+        Message::Event(iced::Event::Window(window::Event::Unfocused)),
+    )
+    .await;
+    dispatch(&mut app, Message::Select(parent.clone())).await;
+    assert!(
+        !h.store.load_session(&parent).unwrap().unchecked_completion,
+        "opening clears and saves the dot, regardless of keyboard focus"
+    );
+    assert_eq!(sidebar_status(&app, &parent), SessionStatus::Idle);
+    let restarted = Harness::new(h.store.clone(), h.store.load().unwrap().1).unwrap();
+    assert!(
+        !restarted
+            .load(&parent)
+            .unwrap()
+            .snapshot()
+            .unchecked_completion
+    );
+}
+
+#[tokio::test]
+async fn completion_dot_clears_on_focus_and_when_completing_while_focused() {
+    let mut app = app();
+    let path = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, path.clone()).await;
+    let background = app.selected.clone().unwrap();
+    stored_session(&mut app, path).await;
+    let selected = app.selected.clone().unwrap();
+    let h = app.harness.as_ref().unwrap().clone();
+    for id in [&background, &selected] {
+        h.edit(id, |s| s.unchecked_completion = true).unwrap();
+    }
+    dispatch(&mut app, Message::Changed).await;
+    assert!(app.current().unwrap().unchecked_completion);
+    dispatch(
+        &mut app,
+        Message::Event(iced::Event::Window(window::Event::Focused)),
+    )
+    .await;
+    assert!(!app.current().unwrap().unchecked_completion);
+    assert!(
+        !h.store
+            .load_session(&selected)
+            .unwrap()
+            .unchecked_completion
+    );
+    assert!(
+        h.store
+            .load_session(&background)
+            .unwrap()
+            .unchecked_completion
+    );
+
+    h.edit(&selected, |s| s.unchecked_completion = true)
+        .unwrap();
+    dispatch(&mut app, Message::Changed).await;
+    assert!(!app.current().unwrap().unchecked_completion);
+    assert!(
+        !h.store
+            .load_session(&selected)
+            .unwrap()
+            .unchecked_completion
+    );
+    assert!(
+        h.store
+            .load_session(&background)
+            .unwrap()
+            .unchecked_completion
+    );
+    assert_eq!(sidebar_status(&app, &selected), SessionStatus::Idle);
+
+    dispatch(
+        &mut app,
+        Message::Event(iced::Event::Window(window::Event::Unfocused)),
+    )
+    .await;
+    h.edit(&selected, |s| s.unchecked_completion = true)
+        .unwrap();
+    dispatch(&mut app, Message::Changed).await;
+    assert!(app.current().unwrap().unchecked_completion);
+    assert!(
+        h.store
+            .load_session(&selected)
+            .unwrap()
+            .unchecked_completion
+    );
+}
+
+#[tokio::test]
+async fn stopped_attention_clears_on_escape_or_revisit_not_on_refresh() {
+    let mut app = app();
+    let path = app.smoke_dir.clone().unwrap();
+    stored_session(&mut app, path.clone()).await;
+    let id = app.selected.clone().unwrap();
+    let h = app.harness.as_ref().unwrap().clone();
+    let fail = async || {
+        let mut changes = h.subscribe();
+        h.start(&id, Settings::default()).unwrap();
+        let c = h.get(&id).unwrap();
+        while c.is_executing() {
+            changes.changed().await.unwrap();
+        }
+        assert_eq!(c.status(), ConversationStatus::NeedsAttention);
+    };
+    let status = |app: &App| sidebar_status(app, &id);
+    fail().await;
+    let notice = h
+        .get(&id)
+        .unwrap()
+        .snapshot()
+        .entries
+        .iter()
+        .last()
+        .unwrap()
+        .text
+        .clone();
+    assert!(!notice.is_empty());
+    dispatch(&mut app, Message::Changed).await;
+    assert!(app.current().unwrap().needs_attention);
+    assert_eq!(status(&app), SessionStatus::Error);
+    app.modal = Some(Modal::Rename(id.clone()));
+    dispatch(&mut app, footer_key(keyboard::key::Named::Escape)).await;
+    assert!(app.modal.is_none());
+    assert!(h.get(&id).unwrap().snapshot().needs_attention);
+    dispatch(&mut app, footer_key(keyboard::key::Named::Escape)).await;
+    assert!(!app.current().unwrap().needs_attention);
+    assert_eq!(status(&app), SessionStatus::Idle);
+    assert!(!h.store.load_session(&id).unwrap().needs_attention);
+    assert_eq!(
+        app.current().unwrap().entries.iter().last().unwrap().text,
+        notice
+    );
+
+    fail().await;
+    dispatch(&mut app, Message::Changed).await;
+    dispatch(&mut app, Message::Selected(Err("Selection failed".into()))).await;
+    assert!(h.get(&id).unwrap().snapshot().needs_attention);
+    stored_session(&mut app, path).await;
+    assert!(h.store.load_session(&id).unwrap().needs_attention);
+    dispatch(&mut app, Message::Select(id.clone())).await;
+    assert!(!app.current().unwrap().needs_attention);
+    assert!(!h.store.load_session(&id).unwrap().needs_attention);
+    assert_eq!(status(&app), SessionStatus::Idle);
+}

@@ -3,7 +3,7 @@ let
   version = "0.30.13";
 in
 pkgs.applyPatches {
-  name = "orbit-winit-${version}-patched";
+  name = "radar-winit-${version}-patched";
   src = pkgs.fetchurl {
     name = "winit-${version}.tar.gz";
     url = "https://static.crates.io/crates/winit/winit-${version}.crate";

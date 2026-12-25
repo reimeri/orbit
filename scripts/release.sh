@@ -24,7 +24,7 @@ git diff HEAD -- Cargo.toml Cargo.lock
 nix develop --command just verify
 
 git commit --only -m "Bump version to $version" -- Cargo.toml Cargo.lock
-git tag -a "$tag" -m "Orbit $version"
+git tag -a "$tag" -m "Radar $version"
 if ! git push --atomic origin refs/heads/master "refs/tags/$tag"; then
     echo "Release commit and tag kept locally. Resolve the push error, then retry:" >&2
     echo "  git push --atomic origin refs/heads/master refs/tags/$tag" >&2

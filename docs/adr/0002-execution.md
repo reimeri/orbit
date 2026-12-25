@@ -8,7 +8,7 @@ when a socket closes is safe.
 ## Where a retry is safe
 
 Before generation starts, a failed [Responses continuation](../responses-websocket.md)
-can fall back to full input. Once generation starts, Orbit reconciles the
+can fall back to full input. Once generation starts, Radar reconciles the
 completed items with local history. Parseable argument text alone does not
 authorize a tool call. Completed calls run in order, with the call saved
 before execution and the outcome saved before advancing. A disconnect

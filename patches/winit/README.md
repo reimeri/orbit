@@ -12,13 +12,13 @@ for the corresponding iced patches.
 
 [`wayland-image-input.patch`](wayland-image-input.patch) adds support for
 Wayland file transfers. Upstream 0.30 has no Wayland `wl_data_device` destination; iced's clipboard API
-only exposes text. Orbit's local patch registers an ordinary data device per seat,
+only exposes text. Radar's local patch registers an ordinary data device per seat,
 negotiates Copy for local `text/uri-list` drops, and emits the existing
 `WindowEvent::DroppedFile`. `platform::wayland::clipboard_offer` snapshots the selection identity on the input
-seat and its original MIME names. Orbit requests one representation at
+seat and its original MIME names. Radar requests one representation at
 keypress. Only if a URI list is empty or nonlocal does it open a fallback pipe
 on that same offer. Expired offers fail with a request to copy and paste again;
-Orbit does not read a replacement selection. Notes selects only images or UTF-8 text. Recognized raw
+Radar does not read a replacement selection. Notes selects only images or UTF-8 text. Recognized raw
 file formats stream to disk; image, text and URI-list reads are bounded. No X11, helper executable or clipboard-manager protocol is involved.
 
 On Hyprland only the first data device on a connection receives the selection.
@@ -29,7 +29,7 @@ text reads wait on the UI thread, with a one-second deadline.
 For a copy, `copy_clipboard_file` sets the selection during the button action,
 using the seat's input serial and an open file. It does not first read the image
 or round-trip through the storage worker. Requests from paste targets stream the
-original bytes off the event loop, even after Orbit loses focus or unlinks the
+original bytes off the event loop, even after Radar loses focus or unlinks the
 note image. Nonblocking writes have a ten-second deadline.
 
 URI reads run through calloop with a ten-second timeout and a 1 MiB limit.
@@ -58,7 +58,7 @@ imports; app tests exercise this API without including private winit sources. A 
    files, registry metadata and the upstream lockfile. Check the complete
    series against a fresh copy of the release.
 3. When upgrading, update `version` and `hash` in `default.nix`, the exact app
-   dependency in `crates/orbit-app/Cargo.toml`, and the root lockfile as needed.
+   dependency in `crates/radar-app/Cargo.toml`, and the root lockfile as needed.
    Never use a floating branch or relax the checksum to make a build pass.
 4. Run `nix develop --command just verify`, `nix flake check`, and
    `nix develop --command just smoke-gpu` on a Wayland desktop. Confirm

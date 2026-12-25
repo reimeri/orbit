@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
 appdir=$(dirname "$(readlink -f "$0")")
-export ORBIT_BROWSER_HOST="$appdir/usr/lib/orbit/browser/orbit-browser"
-export ORBIT_DICTIONARY_DIR="$appdir/usr/share/orbit/dictionaries"
-exec "$appdir/usr/bin/orbit" "$@"
+export RADAR_BROWSER_HOST="$appdir/usr/lib/radar/browser/radar-browser"
+export RADAR_DICTIONARY_DIR="$appdir/usr/share/radar/dictionaries"
+exec "$appdir/usr/bin/radar" "$@"

@@ -7,7 +7,7 @@ inputs.
 
 ## Suggestions and submissions
 
-Orbit resolves explicit [file tags](../file-tags.md) independently of the
+Radar resolves explicit [file tags](../file-tags.md) independently of the
 index. Checking just the ranked suggestions can miss an exact match.
 Watching just the indexed files can miss the first file added to an empty
 directory, a replaced directory or an external Git ignore rule change.
@@ -23,16 +23,16 @@ to the user's workspace or an image pasted into project notes.
 
 ## Git status and worktrees
 
-[Changes](../../crates/orbit-app/src/git.rs) uses Git's membership and diff
+[Changes](../../crates/radar-app/src/git.rs) uses Git's membership and diff
 rules. A staged deletion and its untracked replacement can both contribute
 to the totals. Repeated unstaged edits can share the same raw diff IDs, and
 attributes or external filters can change the reported line count. Those
 are reasons to invalidate or bypass cached counts, not reasons to treat a
 failed scan as a clean repository.
 
-[Worktree management](../../crates/orbit-app/src/worktrees.rs) has higher
+[Worktree management](../../crates/radar-app/src/worktrees.rs) has higher
 stakes than display. Status may hide ignored or index-flagged files, and a
-failed checkout can leave real files behind. Orbit checks for hidden work
+failed checkout can leave real files behind. Radar checks for hidden work
 before removal and doesn't adopt an existing directory or recursively undo a
 partial checkout. A checkout failure after branch creation isn't necessarily
 a name collision.

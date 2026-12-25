@@ -1,6 +1,6 @@
 # Desktop notifications
 
-Orbit sends native Linux desktop notifications for **main conversations**:
+Radar sends native Linux desktop notifications for **main conversations**:
 
 - **Answer needed** when a questionnaire reaches the front of its queue.
   Answering or dismissing it withdraws its alert; stopping the turn leaves it pending.
@@ -16,40 +16,40 @@ code-mode `notify()` output, historical transcript loading and startup recovery
 are not desktop-notification events. Completion describes the main agent turn;
 independently launched background commands are not a separate notification source.
 
-Notifications are suppressed **only when Orbit has keyboard focus and that exact
-conversation is selected**. Other conversations notify even while Orbit is focused;
+Notifications are suppressed **only when Radar has keyboard focus and that exact
+conversation is selected**. Other conversations notify even while Radar is focused;
 all conversations can notify while it is unfocused. Suppressed events are not
 replayed when focus changes. Viewing a child is not viewing its parent.
 
 The summary contains the session title; the body contains only the generic reason
 above. No question, response, tool output, filesystem path or error detail is
 copied into the notification body. Desktop Do Not Disturb, expiration, history and
-sound policy remain under the notification server's control. Orbit adds no settings,
+sound policy remain under the notification server's control. Radar adds no settings,
 notification history or notification controls to its GUI.
 
 Clicking a notification selects its conversation, preserving drafts through the
 normal serialized navigation path. When the server sends an
 [`ActivationToken`](https://specifications.freedesktop.org/notification/latest/protocol.html)
-before the matching `ActionInvoked` signal, Orbit submits it to the compositor for its existing Wayland
+before the matching `ActionInvoked` signal, Radar submits it to the compositor for its existing Wayland
 surface. **The compositor decides whether to raise or focus the window.** If
-there is no token or `xdg_activation_v1` is unavailable, Orbit requests
+there is no token or `xdg_activation_v1` is unavailable, Radar requests
 informational attention instead. It does not force focus or open another window.
 Deleted, answered, stopped and superseded notifications cannot navigate to stale
 work. Desktops without notification action support still display the notification.
 
 ## Lifecycle and delivery
 
-Orbit uses `org.freedesktop.Notifications` on the session bus. Each
+Radar uses `org.freedesktop.Notifications` on the session bus. Each
 conversation has at most one current notification. A new reason replaces
-the previous one. Orbit withdraws notifications for resolved questions,
+the previous one. Radar withdraws notifications for resolved questions,
 resumed or deleted sessions and conversations brought into focus, where
 the desktop supports withdrawal.
 
-If delivery fails, Orbit reports the problem and retries still-actionable
+If delivery fails, Radar reports the problem and retries still-actionable
 events without stopping the agent. Check the desktop notification service
-and session bus; there's no need to restart Orbit. Dismissed, expired or
+and session bus; there's no need to restart Radar. Dismissed, expired or
 successfully delivered notifications aren't replayed on reconnection.
-Orbit doesn't replay desktop alerts on restart. Sidebar attention is separate.
+Radar doesn't replay desktop alerts on restart. Sidebar attention is separate.
 
 ### Native window activation
 
@@ -83,7 +83,7 @@ opening or focusing a child does not check its parent. New work also clears it.
 Stop, errors, pending questions and turns waiting on children do not create
 completion circles.
 
-Orbit saves this indicator with the session, independently of desktop
+Radar saves this indicator with the session, independently of desktop
 delivery, dismissal and Do Not Disturb. It can survive a restart, but a
 crash before the next save can lose the latest change.
 
@@ -92,8 +92,8 @@ crash before the next save can lose the latest change.
 Run inside `nix develop`:
 
 ```sh
-cargo test --locked -p orbit-core agent::notifications
-cargo test --locked -p orbit-core agent::subagents
+cargo test --locked -p radar-core agent::notifications
+cargo test --locked -p radar-core agent::subagents
 just test notifications
 ```
 
@@ -106,7 +106,7 @@ it is **not** an installed runtime dependency or an app-launched service.
 
 To check desktop integration, use isolated state. Finish a turn outside the
 focused session, focus another application, then click **Open conversation**:
-Orbit should select the right session without losing its draft and, where the
+Radar should select the right session without losing its draft and, where the
 compositor permits activation, bring its existing window forward. To distinguish
 activation from an attention request, run the isolated instance with
 `WAYLAND_DEBUG=client` and look for `xdg_activation_v1.activate` carrying the

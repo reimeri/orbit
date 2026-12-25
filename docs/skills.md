@@ -5,7 +5,7 @@ a skill's Markdown instructions are not automatically included in every chat.
 
 ## Where to put a skill
 
-Create `<root>/<skill-folder>/SKILL.md`. Orbit looks in these roots:
+Create `<root>/<skill-folder>/SKILL.md`. Radar looks in these roots:
 
 - **Repo:** `.agents/skills/` in the selected project folder and each ancestor
   up to and including its nearest Git root. Outside Git, only the selected
@@ -28,7 +28,7 @@ Read the proposed migration and check whether existing rows remain valid.
 Use lowercase letters, digits and hyphens for the name. Names can repeat: the
 picker shows a person icon for personal skills or a folder icon for repo skills,
 followed by the identifier and description. Hover over the icon to see the scope.
-Symlinked skill folders are supported. Orbit reads local skills; it does not
+Symlinked skill folders are supported. Radar reads local skills; it does not
 install packages, register new tools or execute anything during discovery.
 
 ## How to use a skill
@@ -40,7 +40,7 @@ install packages, register new tools or execute anything during discovery.
   `agents/openai.yaml` keeps it out of that catalog without hiding it from the picker.
 - **Explicit:** type or paste an identifier at the start of a word, or use the
   `$` picker (click or Up/Down and Tab/Enter; Escape dismisses it).
-  **Color means Orbit recognizes the skill.** Unknown or ambiguous identifiers
+  **Color means Radar recognizes the skill.** Unknown or ambiguous identifiers
   stay uncolored and are sent as ordinary text. Escaped dollars, code examples
   and Markdown links also stay literal.
 
@@ -58,7 +58,7 @@ always use a longer unambiguous identifier, even after a duplicate disappears.
 Use the same quotes and escapes as for `@` file tags: `$"My Workflow/review"`.
 
 The composer, copied text, saved drafts and chat keep the identifier you wrote.
-Orbit rediscovers skills when the picker opens or refreshes and when you send
+Radar rediscovers skills when the picker opens or refreshes and when you send
 (including steering or sending a fork draft). For each resolved skill the
 agent receives a full Markdown link and the file's contents as user context,
 not developer instructions. Retrying an accepted submission uses the captured
@@ -66,4 +66,4 @@ instructions even if the file changes. Catalog changes are appended to the
 conversation rather than editing earlier messages.
 
 Skills do not grant permissions or change a subagent's role. Only use skills
-you trust: Orbit's existing shell tools run with your user privileges.
+you trust: Radar's existing shell tools run with your user privileges.

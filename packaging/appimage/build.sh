@@ -6,7 +6,7 @@ inputs=$(realpath "${1:?Usage: build.sh APPIMAGE_INPUTS OUTPUT_DIR}")
 out=$(realpath -m "${2:?Specify an output directory}")
 manifest="$inputs/source/Cargo.toml"
 version=$(cargo metadata --format-version 1 --locked --no-deps --manifest-path "$manifest" |
-    jq -er '.packages[] | select(.name == "orbit") | .version')
+    jq -er '.packages[] | select(.name == "radar") | .version')
 if [[ -n ${GITHUB_REF_NAME:-} && "$GITHUB_REF_NAME" != "v$version" ]]; then
     echo "Tag $GITHUB_REF_NAME does not match Cargo version v$version." >&2
     exit 1
@@ -14,45 +14,45 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 app="$work/AppDir"
-host="$app/usr/lib/orbit/browser"
+host="$app/usr/lib/radar/browser"
 cef="$work/cef"
-mkdir -p "$host" "$cef" "$app/usr/bin" "$app/usr/share/orbit" "$out"
+mkdir -p "$host" "$cef" "$app/usr/bin" "$app/usr/share/radar" "$out"
 
-cargo build --locked --release -p orbit --manifest-path "$manifest" \
+cargo build --locked --release -p radar --manifest-path "$manifest" \
     --target-dir "${CARGO_TARGET_DIR:-target/appimage}"
-install -s "${CARGO_TARGET_DIR:-target/appimage}/release/orbit" "$app/usr/bin/orbit"
+install -s "${CARGO_TARGET_DIR:-target/appimage}/release/radar" "$app/usr/bin/radar"
 
 tar -xf "$inputs/cef.tar.bz2" -C "$cef" --strip-components=1
 cmake -G Ninja -S "$cef" -B "$work/wrapper" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$work/wrapper" --target libcef_dll_wrapper
 "${CXX:-c++}" -std=c++20 -O2 -I"$cef" browser/host.cc \
     "$work/wrapper/libcef_dll_wrapper/libcef_dll_wrapper.a" -L"$cef/Release" \
-    -Wl,-rpath,\$ORIGIN -lcef -lpng -pthread -ldl -o "$host/orbit-browser"
+    -Wl,-rpath,\$ORIGIN -lcef -lpng -pthread -ldl -o "$host/radar-browser"
 cp -a "$cef/Release/." "$host/"
-strip --strip-unneeded "$host/orbit-browser" "$host/chrome-sandbox" "$host/"*.so "$host/"*.so.*
+strip --strip-unneeded "$host/radar-browser" "$host/chrome-sandbox" "$host/"*.so "$host/"*.so.*
 install -m644 -t "$host" "$cef/Resources/"*.pak "$cef/Resources/icudtl.dat"
 install -Dm644 -t "$host/locales" "$cef/Resources/locales/en-US.pak"
-install -Dm644 -t "$app/usr/share/licenses/orbit/cef" "$cef/LICENSE.txt" "$cef/CREDITS.html"
-cp -r docs/licenses/. "$app/usr/share/licenses/orbit/"
-install -m644 packaging/appimage/runtime-LICENSE.txt "$app/usr/share/licenses/orbit/AppImage-runtime.txt"
-install -Dm644 -t "$app/usr/share/orbit/dictionaries" "$inputs/dictionaries/"*
-install -Dm644 "$inputs/orbit.desktop" "$app/usr/share/applications/orbit.desktop"
-echo "X-AppImage-Version=$version" >> "$app/usr/share/applications/orbit.desktop"
-install -Dm644 "$inputs/orbit.png" "$app/usr/share/pixmaps/orbit.png"
-ln -s usr/share/applications/orbit.desktop "$app/orbit.desktop"
-ln -s usr/share/pixmaps/orbit.png "$app/orbit.png"
-ln -s orbit.png "$app/.DirIcon"
-install -Dm644 packaging/appimage/orbit-browser.apparmor "$app/usr/share/orbit/apparmor/orbit-browser"
+install -Dm644 -t "$app/usr/share/licenses/radar/cef" "$cef/LICENSE.txt" "$cef/CREDITS.html"
+cp -r docs/licenses/. "$app/usr/share/licenses/radar/"
+install -m644 packaging/appimage/runtime-LICENSE.txt "$app/usr/share/licenses/radar/AppImage-runtime.txt"
+install -Dm644 -t "$app/usr/share/radar/dictionaries" "$inputs/dictionaries/"*
+install -Dm644 "$inputs/radar.desktop" "$app/usr/share/applications/radar.desktop"
+echo "X-AppImage-Version=$version" >> "$app/usr/share/applications/radar.desktop"
+install -Dm644 "$inputs/radar.png" "$app/usr/share/pixmaps/radar.png"
+ln -s usr/share/applications/radar.desktop "$app/radar.desktop"
+ln -s usr/share/pixmaps/radar.png "$app/radar.png"
+ln -s radar.png "$app/.DirIcon"
+install -Dm644 packaging/appimage/radar-browser.apparmor "$app/usr/share/radar/apparmor/radar-browser"
 install packaging/appimage/AppRun "$app/AppRun"
 
 chmod -R go-w "$app"
 
 mksquashfs "$app" "$work/payload" -noappend -all-root -comp zstd -no-progress
-name="Orbit-$version-x86_64.AppImage"
+name="Radar-$version-x86_64.AppImage"
 cd "$out"
 cat "$inputs/runtime" "$work/payload" > "$name"
-repo=${GITHUB_REPOSITORY:-reimeri/orbit}
-update_info="gh-releases-zsync|${repo%/*}|${repo#*/}|latest|Orbit-*-x86_64.AppImage.zsync"
+repo=${GITHUB_REPOSITORY:-reimeri/radar}
+update_info="gh-releases-zsync|${repo%/*}|${repo#*/}|latest|Radar-*-x86_64.AppImage.zsync"
 read -r size offset < <(LC_ALL=C objdump -h -j .upd_info "$inputs/runtime" | awk '$2 == ".upd_info" { print $3, $6 }')
 if (( ${#update_info} >= 16#$size )); then
     echo "Update information does not fit the AppImage runtime." >&2

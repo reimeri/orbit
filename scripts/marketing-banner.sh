@@ -4,8 +4,8 @@ if (( $# > 2 )); then
     echo "Usage: $0 [SCREENSHOT.png [BANNER.png]]" >&2
     exit 2
 fi
-shot=${1:-target/orbit-marketing.png}
-output=${2:-assets/marketing/orbit-banner.png}
+shot=${1:-target/radar-marketing.png}
+output=${2:-assets/marketing/radar-banner.png}
 art=assets/marketing
 
 if [[ ! -f "$shot" ]]; then
@@ -14,9 +14,14 @@ if [[ ! -f "$shot" ]]; then
 fi
 
 round_window='roundrectangle 0,0 %[fx:w-1],%[fx:h-1] 18,18'
+rsvg-convert -w 112 assets/icon/radar.svg |
 magick -respect-parentheses "$art/marketing-bg.png" \
     -resize '1672x1041^' -gravity center -extent 1672x1041 +repage \
-    \( "$art/title.png" -resize 420x150 \) -gravity north -geometry +0+48 -composite +geometry \
+    -modulate 75,124,168 -fill black -colorize 22 \
+    \( png:- -background none -gravity center \
+       \( -fill white -font DejaVu-Sans-Bold -pointsize 96 -kerning -5 label:Radar -trim +repage \
+          -gravity west -splice 24x0 \) +append \) \
+    -gravity north -geometry +0+52 -composite +geometry \
     \( "$shot" -resize 1228x768 +repage \
        \( +clone -alpha off -fill black -colorize 100 -fill white -draw "$round_window" \) \
        -alpha off -compose CopyOpacity -composite -compose Over \

@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="radar-corners">
+      <path d="M360 0 H664 C815 0 884 0 954 70 S1024 209 1024 360
+               V664 C1024 815 1024 884 954 954 S815 1024 664 1024
+               H360 C209 1024 140 1024 70 954 S0 815 0 664
+               V360 C0 209 0 140 70 70 S209 0 360 0Z"/>
+    </clipPath>
+    <linearGradient id="radar-sky" x1=".85" y1="0" x2=".28" y2="1">
+      <stop stop-color="#ff3817"/>
+      <stop offset=".47" stop-color="#f01b20"/>
+      <stop offset="1" stop-color="#7f0131"/>
+    </linearGradient>
+    <radialGradient id="radar-light" cx=".62" cy=".29" r=".47">
+      <stop stop-color="#ff8621"/>
+      <stop offset=".53" stop-color="#ff8021" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#ff2822" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="radar-outer" x1=".22" y1="1" x2=".87" y2="0">
+      <stop stop-color="#ff5252" stop-opacity="0"/>
+      <stop offset=".26" stop-color="#ff6132"/>
+      <stop offset=".6" stop-color="#ffb342"/>
+      <stop offset="1" stop-color="#fffdd5"/>
+    </linearGradient>
+    <linearGradient id="radar-middle" x1=".18" y1="1" x2=".94" y2="0">
+      <stop stop-color="#f6254c" stop-opacity="0"/>
+      <stop offset=".33" stop-color="#ff2935"/>
+      <stop offset=".68" stop-color="#ff791b"/>
+      <stop offset="1" stop-color="#ffdc4c"/>
+    </linearGradient>
+    <linearGradient id="radar-inner" x1="0" y1="1" x2="1" y2=".16">
+      <stop stop-color="#cb0041" stop-opacity="0"/>
+      <stop offset=".32" stop-color="#c4002a"/>
+      <stop offset=".74" stop-color="#fa2925"/>
+      <stop offset="1" stop-color="#ffb02e"/>
+    </linearGradient>
+    <linearGradient id="radar-beam" x1=".57" y1="0" x2="1" y2="0">
+      <stop stop-color="#ffde47" stop-opacity="0"/>
+      <stop offset=".85" stop-color="#fff382" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#fffbd7"/>
+    </linearGradient>
+    <linearGradient id="radar-falloff" x2="0" y2="1">
+      <stop offset=".66" stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="radar-tail">
+      <path d="M-800-800H0V0H-800Z" fill="url(#radar-falloff)"/>
+    </mask>
+  </defs>
+  <g clip-path="url(#radar-corners)">
+    <rect width="1024" height="1024" fill="url(#radar-sky)"/>
+    <rect width="1024" height="1024" fill="url(#radar-light)"/>
+    <g transform="translate(896 896)" mask="url(#radar-tail)">
+      <path d="M0 0H-800A800 800 0 0 1 0-800Z" fill="url(#radar-outer)"/>
+      <path d="M0 0H-568A568 568 0 0 1 0-568Z" fill="url(#radar-middle)"/>
+      <path d="M0 0H-342A342 342 0 0 1 0-342Z" fill="url(#radar-inner)"/>
+      <path d="M0 0H-800A800 800 0 0 1 0-800Z" fill="url(#radar-beam)"/>
+    </g>
+  </g>
+</svg>

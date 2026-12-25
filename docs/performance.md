@@ -1,14 +1,14 @@
 # Performance diagnostics
 
 Start with the operation that feels slow. Sending a prompt, loading a session
-and drawing its first frame exercise different parts of Orbit. The traces
+and drawing its first frame exercise different parts of Radar. The traces
 below report local phases on stderr without including paths, message text or
 session IDs. They don't measure time to the first model response.
 
 ## Sending a message
 
-Launch `ORBIT_TRACE_SEND=1 orbit` from a terminal. In a development checkout
-use `ORBIT_TRACE_SEND=1 just run` inside `nix develop`. Each submission prints
+Launch `RADAR_TRACE_SEND=1 radar` from a terminal. In a development checkout
+use `RADAR_TRACE_SEND=1 just run` inside `nix develop`. Each submission prints
 a timing breakdown when the worker returns, including on failure.
 
 - **No trace:** the send may not have reached the worker. Check pending
@@ -21,12 +21,12 @@ a timing breakdown when the worker returns, including on failure.
   skills. On an existing session, checkpoint preparation is separate from
   capturing the new submission.
 - **Database mutex, transaction body or commit:** these are different waits.
-  Orbit serializes writers, but contention with an external SQLite writer
+  Radar serializes writers, but contention with an external SQLite writer
   can appear in the transaction body, not the Rust mutex.
 
 ## Switching sessions
 
-Use `ORBIT_TRACE_SESSION_SWITCH=1 orbit` (or set the variable on `just run`).
+Use `RADAR_TRACE_SESSION_SWITCH=1 radar` (or set the variable on `just run`).
 Compare the storage queue, draft saves, session load, model reconciliation
 and UI update. The UI time excludes layout, drawing and presentation.
 
@@ -71,17 +71,17 @@ Run these from the repository root inside [`nix develop`](development.md#environ
 when measuring performance, not as part of routine verification:
 
 ```sh
-cargo run --locked --release -p orbit-core --example performance
-cargo run --locked --release -p orbit-core --example runtime_performance
+cargo run --locked --release -p radar-core --example performance
+cargo run --locked --release -p radar-core --example runtime_performance
 ```
 
-- [`performance`](../crates/orbit-core/examples/performance.rs) measures
+- [`performance`](../crates/radar-core/examples/performance.rs) measures
   snapshots, incremental saves, summary and transcript loads, child status
   lookups, viewport indexing and a waiting JS timer. It uses a synthetic
   library with 10,000 main sessions, a 20,000-entry conversation and 50,000
   child assignments. The deep-copy and full-JSON comparisons run on the
-  same fixture; they are not timings of an older Orbit binary.
-- [`runtime_performance`](../crates/orbit-core/examples/runtime_performance.rs)
+  same fixture; they are not timings of an older Radar binary.
+- [`runtime_performance`](../crates/radar-core/examples/runtime_performance.rs)
   reports samples for a local JS cell, a cell with a shell command, JPEG
   import and request serialization. It does not time an upload or service.
 
@@ -90,8 +90,8 @@ storage example in the standard target directory, then run the
 [launch probe](../scripts/benchmark-launch.py):
 
 ```sh
-cargo build --locked --release -p orbit
-cargo build --locked --release -p orbit-core --example performance
+cargo build --locked --release -p radar
+cargo build --locked --release -p radar-core --example performance
 python3 scripts/benchmark-launch.py
 ```
 

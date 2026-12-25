@@ -1,6 +1,6 @@
 { pkgs }:
 pkgs.applyPatches {
-  name = "orbit-iced-runtime-0.14.0-patched";
+  name = "radar-iced-runtime-0.14.0-patched";
   src = pkgs.fetchurl {
     name = "iced_runtime-0.14.0.tar.gz";
     url = "https://static.crates.io/crates/iced_runtime/iced_runtime-0.14.0.crate";

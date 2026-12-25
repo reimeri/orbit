@@ -826,7 +826,7 @@ int main(int argc, char **argv) {
     return 2;
   CefSettings settings;
   settings.windowless_rendering_enabled = true;
-  const char *root = getenv("ORBIT_BROWSER_ROOT");
+  const char *root = getenv("RADAR_BROWSER_ROOT");
   if (!root)
     return 2;
   CefString(&settings.root_cache_path) = root;
@@ -836,7 +836,7 @@ int main(int argc, char **argv) {
     for (std::string s; std::getline(std::cin, s);) {
       auto message = Json::parse(s, nullptr, false);
       if (!message.is_object()) {
-        std::cerr << "Ignoring invalid Orbit browser command\n";
+        std::cerr << "Ignoring invalid Radar browser command\n";
         continue;
       }
       if (message.contains("op") && message["op"] == "quit")

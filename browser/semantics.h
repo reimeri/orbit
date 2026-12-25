@@ -508,7 +508,7 @@ class Semantics final : public CefDevToolsMessageObserver {
          [this, t, backend, epoch](const Json &page) {
            call(t, "Page.createIsolatedWorld",
                 {{"frameId", page.at("frameTree").at("frame").at("id")},
-                 {"worldName", "Orbit browser controls"}},
+                 {"worldName", "Radar browser controls"}},
                 [this, t, backend, epoch](const Json &world) {
                   int world_id = world.at("executionContextId").get<int>();
                   if (epoch == world_epoch)

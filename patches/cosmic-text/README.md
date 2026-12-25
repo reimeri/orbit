@@ -90,7 +90,7 @@ drawn caret. The questionnaire typing regression covers this case.
 
 ## Cold monospace fallback
 
-Orbit builds cosmic-text without the optional monospace coverage index. In this
+Radar builds cosmic-text without the optional monospace coverage index. In this
 configuration every candidate has the same reported coverage. Upstream still
 opens every candidate font to compute that score, constructing unused shapers
 on the first inline code span. `lazy-monospace.patch` ranks the face IDs without

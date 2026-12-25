@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/orbit-app", "crates/orbit-core"]
-default-members = ["crates/orbit-app"]
+members = ["crates/radar-app", "crates/radar-core"]
+default-members = ["crates/radar-app"]
 exclude = [".build-deps/cryoglyph", ".build-deps/pulldown-cmark", ".build-deps/cosmic-text", ".build-deps/winit", ".build-deps/iced-widget", ".build-deps/iced-winit", ".build-deps/iced-runtime", ".build-deps/iced-graphics", ".build-deps/iced-wgpu", ".build-deps/rquickjs-sys", ".build-deps/rquickjs-core"]
 resolver = "3"
 

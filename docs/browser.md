@@ -19,25 +19,25 @@ the same tab. In a web form, the menu shows editing commands available for
 that field. Menu actions and keyboard shortcuts exchange plain text with the
 desktop. Sites that handle right-click themselves can show their own menu.
 
-Orbit starts the sandboxed CEF helper on first use, not on startup. The user
+Radar starts the sandboxed CEF helper on first use, not on startup. The user
 and the main agent drive **the same tab**. Switching panels or sessions hides
 the page and stops its off-screen painting; it does not reload the document.
 **⋯ → Close tab** discards the page. Pages are not restored after quitting
-Orbit. Background tabs still consume memory and can run site JavaScript.
+Radar. Background tabs still consume memory and can run site JavaScript.
 
 - **Project login** shares cookies and site storage between sessions of the
   same project, including its Git worktrees. Persistent cookies survive an
-  Orbit restart subject to the site's expiry rules. This isn't a password
-  manager, and Orbit doesn't import a desktop browser profile.
+  Radar restart subject to the site's expiry rules. This isn't a password
+  manager, and Radar doesn't import a desktop browser profile.
 - To test a separate account, choose **⋯ → Login: project… → Use isolated login**. This replaces the current page with a blank
   in-memory browser context. Its site data disappears when the tab closes.
   The session remembers the isolation choice.
 - The agent has control by default. **Agent drives → Take control** blocks its browser input
   and screenshots, including pending captures. Already dispatched actions
   cannot be undone. Only **You drive → Hand to agent** grants access again; the choice
-  survives closing the tab and restarting Orbit. For sign-in, take control
+  survives closing the tab and restarting Radar. For sign-in, take control
   and type credentials directly into the page, not into chat or a tool call.
-- Browser ownership applies to Orbit's browser tool. It does not sandbox the
+- Browser ownership applies to Radar's browser tool. It does not sandbox the
   agent's existing shell or restrict other programs running as the same user.
 
 Each session has one viewport. New-window links reuse that
@@ -113,7 +113,7 @@ await tools.browser({ action: "viewport", mode: "fit" });
 ### Evaluate page JavaScript
 
 Use `evaluate` to debug the live document from code mode. The expression
-runs once in the main frame's **page world**, not in Orbit's JavaScript cell.
+runs once in the main frame's **page world**, not in Radar's JavaScript cell.
 It can read application globals and the DOM, with the page's usual origin
 permissions. For example, to diagnose horizontal overflow:
 
@@ -130,12 +130,12 @@ Return a native JavaScript promise for asynchronous work. For multiple
 statements, use an IIFE
 such as `(async () => { await document.fonts.ready; return document.title; })()`.
 Thrown exceptions and rejected promises are tool errors. The timeout defaults
-to 5 seconds; set `timeout_ms` from 1 to 60,000. Orbit never automatically
+to 5 seconds; set `timeout_ms` from 1 to 60,000. Radar never automatically
 replays an evaluation or reloads the page on failure.
 
 - **Results are data, not handles.** Return strings, finite JSON numbers,
   booleans, null, dense arrays, or plain data objects. Return the properties
-  you need from a DOM node, not the node itself. Orbit reads own data
+  you need from a DOM node, not the node itself. Radar reads own data
   properties, not page-defined getters or `toJSON`. Shared data is copied by
   value. Accessors, cycles, functions and other unsupported types produce
   a diagnostic rather than a live handle.
@@ -144,7 +144,7 @@ replays an evaluation or reloads the page on failure.
   Explicit `null` remains `value: null`. As in JSON serialization, undefined
   array elements become null and undefined object properties are omitted.
 - Small results are in `value`. Larger results return `result_file` and
-  `bytes` for the complete JSON in a private file. If Orbit cannot save
+  `bytes` for the complete JSON in a private file. If Radar cannot save
   the result, it can return `warning` and the complete text in `value_json`.
   Page console output is not captured.
 - Not every object can be serialized. A deeply nested or very large object
@@ -164,9 +164,9 @@ replays an evaluation or reloads the page on failure.
 
 Both the Nix package and the AppImage ship CEF with its API-matched helper.
 When developing, re-enter `nix develop` for a new helper after changing `browser/`. Persistent
-profiles live under `$XDG_CONFIG_HOME/orbit/browser/` (or
-`~/.config/orbit/browser/`). Removing projects from the sidebar does not erase
-shared site data. To clear **all** project sign-ins, quit Orbit and move that
+profiles live under `$XDG_CONFIG_HOME/radar/browser/` (or
+`~/.config/radar/browser/`). Removing projects from the sidebar does not erase
+shared site data. To clear **all** project sign-ins, quit Radar and move that
 browser directory aside. This does not remove conversations or saved tool
 screenshots.
 
@@ -184,17 +184,17 @@ form at a fixed, root-owned path and load the included AppArmor profile. For a
 first install, from a directory containing only the verified AppImage:
 
 ```sh
-chmod +x Orbit-*-x86_64.AppImage
-./Orbit-*-x86_64.AppImage --appimage-extract
-sudo cp -RT squashfs-root /opt/orbit
-sudo chmod -R go-w /opt/orbit
-sudo install -m644 /opt/orbit/usr/share/orbit/apparmor/orbit-browser /etc/apparmor.d/orbit-browser
-sudo apparmor_parser -r /etc/apparmor.d/orbit-browser
-/opt/orbit/AppRun
+chmod +x Radar-*-x86_64.AppImage
+./Radar-*-x86_64.AppImage --appimage-extract
+sudo cp -RT squashfs-root /opt/radar
+sudo chmod -R go-w /opt/radar
+sudo install -m644 /opt/radar/usr/share/radar/apparmor/radar-browser /etc/apparmor.d/radar-browser
+sudo apparmor_parser -r /etc/apparmor.d/radar-browser
+/opt/radar/AppRun
 ```
 
-Launch Orbit as your normal user, **not** with sudo. The profile grants
+Launch Radar as your normal user, **not** with sudo. The profile grants
 user namespaces only to the installed browser helper;
 it deliberately does not match executables in writable directories or changing
-AppImage mount paths. For updates, quit Orbit and replace the installed tree
+AppImage mount paths. For updates, quit Radar and replace the installed tree
 with a fresh, verified extraction rather than overlaying old Chromium files.

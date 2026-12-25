@@ -47,8 +47,8 @@ jobs:
       - name: Build the browser integration test driver
         run: |
           cargo test --locked --release --manifest-path result-inputs/source/Cargo.toml \
-            -p orbit-core --lib --no-run --message-format json |
-            jq -r 'select(.reason == "compiler-artifact" and .target.name == "orbit_core" and .executable != null) | .executable' > driver-path
+            -p radar-core --lib --no-run --message-format json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "radar_core" and .executable != null) | .executable' > driver-path
           cp "$(cat driver-path)" dist/browser-tests
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -73,34 +73,34 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y weston mesa-vulkan-drivers libvulkan1 fonts-dejavu-core libgtk-3-0t64 libnss3 libasound2t64 libcups2t64 apparmor dbus-daemon zsync
           cd dist
-          image="Orbit-${GITHUB_REF_NAME#v}-x86_64.AppImage"
+          image="Radar-${GITHUB_REF_NAME#v}-x86_64.AppImage"
           sha256sum -c "$image.sha256"
           chmod +x "$image" browser-tests
           repo=$GITHUB_REPOSITORY
-          expected="gh-releases-zsync|${repo%/*}|${repo#*/}|latest|Orbit-*-x86_64.AppImage.zsync"
+          expected="gh-releases-zsync|${repo%/*}|${repo#*/}|latest|Radar-*-x86_64.AppImage.zsync"
           test "$("./$image" --appimage-updateinformation)" = "$expected"
           grep -aFxq "URL: https://github.com/$repo/releases/download/$GITHUB_REF_NAME/$image" "$image.zsync"
           zsync -q -i "$image" -o "$RUNNER_TEMP/reconstructed.AppImage" "$image.zsync"
           cmp "$image" "$RUNNER_TEMP/reconstructed.AppImage"
           # Use the ICD manifest installed by this release of Mesa.
-          ORBIT_TEST_VULKAN_ICD=$(dpkg -L mesa-vulkan-drivers | grep -E '/icd.d/lvp_icd[^/]*\.json$')
-          export ORBIT_TEST_VULKAN_ICD
+          RADAR_TEST_VULKAN_ICD=$(dpkg -L mesa-vulkan-drivers | grep -E '/icd.d/lvp_icd[^/]*\.json$')
+          export RADAR_TEST_VULKAN_ICD
           APPIMAGE_EXTRACT_AND_RUN=1 ../scripts/smoke-wayland.sh "./$image"
           "./$image" --appimage-extract >/dev/null
-          grep -Fxq "X-AppImage-Version=${GITHUB_REF_NAME#v}" squashfs-root/orbit.desktop
-          browser=squashfs-root/usr/lib/orbit/browser
+          grep -Fxq "X-AppImage-Version=${GITHUB_REF_NAME#v}" squashfs-root/radar.desktop
+          browser=squashfs-root/usr/lib/radar/browser
           test "$(ls -A "$browser/locales")" = en-US.pak
           readelf -SW "$browser/libcef.so" > cef-sections.txt
           if grep -E '\.(debug_[^ ]*|symtab) ' cef-sections.txt; then
             echo "libcef.so still contains debug or static symbol sections" >&2
             exit 1
           fi
-          sudo cp -RT squashfs-root /opt/orbit
-          sudo chmod -R go-w /opt/orbit
+          sudo cp -RT squashfs-root /opt/radar
+          sudo chmod -R go-w /opt/radar
           if [[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
-            sudo apparmor_parser -r /opt/orbit/usr/share/orbit/apparmor/orbit-browser
+            sudo apparmor_parser -r /opt/radar/usr/share/radar/apparmor/radar-browser
           fi
-          LANGUAGE=de_DE ORBIT_BROWSER_HOST=/opt/orbit/usr/lib/orbit/browser/orbit-browser \
+          LANGUAGE=de_DE RADAR_BROWSER_HOST=/opt/radar/usr/lib/radar/browser/radar-browser \
             timeout 180s dbus-run-session -- ./browser-tests --ignored --test-threads=1 \
               native_browser_session_lifecycle native_browser_spa_link_keeps_rendering | tee browser-smoke.log
           grep -F "2 passed;" browser-smoke.log
@@ -122,7 +122,7 @@ jobs:
           BUILT_COMMIT: ${{ needs.build.outputs.commit }}
         run: |
           cd dist
-          image="Orbit-${GITHUB_REF_NAME#v}-x86_64.AppImage"
+          image="Radar-${GITHUB_REF_NAME#v}-x86_64.AppImage"
           sha256sum -c "$image.sha256"
           assets=("$image" "$image.sha256" "$image.zsync")
           tag=$GITHUB_REF_NAME

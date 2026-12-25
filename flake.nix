@@ -1,5 +1,5 @@
 {
-  description = "Orbit — native Wayland Rust/iced harness";
+  description = "Radar — native Wayland Rust/iced harness";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -16,7 +16,7 @@
       runtimePath = lib.makeLibraryPath runtimeLibraries;
       testVulkanIcd = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
       fontConfig = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
-      mediaTools = pkgs.runCommand "orbit-media-tools" { } ''
+      mediaTools = pkgs.runCommand "radar-media-tools" { } ''
         mkdir -p "$out/bin"
         ln -s ${pkgs.pipewire}/bin/pw-record "$out/bin/"
         ln -s ${pkgs.pipewire}/bin/pw-play "$out/bin/"
@@ -25,7 +25,7 @@
         ln -s ${pkgs.coreutils}/bin/timeout "$out/bin/"
       '';
       enDictionary = pkgs.hunspellDicts.en_US;
-      spellingData = pkgs.runCommand "orbit-dictionaries" { } ''
+      spellingData = pkgs.runCommand "radar-dictionaries" { } ''
         mkdir -p "$out"
         cp ${enDictionary}/share/hunspell/en_US.{aff,dic} "$out/"
         cp ${enDictionary}/share/doc/*.txt "$out/"
@@ -43,7 +43,7 @@
       # Never copy target/ or session assets into Nix builds.
       manifests = [
         ./Cargo.toml ./Cargo.lock ./.cargo
-        ./crates/orbit-app/Cargo.toml ./crates/orbit-core/Cargo.toml
+        ./crates/radar-app/Cargo.toml ./crates/radar-core/Cargo.toml
       ];
       cargoSource = files: withPatches (lib.fileset.toSource {
         root = ./.;
@@ -51,7 +51,7 @@
       });
       # The same generated Cargo path is used by package and formatting checks.
       # Upstream source stays in the Nix store, never in the tracked project.
-      withPatches = source: pkgs.runCommand "orbit-source" { } ''
+      withPatches = source: pkgs.runCommand "radar-source" { } ''
         cp -R ${source} "$out"
         chmod u+w "$out"
         mkdir "$out/.build-deps"
@@ -67,7 +67,9 @@
         ln -s ${patchedQuickjs.sys} "$out/.build-deps/rquickjs-sys"
         ln -s ${patchedQuickjs.core} "$out/.build-deps/rquickjs-core"
       '';
-      src = cargoSource [ ./crates ];
+      icon = ./assets/icon/radar.svg;
+      renderIcon = lib.getExe' pkgs.librsvg "rsvg-convert";
+      src = cargoSource [ ./crates icon ];
       cef = (pkgs.cef-binary.override {
         version = "158.0.7";
         gitRevision = "8900448";
@@ -81,11 +83,11 @@
       });
       browser = import ./browser { inherit pkgs cef; };
       desktopItem = pkgs.makeDesktopItem {
-        name = "orbit";
-        desktopName = "Orbit";
-        icon = "orbit";
+        name = "radar";
+        desktopName = "Radar";
+        icon = "radar";
         comment = "Native Wayland AI coding harness";
-        exec = "orbit";
+        exec = "radar";
         terminal = false;
         categories = [ "Development" ];
       };
@@ -99,17 +101,17 @@
       # Cache both dependency graphs: workspace tests enable extra features
       # (notably tokio/test-util) that the shipped binary must not enable.
       rustDeps = pkgs.rustPlatform.buildRustPackage (rustArgs // {
-        pname = "orbit-deps";
+        pname = "radar-deps";
         src = cargoSource [ ];
         preBuild = ''
-          mkdir -p crates/{orbit-app,orbit-core}/src
-          echo 'fn main() {}' > crates/orbit-app/src/main.rs
-          touch crates/orbit-core/src/lib.rs
+          mkdir -p crates/{radar-app,radar-core}/src
+          echo 'fn main() {}' > crates/radar-app/src/main.rs
+          touch crates/radar-core/src/lib.rs
         '';
         cargoTestFlags = [ "--workspace" "--no-run" ];
         installPhase = ''
           # Never let Cargo reuse the placeholder crates, even with Nix mtimes.
-          cargo clean --offline -p orbit -p orbit-core --release --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget}
+          cargo clean --offline -p radar -p radar-core --release --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget}
           mv target "$out"
         '';
         dontFixup = true;
@@ -132,25 +134,25 @@
       coreArtifacts = testFlags:
         let testing = testFlags != null;
         in pkgs.rustPlatform.buildRustPackage (cachedRustArgs // {
-          pname = "orbit-core-artifacts";
+          pname = "radar-core-artifacts";
           # The performance example imports app code; build examples with the real app.
-          src = cargoSource ([ ./crates/orbit-core/src ] ++ lib.optional testing ./crates/orbit-core/tests);
+          src = cargoSource ([ ./crates/radar-core/src icon ] ++ lib.optional testing ./crates/radar-core/tests);
           preConfigure = restore [ rustDeps ] + ''
-            mkdir -p crates/orbit-app/src
-            echo 'fn main() {}' > crates/orbit-app/src/main.rs
+            mkdir -p crates/radar-app/src
+            echo 'fn main() {}' > crates/radar-app/src/main.rs
           '';
           dontBuild = testing;
           doCheck = testing;
           cargoTestFlags = lib.optionals testing (testFlags ++ [ "--no-run" ]);
           installPhase = ''
-            cargo clean --offline -p orbit --release --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget}
+            cargo clean --offline -p radar --release --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget}
             # Store only the delta, not another copy of all compiled dependencies.
             ${pkgs.rsync}/bin/rsync -rcE --compare-dest=${rustDeps} target/ "$out/"
           '';
           dontFixup = true;
         });
 
-      quickjsCheck = pkgs.runCommandCC "orbit-quickjs-bytecode" {
+      quickjsCheck = pkgs.runCommandCC "radar-quickjs-bytecode" {
         nativeBuildInputs = [ pkgs.valgrind ];
       } ''
         mkdir -p .build-deps patches/quickjs scripts
@@ -164,7 +166,7 @@
       workspaceTests = extraFlags:
         let testFlags = [ "--workspace" ] ++ extraFlags;
         in pkgs.rustPlatform.buildRustPackage (cachedRustArgs // {
-          pname = "orbit-tests";
+          pname = "radar-tests";
           inherit src;
           dontBuild = true;
           preConfigure = restore [ rustDeps (coreArtifacts testFlags) ];
@@ -173,13 +175,13 @@
           FONTCONFIG_FILE = fontConfig;
           doCheck = true;
           nativeCheckInputs = [ pkgs.git pkgs.valgrind pkgs.dbus pkgs.mesa ];
-          ORBIT_TEST_VULKAN_ICD = testVulkanIcd;
-          ORBIT_MEDIA_TOOLS = "${mediaTools}/bin";
-          ORBIT_PDF_TOOLS = "${pkgs.poppler-utils}/bin";
-          ORBIT_DICTIONARY_DIR = spellingData;
-          ORBIT_TEST_DICTIONARY_DIR = spellingData;
+          RADAR_TEST_VULKAN_ICD = testVulkanIcd;
+          RADAR_MEDIA_TOOLS = "${mediaTools}/bin";
+          RADAR_PDF_TOOLS = "${pkgs.poppler-utils}/bin";
+          RADAR_DICTIONARY_DIR = spellingData;
+          RADAR_TEST_DICTIONARY_DIR = spellingData;
           preCheck = ''
-            export VK_DRIVER_FILES="$ORBIT_TEST_VULKAN_ICD"
+            export VK_DRIVER_FILES="$RADAR_TEST_VULKAN_ICD"
             unset VK_ICD_FILENAMES
             export WGPU_BACKEND=vulkan ICED_BACKEND=wgpu MESA_SHADER_CACHE_DISABLE=true
             export LD_LIBRARY_PATH="${runtimePath}:''${LD_LIBRARY_PATH:-}"
@@ -196,50 +198,51 @@
           dontFixup = true;
         });
 
-      orbit = pkgs.rustPlatform.buildRustPackage (rustArgs // {
-        pname = "orbit";
+      radar = pkgs.rustPlatform.buildRustPackage (rustArgs // {
+        pname = "radar";
         src = cargoSource [
-          ./crates/orbit-core/src ./crates/orbit-app/src
+          ./crates/radar-core/src ./crates/radar-app/src icon
           ./scripts/smoke-wayland.sh ./scripts/test-renderer.sh
         ];
         preBuild = restore [ rustDeps (coreArtifacts null) ];
         doCheck = false;
-        ORBIT_TEST_VULKAN_ICD = testVulkanIcd;
+        RADAR_TEST_VULKAN_ICD = testVulkanIcd;
         doInstallCheck = true;
         nativeInstallCheckInputs = [ pkgs.weston ];
         postInstall = ''
-          install -Dm644 -t "$out/share/licenses/orbit/katex" ${./docs/licenses/katex}/*.txt
-          mkdir -p "$out/share/applications" "$out/share/orbit/dictionaries"
-          cp -r ${spellingData}/. "$out/share/orbit/dictionaries/"
+          install -Dm644 -t "$out/share/licenses/radar/katex" ${./docs/licenses/katex}/*.txt
+          mkdir -p "$out/share/applications" "$out/share/radar/dictionaries"
+          cp -r ${spellingData}/. "$out/share/radar/dictionaries/"
           cp ${desktopItem}/share/applications/* "$out/share/applications/"
+          install -Dm644 ${icon} "$out/share/icons/hicolor/scalable/apps/radar.svg"
           for size in 16 32 48 64 128 256 512; do
             dir="$out/share/icons/hicolor/''${size}x$size/apps"
             mkdir -p "$dir"
-            ${pkgs.imagemagick}/bin/magick ${./assets/icon/orbit.png} -resize "''${size}x$size" -strip "$dir/orbit.png"
+            ${renderIcon} -w "$size" -o "$dir/radar.png" ${icon}
           done
         '';
         postFixup = ''
-          wrapProgram "$out/bin/orbit" \
-            --set ORBIT_MEDIA_TOOLS "${mediaTools}/bin" \
-            --set ORBIT_PDF_TOOLS "${pkgs.poppler-utils}/bin" \
-            --set ORBIT_BROWSER_HOST "${browser}/libexec/orbit/orbit-browser" \
+          wrapProgram "$out/bin/radar" \
+            --set RADAR_MEDIA_TOOLS "${mediaTools}/bin" \
+            --set RADAR_PDF_TOOLS "${pkgs.poppler-utils}/bin" \
+            --set RADAR_BROWSER_HOST "${browser}/libexec/radar/radar-browser" \
             --prefix LD_LIBRARY_PATH : ${runtimePath} \
             --prefix PATH : ${lib.makeBinPath [ pkgs.git pkgs.xdg-utils pkgs.gtk3 ]} \
-            --set-default ORBIT_DICTIONARY_DIR "$out/share/orbit/dictionaries" \
+            --set-default RADAR_DICTIONARY_DIR "$out/share/radar/dictionaries" \
             --set-default FONTCONFIG_FILE ${fontConfig}
         '';
         installCheckPhase = ''
           runHook preInstallCheck
-          bash scripts/smoke-wayland.sh "$out/bin/orbit"
+          bash scripts/smoke-wayland.sh "$out/bin/radar"
           runHook postInstallCheck
         '';
         meta = {
-          description = "Orbit native Wayland coding harness";
-          mainProgram = "orbit";
+          description = "Radar native Wayland coding harness";
+          mainProgram = "radar";
           platforms = [ system ];
         };
       });
-      formatting = pkgs.runCommand "orbit-formatting" {
+      formatting = pkgs.runCommand "radar-formatting" {
         nativeBuildInputs = with pkgs; [ cargo rustfmt ];
       } ''
         cargo fmt --manifest-path ${src}/Cargo.toml --all --check
@@ -247,29 +250,29 @@
       '';
     in {
       packages.${system} = {
-        default = orbit;
-        inherit orbit browser;
+        default = radar;
+        inherit radar browser;
         quickjs-check = quickjsCheck;
         # Keep dependencies optimized; only lower optimization for our test code.
-        test-check = pkgs.runCommand "orbit-test-check" {
+        test-check = pkgs.runCommand "radar-test-check" {
           checks = [ quickjsCheck (workspaceTests [
-            "--config=profile.release.package.orbit.opt-level=0"
-            "--config=profile.release.package.orbit-core.opt-level=0"
+            "--config=profile.release.package.radar.opt-level=0"
+            "--config=profile.release.package.radar-core.opt-level=0"
           ]) ];
         } "touch $out";
-        release-check = pkgs.runCommand "orbit-release-check" {
+        release-check = pkgs.runCommand "radar-release-check" {
           checks = [ formatting quickjsCheck (workspaceTests [ ]) ];
         } ''
-          ln -s ${orbit} "$out"
+          ln -s ${radar} "$out"
         '';
         # Only inputs, not Nix-linked executables: the AppImage is linked on Ubuntu.
-        appimage-inputs = pkgs.runCommand "orbit-appimage-inputs" { } ''
+        appimage-inputs = pkgs.runCommand "radar-appimage-inputs" { } ''
           mkdir -p "$out"
           ln -s ${src} "$out/source"
           ln -s ${cef.src} "$out/cef.tar.bz2"
           ln -s ${spellingData} "$out/dictionaries"
-          ln -s ${desktopItem}/share/applications/orbit.desktop "$out/orbit.desktop"
-          ${pkgs.imagemagick}/bin/magick ${./assets/icon/orbit.png} -resize 512x512 -strip "$out/orbit.png"
+          ln -s ${desktopItem}/share/applications/radar.desktop "$out/radar.desktop"
+          ${renderIcon} -w 512 -o "$out/radar.png" ${icon}
           echo ${pkgs.rustc.version} > "$out/rust-version"
           ln -s ${pkgs.fetchurl {
             url = "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64";
@@ -279,10 +282,10 @@
       };
       apps.${system}.default = {
         type = "app";
-        program = "${orbit}/bin/orbit";
+        program = "${radar}/bin/radar";
       };
       checks.${system} = {
-        package = orbit; # Includes the installed Wayland smoke test.
+        package = radar; # Includes the installed Wayland smoke test.
         inherit formatting;
       };
       devShells.${system} = {
@@ -296,18 +299,18 @@
             rustc cargo cargo-edit rustfmt clippy rust-analyzer
             pkg-config mold git just time xdg-utils (lib.getBin gtk3) valgrind
             weston wayland-utils
-            imagemagick
+            imagemagick librsvg
           ];
           inherit (rustArgs) buildInputs;
           LD_LIBRARY_PATH = runtimePath;
           FONTCONFIG_FILE = fontConfig;
           # Expose the test driver path, but do not select it for cargo run/the app.
-          ORBIT_TEST_VULKAN_ICD = testVulkanIcd;
-          ORBIT_MEDIA_TOOLS = "${mediaTools}/bin";
-          ORBIT_PDF_TOOLS = "${pkgs.poppler-utils}/bin";
-          ORBIT_DICTIONARY_DIR = spellingData;
-          ORBIT_TEST_DICTIONARY_DIR = spellingData;
-          ORBIT_BROWSER_HOST = "${browser}/libexec/orbit/orbit-browser";
+          RADAR_TEST_VULKAN_ICD = testVulkanIcd;
+          RADAR_MEDIA_TOOLS = "${mediaTools}/bin";
+          RADAR_PDF_TOOLS = "${pkgs.poppler-utils}/bin";
+          RADAR_DICTIONARY_DIR = spellingData;
+          RADAR_TEST_DICTIONARY_DIR = spellingData;
+          RADAR_BROWSER_HOST = "${browser}/libexec/radar/radar-browser";
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
           shellHook = ''
             # Outside NixOS the host's Vulkan manifests can reference libraries
@@ -316,7 +319,7 @@
                   -z "''${VK_DRIVER_FILES:-}" && -z "''${VK_ICD_FILENAMES:-}" &&
                   -z "''${VK_ADD_DRIVER_FILES:-}" ]]; then
               for icd in ${pkgs.mesa}/share/vulkan/icd.d/*.json; do
-                [[ "$icd" == "$ORBIT_TEST_VULKAN_ICD" ]] && continue
+                [[ "$icd" == "$RADAR_TEST_VULKAN_ICD" ]] && continue
                 VK_ADD_DRIVER_FILES="''${VK_ADD_DRIVER_FILES:+$VK_ADD_DRIVER_FILES:}$icd"
               done
               export VK_ADD_DRIVER_FILES
@@ -333,7 +336,7 @@
             root="$PWD"
             while [[ ! -f "$root/patches/winit/default.nix" ]]; do
               if [[ "$root" == / ]]; then
-                echo "Enter nix develop from the Orbit checkout to prepare its patched dependencies." >&2
+                echo "Enter nix develop from the Radar checkout to prepare its patched dependencies." >&2
                 exit 1
               fi
               root="$(dirname "$root")"

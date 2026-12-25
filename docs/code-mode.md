@@ -1,11 +1,11 @@
 # Code-mode contract
 
-Orbit sends `exec` and `wait` as top-level Responses tools.
+Radar sends `exec` and `wait` as top-level Responses tools.
 [Persistent mode](responses-websocket.md#persistent-mode) also exposes the local
 `clock` namespace. Shell, file editing, [browser](browser.md), web, media, questionnaire
 and subagent tools are available on the JavaScript `tools` object.
 
-The [tool catalog](../crates/orbit-core/src/code_mode/catalog.rs) supplies
+The [tool catalog](../crates/radar-core/src/code_mode/catalog.rs) supplies
 the descriptions and TypeScript signatures in `exec`, the JavaScript
 `tools` object and `ALL_TOOLS`. When changing a handler, update its input and
 output schemas there. Shell, browser and subagent calls return native
@@ -117,15 +117,15 @@ space. `*** End of File` matches the final lines. To move a file, put
 `*** Move to: new/path` immediately after its update header. To delete one,
 use `*** Delete File: path`. Add and move destinations must not exist.
 
-Orbit checks the patch and matches all updates before writing. Each new or
+Radar checks the patch and matches all updates before writing. Each new or
 updated file is staged beside its destination before replacement. File operations
 are not a single transaction: if a write fails, check the reported completed
 edits and the workspace before retrying. Stopping a cell does not undo writes.
 
 ## Working within runtime limits
 
-These are current [cell](../crates/orbit-core/src/code_mode.rs) and
-[shell](../crates/orbit-core/src/shell.rs) limits, separate from output budgets:
+These are current [cell](../crates/radar-core/src/code_mode.rs) and
+[shell](../crates/radar-core/src/shell.rs) limits, separate from output budgets:
 
 - Each cell has a 256 MiB JS heap and a 1 MiB stack. The conversation's
   serialized `store` holds 16 MiB. For large data, keep paths rather than
@@ -162,24 +162,24 @@ capped at 100,000 tokens.
   sequence starts at `invalid_utf8_offset` (zero-based). A larger budget cannot
   fix encoding errors. Use a binary-aware reader such as
   `od -Ax -tx1 -j OFFSET -N 64 FILE` or decode the bytes with the correct encoding.
-  If a poll ends midway through a UTF-8 character, Orbit holds those bytes
+  If a poll ends midway through a UTF-8 character, Radar holds those bytes
   for the next poll until the character completes or the process exits.
-- Each file is a snapshot, not a growing log. Orbit leaves cleanup to the
+- Each file is a snapshot, not a growing log. Radar leaves cleanup to the
   OS. If saving buffered output fails, fix the storage issue and retry
   with the reported session or cell ID rather than rerunning the command.
-  If one-shot diagnostics cannot be saved, Orbit reports the failure and
+  If one-shot diagnostics cannot be saved, Radar reports the failure and
   returns the complete data inline (hexadecimal for non-UTF-8 bytes).
 - Switching sessions preserves cell and command IDs, unread results and
-  `store` values while Orbit stays open. These live resources don't
+  `store` values while Radar stays open. These live resources don't
   survive an app restart. When a conversation that used Code Mode resumes
-  after restart, Orbit tells the model once to recreate helpers and check
+  after restart, Radar tells the model once to recreate helpers and check
   prior command effects before retrying. This also applies to child sessions.
 
 Session Stop cancels cells and process groups without discarding unread output.
-Use the original cell or command ID to collect it while Orbit remains open. If a
+Use the original cell or command ID to collect it while Radar remains open. If a
 shell read already consumed the output but Stop interrupted delivery to JavaScript,
-Orbit queues that result as a cell notification for the next turn.
-Orbit also cancels process groups on exit. A process that leaves its
+Radar queues that result as a cell notification for the next turn.
+Radar also cancels process groups on exit. A process that leaves its
 group can escape cleanup; this is not a sandbox or process supervisor.
 
 ### Stopping a single tool
@@ -199,7 +199,7 @@ survive a rejection. Escape and the session Stop still operate on the conversati
 
 ## Early execution and recovery
 
-Completed top-level calls start while the model response is still streaming. Orbit
+Completed top-level calls start while the model response is still streaming. Radar
 waits for the complete output-item event, not just parseable argument text. Calls
 execute in response order with at most one `exec`/`wait` invocation active. Missing
 earlier output items hold later calls until their ordering is resolved. A yielded
@@ -215,7 +215,7 @@ even before the model response finishes.
 On a dropped WebSocket or a [transient provider failure](responses-websocket.md#transient-provider-failures)
 during generation, no more calls from that response start. A running invocation
 can finish or yield; its result is saved before reconnecting. Calls
-that never started get explicit not-executed results. Orbit opens a new socket
+that never started get explicit not-executed results. Radar opens a new socket
 and requests a new response from repaired local history (at most three
 consecutive recovery attempts, reset by a completed response). It does not
 resume partial text or redispatch old calls. Stop still cancels the invocation
@@ -247,5 +247,5 @@ checked at revision `b1573f102413e96a6481087922bf425231222dee`.
 
 Nested shell results and patch calls were checked against Codex revision
 `223c75678f8ea16b2d6ddb52bdfb7aa19f4f8e1d` (`codex-rs/core/src/tools/context.rs`,
-`codex-rs/core/tests/suite/code_mode.rs` and `codex-rs/apply-patch`). Orbit uses
+`codex-rs/core/tests/suite/code_mode.rs` and `codex-rs/apply-patch`). Radar uses
 its own file editor and preserves oversized shell output rather than truncating it.

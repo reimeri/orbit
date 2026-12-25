@@ -8,7 +8,7 @@ check:
 
 # UI-independent tests: no iced/wgpu compilation required.
 test-core:
-    cargo test --locked -p orbit-core
+    cargo test --locked -p radar-core
 
 test *args:
     ./scripts/test-renderer.sh cargo test --locked --workspace {{args}}
@@ -31,26 +31,26 @@ lint: lint-comments
     cargo clippy --locked --workspace --all-targets -- -D warnings
 
 run:
-    cargo run --locked -p orbit
+    cargo run --locked -p radar
 
 # Wgpu/Vulkan window check using the pinned CPU driver; no desktop/GPU required.
 smoke:
-    cargo build --locked -p orbit --features staged-capture
+    cargo build --locked -p radar --features staged-capture
     ./scripts/smoke-wayland.sh
 
-# Save a staged Orbit window on a private Wayland display.
-marketing-shot $output="target/orbit-marketing.png":
-    cargo build --locked -p orbit --features staged-capture
-    ./scripts/smoke-wayland.sh ./target/debug/orbit "$output"
+# Save a staged Radar window on a private Wayland display.
+marketing-shot $output="target/radar-marketing.png":
+    cargo build --locked -p radar --features staged-capture
+    ./scripts/smoke-wayland.sh ./target/debug/radar "$output"
 
 # Compose the README banner from an existing staged capture.
-marketing-banner $screenshot="target/orbit-marketing.png" $output="assets/marketing/orbit-banner.png":
+marketing-banner $screenshot="target/radar-marketing.png" $output="assets/marketing/radar-banner.png":
     ./scripts/marketing-banner.sh "$screenshot" "$output"
 
 # Requires a running Wayland desktop and a working graphics driver; no fallback.
 smoke-gpu:
-    cargo build --locked -p orbit --features staged-capture
-    env -u DISPLAY ICED_BACKEND=wgpu timeout 60s ./target/debug/orbit --smoke-test
+    cargo build --locked -p radar --features staged-capture
+    env -u DISPLAY ICED_BACKEND=wgpu timeout 60s ./target/debug/radar --smoke-test
 
 # Pre-commit checks. Not the edit/compile inner loop.
 verify: lint test test-quickjs-memory smoke

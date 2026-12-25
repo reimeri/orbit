@@ -1,6 +1,6 @@
 { pkgs }:
 pkgs.applyPatches {
-  name = "orbit-iced-widget-0.14.2-patched";
+  name = "radar-iced-widget-0.14.2-patched";
   src = pkgs.fetchurl {
     name = "iced_widget-0.14.2.tar.gz";
     url = "https://static.crates.io/crates/iced_widget/iced_widget-0.14.2.crate";

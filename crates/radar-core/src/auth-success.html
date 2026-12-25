@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Signed in to Radar</title>
+    <link rel="icon" href="data:image/svg+xml;base64,{{icon}}">
+    <style>
+        body {
+            margin: 0;
+            min-height: 100svh;
+            display: grid;
+            place-items: center;
+            background: radial-gradient(ellipse 32rem 24rem at 50% 42%, #ff60331a, transparent),
+                        light-dark(#f8fafc, #0b1017);
+            color: light-dark(#122230, #f1f6fa);
+            font-family: system-ui, sans-serif;
+            text-align: center;
+        }
+        main {
+            padding: 2rem 1.25rem;
+        }
+        h1 {
+            margin: 1.25rem 0 0.625rem;
+            font-size: clamp(1.5rem, 5vw, 2rem);
+            letter-spacing: -0.035em;
+        }
+        p {
+            margin: 0;
+            color: light-dark(#45596a, #a5b7c8);
+            line-height: 1.6;
+            text-wrap: balance;
+        }
+    </style>
+</head>
+<body>
+    <main>
+        <img src="data:image/svg+xml;base64,{{icon}}" width="88" height="88" alt="">
+        <h1>Signed in to Radar</h1>
+        <p>You can close this tab and return to Radar.</p>
+    </main>
+</body>
+</html>

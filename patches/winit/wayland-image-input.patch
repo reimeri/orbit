@@ -182,7 +182,7 @@ index 0000000..69eaaaa
 +}
 +pub(crate) fn copy_clipboard_file(mime: &'static str, file: std::fs::File) -> io::Result<()> {
 +    let focus = FOCUS.lock().unwrap();
-+    let f = focus.as_ref().ok_or_else(|| io::Error::other("Focus Orbit and retry copying"))?;
++    let f = focus.as_ref().ok_or_else(|| io::Error::other("Focus Radar and retry copying"))?;
 +    let source = f.manager.create_data_source(&f.queue, ImageOffer { mime, file: Arc::new(file) });
 +    source.offer(mime.into());
 +    f.device.set_selection(Some(&source), f.serial);
@@ -459,7 +459,7 @@ index 0000000..69eaaaa
 +                }
 +                let file = image.file.clone();
 +                if let Err(e) = std::thread::Builder::new()
-+                    .name("orbit-clipboard-write".into())
++                    .name("radar-clipboard-write".into())
 +                    .spawn(move || {
 +                        if let Err(e) = write_image(fd, &file) {
 +                            tracing::warn!("Image clipboard transfer failed: {e}");

@@ -1,6 +1,6 @@
 # Images and code-mode media
 
-Orbit's built-in image tools use the calling session's workspace, never the currently
+Radar's built-in image tools use the calling session's workspace, never the currently
 selected UI workspace.
 
 ## Attach files to chat
@@ -27,7 +27,7 @@ You can also drag one or more local files onto a main conversation window.
   part, no frames are extracted, and no audio is transcribed. The agent can inspect the file using local tools.
   For example: “Look at the attached recording around 00:08.”
 - **Copying files in a file manager** imports the files in order, not the text of
-  their paths. Orbit accepts local URI lists (including GNOME copied-file lists).
+  their paths. Radar accepts local URI lists (including GNOME copied-file lists).
   Recognized raw clipboard formats (including video, audio, PDF, CSV, archives
   and octet-stream) stream to disk without the image byte limit. Internal
   application tokens and HTML-only offers are not imported as files.
@@ -48,7 +48,7 @@ messages use a larger gallery. Click **+N** to show the rest of the images
 inline, then **Show fewer** to collapse them. This is separate from **Read more**
 for long messages. Click any thumbnail to open the full-size viewer.
 
-Orbit keeps private snapshots in its configuration directory under `attachments/`.
+Radar keeps private snapshots in its configuration directory under `attachments/`.
 Moving or deleting the source does not break a draft or sent message. Images are
 content-addressed; other files are streamed to individual snapshots in `attachments/files/`.
 Removing a tile or deleting a session does not delete snapshots, which may still
@@ -57,7 +57,7 @@ so large video attachments continue to use disk space.
 
 ### Native input implementation and acceptance
 
-Orbit uses ordinary Wayland data offers for paste and Copy-only file drops
+Radar uses ordinary Wayland data offers for paste and Copy-only file drops
 ([winit patch notes](../patches/winit/README.md)). A raw binary paste times out
 after ten seconds without input, not after ten seconds of continuous transfer.
 The drop destination is selected when Wayland delivers the filenames.
@@ -72,11 +72,11 @@ Smoke fixtures do not exercise transfers from another Wayland client.
 
 With **GPT-6.3 Astra**, drop, paste or [tag](file-tags.md) a WAV, MP3, M4A,
 audio-only WebM or Ogg recording and ask about it. For example, “What sound
-interrupts the speaker, and when?” Orbit sends the original recording inline,
+interrupts the speaker, and when?” Radar sends the original recording inline,
 including any embedded metadata, not a transcription. Switching to Astra also
 sends eligible recordings still in the conversation context.
 
-Orbit uses FFmpeg's `ffprobe` to identify audio and exclude video tracks.
+Radar uses FFmpeg's `ffprobe` to identify audio and exclude video tracks.
 Nix supplies it. With the AppImage, install FFmpeg and coreutils (`timeout`) on the host.
 If inspection fails, the file stays available as a snapshot; check the attachment tooltip
 or transcript for the reason, then correct the problem and reattach the file.
@@ -84,10 +84,10 @@ Videos are local file references, not native audio or video inputs.
 
 [Audio limits](https://developers.openai.com/api/docs/guides/audio-understanding#formats-and-limits):
 use clips between 25 ms and 20 minutes, within 50 MiB **after** base64 encoding
-(including the URL prefix). Orbit checks size and any duration reported by
+(including the URL prefix). Radar checks size and any duration reported by
 `ffprobe` before sending. Over-limit files remain complete local snapshots. The service also limits **decoded** audio to 64 MiB across the entire
 context, including earlier turns and tool results. If you hit this limit, start
-a new chat with fewer or shorter clips. Orbit does not truncate recordings.
+a new chat with fewer or shorter clips. Radar does not truncate recordings.
 
 ## Dictate project notes
 
@@ -109,7 +109,7 @@ the caret. While a slow source is transferring, editing stays live: delayed text
 is inserted at the then-current caret in the originating note, without replacing
 a newly selected range. Quitting offers to cancel unfinished transfers.
 Notes and their images follow the project across conversations and
-Orbit-managed worktrees; neither is attached to chat or sent to a model.
+Radar-managed worktrees; neither is attached to chat or sent to a model.
 
 Click a thumbnail to open the full-resolution image viewer. **Copy image** puts the original bytes, at their original resolution and in
 their original PNG, JPEG, WebP or GIF format, on the native Wayland clipboard.
@@ -121,7 +121,7 @@ use or delete the working ones. **Show error details** lists the affected paths
 and lets you copy them. After restoring files or permissions, use **Retry images**
 to refresh the images without reloading your text. **×** permanently dismisses
 the warning for just those images without deleting anything. Restored images
-still appear the next time Notes loads. If Orbit can’t read the entire image
+still appear the next time Notes loads. If Radar can’t read the entire image
 directory, retry after fixing access before adding or deleting images.
 
 Duplicate pastes are independent. Deleting the project also
@@ -131,7 +131,7 @@ clipboard or pasted into other apps.
 Native acceptance: copy a screenshot from another app, paste twice in Notes,
 replace the clipboard with text, and use **Copy image** on a thumbnail. Paste
 immediately into another image-capable app and verify the full resolution. Delete one of
-the two thumbnails, restart Orbit, and copy the remaining one. Also paste plain
+the two thumbnails, restart Radar, and copy the remaining one. Also paste plain
 text into the middle of a note and verify that the chat draft is unchanged.
 
 ## View
@@ -143,7 +143,7 @@ image(await tools.view_image({path: "assets/screenshot.png"}));
 `view_image({path: string})` returns `{image_url: string}`. Both main and child agents
 can call it. It accepts local PNG, JPEG, WebP and GIF; paths may be relative or
 absolute. Non-regular files (including FIFOs) are rejected without blocking.
-There is no `detail` argument: Orbit uses the Codex unified image budget (original
+There is no `detail` argument: Radar uses the Codex unified image budget (original
 transport detail, at most 6000 pixels per dimension and 10,000 32-pixel patches).
 EXIF orientation is applied during preparation. The source file is never modified.
 Model images are prepared as PNG; animated GIF model input is a **static first
@@ -166,7 +166,7 @@ tools.image_gen__imagegen({
 ```
 
 Generation is available only to the **main agent**. The schema follows Codex,
-except that Orbit requires `output_path` instead of automatically choosing an
+except that Radar requires `output_path` instead of automatically choosing an
 artifact destination. Unknown arguments are rejected.
 
 ```js
@@ -198,24 +198,24 @@ generatedImage(await tools.image_gen__imagegen({
 `output_path` must have `.png` without `gif`, or `.gif` with it. Relative paths
 resolve against the calling workspace; absolute paths are allowed. The parent
 must already exist and pass a write preflight. Existing files and symlinks,
-including dangling symlinks, are **never overwritten**. Orbit checks the resolved
+including dangling symlinks, are **never overwritten**. Radar checks the resolved
 parent: it must not be in the config root’s `media/` (session cleanup) or
 `note-images/` (note or project cleanup). This also rejects symlinks into either
 directory. Other config paths, including managed worktrees, follow the normal
 destination rules.
 
-If a file appears at the destination during generation, Orbit leaves it
+If a file appears at the destination during generation, Radar leaves it
 alone. The published file belongs to you; deleting the session does not
-remove it. A crash can leave an uncommitted `.orbit-image-*.tmp` file in
+remove it. A crash can leave an uncommitted `.radar-image-*.tmp` file in
 the destination directory.
 
 Invalid arguments explain what to correct and are rejected before requests.
-Generation can consume usage even if cancelled or if a connection fails. Orbit
+Generation can consume usage even if cancelled or if a connection fails. Radar
 never automatically retries uncertain image requests, HTTP 429/5xx, or API 401.
 Only a definite Codex 401 gets one synchronized OAuth refresh/retry. There are
 no redirects, model/quality downgrades, format fallbacks, or billing switches.
 
-After receiving valid image bytes, Orbit saves a private recovery snapshot before
+After receiving valid image bytes, Radar saves a private recovery snapshot before
 publishing the caller file. If publication fails or cancellation is observed before
 publication, the error identifies those bytes: copy them to a new destination,
 **do not regenerate**. Malformed/unexpected returned image bytes are preserved
@@ -236,7 +236,7 @@ Restart marks unfinished calls interrupted; it never replays a generation reques
 - API model ID: one editable ID for generation and editing, initially
   `gpt-image-2.6-sunburst`. Reset explicitly adopts the current built-in default.
 - Shared quality: `auto` (default), `low`, `medium`, `high`, `xhigh`, `max`.
-  Orbit sends the selected quality unchanged. The [API image generation
+  Radar sends the selected quality unchanged. The [API image generation
   guide](https://developers.openai.com/api/docs/guides/image-generation) lists
   all six for GPT-Image-2.6 Sunburst, but only up to `high` for `gpt-image-2`.
   Sunburst can generate a GIF from text or use still images as edit references;
@@ -262,7 +262,7 @@ Codex separately, not inferred from public API availability.
 
 ## Sound generation
 
-Ask Orbit to create sound effects, ambience, instrumental music or synthetic
+Ask Radar to create sound effects, ambience, instrumental music or synthetic
 speech. For example: “Save two seconds of rain as `rain.wav`.” The main agent
 uses [OpenAI Sound](https://help.openai.com/en/articles/20001764-generating-sound-in-chatgpt-and-codex)
 with the signed-in ChatGPT account, independently of the image backend. This
@@ -279,14 +279,14 @@ const clip = await tools.sound__generate_audio({
 text(clip.path)
 ```
 
-- Choose a **new** WAV path in an existing directory. Orbit also exports
+- Choose a **new** WAV path in an existing directory. Radar also exports
   an MP3 beside it unless `mp3: false`. It won't overwrite existing files.
   The original WAV and the signed `.dat` continuation are kept in session
   media. Use the returned `source_state` to continue a clip in this session;
   ordinary uploaded audio isn't a valid reference. The reference and new
   recording together can last up to 180 seconds, in tenths of a second.
 - For speech, use `sound__list_voices` and `sound__get_voice` to select a
-  `voice_id` and provide timed `transcript` rows. Orbit instructs the agent
+  `voice_id` and provide timed `transcript` rows. Radar instructs the agent
   to ask for approval before saving a new voice with `sound__create_voice`.
 - On interruption, check the tool entry, local files and
   `sound__list_generations`. Recover an existing clip with
@@ -335,7 +335,7 @@ text, not to image or audio parts. A yield delivers each emitted item once.
 Compaction changes model context, not the transcript or its media references.
 
 Private originals, prepared images and thumbnails live in `media/<session-id>/`
-under the existing **orbit storage root**. They survive restart and source-file
+under the existing **radar storage root**. They survive restart and source-file
 changes. Deletion releases media only when no session (including a fork)
 still references it; compaction and transcript eviction do not remove media.
 Failed cleanup after a committed deletion is reported without recreating the session.
@@ -344,9 +344,9 @@ Click a thumbnail to view the image at natural size, scaled down if needed
 to fit the window. Hover for the path, resolution and byte size. Use Play/Pause
 for GIFs; click the image or backdrop, or press Escape, to close.
 
-Backend limits can differ from Orbit's [attachment limits](#attach-files-to-chat).
-For the current implementation, see [media preparation](../crates/orbit-core/src/media.rs)
-and [image tools](../crates/orbit-core/src/image_tools.rs).
+Backend limits can differ from Radar's [attachment limits](#attach-files-to-chat).
+For the current implementation, see [media preparation](../crates/radar-core/src/media.rs)
+and [image tools](../crates/radar-core/src/image_tools.rs).
 
 ## Markdown images in chat
 
@@ -365,11 +365,11 @@ Absolute paths and local `file://` URLs are also supported. URL-encode spaces an
 special characters in destinations, or use Markdown angle-bracket destinations for
 paths with spaces. PNG, JPEG, WebP and GIF share the existing image validation limits.
 Self-contained UTF-8 SVGs render as static images, both inline and in the viewer.
-Orbit does not run SVG scripts or load external images referenced by the SVG.
+Radar does not run SVG scripts or load external images referenced by the SVG.
 Data URLs and other source schemes are not supported.
 
 HTTP(S) images load **automatically** in and near the visible part of chat.
-This contacts the image host (including any tracking URL in the Markdown); Orbit
+This contacts the image host (including any tracking URL in the Markdown); Radar
 sends no account credentials or browser cookies. Downloads have a 30-second timeout,
 at most five redirects and the same 79 MiB input limit, including responses without a
 Content-Length header. Embedded URL credentials and non-HTTP(S) redirects are rejected.
@@ -383,7 +383,7 @@ memory, scroll other images out of view or use smaller files and retry.
 Ordinary links to image files remain links, not embedded previews.
 
 Markdown images are **not saved with the conversation** or sent to the
-model as media. Only the Markdown source persists. Orbit may reuse a preview
+model as media. Only the Markdown source persists. Radar may reuse a preview
 when you scroll back. It doesn't watch the source for edits, but loading a
 later occurrence of the same destination can update earlier previews too.
 To preserve the original bytes with a message, [attach the file](#attach-files-to-chat).
@@ -398,7 +398,7 @@ Public OpenAI Codex source, Apache-2.0, checked at commit
 - `code-mode-runtime/src/runtime/{content.js,value.rs,audio.rs}`
 - `protocol/src/models/mcp_content.rs`, `codex-api/src/images.rs`
 
-Repository: <https://github.com/openai/codex>. Orbit independently implements the
+Repository: <https://github.com/openai/codex>. Radar independently implements the
 contracts in Rust/QuickJS, not Codex/V8 or its extension/attachment machinery.
 Image preparation shares its budget and validation approach, not byte-identical
 encoding. Metadata is not retained in prepared PNGs; originals remain unchanged.

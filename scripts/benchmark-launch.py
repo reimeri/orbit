@@ -1,5 +1,5 @@
-"""Run inside nix develop at the repository root, after building release orbit
-and the orbit-core performance example. All state and traces stay under /tmp.
+"""Run inside nix develop at the repository root, after building release radar
+and the radar-core performance example. All state and traces stay under /tmp.
 """
 import argparse
 from contextlib import contextmanager
@@ -17,12 +17,12 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--hardware-icd", type=Path,
                     help="Vulkan ICD for an installed GPU; uses Weston GL and a private shader cache")
 args = parser.parse_args()
-root = Path(tempfile.mkdtemp(prefix="orbit-launch-", dir="/tmp"))
+root = Path(tempfile.mkdtemp(prefix="radar-launch-", dir="/tmp"))
 print(f"Traces and fixture: {root}", flush=True)
-exe = Path("target/release/orbit").resolve()
-env = dict(os.environ, XDG_RUNTIME_DIR=str(root), WAYLAND_DISPLAY="orbit-audit",
+exe = Path("target/release/radar").resolve()
+env = dict(os.environ, XDG_RUNTIME_DIR=str(root), WAYLAND_DISPLAY="radar-audit",
            WGPU_BACKEND="vulkan", ICED_BACKEND="wgpu", MESA_SHADER_CACHE_DISABLE="true",
-           VK_DRIVER_FILES=os.environ["ORBIT_TEST_VULKAN_ICD"], WAYLAND_DEBUG="client")
+           VK_DRIVER_FILES=os.environ["RADAR_TEST_VULKAN_ICD"], WAYLAND_DEBUG="client")
 if args.hardware_icd:
     env.update(VK_DRIVER_FILES=str(args.hardware_icd.resolve(strict=True)),
                XDG_CACHE_HOME=str(root / "cache"))
@@ -32,14 +32,14 @@ for key in ("DISPLAY", "WAYLAND_SOCKET", "VK_ICD_FILENAMES"):
 
 cases = ["empty", "sessions", "assignments"]
 def database(case):
-    path = root / case / "orbit" / "sessions.sqlite3"
+    path = root / case / "radar" / "sessions.sqlite3"
     path.parent.mkdir(parents=True)
     return path
 
 full = database("assignments")
 with (root / "fixture.log").open("w") as log:
     subprocess.run(["target/release/examples/performance"],
-                   env=dict(os.environ, ORBIT_BENCH_DB_COPY=str(full)),
+                   env=dict(os.environ, RADAR_BENCH_DB_COPY=str(full)),
                    stdout=log, stderr=subprocess.STDOUT, check=True)
 base = shutil.copyfile(full, database("sessions"))
 with sqlite3.connect(base) as db:
@@ -110,9 +110,9 @@ def compositor(name):
 runs = [(cases[(i + j) % len(cases)], i) for i in range(4) for j in range(len(cases))]
 if args.hardware_icd:
     for case, sample in runs:
-        with compositor(f"orbit-{case}-{sample}"):
+        with compositor(f"radar-{case}-{sample}"):
             launch(case, sample)
 else:
-    with compositor("orbit-audit"):
+    with compositor("radar-audit"):
         for case, sample in runs:
             launch(case, sample)

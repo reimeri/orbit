@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-binary=${1:-./target/debug/orbit}
+binary=${1:-./target/debug/radar}
 app_args=(--smoke-test)
 output_args=()
 if (( $# == 2 )); then
@@ -19,7 +19,7 @@ trap 'rm -rf "$runtime"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 export XDG_RUNTIME_DIR="$runtime"
-export WAYLAND_DISPLAY=orbit-smoke
+export WAYLAND_DISPLAY=radar-smoke
 export ICED_BACKEND=wgpu
 unset DISPLAY WAYLAND_SOCKET
 

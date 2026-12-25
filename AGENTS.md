@@ -15,7 +15,7 @@ requested task and keep the implementation simple without cutting useful functio
 
 ## Failure recovery & threat model
 
-Orbit is a single-user local desktop app whose agent runs local shell commands.
+Radar is a single-user local desktop app whose agent runs local shell commands.
 Design recovery and validation proportionally to that environment:
 
 - Automatically recover when safe from realistic failures: network/API drops, OAuth expiry, process crashes or restarts, and missing or deleted user files.
@@ -24,21 +24,21 @@ Design recovery and validation proportionally to that environment:
 
 ## Compatibility
 
-The only part of the codebase that should have backwards compatability is session loading. Old user sessions should generally be loadable with newer versions of orbit.
+The only part of the codebase that should have backwards compatability is session loading. Old user sessions should generally be loadable with newer versions of Radar.
 
 Otherwise do not maintain backward compatibility.
 
 ## Rust development workflow
 
 - Use `nix develop --command <tool> ...` or work inside `nix develop`.
-- Prefer `cargo check --locked` for iteration and `cargo test --locked -p orbit-core` for core-only changes.
+- Prefer `cargo check --locked` for iteration and `cargo test --locked -p radar-core` for core-only changes.
 - Preserve `target/`; do not routinely run `cargo clean`, release builds, or `nix build` in the edit loop.
 - Keep compiler flags, feature selection, and linker configuration stable. Toolchain/flag changes rebuild dependencies.
 - Run `just verify` before handoff; also run `nix flake check` for packaging or Nix changes and `just smoke-gpu` for graphics changes when a Wayland desktop is available.
 - Use `nix build --no-link .#test-check` only as needed to investigate Nix sandbox failures.
 - Leave `nix build .#release-check` to release CI unless the user explicitly requests it or you are investigating a release-only failure.
-- Keep iced out of `orbit-core`. Target native Wayland only, with no X11/Xwayland backend.
-- Use `orbit` for configuration and state; do not read or migrate older directories on startup.
+- Keep iced out of `radar-core`. Target native Wayland only, with no X11/Xwayland backend.
+- Use `radar` for configuration and state; do not read or migrate older directories on startup.
 
 ## Avoid Overly Defensive Code
 

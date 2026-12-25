@@ -8,7 +8,7 @@ is in the preview. Web links still ask for confirmation before opening externall
 
 Right-click a local link in chat and choose **Open in file manager** to open
 the linked folder or a file’s containing folder in your default folder app.
-If Orbit can’t find or launch that app, it asks the desktop’s file manager
+If Radar can’t find or launch that app, it asks the desktop’s file manager
 to open the folder or select the linked file.
 
 Hover over the filename in the header to see the full path and file size. Click
@@ -16,7 +16,7 @@ the filename to copy the path. **↗** opens the file in its default app; **⋯*
 opens **Reload** and the source/preview switch for Markdown, SVG, and tables.
 
 If a preview fails, choose **Show details** for the diagnostic. For a missing
-file, use **Copy path** to check where Orbit looked, then **Reload** after
+file, use **Copy path** to check where Radar looked, then **Reload** after
 restoring it. If the file is readable but can’t be previewed, open it externally
 or use **Show source** for an SVG.
 
@@ -39,7 +39,7 @@ or use **Show source** for an SVG.
   Closing or replacing the preview stops that clip.
   WAV, MP3, M4A, Ogg, Opus, WebM, FLAC and AAC use FFmpeg and PipeWire.
   For playback directly in chat, use `![Play rain](rain.wav)`.
-- **PDF:** use **←** and **→** in the header to move between pages. Orbit fits
+- **PDF:** use **←** and **→** in the header to move between pages. Radar fits
   the selected page to the panel and renders only that page. Links such as
   `[chart](report.pdf#page=3)` open a specific page. **Reload** refreshes the
   current page, or the last page if the document has become shorter. For text
@@ -54,7 +54,7 @@ or use **Show source** for an SVG.
 
 Click a sent attachment's file row to preview its captured snapshot, even if
 the original has moved. **Open in default app** opens the whole file, including
-unsupported formats. For captured attachments, Orbit opens a separate temporary
+unsupported formats. For captured attachments, Radar opens a separate temporary
 copy so edits in another app cannot change the conversation.
 
 Use **⋯ → Reload** after changing or restoring a file. Reload keeps the current

@@ -27,7 +27,7 @@ without mutating the immutable source or changing the engine's compiler flags.
 
 ## Bug and ownership
 
-Orbit evaluates code-mode cells as ES modules. Cancelling a pending top-level
+Radar evaluates code-mode cells as ES modules. Cancelling a pending top-level
 await can leave async-module reactions alive during garbage collection.
 Previously `JS_FreeContext` unconditionally freed the module definition, then
 the reaction finalizers decremented its freed reference count. This caused
@@ -52,7 +52,7 @@ pointers and `eval`'s duplicate/consume pair are unchanged.
 
 ## Regression checks and maintenance
 
-`crates/orbit-core/tests/quickjs_lifetime.rs` covers retained unresolved top-level
+`crates/radar-core/tests/quickjs_lifetime.rs` covers retained unresolved top-level
 await reactions, fulfillment/rejection controls, pending dynamic import,
 cloned module handles and evaluation, embedded bytecode loading, and real
 code-mode cancellation followed by another cell and `exit()` after an await.
@@ -66,7 +66,7 @@ a private temporary directory and runs it under Valgrind.
 Run these inside `nix develop`:
 
 ```sh
-cargo test --locked -p orbit-core --test quickjs_lifetime
+cargo test --locked -p radar-core --test quickjs_lifetime
 just test-quickjs-memory
 just verify
 nix flake check
@@ -74,7 +74,7 @@ nix flake check
 
 The memory check uses Cargo's executable runner to run the Rust integration
 target under Valgrind. The C bytecode probe is a separate Nix check
-(`nix build --no-link .#quickjs-check`) cached independently of Orbit's Rust
+(`nix build --no-link .#quickjs-check`) cached independently of Radar's Rust
 sources. Both checks are required by `just verify`, `nix build .#test-check`
 and `nix build .#release-check`. Invalid reads/writes and definite or indirect
 leaks fail the command even if every Rust assertion passes. Possible/still-reachable

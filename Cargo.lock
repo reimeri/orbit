@@ -2910,84 +2910,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "orbit"
-version = "0.5.1"
-dependencies = [
- "anyhow",
- "chrono",
- "csv",
- "iced",
- "iced_highlighter",
- "iced_runtime",
- "iced_wgpu",
- "im",
- "image",
- "inotify",
- "lru",
- "memchr",
- "orbit-core",
- "pollster",
- "pulldown-cmark",
- "ratex-layout",
- "ratex-parser",
- "ratex-svg",
- "ratex-types",
- "regex",
- "resvg",
- "rfd",
- "rusqlite",
- "serde_json",
- "sha2",
- "spellbook",
- "tempfile",
- "tokio",
- "unicode-segmentation",
- "unicode-width",
- "url",
- "winit",
- "zbus",
-]
-
-[[package]]
-name = "orbit-core"
-version = "0.5.1"
-dependencies = [
- "anyhow",
- "async-io",
- "base64 0.22.1",
- "chrono",
- "filedescriptor",
- "futures-util",
- "hound",
- "ignore",
- "im",
- "image",
- "indexmap",
- "memchr",
- "nix 0.30.1",
- "notify",
- "portable-pty",
- "pulldown-cmark",
- "rand 0.9.5",
- "reqwest",
- "rquickjs",
- "rusqlite",
- "rustix 1.1.6",
- "scopeguard",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "tokio-util",
- "url",
- "uuid",
- "zstd",
-]
-
-[[package]]
 name = "ordered-float"
 version = "5.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3415,6 +3337,84 @@ name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+
+[[package]]
+name = "radar"
+version = "0.5.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "csv",
+ "iced",
+ "iced_highlighter",
+ "iced_runtime",
+ "iced_wgpu",
+ "im",
+ "image",
+ "inotify",
+ "lru",
+ "memchr",
+ "pollster",
+ "pulldown-cmark",
+ "radar-core",
+ "ratex-layout",
+ "ratex-parser",
+ "ratex-svg",
+ "ratex-types",
+ "regex",
+ "resvg",
+ "rfd",
+ "rusqlite",
+ "serde_json",
+ "sha2",
+ "spellbook",
+ "tempfile",
+ "tokio",
+ "unicode-segmentation",
+ "unicode-width",
+ "url",
+ "winit",
+ "zbus",
+]
+
+[[package]]
+name = "radar-core"
+version = "0.5.1"
+dependencies = [
+ "anyhow",
+ "async-io",
+ "base64 0.22.1",
+ "chrono",
+ "filedescriptor",
+ "futures-util",
+ "hound",
+ "ignore",
+ "im",
+ "image",
+ "indexmap",
+ "memchr",
+ "nix 0.30.1",
+ "notify",
+ "portable-pty",
+ "pulldown-cmark",
+ "rand 0.9.5",
+ "reqwest",
+ "rquickjs",
+ "rusqlite",
+ "rustix 1.1.6",
+ "scopeguard",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
+ "uuid",
+ "zstd",
+]
 
 [[package]]
 name = "rand"

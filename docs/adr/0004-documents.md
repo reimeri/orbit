@@ -4,7 +4,7 @@ A reply can grow, reflow or leave the viewport while someone selects text or
 searches. A widget or a screen coordinate identifies what was visible in one
 frame, not the text the reader chose.
 
-Orbit uses logical positions for [Find and copy](../chat-activity.md#reading-and-searching)
+Radar uses logical positions for [Find and copy](../chat-activity.md#reading-and-searching)
 and the renderer's actual line geometry for pointer input and scrolling.
 This lets the app omit offscreen widgets without losing text. It also means
 that a change to the displayed text can invalidate a position even if the

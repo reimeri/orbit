@@ -16,7 +16,7 @@ This is a receipt, not the user's answer. There is nothing to poll or collect.
 The **Question** panel shows requests in posting order.
 
 The request belongs to the conversation. Finishing or stopping a turn, switching
-sessions, or restarting Orbit does not dismiss it. Restoring it does not start
+sessions, or restarting Radar does not dismiss it. Restoring it does not start
 a turn or replay a notification. Partially edited answers and undo history are
 in-memory UI drafts, not saved answers.
 
@@ -45,9 +45,9 @@ and submitting are paused while dictating. The transcript is inserted at the
 caret or replaces the selection as one undoable edit. Review it before
 continuing: dictation never advances or submits an answer.
 
-Orbit shares one recorder between chat, answers and Notes. Sign in to ChatGPT
+Radar shares one recorder between chat, answers and Notes. Sign in to ChatGPT
 to use it. If transcription fails or recording reaches the five-minute limit,
-Orbit keeps usable audio in memory. Click the retry button to transcribe it
+Radar keeps usable audio in memory. Click the retry button to transcribe it
 or press **Esc** to discard it.
 
 ## Validation and limits

@@ -4,7 +4,7 @@
 
 Use `nix develop` for Rust, Cargo, rust-analyzer and native libraries. Launch
 your editor from the shell or configure it to use the flake. The supported
-toolchain is pinned by `flake.lock`. Keep iced out of `orbit-core`; the app uses
+toolchain is pinned by `flake.lock`. Keep iced out of `radar-core`; the app uses
 wgpu on native Wayland, without an X11 backend or software-renderer fallback.
 
 The flake has a source allowlist. New build inputs must be known to Git
@@ -46,8 +46,8 @@ or block comment so the parser can distinguish them.
 Upstream context, literal data, interpreter directives, generated locks,
 assets and prose aren't code comments.
 
-[The baseline](../scripts/comment-baseline.txt) preserves the Apache adaptation
-notice and public API docs in iced patches whose crates deny missing docs.
+[The baseline](../scripts/comment-baseline.txt) preserves public API docs
+in iced patches whose crates deny missing docs.
 Each entry covers one occurrence in one path, independent of line number.
 When removing an exception, delete its baseline entry in the same change.
 After initial seeding, the baseline can only shrink. Local lint compares with
@@ -61,9 +61,9 @@ Run these from the repository root inside `nix develop`:
 
 | Situation                       | Command                                            |
 | ------------------------------- | -------------------------------------------------- |
-| Most edits                      | `cargo check --locked -p orbit` or `just check` |
-| Core logic                      | `cargo test --locked -p orbit-core`                 |
-| One test                        | `cargo test --locked -p orbit-core <test-name>`     |
+| Most edits                      | `cargo check --locked -p radar` or `just check` |
+| Core logic                      | `cargo test --locked -p radar-core`                 |
+| One test                        | `cargo test --locked -p radar-core <test-name>`     |
 | Integrated CEF browser (sandboxed Linux user) | `just browser-smoke` |
 | Need to see the UI              | `just run`                                         |
 | Renderer/Wayland changes        | `just smoke` and `just smoke-gpu`                  |
@@ -75,7 +75,7 @@ Run these from the repository root inside `nix develop`:
 
 `just test` selects the pinned Mesa Lavapipe CPU Vulkan driver. For a focused UI
 test use `just test <test-name>` or
-`./scripts/test-renderer.sh cargo test --locked -p orbit <test-name>`.
+`./scripts/test-renderer.sh cargo test --locked -p radar <test-name>`.
 `just verify` checks formatting, Clippy, workspace tests, QuickJS under
 Valgrind, and rendered frames on a private headless Weston compositor.
 Tests use temporary state and local fixtures; they do not verify login or live
@@ -88,13 +88,13 @@ desktop driver, which Lavapipe cannot validate.
   a real frame from the wrapped installed binary. It does not run workspace
   tests. Use `nix run` to try the package interactively.
 - `nix build --no-link .#test-check` runs the sandboxed workspace tests and
-  QuickJS memory checks. Only the two Orbit crates use optimization level 0;
+  QuickJS memory checks. Only the two Radar crates use optimization level 0;
   dependencies retain release optimization.
 - `nix build .#release-check` requires the same package and formatting checks
   as `nix flake check`, plus workspace tests at full release optimization and
   both QuickJS memory checks. Leave it to release CI unless explicitly
   requested or investigating a release-only failure. A local build makes
-  the checked package available at `result/bin/orbit`.
+  the checked package available at `result/bin/radar`.
 
 Wait for events in tests, not elapsed time. Subscribe before checking a condition;
 use the notification for the state being asserted (for example, *commit* for
@@ -106,7 +106,7 @@ make successful assertions depend on a busy machine meeting a deadline.
 Keep `target/` and the same toolchain, linker (mold), profile and compiler flags
 between builds. Dev/test profiles are incremental and retain line tables, not
 full dependency debug info. Nix builds do not use the local `target/` tree.
-They cache compiled dependencies and then `orbit-core` separately for the app
+They cache compiled dependencies and then `radar-core` separately for the app
 and tests. UI edits reuse the core build; core edits also rebuild the app.
 Changes to manifests, the lockfile, Cargo configuration, patched dependencies
 or the toolchain can trigger a cold build. Add `-L` to see what compiles.
@@ -143,7 +143,7 @@ verifies the checksum, captures a window under Weston/Lavapipe, and tests
 the sandboxed CEF helper with a loopback site.
 Only then does it attach the AppImage, SHA-256 file and `.AppImage.zsync` to
 the tag's GitHub Release. The embedded feed tracks GitHub's latest stable
-release in the publishing repository (`reimeri/orbit` for local builds);
+release in the publishing repository (`reimeri/radar` for local builds);
 prereleases still get all three assets but are not advertised by that feed.
 
 No release credentials beyond the workflow's `GITHUB_TOKEN` are needed; the repository
@@ -181,15 +181,15 @@ From the repository root, run:
 nix develop --command just marketing-shot
 ```
 
-This writes **`target/orbit-marketing.png`**, a 2560 × 1600 capture of the
+This writes **`target/radar-marketing.png`**, a 2560 × 1600 capture of the
 window contents (1280 × 800 at 2× scale). To choose a different output file,
-pass its path, for example `just marketing-shot "/tmp/Orbit demo.png"`
+pass its path, for example `just marketing-shot "/tmp/Radar demo.png"`
 inside the dev shell. The parent directory must exist.
 
 The recipe uses the smoke test’s private headless Weston display and pinned
-CPU Vulkan driver. It doesn’t need a desktop or login, use your Orbit state,
+CPU Vulkan driver. It doesn’t need a desktop or login, use your Radar state,
 or execute the commands shown in the chat. Edit the [staged sessions and
-transcript](../crates/orbit-app/src/ui/marketing.rs) to change the scene.
+transcript](../crates/radar-app/src/ui/marketing.rs) to change the scene.
 
 To rebuild the banner at the top of the README from that capture, run:
 
@@ -197,10 +197,11 @@ To rebuild the banner at the top of the README from that capture, run:
 nix develop --command just marketing-banner
 ```
 
-This combines the full window with the title and background in
-[`assets/marketing/`](../assets/marketing/) and writes `orbit-banner.png` there.
+This combines the full window with the [app icon](../assets/icon/radar.svg),
+the Radar wordmark and the background in [`assets/marketing/`](../assets/marketing/)
+and writes `radar-banner.png` there.
 It does not retake the screenshot. To preview an alternate capture without
-changing the README image, use `just marketing-banner "/tmp/Orbit demo.png" "/tmp/banner.png"`
+changing the README image, use `just marketing-banner "/tmp/Radar demo.png" "/tmp/banner.png"`
 inside the dev shell.
 
 ## Runtime troubleshooting
@@ -221,8 +222,8 @@ inside the dev shell.
   the pinned CPU driver, or use `scripts/test-renderer.sh` for a focused Cargo
   command. Do not export its ICD selection in your normal desktop environment.
 - **Missing native library or linker:** re-enter `nix develop`. A raw
-  `target/debug/orbit` is intended to run inside the dev environment. Use the
-  wrapped `nix run` / `result/bin/orbit` outside it.
+  `target/debug/radar` is intended to run inside the dev environment. Use the
+  wrapped `nix run` / `result/bin/radar` outside it.
 - **Fonts:** the shell and package provide a fontconfig fallback containing
   DejaVu and normal system/user font directories. The package preserves an
   explicitly supplied `FONTCONFIG_FILE`.
@@ -235,16 +236,16 @@ inside the dev shell.
 
 ## Where to look
 
-- [`orbit-core`](../crates/orbit-core/src/) handles persistence, OAuth, the
+- [`radar-core`](../crates/radar-core/src/) handles persistence, OAuth, the
   [Responses transport](responses-websocket.md), the agent loop and
-  [code mode](code-mode.md). [`orbit-app`](../crates/orbit-app/src/) handles the
+  [code mode](code-mode.md). [`radar-app`](../crates/radar-app/src/) handles the
   iced UI and desktop integration. [`browser/host.cc`](../browser/host.cc) runs
   CEF in a separate process; see [browser setup and checks](browser.md#packaging-and-checks).
 - [Architecture decisions](adr/README.md) explain failure modes that span
   components. See [performance diagnostics](performance.md) for send and
   switch tracing, rendering workloads and offline benchmarks.
-- For UI changes, see the shared controls in [theme.rs](../crates/orbit-app/src/theme.rs)
-  and [scrollbar.rs](../crates/orbit-app/src/scrollbar.rs). The vertical
+- For UI changes, see the shared controls in [theme.rs](../crates/radar-app/src/theme.rs)
+  and [scrollbar.rs](../crates/radar-app/src/scrollbar.rs). The vertical
   scrollbar reserves a gutter even when content fits, so row hit targets and
   backgrounds can stay aligned as the content grows.
 - To update the browser engine for Nix and AppImage, follow the
@@ -254,18 +255,18 @@ inside the dev shell.
 
 ## Runtime dependencies
 
-Audio inspection runs FFmpeg’s `ffprobe` under `timeout` from `ORBIT_MEDIA_TOOLS` (Nix shell
+Audio inspection runs FFmpeg’s `ffprobe` under `timeout` from `RADAR_MEDIA_TOOLS` (Nix shell
 and package) or `PATH` (install FFmpeg and coreutils on the AppImage host).
 Dictation uses PipeWire’s `pw-record`; playback pipes `ffmpeg` into `pw-play`.
 MP3 export uses FFmpeg's `libmp3lame` encoder. These use the same directory or
 `PATH`. The Nix shell and package supply the executables; AppImage users need
 them on the host.
-PDF previews run Poppler’s `pdfinfo` and `pdftoppm` from `ORBIT_PDF_TOOLS`
+PDF previews run Poppler’s `pdfinfo` and `pdftoppm` from `RADAR_PDF_TOOLS`
 (the packaged tool directory; otherwise resolved on `PATH`). The Nix package and dev shell supply both tools.
 The AppImage uses the host’s Poppler installation, including its matching fonts
 and CMap data, and does not change the agent shell’s tool or library paths.
 
-Orbit opens external links and files with the desktop’s `gio open`, falling back
+Radar opens external links and files with the desktop’s `gio open`, falling back
 to `xdg-open`. **Open in file manager** instead queries `xdg-mime` for the
 `inode/directory` default and passes that desktop ID to `gtk-launch` or
 `gtk4-launch`. If unavailable or unsuccessful, it uses the session bus’s
@@ -273,6 +274,7 @@ to `xdg-open`. **Open in file manager** instead queries `xdg-mime` for the
 `gtk-launch`, and `xdg-utils` (including `xdg-open` and `xdg-mime`). The desktop provides
 the portal for the optional folder chooser. Manual path entry needs no portal.
 
-The Wayland app ID, desktop entry and icon name are all `orbit`. Packaging resizes
-[`assets/icon/orbit.png`](../assets/icon/orbit.png) for the desktop icon theme. The square sRGB master keeps
-its transparent corners; the package downsizes it without cropping.
+The Wayland app ID, desktop entry and icon name are all `radar`.
+[`assets/icon/radar.svg`](../assets/icon/radar.svg) is the source for the welcome
+screen, sign-in page, README banner and desktop icons. Nix installs the SVG
+and renders PNG sizes with librsvg, including the 512 px AppImage icon.

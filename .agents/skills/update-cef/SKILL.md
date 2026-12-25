@@ -1,6 +1,6 @@
 ---
 name: update-cef
-description: Update Orbit's Chromium Embedded Framework (CEF) to the latest stable Linux x86-64 build, keep Nix and AppImage in sync, and verify sandboxed Alloy browsing.
+description: Update Radar's Chromium Embedded Framework (CEF) to the latest stable Linux x86-64 build, keep Nix and AppImage in sync, and verify sandboxed Alloy browsing.
 ---
 
 # Update CEF
