@@ -112,6 +112,19 @@ pub(super) const COLLAPSED_ROW_GAP: f32 = 3.;
 pub(super) const COLLAPSED_VISIBLE_ROWS: usize = 10;
 
 impl App {
+    pub(super) fn sidebar_project_label(
+        &self,
+        path: &Path,
+        size: f32,
+    ) -> (String, Element<'static, Message>) {
+        let (mut project, badge) = self.session_project_label(path, size);
+        if let Some(branch) = self.sidebar_branches.get(path) {
+            project.push_str(" · ");
+            project.push_str(branch);
+        }
+        (project, badge)
+    }
+
     fn wave_offset(&self, _status: SessionStatus) -> f32 {
         #[cfg(any(test, feature = "staged-capture"))]
         if matches!(self.launch, crate::Launch::Marketing(_)) {
@@ -369,12 +382,7 @@ impl App {
                     let session = &self.sessions[*session_index];
                     let active = self.parent_id() == Some(session.id.as_str());
                     const BADGE_SIZE: f32 = 16.;
-                    let (mut project, badge) =
-                        self.session_project_label(&session.project, BADGE_SIZE);
-                    if let Some(branch) = self.sidebar_branches.get(&session.project) {
-                        project.push_str(" · ");
-                        project.push_str(branch);
-                    }
+                    let (project, badge) = self.sidebar_project_label(&session.project, BADGE_SIZE);
                     let status = *status;
                     let age = age(session.updated);
                     let project_line = |leading, trailing: Element<'static, Message>| {

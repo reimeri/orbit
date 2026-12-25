@@ -422,7 +422,10 @@ enum Modal {
     RenameProject(PathBuf),
     DeleteProject(PathBuf),
     Rename(String),
-    Delete(String),
+    Delete {
+        session: Arc<SessionSummary>,
+        error: Option<String>,
+    },
     StopCommandsAndFile(String, FilingKind),
     Logout,
     UseReset(String),
@@ -2225,6 +2228,14 @@ impl App {
                     if selected {
                         self.restore_draft();
                     }
+                }
+                if let Some(Modal::Delete { session, error }) = &mut self.modal
+                    && session.id == id
+                {
+                    if !deleted {
+                        *error = result.err();
+                        return Task::none();
+                    }
                     self.modal = None;
                 }
                 self.fail(result);
@@ -2931,7 +2942,12 @@ impl App {
             }
             Message::Delete(id) => {
                 self.context_menu = None;
-                self.modal = Some(Modal::Delete(id));
+                if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
+                    self.modal = Some(Modal::Delete {
+                        session: session.clone(),
+                        error: None,
+                    });
+                }
             }
             Message::ToggleToolRaw(id) => {
                 if !self.details.raw_tool_inputs.remove(&id) {
@@ -3443,7 +3459,7 @@ impl App {
         }
         if matches!(
             self.modal,
-            Some(Modal::Delete(_) | Modal::DeleteProject(_) | Modal::Logout)
+            Some(Modal::Delete { .. } | Modal::DeleteProject(_) | Modal::Logout)
         ) && self.block_dictation_navigation()
         {
             self.modal = None;
@@ -3558,8 +3574,9 @@ impl App {
                     self.modal = None;
                 }
             }
-            Some(Modal::Delete(id)) => {
+            Some(Modal::Delete { session, .. }) => {
                 if let Some(h) = &self.harness {
+                    let id = session.id.clone();
                     let h = h.clone();
                     self.io_busy = true;
                     self.pending_selection = None;

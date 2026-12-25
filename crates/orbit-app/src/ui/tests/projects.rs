@@ -410,7 +410,24 @@ async fn session_menu_targets_the_clicked_session_and_releases_deleted_output() 
         Message::SessionMenu(first.clone(), iced::Point::new(120., 230.)),
     )
     .await;
+    let unrelated = "missing file";
+    dispatch(&mut app, Message::External(Err(unrelated.into()))).await;
     dispatch(&mut app, Message::Delete(first.clone())).await;
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::Delete { session, error: None }) if session.id == first
+    ));
+    dispatch(
+        &mut app,
+        Message::Deleted(first.clone(), Err("busy".into())),
+    )
+    .await;
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::Delete { error: Some(_), .. })
+    ));
+    assert_eq!(app.error.as_deref(), Some(unrelated));
+    dispatch(&mut app, Message::ErrorDismiss).await;
     dispatch(&mut app, Message::Confirm).await;
     assert!(h.get(&first).is_none());
     assert_eq!(app.selected.as_deref(), Some(second.as_str()));

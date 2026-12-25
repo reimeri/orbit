@@ -157,7 +157,7 @@ impl App {
         )
     }
 
-    pub(super) fn modal_view(&self, modal: &Modal) -> Element<'_, Message> {
+    pub(super) fn modal_view<'a>(&'a self, modal: &'a Modal) -> Element<'a, Message> {
         let colors = &self.preset().colors;
         let (title, body, confirm) = match modal {
             Modal::NoteImage(path) => {
@@ -203,12 +203,12 @@ impl App {
                 "Delete project",
             ),
             Modal::Rename(_) => ("Rename session", None, "Rename"),
-            Modal::Delete(_) => (
+            Modal::Delete { .. } => (
                 "Delete session?",
                 Some(
-                    "Permanently deletes this conversation and its subagent conversations. Project files are unaffected.",
+                    "This permanently deletes the chat and any subagent chats.\nProject files are unaffected.",
                 ),
-                "Delete",
+                "Delete session",
             ),
             Modal::UseReset(_) => (
                 "Use this reset?",
@@ -246,6 +246,28 @@ impl App {
             ),
         };
         let mut content = column![text(title).size(24)].spacing(18);
+        if let Modal::Delete { session, .. } = modal {
+            let (project, badge) = self.sidebar_project_label(&session.project, 34.);
+            let target = column![
+                text(&session.title)
+                    .size(16)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                text(project)
+                    .size(13)
+                    .style(theme::muted)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(4);
+            content = content.push(
+                container(
+                    row![badge, container(scroll(target)).width(Fill).max_height(120)]
+                        .spacing(12)
+                        .align_y(iced::Center),
+                )
+                .padding(12)
+                .style(theme::panel_card),
+            );
+        }
         if let Some(description) = body {
             content = content.push(text(description).size(14).style(theme::muted));
         }
@@ -277,10 +299,14 @@ impl App {
             Modal::Link(url) => content = content.push(text(url.clone()).size(13)),
             _ => {}
         }
-        if let Some(error) = &self.error {
+        let error = match modal {
+            Modal::Delete { error, .. } => error,
+            _ => &self.error,
+        };
+        if let Some(error) = error {
             content = content.push(text(error).size(12).color(colors.danger));
         }
-        let confirm = if matches!(modal, Modal::Delete(_) | Modal::DeleteProject(_)) {
+        let confirm = if matches!(modal, Modal::Delete { .. } | Modal::DeleteProject(_)) {
             theme::action(confirm).style(theme::danger)
         } else {
             theme::primary_action(confirm)
