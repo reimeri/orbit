@@ -15,7 +15,7 @@ use orbit_core::{
     models::{MODELS, model},
     store::Settings,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) fn context_limits(settings: &Settings) -> HashMap<&'static str, String> {
     MODELS
@@ -330,9 +330,10 @@ impl App {
         let subscription: Element<'_, Message> = if let Some(account) = &self.account {
             row![
                 column![
-                    row![text("ChatGPT").size(16), status("Connected", true)]
+                    row![text("ChatGPT").size(16), status("Signed in", true)]
                         .spacing(6)
-                        .align_y(Center),
+                        .align_y(Center)
+                        .wrap(),
                     ellipsized_text(account, 13., Some(self.preset().colors.muted))
                 ]
                 .spacing(4)
@@ -370,23 +371,9 @@ impl App {
             && (usage.is_none_or(|limits| limits.has_windows())
                 || !matches!(self.resets.state, ResetState::Idle)
                 || !matches!(&self.resets.list, Some(Ok(credits)) if credits.is_empty()));
-        let subscription = column![subscription].spacing(14).push(show_limits.then(|| {
-            let mut rows = self.limit_rows();
-            if let Some(Err(reason)) = &self.account_limits
-                && !matches!(self.resets.state, ResetState::Unconfirmed(_))
-            {
-                rows = rows.push(text(reason.as_str()).size(12).style(theme::muted));
-            }
-            column![
-                section_bar(row![
-                    caption("USAGE LIMITS").width(Fill),
-                    caption("REMAINING")
-                ]),
-                rows,
-                self.reset_rows()
-            ]
-            .spacing(10)
-        }));
+        let subscription = column![subscription]
+            .spacing(14)
+            .push(show_limits.then(|| self.usage_rows()));
         column![
             section_bar(
                 row![caption("CHATGPT SUBSCRIPTION").width(Fill)]
@@ -423,14 +410,77 @@ impl App {
         .spacing(14)
     }
 
-    fn reset_feedback(&self) -> Column<'_, Message> {
+    fn usage_rows(&self) -> Column<'_, Message> {
+        let (limits, credits) = self.usage_errors();
+        let show_limits = limits.is_none() || self.resets.checking_since().is_some();
+        let heading = row![caption("USAGE LIMITS").width(Fill)]
+            .push(show_limits.then(|| caption("REMAINING")));
+        let mut rows = column![section_bar(heading)].spacing(10);
+        if show_limits {
+            rows = rows.push(self.limit_rows());
+        }
+        let warning = match (limits, credits) {
+            _ if self.resets.busy() => None,
+            (Some(_), Some(_)) => Some("Usage data unavailable"),
+            (Some(_), None) => Some("Usage limits unavailable"),
+            (None, Some(_)) => Some("Reset credits unavailable"),
+            (None, None) => None,
+        };
+        rows = rows.push(self.reset_feedback(warning.is_none()));
+        if let Some(title) = warning {
+            let line = row![
+                Icon::CircleAlert.view(16.),
+                column![
+                    theme::primary_label(title).size(13),
+                    text("Retrying automatically").size(12).style(theme::muted),
+                ]
+                .width(Fill)
+                .spacing(3),
+                self.usage_details_button(),
+            ]
+            .spacing(8)
+            .align_y(Center);
+            rows = rows.push(feedback_bar(line, self.preset().colors.warning));
+        }
+        if self.show_usage_details {
+            let reset_error = match &self.resets.state {
+                ResetState::Unconfirmed(attempt) => Some(&attempt.error),
+                _ => None,
+            };
+            let mut seen = HashSet::new();
+            for error in [reset_error, limits, credits].into_iter().flatten() {
+                if seen.insert(error) {
+                    rows = rows.push(
+                        text(error.as_str())
+                            .size(12)
+                            .style(theme::muted)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    );
+                }
+            }
+        }
+        if !self.resets.busy() {
+            rows = rows.push(self.reset_rows());
+        }
+        rows
+    }
+
+    fn usage_details_button(&self) -> Element<'static, Message> {
+        let (icon, hint) = if self.show_usage_details {
+            (Icon::ChevronUp, "Hide error details")
+        } else {
+            (Icon::Info, "Show error details")
+        };
+        feedback_action(icon, hint, Message::ToggleUsageDetails)
+    }
+
+    fn reset_feedback(&self, show_details_button: bool) -> Option<Element<'_, Message>> {
         let colors = &self.preset().colors;
-        let mut rows = column![].spacing(8);
         let warning = |label| (Icon::CircleAlert, label, colors.warning);
         let success = |label| (Icon::Check, label, colors.success);
         let loading = |label| (Icon::LoaderCircle, label, colors.accent);
         let (icon, label, tint) = match &self.resets.state {
-            ResetState::Idle => return rows,
+            ResetState::Idle => return None,
             ResetState::Applying(..) => loading("Applying reset…"),
             ResetState::Reported(outcome) => match outcome {
                 ResetOutcome::Reset => success("Reset applied"),
@@ -463,48 +513,19 @@ impl App {
                     Message::CheckReset(self.account_generation),
                 ));
             }
-            let (icon, hint) = if attempt.show_details {
-                (Icon::ChevronUp, "Hide error details")
-            } else {
-                (Icon::Info, "Show error details")
-            };
-            line = line.push(feedback_action(icon, hint, Message::ToggleResetDetails));
-        }
-        rows = rows.push(feedback_bar(line, tint));
-        if let ResetState::Unconfirmed(attempt) = &self.resets.state
-            && attempt.show_details
-        {
-            for error in [
-                Some(&attempt.error),
-                self.account_limits.as_ref().and_then(|r| r.as_ref().err()),
-                self.resets.list.as_ref().and_then(|r| r.as_ref().err()),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                rows = rows.push(text(error.as_str()).size(12).style(theme::muted));
+            if show_details_button {
+                line = line.push(self.usage_details_button());
             }
         }
-        rows
+        Some(feedback_bar(line, tint))
     }
 
-    fn reset_rows(&self) -> Column<'_, Message> {
-        let mut rows = self.reset_feedback();
-        if self.resets.busy() {
-            return rows;
-        }
-        rows = rows.push(caption("AVAILABLE RESETS"));
+    fn reset_rows(&self) -> Option<Column<'_, Message>> {
+        let mut rows = column![caption("AVAILABLE RESETS")].spacing(8);
         let detail = |label| text(label).size(12).style(theme::muted);
         match &self.resets.list {
             None => rows = rows.push(detail("Checking for resets…".into())),
-            Some(Err(error)) => {
-                let message = if matches!(self.resets.state, ResetState::Unconfirmed(_)) {
-                    "Can’t load reset credits. Orbit will check again automatically.".into()
-                } else {
-                    format!("Resets unavailable. Retrying automatically. {error}")
-                };
-                rows = rows.push(detail(message));
-            }
+            Some(Err(_)) => return None,
             Some(Ok(credits)) if credits.is_empty() => {
                 rows = rows.push(detail("No resets available.".into()))
             }
@@ -537,7 +558,7 @@ impl App {
                 }
             }
         }
-        rows
+        Some(rows)
     }
 
     fn preference_row<'a>(

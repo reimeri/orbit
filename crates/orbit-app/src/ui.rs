@@ -355,6 +355,7 @@ pub struct App {
     account: Option<String>,
     account_generation: u64,
     account_limits: Option<Result<AccountLimits, String>>,
+    show_usage_details: bool,
     resets: account_limits::Resets,
     login_cancel: Option<CancellationToken>,
     login_url: Option<String>,
@@ -630,7 +631,7 @@ pub enum Message {
     ResetUsed(u64, Result<ResetOutcome, String>),
     CheckReset(u64),
     ResetCheckElapsed(u64),
-    ToggleResetDetails,
+    ToggleUsageDetails,
     CancelLogin,
     Logout,
     SidebarBranch(PathBuf, Option<String>),
@@ -817,6 +818,7 @@ impl App {
             account: None,
             account_generation: 0,
             account_limits: None,
+            show_usage_details: false,
             resets: Default::default(),
             login_cancel: None,
             login_url: None,
@@ -3287,9 +3289,8 @@ impl App {
             }
             Message::Account(account) => {
                 self.dictation = None;
-                self.account_generation += 1;
                 self.account = account;
-                self.account_limits = None;
+                self.refresh_usage();
                 self.resets = Default::default();
                 if matches!(self.modal, Some(Modal::UseReset(_))) {
                     self.modal = None;
@@ -3323,7 +3324,6 @@ impl App {
                     && attempt.can_recheck()
                 {
                     attempt.status = ResetCheck::Checking(tokio::time::Instant::now());
-                    attempt.show_details = false;
                     self.refresh_usage();
                 }
             }
@@ -3332,11 +3332,7 @@ impl App {
                     self.reconcile_reset(true);
                 }
             }
-            Message::ToggleResetDetails => {
-                if let ResetState::Unconfirmed(attempt) = &mut self.resets.state {
-                    attempt.show_details = !attempt.show_details;
-                }
-            }
+            Message::ToggleUsageDetails => self.show_usage_details = !self.show_usage_details,
             Message::CancelLogin => {
                 if let Some(cancel) = &self.login_cancel {
                     cancel.cancel();

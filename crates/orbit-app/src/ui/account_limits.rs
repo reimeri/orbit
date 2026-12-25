@@ -98,7 +98,6 @@ pub(super) struct Verification {
     credit: ResetCredit,
     before: Option<AccountLimits>,
     pub error: String,
-    pub show_details: bool,
     pub status: ResetCheck,
 }
 
@@ -296,7 +295,6 @@ impl App {
                 credit,
                 before,
                 error,
-                show_details: false,
                 status: ResetCheck::Checking(Instant::now()),
             }),
         };
@@ -307,10 +305,21 @@ impl App {
         self.account_generation += 1;
         self.account_limits = None;
         self.resets.list = None;
+        self.show_usage_details = false;
+    }
+
+    pub(super) fn usage_errors(&self) -> (Option<&String>, Option<&String>) {
+        (
+            self.account_limits.as_ref().and_then(|r| r.as_ref().err()),
+            self.resets.list.as_ref().and_then(|r| r.as_ref().err()),
+        )
     }
 
     pub(super) fn reconcile_reset(&mut self, timeout: bool) {
         let ResetState::Unconfirmed(check) = &mut self.resets.state else {
+            if self.usage_errors() == (None, None) {
+                self.show_usage_details = false;
+            }
             return;
         };
         if matches!(

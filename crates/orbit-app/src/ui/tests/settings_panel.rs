@@ -243,7 +243,19 @@ async fn account_limits_refresh_and_do_not_cross_logins() {
     let mut app = app();
     dispatch(&mut app, Message::Account(Some("first".into()))).await;
     let generation = app.account_generation;
+    dispatch(
+        &mut app,
+        Message::AccountLimits(generation, Err("offline".into())),
+    )
+    .await;
+    dispatch(
+        &mut app,
+        Message::ResetCredits(generation, Err("offline".into())),
+    )
+    .await;
+    dispatch(&mut app, Message::ToggleUsageDetails).await;
     dispatch(&mut app, credits(generation, &[])).await;
+    assert!(app.show_usage_details);
     let limits = AccountLimits {
         plan_type: Some("pro".into()),
         five_hour: None,
@@ -258,6 +270,7 @@ async fn account_limits_refresh_and_do_not_cross_logins() {
     )
     .await;
     assert!(matches!(&app.account_limits, Some(Ok(current)) if current == &limits));
+    assert!(!app.show_usage_details);
     let refreshed = AccountLimits {
         weekly: None,
         ..limits.clone()
