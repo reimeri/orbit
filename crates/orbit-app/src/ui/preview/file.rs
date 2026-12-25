@@ -17,6 +17,46 @@ const TABLE_ROWS: usize = 100;
 const TABLE_COLUMNS: usize = 24;
 const IMAGE_SIDE: u32 = 1600;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Problem {
+    File,
+    Missing,
+    Permission,
+    Pdf,
+    Poppler,
+    Audio,
+    Ffmpeg,
+    Image,
+    Svg,
+    Unsupported,
+}
+
+#[derive(Debug, Clone)]
+pub struct Failure {
+    pub(super) problem: Problem,
+    pub(super) details: String,
+}
+
+impl Failure {
+    pub(super) fn new(problem: Problem, error: anyhow::Error) -> Self {
+        use std::io::ErrorKind;
+        let cause = error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind);
+        let problem = match (problem, cause) {
+            (Problem::File, Some(ErrorKind::NotFound)) => Problem::Missing,
+            (Problem::File, Some(ErrorKind::PermissionDenied)) => Problem::Permission,
+            (Problem::Pdf, Some(ErrorKind::NotFound)) => Problem::Poppler,
+            (Problem::Audio, Some(ErrorKind::NotFound)) => Problem::Ffmpeg,
+            _ => problem,
+        };
+        Self {
+            problem,
+            details: format!("{error:#}"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct File {
     pub bytes: u64,
@@ -61,8 +101,8 @@ enum Prepared {
     },
 }
 
-pub async fn load(path: PathBuf, name: Option<OsString>) -> Result<File> {
-    let prepared = tokio::task::spawn_blocking(move || {
+async fn prepare(path: PathBuf, name: Option<OsString>) -> Result<Prepared> {
+    tokio::task::spawn_blocking(move || {
         let file = orbit_core::open_regular(&path)?;
         let bytes = file.metadata()?.len();
         let mut reader = BufReader::new(file);
@@ -93,18 +133,28 @@ pub async fn load(path: PathBuf, name: Option<OsString>) -> Result<File> {
         let content = document(&data, &ext, TEXT_BYTES)?;
         Ok(Prepared::Ready(File { bytes, content }))
     })
-    .await??;
+    .await?
+}
+
+pub async fn load(path: PathBuf, name: Option<OsString>) -> Result<File, Failure> {
+    let prepared = prepare(path, name)
+        .await
+        .map_err(|e| Failure::new(Problem::File, e))?;
     match prepared {
         Prepared::Audio(path, bytes) => Ok(File {
             bytes,
             content: Content::Audio {
-                duration: crate::ui::audio::duration(path).await?,
+                duration: crate::ui::audio::duration(path)
+                    .await
+                    .map_err(|e| Failure::new(Problem::Audio, e))?,
             },
         }),
         Prepared::Pdf(path, bytes) => Ok(File {
             bytes,
             content: Content::Pdf {
-                pages: super::pdf::pages(&path).await?,
+                pages: super::pdf::pages(&path)
+                    .await
+                    .map_err(|e| Failure::new(Problem::Pdf, e))?,
             },
         }),
         Prepared::Ready(file) => Ok(file),
@@ -124,6 +174,7 @@ pub async fn load(path: PathBuf, name: Option<OsString>) -> Result<File> {
                 Ok(File { bytes, content })
             })
             .await
+            .map_err(|e| Failure::new(Problem::Image, e))
         }
     }
 }

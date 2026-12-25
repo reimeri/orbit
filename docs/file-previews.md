@@ -15,6 +15,11 @@ Hover over the filename in the header to see the full path and file size. Click
 the filename to copy the path. **↗** opens the file in its default app; **⋯**
 opens **Reload** and the source/preview switch for Markdown, SVG, and tables.
 
+If a preview fails, choose **Show details** for the diagnostic. For a missing
+file, use **Copy path** to check where Orbit looked, then **Reload** after
+restoring it. If the file is readable but can’t be previewed, open it externally
+or use **Show source** for an SVG.
+
 - **Text and code:** scroll, select, and copy UTF-8 source. The gutter numbers
   source lines, not wrapped rows; copied text excludes the numbers. Right-click
   for **Copy**, **Quote in prompt**, **Select all** or **Copy file path**. Recognized code
@@ -40,7 +45,7 @@ opens **Reload** and the source/preview switch for Markdown, SVG, and tables.
   current page, or the last page if the document has become shorter. For text
   selection, search, or password entry, use **Open in default app**. The Nix
   build includes Poppler. For the AppImage, install `poppler-utils` (Ubuntu,
-  Debian, Fedora) or `poppler` (Arch) if prompted, then choose **⋯ → Reload**.
+  Debian, Fedora) or `poppler` (Arch) if prompted, then choose **Reload**.
 - **SVG:** view the static diagram or its source. If rendering fails, readable
   source is still available. External image references and scripts are not run.
 - **CSV and TSV:** scroll a table or switch to its raw source. Quoted delimiters,

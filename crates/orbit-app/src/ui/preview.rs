@@ -8,14 +8,14 @@ mod tests;
 use super::*;
 
 use crate::gif;
-use file::{Content, View};
+use file::{Content, Failure, Problem, View};
 use iced::widget::{column, image, table};
 
 const HEADER_HEIGHT: f32 = 32.;
 
 #[derive(Clone, Debug)]
 pub enum Action {
-    Loaded(Result<Arc<file::File>, String>),
+    Loaded(Result<Arc<file::File>, Failure>),
     ImageReady(Result<iced_runtime::image::Allocation, String>),
     GifFrame(Result<gif::Ready, String>),
     ShowImage(String),
@@ -26,10 +26,11 @@ pub enum Action {
     StartHighlight(std::ops::Range<usize>),
     Highlighted(usize),
     Page(u32),
-    PageRendered(u64, Result<image::Handle, String>),
+    PageRendered(u64, Result<image::Handle, Failure>),
     CopyPath,
     Menu,
     ToggleSource,
+    ToggleDetails,
     Reload,
     External,
 }
@@ -54,11 +55,12 @@ pub(super) struct Preview {
     pub(super) path: PathBuf,
     name: Option<OsString>,
     mode: Mode,
-    loaded: Option<Result<Arc<file::File>, String>>,
+    loaded: Option<Result<Arc<file::File>, Failure>>,
+    show_details: bool,
     pub(super) editor: text_editor::Content,
     visible_lines: usize,
     highlight: Option<highlight::Lines>,
-    page_image: Option<Result<image::Handle, String>>,
+    page_image: Option<Result<image::Handle, Failure>>,
     page_request: u64,
     allocation: Option<Result<iced_runtime::image::Allocation, String>>,
     markdown: markdown::Content,
@@ -99,12 +101,7 @@ impl App {
         let input = path.clone();
         let filename = name.clone();
         let (task, handle) = Task::perform(
-            async move {
-                file::load(input, filename)
-                    .await
-                    .map(Arc::new)
-                    .map_err(|e| format!("{e:#}"))
-            },
+            async move { file::load(input, filename).await.map(Arc::new) },
             move |result| Message::Preview(id, Action::Loaded(result)),
         )
         .abortable();
@@ -120,6 +117,7 @@ impl App {
             mode,
             copied_until: None,
             loaded: None,
+            show_details: false,
             editor: text_editor::Content::new(),
             visible_lines: 0,
             highlight: None,
@@ -343,6 +341,7 @@ impl App {
                     timeout,
                 ]);
             }
+            Action::ToggleDetails => preview.show_details = !preview.show_details,
             Action::ToggleSource => {
                 self.context_menu = None;
                 preview.mode = if preview.mode == Mode::Rendered {
@@ -464,9 +463,7 @@ impl App {
             .align_y(iced::Center);
         let body: Element<'_, Message> = match &p.loaded {
             None => text("Loading…").size(13).style(theme::muted).into(),
-            Some(Err(e)) => text(format!("Could not preview this file: {e}"))
-                .size(13)
-                .into(),
+            Some(Err(e)) => p.unavailable(e.problem, Some(&e.details)),
             Some(Ok(file)) => match &file.content {
                 Content::Pdf { pages } => {
                     let Mode::Page(page) = p.mode else {
@@ -494,18 +491,18 @@ impl App {
                             (page < *pages).then(|| page + 1),
                         ));
                     match &p.page_image {
-                        Some(Ok(handle)) => p.picture(Some(handle)),
-                        Some(Err(error)) => text(format!("Could not render page {page}: {error}. Reload the PDF or open it in its default app.")).size(13).into(),
-                        None => text(format!("Loading page {page}…")).size(13).style(theme::muted).into(),
+                        Some(Ok(handle)) => p.picture(Some(handle), Problem::Pdf),
+                        Some(Err(e)) => p.unavailable(e.problem, Some(&e.details)),
+                        None => text(format!("Loading page {page}…"))
+                            .size(13)
+                            .style(theme::muted)
+                            .into(),
                     }
                 }
-                Content::Picture(handle) => p.picture(Some(handle)),
-                Content::Animation(_) => p.picture(None),
+                Content::Picture(handle) => p.picture(Some(handle), Problem::Image),
+                Content::Animation(_) => p.picture(None, Problem::Image),
                 Content::Audio { duration } => self.audio.transport(&p.path, *duration).into(),
-                Content::Unsupported => text("No built-in preview for this file.")
-                    .size(13)
-                    .style(theme::muted)
-                    .into(),
+                Content::Unsupported => p.unavailable(Problem::Unsupported, None),
                 Content::Document { view, partial, .. } => {
                     let source = p.mode != Mode::Rendered || matches!(view, View::Text(_));
                     let missing_line = match p.mode {
@@ -606,18 +603,30 @@ impl App {
                         widget::stack![editor, container(numbers).padding(padding)].into()
                     } else {
                         match view {
-                            View::Markdown => scroll(markdown::view_with(
-                                p.markdown.items(),
-                                markdown::Settings::with_text_size(
-                                    self.catalog.settings.font_size,
-                                    theme::markdown_style(&self.preset().theme),
-                                ),
-                                &DocumentViewer(p),
-                            ).map(msg))
+                            View::Markdown => scroll(
+                                markdown::view_with(
+                                    p.markdown.items(),
+                                    markdown::Settings::with_text_size(
+                                        self.catalog.settings.font_size,
+                                        theme::markdown_style(&self.preset().theme),
+                                    ),
+                                    &DocumentViewer(p),
+                                )
+                                .map(msg),
+                            )
                             .height(Fill)
                             .into(),
-                            View::Svg(Ok((handle, size))) => container(container(p.picture(Some(handle))).max_width(size.width).max_height(size.height)).center(Fill).into(),
-                            View::Svg(Err(error)) => text(format!("Could not render SVG: {error}. Choose ⋯ → Show source to inspect it.")).size(13).into(),
+                            View::Svg(Ok((handle, size))) => match &p.allocation {
+                                Some(Err(error)) => p.unavailable(Problem::Svg, Some(error)),
+                                _ => container(
+                                    container(p.picture(Some(handle), Problem::Svg))
+                                        .max_width(size.width)
+                                        .max_height(size.height),
+                                )
+                                .center(Fill)
+                                .into(),
+                            },
+                            View::Svg(Err(error)) => p.unavailable(Problem::Svg, Some(error)),
                             View::Table { rows, .. } => csv_table(rows),
                             View::Text(_) => unreachable!("text always uses source view"),
                         }
@@ -722,7 +731,162 @@ impl State {
     }
 }
 
+impl Problem {
+    fn description(self) -> (Icon, &'static str, &'static str) {
+        match self {
+            Problem::Missing => (
+                Icon::CircleAlert,
+                "File not found",
+                "Check the path or restore the file, then reload.",
+            ),
+            Problem::Permission => (
+                Icon::CircleAlert,
+                "Can’t open file",
+                "Check the file’s read permissions, then reload.",
+            ),
+            Problem::Poppler => (
+                Icon::FileText,
+                "PDF preview unavailable",
+                "Install Poppler, then reload the preview.",
+            ),
+            Problem::Ffmpeg => (
+                Icon::Music,
+                "Audio preview unavailable",
+                "Install FFmpeg, then reload the preview.",
+            ),
+            Problem::Pdf => (
+                Icon::FileText,
+                "PDF preview unavailable",
+                "Try a PDF reader to open this document.",
+            ),
+            Problem::Audio => (
+                Icon::Music,
+                "Audio preview unavailable",
+                "Try opening this file in an audio player.",
+            ),
+            Problem::Image => (
+                Icon::Image,
+                "Image preview unavailable",
+                "Try opening this file in an image viewer.",
+            ),
+            Problem::Svg => (
+                Icon::Image,
+                "Can’t render SVG",
+                "You can still inspect the source.",
+            ),
+            Problem::Unsupported => (
+                Icon::File,
+                "No preview available",
+                "Open this file in its default app.",
+            ),
+            Problem::File => (
+                Icon::File,
+                "Preview unavailable",
+                "Check the file and try again.",
+            ),
+        }
+    }
+}
+
 impl Preview {
+    fn unavailable<'a>(&self, problem: Problem, details: Option<&'a str>) -> Element<'a, Message> {
+        let (icon, title, hint) = problem.description();
+        let action = |icon: Icon, label: &'static str, action| {
+            theme::button(icon.label(label, 13.))
+                .padding([8, 10])
+                .on_press(Message::Preview(self.id, action))
+        };
+        let open = if self.snapshot {
+            "Open a copy"
+        } else {
+            "Open externally"
+        };
+        let external = || action(Icon::ArrowUpRight, open, Action::External);
+        let reload = action(Icon::RefreshCw, "Reload", Action::Reload);
+        let (primary, secondary) = match problem {
+            Problem::Missing | Problem::Permission => {
+                let (icon, label) = if self.copied_until.is_some() {
+                    (Icon::Check, "Copied")
+                } else {
+                    (Icon::Copy, "Copy path")
+                };
+                (reload, Some(action(icon, label, Action::CopyPath)))
+            }
+            Problem::Svg => (
+                action(Icon::FileCode, "Show source", Action::ToggleSource),
+                Some(reload),
+            ),
+            Problem::Unsupported => (external(), None),
+            _ => (external(), Some(reload)),
+        };
+        let actions = row![primary.style(theme::primary)]
+            .push(secondary.map(|button| button.style(theme::panel_secondary)))
+            .spacing(8);
+        let mut content = column![
+            container(icon.view(26.)).center(52).style(move |t| {
+                let c = theme::colors(t);
+                let badge = theme::badge_colors(
+                    c.panel,
+                    if problem == Problem::Unsupported {
+                        c.muted
+                    } else {
+                        c.warning
+                    },
+                );
+                container::background(badge.color)
+                    .color(badge.text)
+                    .border(iced::border::rounded(26))
+            }),
+            column![
+                theme::primary_label(title).size(17).align_x(iced::Center),
+                text(hint)
+                    .size(13)
+                    .style(theme::muted)
+                    .align_x(iced::Center),
+            ]
+            .spacing(6)
+            .align_x(iced::Center),
+            actions.wrap().align_x(iced::Center),
+        ]
+        .spacing(16)
+        .align_x(iced::Center);
+        if let Some(details) = details {
+            let (icon, label) = if self.show_details {
+                (Icon::ChevronUp, "Hide details")
+            } else {
+                (Icon::ChevronDown, "Show details")
+            };
+            content = content.push(
+                action(icon, label, Action::ToggleDetails)
+                    .padding(4)
+                    .style(theme::text_button),
+            );
+            if self.show_details {
+                let mut info = column![].spacing(8);
+                if problem == Problem::Poppler {
+                    info = info.push(
+                        text("Debian, Ubuntu, Fedora: poppler-utils\nArch: poppler").size(12),
+                    );
+                }
+                info = info.push(
+                    text(details)
+                        .size(12)
+                        .style(theme::muted)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                );
+                content = content.push(
+                    container(scroll(info))
+                        .padding(10)
+                        .max_height(140)
+                        .style(theme::panel_card),
+                );
+            }
+        }
+        container(container(content).max_width(360))
+            .center(Fill)
+            .into()
+    }
+
     fn play(&mut self, frame: Task<Result<gif::Ready, String>>) -> Task<Message> {
         let id = self.id;
         let (task, abort) = frame.abortable();
@@ -730,16 +894,10 @@ impl Preview {
         task.map(move |result| Message::Preview(id, Action::GifFrame(result)))
     }
 
-    fn picture(&self, fallback: Option<&image::Handle>) -> Element<'_, Message> {
+    fn picture(&self, fallback: Option<&image::Handle>, problem: Problem) -> Element<'_, Message> {
         let handle = match &self.allocation {
             Some(Ok(frame)) => frame.handle(),
-            Some(Err(error)) => {
-                return text(format!(
-                    "Could not display image: {error}. Reload to retry."
-                ))
-                .size(13)
-                .into();
-            }
+            Some(Err(error)) => return self.unavailable(problem, Some(error)),
             None => match fallback {
                 Some(handle) => handle,
                 None => return text("Loading…").size(13).style(theme::muted).into(),
@@ -763,15 +921,15 @@ impl Preview {
     fn render_page(&mut self, page: u32) -> Task<Message> {
         let id = self.id;
         self.mode = Mode::Page(page);
+        self.show_details = false;
         self.page_request += 1;
         let request = self.page_request;
         self.page_image = None;
         self.allocation = None;
         let path = self.path.clone();
-        let (task, handle) = Task::perform(
-            async move { pdf::render(&path, page).await.map_err(|e| format!("{e:#}")) },
-            move |result| Message::Preview(id, Action::PageRendered(request, result)),
-        )
+        let (task, handle) = Task::perform(pdf::render(path, page), move |result| {
+            Message::Preview(id, Action::PageRendered(request, result))
+        })
         .abortable();
         self.task = handle.abort_on_drop();
         task

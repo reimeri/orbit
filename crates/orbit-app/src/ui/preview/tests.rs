@@ -280,7 +280,11 @@ async fn newer_preview_wins_and_deleted_file_can_be_reloaded() {
     drain(&mut app, newest).await;
     let shown = current(&app);
     assert_eq!(shown.path, next);
-    assert!(matches!(shown.loaded, Some(Err(_))));
+    assert!(matches!(&shown.loaded, Some(Err(e)) if e.problem == Problem::Missing));
+    assert_eq!(
+        copied_text(control(&mut app, Action::CopyPath)).await,
+        next.to_str().unwrap()
+    );
     fs::write(&next, "restored").unwrap();
     click(&mut app, Action::Menu).await;
     click(&mut app, Action::Reload).await;
@@ -396,6 +400,18 @@ async fn extensionless_attachment_uses_its_name_for_static_svg_or_tsv() {
         Content::Document { source, view: View::Text(_), .. } if &*source == "P1 fix the preview"));
 }
 
+#[test]
+fn missing_preview_tools_are_not_missing_documents() {
+    for (stage, problem) in [
+        (Problem::Pdf, Problem::Poppler),
+        (Problem::Audio, Problem::Ffmpeg),
+    ] {
+        let error = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
+            .context("Start preview tool");
+        assert_eq!(Failure::new(stage, error).problem, problem);
+    }
+}
+
 #[tokio::test]
 async fn pdf_link_renders_the_requested_page_and_reloads_after_replacement() {
     let dir = tempfile::tempdir().unwrap();
@@ -465,11 +481,17 @@ async fn pdf_link_renders_the_requested_page_and_reloads_after_replacement() {
     dispatch(&mut app, stale).await;
     assert!(current(&app).page_image.is_none());
     drain(&mut app, latest).await;
+    click(&mut app, Action::Page(1)).await;
+    fs::remove_file(&path).unwrap();
+    click(&mut app, Action::Page(2)).await;
+    assert!(matches!(&current(&app).page_image, Some(Err(e)) if e.problem == Problem::Missing));
+    fs::write(&path, bytes).unwrap();
     click(&mut app, Action::Reload).await;
     assert_eq!(current(&app).mode, Mode::Page(2));
+    assert!(matches!(current(&app).page_image, Some(Ok(_))));
     fs::write(&path, b"%PDF-1.4\nbroken").unwrap();
     click(&mut app, Action::Reload).await;
-    assert!(matches!(&current(&app).loaded, Some(Err(_))));
+    assert!(matches!(&current(&app).loaded, Some(Err(e)) if e.problem == Problem::Pdf));
     fs::write(path, bytes).unwrap();
     click(&mut app, Action::Reload).await;
     assert_eq!(current(&app).mode, Mode::Page(2));

@@ -1,3 +1,4 @@
+use super::file::{Failure, Problem};
 use anyhow::{Context, Result, ensure};
 use iced::widget::image::Handle;
 use std::{
@@ -17,11 +18,7 @@ async fn run(tool: &str, args: &[&str], path: &Path) -> Result<Vec<u8>> {
         .kill_on_drop(true)
         .output()
         .await
-        .with_context(|| {
-            format!(
-                "Cannot start {tool}. Install Poppler utilities (poppler-utils on Ubuntu/Fedora, poppler on Arch) and reload, or open the PDF in its default app"
-            )
-        })?;
+        .with_context(|| format!("Cannot start {tool}"))?;
     ensure!(
         out.status.success(),
         "{tool} failed ({}): {}",
@@ -42,7 +39,23 @@ pub async fn pages(path: &Path) -> Result<u32> {
         .context("PDF has no readable pages")
 }
 
-pub async fn render(path: &Path, page: u32) -> Result<Handle> {
+pub(super) async fn render(path: PathBuf, page: u32) -> Result<Handle, Failure> {
+    let error = match render_page(&path, page).await {
+        Ok(page) => return Ok(page),
+        Err(e) => e,
+    };
+    let access = tokio::task::spawn_blocking(move || orbit_core::open_regular(&path)).await;
+    match access {
+        Ok(Err(e)) => Err(Failure::new(
+            Problem::File,
+            anyhow::Error::new(e).context(error),
+        )),
+        Ok(Ok(_)) => Err(Failure::new(Problem::Pdf, error)),
+        Err(e) => Err(Failure::new(Problem::Pdf, error.context(e))),
+    }
+}
+
+async fn render_page(path: &Path, page: u32) -> Result<Handle> {
     let n = page.to_string();
     let png = run(
         "pdftoppm",
