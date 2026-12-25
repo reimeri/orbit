@@ -1,5 +1,6 @@
 mod calendar;
 mod charts;
+mod limits;
 mod overview;
 mod performance;
 #[cfg(test)]
@@ -12,7 +13,7 @@ use iced::{
     Center, Right,
     widget::{column, rule},
 };
-use radar_core::store::activity::{Agents, Filter, Report, Totals};
+use radar_core::store::activity::{Agents, Filter, LimitWindow, Report, Totals};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -87,6 +88,7 @@ pub enum Action {
     Agents(Agents),
     Model(Option<String>),
     Metric(Metric),
+    LimitWindow(LimitWindow),
     Month(NaiveDate),
     Day(NaiveDate),
     Expand(String),
@@ -104,6 +106,8 @@ pub(super) struct State {
     agents: Agents,
     model: Option<String>,
     overview: Metric,
+    pub(super) limit_account: Option<String>,
+    limit_window: LimitWindow,
     calendar: Metric,
     scope: calendar::Scope,
     report: Option<(Filter, Loaded<Report>)>,
@@ -122,6 +126,8 @@ impl Default for State {
             agents: Agents::All,
             model: None,
             overview: Metric::Tokens,
+            limit_account: None,
+            limit_window: LimitWindow::Weekly,
             calendar: Metric::Prompts,
             scope: calendar::Scope::CurrentMonth,
             report: None,
@@ -147,6 +153,11 @@ impl State {
         };
         Filter {
             dates,
+            limit_account: if self.tab == Tab::Overview {
+                self.limit_account.clone()
+            } else {
+                None
+            },
             project: self.project.clone(),
             agents: self.agents,
             model: self.model.clone(),
@@ -273,6 +284,7 @@ impl App {
                 self.context_menu = None;
             }
             Action::Period(period) => state.period = period,
+            Action::LimitWindow(window) => state.limit_window = window,
             Action::Projects => {
                 if let Some(ContextMenu::ActivityFilters { projects }) = &mut self.context_menu {
                     *projects = !*projects;

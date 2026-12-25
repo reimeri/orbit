@@ -95,6 +95,7 @@ pub(super) enum ResetState {
 }
 
 pub(super) struct Verification {
+    at_ms: i64,
     credit: ResetCredit,
     before: Option<AccountLimits>,
     pub error: String,
@@ -146,12 +147,16 @@ impl Resets {
         matches!(self.state, ResetState::Applying(..)) || self.checking_since().is_some()
     }
 
-    pub(super) fn update_credits(&mut self, credits: Result<ResetCredits, String>) {
+    pub(super) fn update_credits(&mut self, credits: Result<ResetCredits, String>) -> Option<i64> {
+        let mut redeemed_at = None;
         self.list = Some(credits.map(|credits| {
             if let ResetState::Unconfirmed(check) = &mut self.state
                 && let Some(credit) = credits.get(&check.credit.id)
             {
                 if credit.redeemed() {
+                    if check.status != ResetCheck::Redeemed {
+                        redeemed_at = Some(check.at_ms);
+                    }
                     check.status = ResetCheck::Redeemed;
                     self.redeemed.insert(credit.id.clone());
                     self.request_ids.remove(&credit.id);
@@ -163,6 +168,7 @@ impl Resets {
             available.retain(|c| !self.redeemed.contains(&c.id));
             available
         }));
+        redeemed_at
     }
 }
 
@@ -211,6 +217,28 @@ fn reset_label(window: Window, now: u64) -> String {
 }
 
 impl App {
+    pub(super) fn save_limits(
+        &mut self,
+        write: impl FnOnce(&Store, &str) -> anyhow::Result<()> + Send + 'static,
+    ) {
+        let Some(account) = self.activity_panel.limit_account.clone() else {
+            return;
+        };
+        let store = self
+            .harness
+            .as_ref()
+            .expect("authenticated account")
+            .store
+            .clone();
+        self.tasks
+            .push(self.io.run_in([Lane::Maintenance], move || {
+                Message::External(
+                    write(&store, &account)
+                        .map_err(|e| storage_error("Could not save usage limit history.", e)),
+                )
+            }));
+    }
+
     pub(super) fn usage_subscription(&self, harness: &Arc<Harness>) -> Subscription<Message> {
         let checking = self.resets.checking_since().is_some();
         let generation = self.account_generation;
@@ -283,8 +311,14 @@ impl App {
         let ResetState::Applying(credit, before) = std::mem::take(&mut self.resets.state) else {
             unreachable!("pending reset")
         };
+        let at_ms = chrono::Utc::now().timestamp_millis();
         self.resets.state = match result {
             Ok(outcome) => {
+                if outcome == ResetOutcome::Reset {
+                    self.save_limits(move |store, account| {
+                        store.record_limit_reset(account, at_ms, false)
+                    });
+                }
                 self.resets.request_ids.remove(&credit.id);
                 if matches!(outcome, ResetOutcome::Reset | ResetOutcome::AlreadyRedeemed) {
                     self.resets.redeemed.insert(credit.id);
@@ -292,6 +326,7 @@ impl App {
                 ResetState::Reported(outcome)
             }
             Err(error) => ResetState::Unconfirmed(Verification {
+                at_ms,
                 credit,
                 before,
                 error,
@@ -341,6 +376,8 @@ impl App {
             .any(|c| c.id == check.credit.id && c.available_at(now));
         if !available && check.usage_restored(&self.account_limits) {
             check.status = ResetCheck::LikelyApplied;
+            let at = check.at_ms;
+            self.save_limits(move |store, account| store.record_limit_reset(account, at, true));
         } else if timeout || !matches!(check.status, ResetCheck::Checking(_)) {
             check.status = if available {
                 ResetCheck::StillAvailable

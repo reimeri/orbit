@@ -13,6 +13,54 @@ async fn report_message(app: &App) -> Message {
 }
 
 #[tokio::test]
+async fn overview_records_limits_while_closed_and_ignores_stale_polls() {
+    let mut app = app();
+    let store = app.harness.as_ref().unwrap().store.clone();
+    let login = |id: &str| {
+        store
+            .write(
+                "auth.json",
+                &radar_core::auth::Credentials {
+                    access_token: "fixture".into(),
+                    refresh_token: "fixture".into(),
+                    expires_at: 0,
+                    account_id: Some(id.into()),
+                    email: None,
+                },
+            )
+            .unwrap();
+        Harness::new(store.clone(), vec![]).unwrap()
+    };
+    app.harness = Some(login("one"));
+    dispatch(&mut app, Message::Account(Some("account".into()))).await;
+    let poll = Message::AccountLimits(
+        app.account_generation,
+        Ok(AccountLimits {
+            weekly: Some(radar_core::auth::limits::Window {
+                remaining: 67,
+                resets_at: None,
+            }),
+            ..Default::default()
+        }),
+    );
+    dispatch(&mut app, poll.clone()).await;
+    dispatch(&mut app, msg(Action::Toggle)).await;
+    let Message::Activity(Action::Report(_, Ok(first))) = report_message(&app).await else {
+        panic!()
+    };
+    assert_eq!(first.limits.weekly.points[0].remaining, 67);
+    assert!(first.limits.five_hour.points.is_empty());
+
+    app.harness = Some(login("two"));
+    dispatch(&mut app, Message::Account(Some("account".into()))).await;
+    dispatch(&mut app, poll).await;
+    let Message::Activity(Action::Report(_, Ok(second))) = report_message(&app).await else {
+        panic!()
+    };
+    assert!(second.limits.weekly.points.is_empty());
+}
+
+#[tokio::test]
 async fn activity_follows_the_open_panel_and_rejects_stale_results() {
     let mut app = app();
     let path = app.smoke_dir.clone().unwrap();

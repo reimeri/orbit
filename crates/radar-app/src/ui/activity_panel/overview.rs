@@ -4,7 +4,7 @@ use iced::theme::palette::mix;
 use iced::widget::column;
 use radar_core::store::activity::Generation;
 
-pub(super) fn view(app: &App, report: &Report, filter: &Filter) -> Element<'static, Message> {
+pub(super) fn view<'a>(app: &App, report: &'a Report, filter: &Filter) -> Element<'a, Message> {
     let c = &app.preset().colors;
     let state = &app.activity_panel;
     let metric = state.overview;
@@ -62,6 +62,9 @@ pub(super) fn view(app: &App, report: &Report, filter: &Filter) -> Element<'stat
         ),
     ]
     .spacing(15);
+    if let Some(chart) = limits::view(app, &report.limits, filter) {
+        body = body.push(rule::horizontal(1)).push(chart);
+    }
     if report.calendar.is_empty() {
         return body.push(muted("No activity for these filters.")).into();
     }

@@ -20,6 +20,7 @@ pub enum Agents {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Filter {
     pub dates: RangeInclusive<NaiveDate>,
+    pub limit_account: Option<String>,
     pub project: Option<PathBuf>,
     pub model: Option<String>,
     pub agents: Agents,
@@ -29,6 +30,7 @@ impl Filter {
     pub fn new(dates: RangeInclusive<NaiveDate>) -> Self {
         Self {
             dates,
+            limit_account: None,
             project: None,
             model: None,
             agents: Agents::All,
@@ -88,6 +90,7 @@ pub struct SessionDay {
 
 #[derive(Debug, Default)]
 pub struct Report {
+    pub limits: super::LimitHistory,
     pub totals: Totals,
     pub hourly_prompts: [u64; 24],
     pub previous: Totals,
@@ -437,6 +440,9 @@ impl Store {
         reader.turns(bounds)?;
         reader.tools(bounds)?;
         let mut report = reader.report;
+        if let Some(account) = &filter.limit_account {
+            report.limits = super::limits::read(&db, account, day_start(start), day_start(after))?;
+        }
         for day in report.calendar.values() {
             for id in day.sessions.keys() {
                 if let Some(session) = reader.sessions.remove(id) {

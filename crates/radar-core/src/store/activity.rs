@@ -1,5 +1,7 @@
 mod analysis;
+mod limits;
 pub use analysis::*;
+pub use limits::*;
 
 use super::{Connection, EntryKind, Session, Store};
 use crate::provider::Response;
@@ -11,7 +13,16 @@ use std::{collections::BTreeMap, os::unix::ffi::OsStrExt};
 pub(super) fn initialize(db: &Connection, at: DateTime<Utc>) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS activity_session (
+        "CREATE TABLE IF NOT EXISTS activity_limits (
+            account TEXT NOT NULL, observed INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+            limits TEXT
+        );
+        CREATE INDEX IF NOT EXISTS limits_time ON activity_limits(account, observed);
+        CREATE TABLE IF NOT EXISTS activity_reset (
+            account TEXT NOT NULL, at INTEGER NOT NULL, likely INTEGER NOT NULL,
+            PRIMARY KEY(account, at)
+        );
+        CREATE TABLE IF NOT EXISTS activity_session (
             id TEXT PRIMARY KEY, project BLOB NOT NULL, child TEXT
         );
         CREATE TABLE IF NOT EXISTS activity_prompt (
@@ -91,6 +102,8 @@ fn prune(db: &Connection, at: DateTime<Utc>) -> Result<bool> {
                AND NOT EXISTS (SELECT 1 FROM activity_tool WHERE session=activity_session.id);",
         )?;
     }
+    removed += db.execute("DELETE FROM activity_limits WHERE last_seen < ?1", [cutoff])?;
+    removed += db.execute("DELETE FROM activity_reset WHERE at < ?1", [cutoff])?;
     Ok(removed > 0)
 }
 
@@ -478,6 +491,106 @@ mod tests {
     use super::*;
     use chrono::{Days, Local, NaiveDate, TimeZone};
     use std::time::Duration;
+
+    #[test]
+    fn account_limits_survive_restart_and_distinguish_resets_from_restorations() -> Result<()> {
+        use crate::auth::limits::{AccountLimits, Window};
+        use LimitEventKind::*;
+        let dir = tempfile::tempdir()?;
+        let day = NaiveDate::from_ymd_opt(2026, 2, 10).unwrap();
+        let midnight = Local
+            .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
+            .unwrap();
+        let store = Store::open_at(dir.path().into(), midnight.to_utc())?;
+        let at = |minute: i64| midnight.timestamp_millis() + minute * 60_000;
+        let window = |remaining, reset| {
+            Some(Window {
+                remaining,
+                resets_at: Some((at(reset) / 1000) as u64),
+            })
+        };
+        let sample = |minute, short, weekly, plan: &str| {
+            store.record_limits(
+                "a",
+                at(minute),
+                Some(&AccountLimits {
+                    five_hour: short,
+                    weekly: window(weekly, 8000),
+                    plan_type: Some(plan.to_owned()),
+                }),
+            )
+        };
+        sample(-1, window(7, 1), 45, "basic")?;
+        sample(0, window(0, 1), 44, "basic")?;
+        store.record_limits("a", at(1), None)?;
+        sample(2, window(99, 301), 44, "basic")?;
+        sample(3, window(99, 301), 44, "basic")?;
+        store.record_limit_reset("a", at(4), true)?;
+        sample(4, window(99, 301), 44, "basic")?;
+        sample(5, window(100, 304), 100, "basic")?;
+        store.record_limit_reset("a", at(4), false)?;
+        store.record_limits("a", at(6), None)?;
+        sample(7, None, 84, "basic")?;
+        sample(8, None, 97, "basic")?;
+        sample(9, None, 96, "plus")?;
+        sample(90, None, 75, "plus")?;
+        store.record_limit_reset("a", at(91), true)?;
+        store.record_limits("a", at(92), None)?;
+        sample(93, None, 100, "plus")?;
+        drop(store);
+
+        let store = Store::open_at(dir.path().into(), midnight.to_utc())?;
+        let mut filter = Filter::new(day..=day);
+        filter.agents = Agents::Subagents;
+        filter.limit_account = Some("a".into());
+        let limits = store.activity_report(&filter)?.limits;
+        let events = |series: &LimitSeries| {
+            series
+                .events
+                .iter()
+                .map(|e| (e.at_ms, e.kind))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            events(&limits.five_hour),
+            [(at(0), Exhausted), (at(1), Automatic), (at(4), Manual)]
+        );
+        assert_eq!(
+            events(&limits.weekly),
+            [
+                (at(4), Manual),
+                (at(8), Restored),
+                (at(9), PlanChanged),
+                (at(91), LikelyManual)
+            ]
+        );
+        let reset = &limits.weekly.events[0];
+        assert_eq!(reset.before.as_ref().unwrap().weekly.unwrap().remaining, 44);
+        assert_eq!(reset.after.as_ref().unwrap().weekly.unwrap().remaining, 100);
+        let gaps: Vec<_> = limits
+            .weekly
+            .points
+            .iter()
+            .filter(|p| !p.connected)
+            .map(|p| p.start_ms)
+            .collect();
+        assert_eq!(gaps, [at(0), at(2), at(7), at(90), at(93)]);
+        filter.limit_account = Some("b".into());
+        assert!(
+            store
+                .activity_report(&filter)?
+                .limits
+                .weekly
+                .points
+                .is_empty()
+        );
+        drop(store);
+        let expired = Store::open_at(dir.path().into(), midnight.to_utc() + Months::new(13))?;
+        filter.limit_account = Some("a".into());
+        let history = expired.activity_report(&filter)?.limits;
+        assert!(history.weekly.points.is_empty() && history.weekly.events.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn calendar_filters_and_completed_turn_statistics_survive_restart() -> Result<()> {

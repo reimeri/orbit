@@ -3281,6 +3281,9 @@ impl App {
             }
             Message::Account(account) => {
                 self.dictation = None;
+                self.activity_panel.limit_account = account
+                    .as_ref()
+                    .and_then(|_| self.harness.as_ref()?.auth.activity_account());
                 self.account = account;
                 self.refresh_usage();
                 self.resets = Default::default();
@@ -3290,13 +3293,22 @@ impl App {
             }
             Message::AccountLimits(generation, limits) => {
                 if generation == self.account_generation {
+                    let at = chrono::Utc::now().timestamp_millis();
+                    let sample = limits.as_ref().ok().cloned();
+                    self.save_limits(move |store, account| {
+                        store.record_limits(account, at, sample.as_ref())
+                    });
                     self.account_limits = Some(limits);
                     self.reconcile_reset(false);
                 }
             }
             Message::ResetCredits(generation, credits) => {
                 if generation == self.account_generation {
-                    self.resets.update_credits(credits);
+                    if let Some(at) = self.resets.update_credits(credits) {
+                        self.save_limits(move |store, account| {
+                            store.record_limit_reset(account, at, false)
+                        });
+                    }
                     self.reconcile_reset(false);
                 }
             }

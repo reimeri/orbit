@@ -16,6 +16,11 @@ filters. Project, model and agent filters carry across the three tabs.
   the total: cached input, reasoning and compaction are separate from the
   remaining input and output. Change the metric, select a
   project to filter, or click a bar to explore its dates in Calendar.
+  **Usage limits** plots the signed-in account's remaining percentage for
+  the same dates, regardless of project, model or agent filters. Switch
+  between 5-hour and weekly limits when both are available. Hover over the
+  plot for readings or over markers for resets, exhaustion, restorations
+  and plan changes.
 - **Calendar** starts with the month's hourly prompt distribution and top
   sessions ranked by the selected metric. Select a day to see its hours and
   sessions, then select it again to return to the whole month. Use the month
@@ -27,6 +32,12 @@ filters. Project, model and agent filters carry across the three tabs.
 Radar retains activity for one year. Deleting a session removes its
 navigation link but keeps its statistics. Older token records without a
 known session appear as unattributed usage.
+
+Limit history starts when Radar first observes a limit. It includes usage
+outside Radar. Gaps indicate missing readings, not zero allowance. Radar
+infers automatic resets from the reported deadline and later readings.
+It marks resets made in Radar separately, including likely resets when
+confirmation was interrupted. Other increases appear as restorations.
 
 ## Reading and searching
 

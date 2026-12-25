@@ -114,6 +114,14 @@ impl Auth {
             .as_ref()
             .map(|c| c.email.clone().unwrap_or_else(|| "ChatGPT account".into()))
     }
+    pub fn activity_account(&self) -> Option<String> {
+        let state = self.credentials.lock().expect("credentials lock");
+        let current = state.current.as_ref()?;
+        let id = current.account_id.as_deref().unwrap_or("");
+        let email = current.email.as_deref().unwrap_or("");
+        (!id.is_empty() || !email.is_empty())
+            .then(|| format!("{:x}", Sha256::digest(format!("{id}\0{email}"))))
+    }
     pub(crate) fn unexpired_credentials(&self) -> Option<Credentials> {
         self.credentials
             .lock()
