@@ -77,9 +77,15 @@ history; include all relevant context in the task. Request identity is tied to
 the persisted nested tool-call ID, so redispatching the same accepted call cannot
 create a duplicate assignment. A newly issued tool call is a new request.
 
-At most **six assignments per parent** run simultaneously. Other parents have
-independent capacity; there is no additional app-wide subagent limit. Capacity
-errors instruct the agent to wait for a child before trying again.
+By default, each parent can run **128 subagents simultaneously** across both
+profiles. There is no additional app-wide limit. At capacity, Radar rejects
+new assignments and tells the agent to wait for a child to finish.
+
+To raise or lower the limit, quit Radar and edit
+`$XDG_CONFIG_HOME/radar/settings.json` (normally `~/.config/radar/settings.json`).
+Set `max_concurrent_subagents` inside the existing `settings` object to a positive
+integer, for example `"max_concurrent_subagents": 32`. Omit the field to use
+the default.
 
 `wait_subagent` waits for **any** requested run to become terminal, or until its
 timeout. It returns the status of each requested run and terminal results:

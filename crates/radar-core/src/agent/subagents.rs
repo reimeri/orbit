@@ -488,12 +488,13 @@ impl Harness {
         if snapshot.child.is_some() {
             bail!("Subagents cannot delegate");
         }
-        if self.active_children(parent) >= 6 {
+        let settings = self.store.load_catalog()?.settings;
+        let limit = settings.max_concurrent_subagents.get();
+        if self.active_children(parent) >= limit {
             bail!(
-                "Six subagents are already running. Wait for one to finish before spawning another."
+                "Concurrent subagent limit ({limit}) reached. Wait for a subagent to finish before spawning another."
             );
         }
-        let settings = self.store.load_catalog()?.settings;
         let existing = args
             .session_id
             .as_deref()

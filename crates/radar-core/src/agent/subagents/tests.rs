@@ -635,10 +635,13 @@ text(listed.session_id);
 
 #[tokio::test]
 async fn concurrent_capacity_is_per_parent_and_single_child_stop_wakes_only_its_parent() {
-    const ATTEMPTS: usize = 12;
     let mut f = Fixture::new().await;
+    let capacity = 3;
+    let mut catalog = f.h.store.load_catalog().unwrap();
+    catalog.settings.max_concurrent_subagents = std::num::NonZeroUsize::new(capacity).unwrap();
+    f.h.store.save_catalog(&catalog).unwrap();
     let mut tasks = vec![];
-    for n in 0..ATTEMPTS {
+    for n in 0..capacity + 2 {
         let h = f.h.clone();
         let parent = f.parent.clone();
         tasks.push(tokio::task::spawn_blocking(move || {
@@ -663,13 +666,8 @@ async fn concurrent_capacity_is_per_parent_and_single_child_stop_wakes_only_its_
             Err(_) => rejected += 1,
         }
     }
-    let capacity = accepted.len();
-    assert!(capacity > 1, "parent must allow concurrent subagents");
-    assert!(
-        rejected > 0,
-        "per-parent capacity limit must reject excess spawns"
-    );
-    assert_eq!(capacity + rejected, ATTEMPTS);
+    assert_eq!(accepted.len(), capacity);
+    assert_eq!(rejected, 2);
     assert_eq!(f.h.active_children(&f.parent), capacity);
     let mut held = vec![];
     for _ in 0..capacity {

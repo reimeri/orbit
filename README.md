@@ -16,7 +16,7 @@ codex CLI is limited by the terminal and the ChatGPT desktop app is slow garbage
   - [Sound generation and playback](docs/images.md#sound-generation)
   - Web search
   - [Integrated browser](docs/browser.md)
-  - Subagents
+  - [Subagents](docs/subagents.md)
 - [File tags](docs/file-tags.md) and [pasted or dropped attachments](docs/images.md#attach-files-to-chat)
 - Voice dictation in chat, [questionnaire answers](docs/questionnaires.md#dictation)
   and [project notes](docs/images.md#dictate-project-notes). Record for up to five

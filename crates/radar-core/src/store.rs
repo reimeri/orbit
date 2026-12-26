@@ -19,6 +19,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::sync::{
     Arc, Mutex,
@@ -103,6 +104,10 @@ fn subagent_defaults() -> BTreeMap<Profile, SubagentSettings> {
         .collect()
 }
 
+fn default_max_concurrent_subagents() -> NonZeroUsize {
+    NonZeroUsize::new(128).unwrap()
+}
+
 pub const DEFAULT_THEME: &str = "Moonfly";
 pub const CONTEXT_LIMIT_RANGE: std::ops::RangeInclusive<u64> = 8_000..=2_000_000;
 pub const COMPACT_PERCENT_RANGE: std::ops::RangeInclusive<u8> = 30..=95;
@@ -130,6 +135,8 @@ pub struct Settings {
     pub model: String,
     pub models: BTreeMap<String, ModelDefaults>,
     pub subagents: BTreeMap<Profile, SubagentSettings>,
+    #[serde(default = "default_max_concurrent_subagents")]
+    pub max_concurrent_subagents: NonZeroUsize,
     pub compact_percent: u8,
     pub sidebar_width: f32,
     pub settings_width: f32,
@@ -147,6 +154,7 @@ impl Default for Settings {
             model: DEFAULT_MODEL.into(),
             models: model_defaults(),
             subagents: subagent_defaults(),
+            max_concurrent_subagents: default_max_concurrent_subagents(),
             compact_percent: 90,
             sidebar_width: 240.,
             settings_width: 320.,
