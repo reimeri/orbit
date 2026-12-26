@@ -34,7 +34,8 @@ navigation link but keeps its statistics. Older token records without a
 known session appear as unattributed usage.
 
 Limit history starts when Radar first observes a limit. It includes usage
-outside Radar. Gaps indicate missing readings, not zero allowance. Radar
+outside Radar. Dashed lines connect readings more than three hours apart
+or separated by a failed poll or missing limit window. Radar
 infers automatic resets from the reported deadline and later readings.
 It marks resets made in Radar separately, including likely resets when
 confirmation was interrupted. Other increases appear as restorations.

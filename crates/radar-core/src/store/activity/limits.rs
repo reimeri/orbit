@@ -3,7 +3,8 @@ use crate::auth::limits::{AccountLimits, Window};
 use anyhow::Result;
 use rusqlite::{Connection, params};
 
-const GAP_MS: i64 = 6 * 60 * 1000;
+const POLL_GAP_MS: i64 = 6 * 60 * 1000;
+const SOLID_LINE_INTERVAL_MS: i64 = 3 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LimitWindow {
@@ -76,7 +77,7 @@ impl Store {
                           ORDER BY observed DESC,rowid DESC LIMIT 1)
                AND limits IS ?3 AND last_seen BETWEEN ?4 AND ?2
                AND NOT EXISTS (SELECT 1 FROM activity_reset WHERE account=?1 AND at>last_seen)",
-            params![account, at, data, at - GAP_MS],
+            params![account, at, data, at - POLL_GAP_MS],
         )?;
         if extended == 0 {
             db.execute(
@@ -122,7 +123,7 @@ pub(super) fn read(
         "SELECT at,likely FROM activity_reset WHERE account=?1 AND at>=?2 AND at<?3 ORDER BY at",
     )?;
     let mut actions = resets
-        .query_map(params![account, start_ms - GAP_MS, end_ms], |r| {
+        .query_map(params![account, start_ms - POLL_GAP_MS, end_ms], |r| {
             let likely: bool = r.get(1)?;
             Ok(ManualReset {
                 at: r.get(0)?,
@@ -145,7 +146,7 @@ pub(super) fn read(
         let at: i64 = row.get(0)?;
         let until: i64 = row.get(1)?;
         let current: AccountLimits = serde_json::from_str(&data)?;
-        let connected = last_seen.is_some_and(|last: i64| at - last <= GAP_MS);
+        let connected = last_seen.is_some_and(|last: i64| at - last <= SOLID_LINE_INTERVAL_MS);
         let plan_changed = previous
             .as_ref()
             .and_then(|p| p.plan_type.as_ref())
@@ -192,7 +193,7 @@ pub(super) fn read(
                 continue;
             }
             if let Some(reset) = actions.iter_mut().rev().find(|r| r.at <= at)
-                && at - reset.at <= GAP_MS
+                && at - reset.at <= POLL_GAP_MS
                 && !reset.windows.contains(&window)
             {
                 reset.windows.push(window);

@@ -537,6 +537,9 @@ mod tests {
         store.record_limit_reset("a", at(91), true)?;
         store.record_limits("a", at(92), None)?;
         sample(93, None, 100, "plus")?;
+        sample(94, window(94, 480), 99, "plus")?;
+        sample(274, window(83, 480), 78, "plus")?;
+        sample(455, window(56, 480), 63, "plus")?;
         drop(store);
 
         let store = Store::open_at(dir.path().into(), midnight.to_utc())?;
@@ -574,7 +577,14 @@ mod tests {
             .filter(|p| !p.connected)
             .map(|p| p.start_ms)
             .collect();
-        assert_eq!(gaps, [at(0), at(2), at(7), at(90), at(93)]);
+        assert_eq!(gaps, [at(0), at(2), at(7), at(93), at(455)]);
+        let resumed = limits
+            .five_hour
+            .points
+            .iter()
+            .find(|p| p.start_ms == at(94))
+            .unwrap();
+        assert!(!resumed.connected);
         filter.limit_account = Some("b".into());
         assert!(
             store

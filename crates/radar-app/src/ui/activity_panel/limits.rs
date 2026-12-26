@@ -251,13 +251,15 @@ impl canvas::Program<Message> for Plot<'_> {
                 ..Default::default()
             });
         }
+        if let Some(pos) = position {
+            frame.fill_rectangle(Point::new(pos.x, 9.), Size::new(1., height), c.muted);
+        }
         self.trace(&mut frame, &x, &y);
         for event in &self.series.events {
             let pos = self.marker_position(event, &x, &y);
             draw_marker(&mut frame, event.kind, pos, height, c);
         }
         if let Some(pos) = position {
-            frame.fill_rectangle(Point::new(pos.x, 9.), Size::new(1., height), c.muted);
             frame.fill(&canvas::Path::circle(*pos, 3.), c.text);
         }
         vec![frame.into_geometry()]
@@ -330,6 +332,20 @@ impl Plot<'_> {
         let stroke = canvas::Stroke::default()
             .with_line_join(canvas::LineJoin::Round)
             .with_line_cap(canvas::LineCap::Round);
+        for (previous, next) in points.iter().zip(points.iter().skip(1)) {
+            if next.connected {
+                continue;
+            }
+            let from = Point::new(x(previous.end_ms), y(previous.remaining));
+            let to = Point::new(x(next.start_ms), y(next.remaining));
+            let mut gap = stroke
+                .with_width(1.3)
+                .with_color(self.color.scale_alpha(0.7));
+            if from.distance(to) > 4. {
+                gap.line_dash.segments = &[4., 4.];
+            }
+            frame.stroke(&canvas::Path::line(from, to), gap);
+        }
         for (width, alpha) in [(2.4, 0.18), (1.8, 0.45), (1.2, 1.)] {
             frame.stroke(
                 &path,
