@@ -109,7 +109,10 @@ full dependency debug info. Nix builds do not use the local `target/` tree.
 They cache compiled dependencies and then `radar-core` separately for the app
 and tests. UI edits reuse the core build; core edits also rebuild the app.
 Changes to manifests, the lockfile, Cargo configuration, patched dependencies
-or the toolchain can trigger a cold build. Add `-L` to see what compiles.
+or the toolchain can trigger a cold build. The `rust-deps` package uses a fixed
+version for its placeholder crates so a release version bump alone doesn't
+invalidate compiled dependencies. The real crates still build with the release
+version. Add `-L` to see what compiles.
 
 Use `just timings` for a Cargo timing report, a temporary `CARGO_TARGET_DIR`
 for cold measurements, or `CARGO_BUILD_JOBS=4` if memory is constrained.
@@ -135,6 +138,14 @@ The [release workflow](../.github/workflows/appimage.yml) only builds new
 version tags; the tag must be exactly `v` plus the Cargo version. It runs
 `nix build --no-link -L .#release-check` in parallel with the AppImage build.
 Publishing requires both the Nix check and the AppImage smoke test to pass.
+
+The Nix job looks for the exact `rust-deps` store path among artifacts from
+recent successful release runs whose commits match their tags. On a hit it
+restores the compiled Cargo dependencies, not the Radar binaries or check
+results. On a miss or restore failure it builds normally and uploads a
+zstd-compressed dependency artifact after verification. This artifact stays in
+GitHub Actions for 30 days, not in the published release. Cache access uses
+the job's read-only `GITHUB_TOKEN`.
 
 The workflow builds the AppImage on x86_64 Ubuntu 26.04, then tests the
 resulting image on a fresh runner without Nix. It checks the embedded update

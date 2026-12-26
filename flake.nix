@@ -41,14 +41,13 @@
       patchedIcedRuntime = import ./patches/iced-runtime { inherit pkgs; };
       patchedIcedWidget = import ./patches/iced-widget { inherit pkgs; };
       # Never copy target/ or session assets into Nix builds.
-      manifests = [
-        ./Cargo.toml ./Cargo.lock ./.cargo
-        ./crates/radar-app/Cargo.toml ./crates/radar-core/Cargo.toml
-      ];
-      cargoSource = files: withPatches (lib.fileset.toSource {
+      workspaceSource = files: withPatches (lib.fileset.toSource {
         root = ./.;
-        fileset = lib.fileset.unions (manifests ++ files);
+        fileset = lib.fileset.unions ([
+          ./.cargo ./crates/radar-app/Cargo.toml ./crates/radar-core/Cargo.toml
+        ] ++ files);
       });
+      cargoSource = files: workspaceSource ([ ./Cargo.toml ./Cargo.lock ] ++ files);
       # The same generated Cargo path is used by package and formatting checks.
       # Upstream source stays in the Nix store, never in the tracked project.
       withPatches = source: pkgs.runCommand "radar-source" { } ''
@@ -98,11 +97,26 @@
         nativeBuildInputs = with pkgs; [ pkg-config mold makeWrapper ];
         buildInputs = runtimeLibraries ++ [ pkgs.sqlite pkgs.zstd ];
       };
+      # Only the placeholder crates use a fixed version. Normalize their manifests
+      # before they enter the store; real Radar binaries embed the release version.
+      placeholderVersion = "0.0.0";
+      placeholderFile = file: headers:
+        let fields = version: map (header: "${header}\nversion = \"${version}\"") headers;
+        in builtins.toFile (baseNameOf file) (builtins.replaceStrings
+          (fields rustArgs.version) (fields placeholderVersion) (builtins.readFile file));
+      depsManifest = placeholderFile ./Cargo.toml [ "[workspace.package]" ];
+      depsLock = placeholderFile ./Cargo.lock [ ''name = "radar"'' ''name = "radar-core"'' ];
       # Cache both dependency graphs: workspace tests enable extra features
       # (notably tokio/test-util) that the shipped binary must not enable.
       rustDeps = pkgs.rustPlatform.buildRustPackage (rustArgs // {
         pname = "radar-deps";
-        src = cargoSource [ ];
+        version = placeholderVersion;
+        cargoLock.lockFile = depsLock;
+        src = workspaceSource [ ];
+        postPatch = ''
+          cp ${depsManifest} Cargo.toml
+          cp ${depsLock} Cargo.lock
+        '';
         preBuild = ''
           mkdir -p crates/{radar-app,radar-core}/src
           echo 'fn main() {}' > crates/radar-app/src/main.rs
@@ -252,6 +266,7 @@
       packages.${system} = {
         default = radar;
         inherit radar browser;
+        rust-deps = rustDeps;
         quickjs-check = quickjsCheck;
         # Keep dependencies optimized; only lower optimization for our test code.
         test-check = pkgs.runCommand "radar-test-check" {
