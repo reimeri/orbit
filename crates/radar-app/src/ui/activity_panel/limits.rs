@@ -76,16 +76,40 @@ pub(super) fn view<'a>(
         })
         .to_string()
     };
+    let hover = app.activity_panel.limit_hover;
+    let chart = widget::canvas(Plot {
+        history,
+        series,
+        window,
+        color,
+        hover,
+    })
+    .width(Fill)
+    .height(126);
+    let chart = match hover {
+        Some(Hover::Event(index)) => match series.events.get(index) {
+            Some(event) => {
+                panel_tip_with_content(chart, event_tip(event, c), tooltip::Position::Top)
+            }
+            None => chart.into(),
+        },
+        Some(Hover::Reading {
+            from,
+            to,
+            remaining,
+        }) => {
+            let stamp = if from == to {
+                time(from)
+            } else {
+                format!("{} –\n{}", time(from), time(to))
+            };
+            tip(chart, format!("{stamp}\n{}  {remaining}%", label(window)))
+        }
+        None => chart.into(),
+    };
     let mut body = column![
         row![title, controls].align_y(Center),
-        widget::canvas(Plot {
-            history,
-            series,
-            window,
-            color
-        })
-        .width(Fill)
-        .height(126),
+        chart,
         charts::axis(
             date(filter.dates.start()),
             String::new(),
@@ -122,6 +146,13 @@ struct Plot<'a> {
     series: &'a LimitSeries,
     window: LimitWindow,
     color: Color,
+    hover: Option<Hover>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hover {
+    Event(usize),
+    Reading { from: i64, to: i64, remaining: u8 },
 }
 
 fn time(ms: i64) -> String {
@@ -132,74 +163,82 @@ fn time(ms: i64) -> String {
         .to_string()
 }
 
-fn event_tip(event: &LimitEvent, c: &theme::Colors) -> String {
+fn event_tip(event: &LimitEvent, c: &theme::Colors) -> Element<'static, Message> {
     let mut value = format!("{}\n{}", time(event.at_ms), marker(event.kind, c).1);
     if event.kind == Kind::Automatic {
         value.push_str(" (inferred)");
     } else if event.after.is_none() {
         value.push_str("\nAccount action only");
     }
+    let change = |before: String, after: String| {
+        row![
+            text(before).size(12),
+            container(Icon::ArrowRight.view(16.)).clip(true),
+            text(after).size(12)
+        ]
+        .align_y(Center)
+        .spacing(4)
+    };
+    let mut content = column![text(value).size(12)];
     if let (Some(before), Some(after)) = (&event.before, &event.after) {
         if event.kind == Kind::PlanChanged {
             if let (Some(a), Some(b)) = (&before.plan_type, &after.plan_type) {
-                value.push_str(&format!("\n{a} → {b}"));
+                content = content.push(change(a.clone(), b.clone()));
             }
         } else {
             for w in [FiveHour, Weekly] {
                 if let (Some(a), Some(b)) = (w.get(before), w.get(after)) {
-                    value.push_str(&format!(
-                        "\n{}  {}% → {}%",
-                        label(w),
-                        a.remaining,
-                        b.remaining
+                    content = content.push(change(
+                        format!("{}  {}%", label(w), a.remaining),
+                        format!("{}%", b.remaining),
                     ));
                 }
             }
         }
     }
-    value
+    content.into()
 }
 
 impl canvas::Program<Message> for Plot<'_> {
-    type State = bool;
+    type State = Option<Point>;
 
     fn update(
         &self,
-        hovered: &mut bool,
+        position: &mut Self::State,
         event: &canvas::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
-        if matches!(
+        if !matches!(
             event,
-            canvas::Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
+            canvas::Event::Mouse(_) | canvas::Event::Window(window::Event::RedrawRequested(_))
         ) {
-            let was = *hovered;
-            *hovered = cursor.is_over(bounds);
-            if was || *hovered {
-                return Some(canvas::Action::request_redraw());
-            }
+            return None;
         }
-        None
+        let selection = cursor
+            .position_in(bounds)
+            .and_then(|cursor| self.selection(bounds, cursor));
+        let (point, hover) = selection.unzip();
+        let moved = *position != point;
+        *position = point;
+        if hover != self.hover {
+            Some(canvas::Action::publish(msg(Action::LimitHover(hover))))
+        } else {
+            moved.then(canvas::Action::request_redraw)
+        }
     }
 
     fn draw(
         &self,
-        _: &bool,
+        position: &Self::State,
         renderer: &Renderer,
         theme: &Theme,
         bounds: Rectangle,
-        cursor: mouse::Cursor,
+        _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let c = theme::colors(theme);
-        let width = (bounds.width - 44.).max(0.);
-        let height = bounds.height - 18.;
-        let x = |ms| {
-            38. + width * (ms - self.history.start_ms) as f32
-                / (self.history.end_ms - self.history.start_ms) as f32
-        };
-        let y = |v: u8| 9. + height * (1. - f32::from(v) / 100.);
+        let (x, y, Size { width, height }) = self.axes(bounds);
         for n in [0, 25, 50, 75, 100] {
             frame.fill_rectangle(Point::new(38., y(n)), Size::new(width, 1.), c.border);
             frame.fill_text(canvas::Text {
@@ -212,46 +251,41 @@ impl canvas::Program<Message> for Plot<'_> {
                 ..Default::default()
             });
         }
-        self.trace(&mut frame, x, y);
-        let cursor = cursor.position_in(bounds);
-        let mut closest = None;
-        let mut distance = 9.;
+        self.trace(&mut frame, &x, &y);
         for event in &self.series.events {
-            let x = x(event.at_ms);
-            let y = event
-                .after
-                .as_ref()
-                .and_then(|v| self.window.get(v))
-                .map_or(9., |v| y(v.remaining));
-            let pos = Point::new(x, y);
+            let pos = self.marker_position(event, &x, &y);
             draw_marker(&mut frame, event.kind, pos, height, c);
-            if let Some(cursor) = cursor {
-                let d = if event.kind == Kind::PlanChanged {
-                    (cursor.x - x).abs() + 4.
-                } else {
-                    cursor.distance(pos)
-                };
-                if d < distance {
-                    closest = Some((pos, event));
-                    distance = d;
-                }
-            }
         }
-        if let Some(cursor) = cursor {
-            let selected = if let Some((pos, event)) = closest {
-                Some((pos, event_tip(event, c)))
-            } else {
-                self.reading(cursor, x, y)
-            };
-            if let Some((pos, value)) = selected {
-                draw_tip(&mut frame, bounds, pos, value, c);
-            }
+        if let Some(pos) = position {
+            frame.fill_rectangle(Point::new(pos.x, 9.), Size::new(1., height), c.muted);
+            frame.fill(&canvas::Path::circle(*pos, 3.), c.text);
         }
         vec![frame.into_geometry()]
     }
 }
 
 impl Plot<'_> {
+    fn axes(&self, bounds: Rectangle) -> (impl Fn(i64) -> f32, impl Fn(u8) -> f32, Size) {
+        let width = (bounds.width - 44.).max(0.);
+        let height = bounds.height - 18.;
+        let x = move |ms| {
+            38. + width * (ms - self.history.start_ms) as f32
+                / (self.history.end_ms - self.history.start_ms) as f32
+        };
+        let y = move |v: u8| 9. + height * (1. - f32::from(v) / 100.);
+        (x, y, Size::new(width, height))
+    }
+
+    fn marker_position(
+        &self,
+        event: &LimitEvent,
+        x: impl Fn(i64) -> f32,
+        y: impl Fn(u8) -> f32,
+    ) -> Point {
+        let value = event.after.as_ref().and_then(|v| self.window.get(v));
+        Point::new(x(event.at_ms), value.map_or(9., |v| y(v.remaining)))
+    }
+
     fn trace(&self, frame: &mut canvas::Frame, x: impl Fn(i64) -> f32, y: impl Fn(u8) -> f32) {
         let points: Vec<_> = self
             .series
@@ -306,12 +340,25 @@ impl Plot<'_> {
         }
     }
 
-    fn reading(
-        &self,
-        cursor: Point,
-        x: impl Fn(i64) -> f32,
-        y: impl Fn(u8) -> f32,
-    ) -> Option<(Point, String)> {
+    fn selection(&self, bounds: Rectangle, cursor: Point) -> Option<(Point, Hover)> {
+        let (x, y, _) = self.axes(bounds);
+        let mut closest = None;
+        let mut distance = 9.;
+        for (index, event) in self.series.events.iter().enumerate() {
+            let pos = self.marker_position(event, &x, &y);
+            let d = if event.kind == Kind::PlanChanged {
+                (cursor.x - pos.x).abs() + 4.
+            } else {
+                cursor.distance(pos)
+            };
+            if d < distance {
+                closest = Some((pos, Hover::Event(index)));
+                distance = d;
+            }
+        }
+        if closest.is_some() {
+            return closest;
+        }
         let points = &self.series.points;
         let index = points.partition_point(|p| x(p.end_ms) < cursor.x);
         let distance =
@@ -325,18 +372,23 @@ impl Plot<'_> {
         if (at - cursor.x).abs() > 4. {
             return None;
         }
-        let stamp = if right - left > 8. {
-            format!("{} –\n{}", time(point.start_ms), time(point.end_ms))
+        let (from, to) = if right - left > 8. {
+            (point.start_ms, point.end_ms)
         } else {
-            time(if cursor.x - left < right - cursor.x {
+            let time = if cursor.x - left < right - cursor.x {
                 point.start_ms
             } else {
                 point.end_ms
-            })
+            };
+            (time, time)
         };
         Some((
             Point::new(at, y(point.remaining)),
-            format!("{stamp}\n{}  {}%", label(self.window), point.remaining),
+            Hover::Reading {
+                from,
+                to,
+                remaining: point.remaining,
+            },
         ))
     }
 }
@@ -378,39 +430,4 @@ fn draw_marker(frame: &mut canvas::Frame, kind: Kind, pos: Point, height: f32, c
             );
         }
     }
-}
-
-fn draw_tip(
-    frame: &mut canvas::Frame,
-    bounds: Rectangle,
-    pos: Point,
-    value: String,
-    c: &theme::Colors,
-) {
-    let height = bounds.height - 18.;
-    frame.fill_rectangle(Point::new(pos.x, 9.), Size::new(1., height), c.muted);
-    frame.fill(&canvas::Path::circle(pos, 3.), c.text);
-    let left = if pos.x > bounds.width / 2. {
-        (pos.x - 172.).max(0.)
-    } else {
-        (pos.x + 10.).min(bounds.width - 162.)
-    };
-    let top = if pos.y > bounds.height / 2. {
-        6.
-    } else {
-        bounds.height - 75.
-    };
-    frame.fill_rectangle(
-        Point::new(left, top),
-        Size::new(162., value.lines().count() as f32 * 15. + 10.),
-        c.popover,
-    );
-    frame.fill_text(canvas::Text {
-        content: value,
-        position: Point::new(left + 6., top + 5.),
-        size: 12.into(),
-        line_height: text::LineHeight::Absolute(15.into()),
-        color: c.text,
-        ..Default::default()
-    });
 }

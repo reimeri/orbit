@@ -4703,7 +4703,15 @@ fn panel_tip<'a>(
     label: impl text::IntoFragment<'a>,
     position: tooltip::Position,
 ) -> Element<'a, Message> {
-    tooltip(control, text(label).size(12), position)
+    panel_tip_with_content(control, text(label).size(12), position)
+}
+
+fn panel_tip_with_content<'a>(
+    control: impl Into<Element<'a, Message>>,
+    content: impl Into<Element<'a, Message>>,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    tooltip(control, content, position)
         .gap(6)
         .padding(8)
         .style(|theme| {

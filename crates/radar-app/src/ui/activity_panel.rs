@@ -89,6 +89,7 @@ pub enum Action {
     Model(Option<String>),
     Metric(Metric),
     LimitWindow(LimitWindow),
+    LimitHover(Option<limits::Hover>),
     Month(NaiveDate),
     Day(NaiveDate),
     Expand(String),
@@ -108,6 +109,7 @@ pub(super) struct State {
     overview: Metric,
     pub(super) limit_account: Option<String>,
     limit_window: LimitWindow,
+    limit_hover: Option<limits::Hover>,
     calendar: Metric,
     scope: calendar::Scope,
     report: Option<(Filter, Loaded<Report>)>,
@@ -128,6 +130,7 @@ impl Default for State {
             overview: Metric::Tokens,
             limit_account: None,
             limit_window: LimitWindow::Weekly,
+            limit_hover: None,
             calendar: Metric::Prompts,
             scope: calendar::Scope::CurrentMonth,
             report: None,
@@ -139,6 +142,7 @@ impl Default for State {
 
 impl State {
     pub(super) fn clear_report(&mut self) {
+        self.limit_hover = None;
         self.report = None;
         self.detail = None;
         self.shown = PAGE;
@@ -284,7 +288,11 @@ impl App {
                 self.context_menu = None;
             }
             Action::Period(period) => state.period = period,
-            Action::LimitWindow(window) => state.limit_window = window,
+            Action::LimitWindow(window) => {
+                state.limit_window = window;
+                state.limit_hover = None;
+            }
+            Action::LimitHover(hover) => state.limit_hover = hover,
             Action::Projects => {
                 if let Some(ContextMenu::ActivityFilters { projects }) = &mut self.context_menu {
                     *projects = !*projects;
@@ -363,6 +371,7 @@ impl App {
             state.report = None;
         }
         if tab != state.tab || changed {
+            state.limit_hover = None;
             state.detail = None;
             state.shown = PAGE;
             return widget::operation::snap_to("activity", scrollable::RelativeOffset::START);
