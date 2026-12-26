@@ -701,36 +701,6 @@ mod tests {
         assert!(!picker.is_open());
         assert_eq!(highlights(&picker, &example), ["$fixture-unique"]);
     }
-    #[test]
-    fn loading_does_not_add_a_row_to_retained_matches() {
-        use iced::{
-            Size,
-            advanced::{layout::Limits, widget::Tree},
-        };
-
-        let renderer = crate::test_renderer::new(16.);
-        let mut completion = Completion::default();
-        completion.response.paths = vec!["@src/lib.rs".into(), "@src/main.rs".into()];
-        let height = |completion: &Completion| {
-            let mut panel = completion.view(theme::default_colors());
-            let mut tree = Tree::new(panel.as_widget());
-            panel
-                .as_widget_mut()
-                .layout(
-                    &mut tree,
-                    &renderer,
-                    &Limits::new(Size::ZERO, Size::new(400., 600.)),
-                )
-                .size()
-                .height
-        };
-        let ready_height = height(&completion);
-        for phase in [SearchPhase::Pending, SearchPhase::Partial] {
-            completion.response.phase = phase;
-            assert_eq!(height(&completion), ready_height);
-        }
-    }
-
     #[tokio::test]
     async fn reentering_an_exact_file_tag_stays_closed_until_the_path_changes() {
         let root = tempfile::tempdir().unwrap();

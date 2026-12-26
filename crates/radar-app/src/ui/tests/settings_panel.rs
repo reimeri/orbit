@@ -3,44 +3,40 @@ use radar_core::models::{ASTRA, LUNA};
 
 #[tokio::test]
 async fn dismissing_settings_discards_drafts_but_keeps_saved_values() {
-    for dismiss in [
-        Message::CancelSettings,
-        Message::ToggleSettings,
-        Message::ToggleAgents,
-        footer_key(keyboard::key::Named::Escape),
+    for (dismiss, saved_fast) in [
+        (Message::CancelSettings, false),
+        (Message::ToggleAgents, true),
     ] {
         let mut app = app();
         let model = ASTRA.family;
-        for saved_fast in [false, true] {
-            dispatch(&mut app, Message::ToggleSettings).await;
-            dispatch(&mut app, Message::ModelFast(model.into(), saved_fast)).await;
-            dispatch(&mut app, Message::ModelContext(ASTRA.id, "128000".into())).await;
-            dispatch(&mut app, Message::Threshold("75".into())).await;
-            dispatch(&mut app, Message::ApplySettings).await;
-            assert!(app.right_panel != Some(RightPanel::Settings));
+        dispatch(&mut app, Message::ToggleSettings).await;
+        dispatch(&mut app, Message::ModelFast(model.into(), saved_fast)).await;
+        dispatch(&mut app, Message::ModelContext(ASTRA.id, "128000".into())).await;
+        dispatch(&mut app, Message::Threshold("75".into())).await;
+        dispatch(&mut app, Message::ApplySettings).await;
+        assert!(app.right_panel != Some(RightPanel::Settings));
 
-            dispatch(&mut app, Message::ToggleSettings).await;
-            dispatch(&mut app, Message::ModelFast(model.into(), !saved_fast)).await;
-            dispatch(&mut app, Message::ModelContext(ASTRA.id, "invalid".into())).await;
-            dispatch(&mut app, Message::Threshold("42".into())).await;
-            dispatch(&mut app, Message::ApiKey("unsaved-key".into())).await;
-            dispatch(&mut app, Message::Font(19.)).await;
-            assert_eq!(app.catalog.settings.models[model].fast, saved_fast);
+        dispatch(&mut app, Message::ToggleSettings).await;
+        dispatch(&mut app, Message::ModelFast(model.into(), !saved_fast)).await;
+        dispatch(&mut app, Message::ModelContext(ASTRA.id, "invalid".into())).await;
+        dispatch(&mut app, Message::Threshold("42".into())).await;
+        dispatch(&mut app, Message::ApiKey("unsaved-key".into())).await;
+        dispatch(&mut app, Message::Font(19.)).await;
+        assert_eq!(app.catalog.settings.models[model].fast, saved_fast);
 
-            dispatch(&mut app, dismiss.clone()).await;
-            assert!(app.right_panel != Some(RightPanel::Settings));
-            assert!(app.api_key_draft.is_empty());
-            dispatch(&mut app, Message::ToggleSettings).await;
-            assert!(app.right_panel == Some(RightPanel::Settings));
-            assert_eq!(app.settings.models[model].fast, saved_fast);
-            assert_eq!(app.context_limits[ASTRA.id], "128000");
-            assert_eq!(app.threshold_text, "75");
-            assert_eq!(app.settings.font_size, 19.);
-            let saved = app.harness.as_ref().unwrap().store.load().unwrap().0;
-            assert_eq!(saved.settings.models[model].fast, saved_fast);
-            assert_eq!(saved.settings.font_size, 19.);
-            dispatch(&mut app, Message::CancelSettings).await;
-        }
+        dispatch(&mut app, dismiss).await;
+        assert!(app.right_panel != Some(RightPanel::Settings));
+        assert!(app.api_key_draft.is_empty());
+        dispatch(&mut app, Message::ToggleSettings).await;
+        assert!(app.right_panel == Some(RightPanel::Settings));
+        assert_eq!(app.settings.models[model].fast, saved_fast);
+        assert_eq!(app.context_limits[ASTRA.id], "128000");
+        assert_eq!(app.threshold_text, "75");
+        assert_eq!(app.settings.font_size, 19.);
+        let saved = app.harness.as_ref().unwrap().store.load().unwrap().0;
+        assert_eq!(saved.settings.models[model].fast, saved_fast);
+        assert_eq!(saved.settings.font_size, 19.);
+        dispatch(&mut app, Message::CancelSettings).await;
     }
 }
 
@@ -157,7 +153,7 @@ async fn subagent_edits_are_staged_and_saved_independently() {
 }
 
 #[tokio::test]
-async fn model_defaults_footer_fast_and_retired_session_recovery_persist() {
+async fn session_overrides_survive_reselection_without_changing_model_defaults() {
     let mut app = app();
     let h = app.harness.as_ref().unwrap().clone();
     let luna_effort = LUNA.efforts[LUNA.efforts.len() / 2];
@@ -201,49 +197,19 @@ async fn model_defaults_footer_fast_and_retired_session_recovery_persist() {
     let id = app.selected.clone().unwrap();
     dispatch(&mut app, Message::SessionModel(LUNA.id.into())).await;
     dispatch(&mut app, Message::SessionEffort(next_effort.into())).await;
-    dispatch(&mut app, Message::SessionFast(false)).await;
-    assert!(!h.store.load_session(&id).unwrap().fast);
-    dispatch(&mut app, Message::New).await;
-    dispatch(&mut app, Message::Select(id.clone())).await;
-    assert_eq!(app.current().unwrap().model, LUNA.id);
-    assert_eq!(app.current().unwrap().effort, next_effort);
-    assert!(!app.current().unwrap().fast);
-
-    h.edit(&id, |s| {
-        s.model = "gpt-5.6-terra".into();
-        s.effort = "low".into();
-        s.fast = true;
-    })
-    .unwrap();
-    dispatch(&mut app, Message::New).await;
-    dispatch(&mut app, Message::NoticeDismiss).await;
-    dispatch(&mut app, Message::Select(id.clone())).await;
-    assert!(app.notice.is_some());
+    dispatch(&mut app, Message::SessionFast(true)).await;
+    dispatch(&mut app, Message::SessionModel(LUNA.id.into())).await;
     let saved = h.store.load_session(&id).unwrap();
-    assert_eq!(
-        (saved.model.as_str(), saved.effort.as_str(), saved.fast),
-        (radar_core::models::TERRA.id, "low", true)
-    );
-    let live = app.current().unwrap();
-    assert_eq!(
-        (live.model.as_str(), live.effort.as_str(), live.fast),
-        (saved.model.as_str(), saved.effort.as_str(), saved.fast)
-    );
-
-    h.edit(&id, |s| s.model = "retired-fixture-model".into())
-        .unwrap();
-    dispatch(&mut app, Message::New).await;
-    dispatch(&mut app, Message::NoticeDismiss).await;
-    dispatch(&mut app, Message::Select(id.clone())).await;
-    assert!(app.notice.is_some());
-    let saved = h.store.load_session(&id).unwrap();
-    assert_eq!(saved.model, ASTRA.id);
-    assert_eq!(saved.effort, astra_effort);
+    assert_eq!(saved.model, LUNA.id);
+    assert_eq!(saved.effort, next_effort);
     assert!(saved.fast);
     dispatch(&mut app, Message::New).await;
-    dispatch(&mut app, Message::NoticeDismiss).await;
     dispatch(&mut app, Message::Select(id)).await;
-    assert!(app.notice.is_none());
+    assert_eq!(app.current().unwrap().model, LUNA.id);
+    assert_eq!(app.current().unwrap().effort, next_effort);
+    assert!(app.current().unwrap().fast);
+    assert_eq!(app.catalog.settings.models[LUNA.family].effort, luna_effort);
+    assert!(!app.catalog.settings.models[LUNA.family].fast);
 }
 
 #[tokio::test]

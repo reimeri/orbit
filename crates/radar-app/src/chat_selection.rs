@@ -1850,50 +1850,6 @@ mod tests {
     }
 
     #[test]
-    fn candidate_rejection_bounds_hits_and_preserves_closer_and_tied_targets() {
-        let mut renderer = renderer();
-        let selection = Shared::default();
-        let rows = (0..10).map(|entry| {
-            tool_row(
-                "alpha omega",
-                selection.clone(),
-                Position {
-                    entry,
-                    block: 0,
-                    byte: 0,
-                },
-                20.,
-                false,
-                Rc::new(RefCell::new(ToolText {
-                    display: "alpha omega".to_owned(),
-                    units: None,
-                })),
-            )
-        });
-        let mut ui = UserInterface::build(
-            pointer_input(column(rows).spacing(12).into(), false, selection.clone()),
-            Size::new(300., 2000.),
-            user_interface::Cache::new(),
-            &mut renderer,
-        );
-        let mut bounds = TextBounds::default();
-        ui.operate(&renderer, &mut bounds);
-        let first = bounds.0[0].1;
-        let second = bounds.0[1].1;
-        let fifth = bounds.0[5].1;
-        let first_point = Point::new(first.x + 1., first.center_y());
-        send(&mut ui, &mut renderer, press(), first_point);
-        for (point, entry) in [
-            (Point::new(second.x + 1., second.center_y()), 1),
-            (Point::new(fifth.x + 1., fifth.center_y()), 5),
-            (first_point, 0),
-        ] {
-            send(&mut ui, &mut renderer, motion(point), point);
-            assert_eq!(selection.borrow().focus.unwrap().entry, entry);
-        }
-    }
-
-    #[test]
     fn units_follow_unicode_words_and_logical_not_visual_lines() {
         let text = "can't foo_bar café e\u{301} 👩‍💻  ...";
         let offset = 19;

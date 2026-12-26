@@ -892,10 +892,10 @@ async fn manual_compaction_is_exclusive_and_does_not_start_a_turn() {
     f.finish().await;
     assert!(activity.has_changed().unwrap());
     f.h.edit(&id, |s| {
-        s.model = "gpt-6.2-astra".into();
+        s.model = ASTRA.id.into();
         s.effort = "low".into();
         s.prepare_effort();
-        s.effort = "retired-effort".into();
+        s.effort = "unsupported".into();
         s.prepare_effort();
         s.fast = true;
     })

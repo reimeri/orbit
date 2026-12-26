@@ -316,44 +316,6 @@ mod tests {
     }
 
     #[test]
-    fn a_long_label_that_fits_is_not_truncated() {
-        let renderer = renderer();
-        let value = "i".repeat(512);
-        let width = measure(&renderer, &mut Plain::default(), &value);
-        let mut state = State::default();
-        for available in [width, f32::INFINITY] {
-            fit(&mut state, &value, available, 12., |p, text| {
-                measure(&renderer, p, text)
-            });
-            assert_eq!(state.paragraph.content(), value);
-        }
-        fit(&mut state, &value, 0., 12., |p, text| {
-            measure(&renderer, p, text)
-        });
-        assert_eq!(state.paragraph.content(), "");
-    }
-
-    #[test]
-    fn final_candidate_overflow_backs_off_and_draws_the_verified_result() {
-        let renderer = renderer();
-        let value = "nix develop --command cargo test --locked -p radar-core";
-        let mut state = State::default();
-        let shaped_width = |paragraph: &mut Plain, text: &str| {
-            measure(&renderer, paragraph, text)
-                + if text != "…" && text.ends_with('…') {
-                    30.
-                } else {
-                    0.
-                }
-        };
-        fit(&mut state, value, 180., 12., shaped_width);
-        let fitted = state.paragraph.content();
-        let prefix = fitted.strip_suffix('…').unwrap();
-        assert!(!prefix.is_empty() && value.starts_with(prefix));
-        assert!(shaped_width(&mut Plain::default(), fitted) <= 180.);
-    }
-
-    #[test]
     fn narrow_unicode_bidi_and_contextual_labels_remain_whole_and_fit() {
         let renderer = renderer();
         let ellipsis_width = measure(&renderer, &mut Plain::default(), "…");

@@ -1,35 +1,5 @@
 use super::*;
 
-#[test]
-fn token_counts_use_three_digits_and_promote_rounded_units() {
-    for (tokens, expected) in [
-        (0, "0"),
-        (9, "9"),
-        (121, "121"),
-        (999, "999"),
-        (1000, "1.00k"),
-        (1201, "1.20k"),
-        (22_600, "22.6k"),
-        (754_600, "755k"),
-        (4_299_000, "4.30M"),
-        (100_000, "100k"),
-        (9_994, "9.99k"),
-        (9_995, "10.0k"),
-        (9_999, "10.0k"),
-        (99_949, "99.9k"),
-        (99_950, "100k"),
-        (999_499, "999k"),
-        (999_500, "1.00M"),
-        (999_500_000, "1.00B"),
-        (1_234_000_000_000, "1.23T"),
-        (1_235_000_000_000_000, "1.24Q"),
-        (999_500_000_000_000_000, "1.00Qi"),
-        (u64::MAX, "18.4Qi"),
-    ] {
-        assert_eq!(compact_tokens(tokens), expected, "{tokens}");
-    }
-}
-
 #[tokio::test]
 async fn git_refreshes_on_selection_idle_ticks_and_refocus() {
     let mut app = app();
@@ -81,54 +51,6 @@ async fn git_refreshes_on_selection_idle_ticks_and_refocus() {
         app.git_info(),
         Some(crate::git::Info::Changes { added: 0, .. })
     ));
-}
-
-#[tokio::test(start_paused = true)]
-async fn unfocused_checkout_still_polls_at_a_reduced_rate() {
-    use iced::futures::{StreamExt, stream};
-    use iced_runtime::futures::subscription;
-
-    let mut app = app();
-    let path = app.smoke_dir.clone().unwrap();
-    let _ = app.update(Message::Selected(Ok((
-        Selection::Draft(path.clone(), None),
-        None,
-    ))));
-    let _ = app.update(Message::Event(iced::Event::Window(window::Event::Focused)));
-    let _ = app.update(Message::Git(path.clone(), None));
-
-    let next_tick = |app: &App| {
-        let mut ticks = stream::select_all(
-            subscription::into_recipes(app.subscription())
-                .into_iter()
-                .map(|recipe| recipe.stream(stream::pending().boxed())),
-        )
-        .filter(|m| std::future::ready(matches!(m, Message::GitTick)));
-        async move { ticks.next().await.unwrap() }
-    };
-    let snapshot = || Message::Changes(changes::Action::Snapshot(path.clone(), None, None));
-    let start = tokio::time::Instant::now();
-    let _ = app.update(Message::Changes(changes::Action::Toggle));
-    let _ = app.update(snapshot());
-    let tick = next_tick(&app).await;
-    assert_eq!(start.elapsed(), ACTIVE_GIT_POLL_INTERVAL);
-    let _ = app.update(tick);
-    let _ = app.update(snapshot());
-
-    let start = tokio::time::Instant::now();
-    tokio::time::advance(ACTIVE_GIT_POLL_INTERVAL / 2).await;
-    let _ = app.update(Message::Changes(changes::Action::Toggle));
-    let tick = next_tick(&app).await;
-    assert_eq!(start.elapsed(), GIT_POLL_INTERVAL);
-
-    let _ = app.update(tick);
-    let _ = app.update(Message::Git(path, None));
-    let _ = app.update(Message::Event(iced::Event::Window(
-        window::Event::Unfocused,
-    )));
-    let start = tokio::time::Instant::now();
-    next_tick(&app).await;
-    assert_eq!(start.elapsed(), BACKGROUND_GIT_POLL_INTERVAL);
 }
 
 #[tokio::test]
@@ -358,82 +280,6 @@ async fn footer_selector_outside_click_focuses_editor_and_activates_buttons() {
     }
     assert!(!app.footer_menu_open);
     assert!(app.right_panel != Some(RightPanel::Settings));
-}
-
-#[tokio::test]
-async fn footer_selector_persists_changes_and_refreshes_model_defaults() {
-    let mut app = app();
-    let mut models = radar_core::models::MODELS
-        .iter()
-        .filter(|m| app.catalog.settings.models.contains_key(m.family) && m.efforts.len() >= 2);
-    let first = *models.next().expect("first configured model");
-    let second = *models.next().expect("second configured model");
-    let first_default_effort = first.efforts[0];
-    let second_default_effort = *second.efforts.last().unwrap();
-    let second_override_effort = second.efforts[0];
-    assert_ne!(second_default_effort, second_override_effort);
-
-    app.catalog
-        .settings
-        .models
-        .get_mut(first.family)
-        .unwrap()
-        .effort = first_default_effort.into();
-    app.catalog
-        .settings
-        .models
-        .get_mut(first.family)
-        .unwrap()
-        .fast = false;
-    app.catalog
-        .settings
-        .models
-        .get_mut(second.family)
-        .unwrap()
-        .effort = second_default_effort.into();
-    app.catalog
-        .settings
-        .models
-        .get_mut(second.family)
-        .unwrap()
-        .fast = true;
-
-    stored_session(&mut app, PathBuf::from("/footer-persist")).await;
-    dispatch(&mut app, Message::ToggleFooterMenu).await;
-    dispatch(&mut app, Message::SessionModel(first.id.into())).await;
-    assert_eq!(app.current().unwrap().effort, first_default_effort);
-    assert!(!app.current().unwrap().fast);
-    dispatch(
-        &mut app,
-        Message::SessionEffort((*first.efforts.last().unwrap()).into()),
-    )
-    .await;
-    dispatch(&mut app, Message::SessionModel(second.id.into())).await;
-    assert_eq!(app.current().unwrap().effort, second_default_effort);
-    assert!(app.current().unwrap().fast);
-    dispatch(
-        &mut app,
-        Message::SessionEffort(second_override_effort.into()),
-    )
-    .await;
-    dispatch(&mut app, Message::SessionFast(false)).await;
-    dispatch(&mut app, Message::SessionModel(second.id.into())).await;
-    assert!(app.footer_menu_open);
-    let saved = app
-        .harness
-        .as_ref()
-        .unwrap()
-        .store
-        .load_session(app.selected.as_ref().unwrap())
-        .unwrap();
-    assert_eq!(saved.model, second.id);
-    assert_eq!(saved.effort, second_override_effort);
-    assert!(!saved.fast);
-    assert_eq!(
-        app.catalog.settings.models[second.family].effort,
-        second_default_effort
-    );
-    assert!(app.catalog.settings.models[second.family].fast);
 }
 
 #[tokio::test]

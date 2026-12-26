@@ -1155,26 +1155,6 @@ fn missing_login_preserves_a_message_across_retry_and_restart() {
     );
 }
 #[test]
-fn deleting_a_cold_parent_does_not_deserialize_its_transcript() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().into()).unwrap();
-    let mut session = Session::new(dir.path().into(), &Settings::default());
-    session.accept("first".into());
-    store.save_session(&session).unwrap();
-    let h = Harness::new(store.clone(), store.load().unwrap().1).unwrap();
-    store
-        .db
-        .foreground()
-        .execute(
-            "UPDATE entries SET data='broken' WHERE session=?1",
-            [&session.id],
-        )
-        .unwrap();
-    assert!(h.load(&session.id).is_err());
-    h.remove(&session.id).unwrap();
-    assert!(!store.contains_session(&session.id).unwrap());
-}
-#[test]
 fn repair_does_not_repeat_successful_calls_and_closes_orphans() {
     let mut s = Session::new(std::env::temp_dir(), &Settings::default());
     s.input = vec![

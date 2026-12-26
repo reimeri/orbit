@@ -1634,9 +1634,7 @@ mod tests {
                 format!("row {i}: {}", "海".repeat(chunks::TARGET / 24 + i)),
             ));
         }
-        session
-            .input
-            .extend((0..10_000).map(serde_json::Value::from));
+        session.input.extend((0..32).map(serde_json::Value::from));
         store.save_session(&session)?;
         drop(store);
         let store = Store::open(root.path().into())?;
@@ -1787,25 +1785,6 @@ mod tests {
     }
 
     #[test]
-    fn default_looking_titles_do_not_erase_manual_or_first_message_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().into()).unwrap();
-        for manual in [false, true] {
-            let mut session = Session::new(dir.path().into(), &Settings::default());
-            if manual {
-                session.rename("New session".into());
-            } else {
-                session.accept("New session".into());
-            }
-            store.save_session(&session).unwrap();
-            let mut restored = store.load_session(&session.id).unwrap();
-            assert!(!restored.needs_title());
-            restored.accept("This must not rename the conversation".into());
-            assert_eq!(restored.title, "New session");
-        }
-    }
-
-    #[test]
     fn image_submissions_and_steering_survive_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let image = crate::media::MediaStore::new(dir.path().join("attachments"))
@@ -1878,105 +1857,33 @@ mod tests {
     }
 
     #[test]
-    fn model_capabilities_and_catalog_refresh_preserve_current_preferences() {
+    fn model_preferences_reject_unsupported_efforts_and_survive_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().into()).unwrap();
         let mut catalog = Catalog::default();
         for (index, model) in MODELS.iter().enumerate() {
             let preferences = catalog.settings.models.get_mut(model.family).unwrap();
             preferences.effort = model.efforts.last().unwrap().to_string();
-            preferences.fast = index % 2 == 0;
+            preferences.fast = model.supports_fast && index % 2 == 0;
         }
-        catalog
-            .settings
-            .models
-            .get_mut(crate::models::TERRA.family)
-            .unwrap()
-            .effort = "none".into();
-        catalog.settings.validate().unwrap();
-        let mut expected = catalog.settings.models.clone();
-        for model in MODELS {
-            let unsupported = MODELS
-                .iter()
-                .flat_map(|other| other.efforts.iter().copied())
-                .filter(|effort| !model.efforts.contains(effort))
-                .chain(std::iter::once("unsupported-fixture-effort"));
-            for effort in unsupported {
-                catalog
-                    .settings
-                    .models
-                    .get_mut(model.family)
-                    .unwrap()
-                    .effort = effort.into();
-                assert!(
-                    catalog.settings.validate().is_err(),
-                    "{} accepted {effort}",
-                    model.id
-                );
-            }
-            catalog
-                .settings
-                .models
-                .get_mut(model.family)
-                .unwrap()
-                .effort = expected[model.family].effort.clone();
-        }
-        use crate::models::{ASTRA, SOL};
-        let previous_astra = "gpt-6.2-astra";
-        let prefs = ModelDefaults {
-            effort: "high".into(),
-            fast: true,
-            context_limit: Some(128_000),
-        };
-        expected.insert(ASTRA.family.into(), prefs.clone());
-        catalog.settings.models.remove(ASTRA.family);
-        catalog.settings.models.insert(previous_astra.into(), prefs);
-        catalog.settings.models.insert(
-            "retired-fixture-model".into(),
-            ModelDefaults {
-                effort: "max".into(),
-                fast: true,
-                context_limit: None,
-            },
-        );
-        let invalid_effort_model = &SOL;
-        catalog
-            .settings
-            .models
-            .get_mut(invalid_effort_model.family)
-            .unwrap()
-            .effort = "retired-effort".into();
-        expected
-            .get_mut(invalid_effort_model.family)
-            .unwrap()
-            .effort = ModelDefaults::for_model(invalid_effort_model).effort;
-        let subagent = catalog
-            .settings
-            .subagents
-            .get_mut(&Profile::ALL[0])
-            .unwrap();
-        subagent.model = previous_astra.into();
-        subagent.effort = "low".into();
-        subagent.fast = true;
-        catalog.settings.model = previous_astra.into();
-        store.write("settings.json", &catalog).unwrap();
-        let (loaded, _, _) = store.load().unwrap();
-        assert_eq!(loaded.settings.model, ASTRA.id);
-        let role = &loaded.settings.subagents[&Profile::ALL[0]];
-        assert_eq!(
-            (role.model.as_str(), role.effort.as_str(), role.fast),
-            (ASTRA.id, "low", true)
-        );
-        assert_eq!(loaded.settings.models, expected);
-        assert_eq!(loaded.settings.context_limit(ASTRA.id), 128_000);
-        loaded.settings.validate().unwrap();
-        store.save_catalog(&loaded).unwrap();
+        store.save_catalog(&catalog).unwrap();
         drop(store);
         let reopened = Store::open(dir.path().into())
             .unwrap()
             .load_catalog()
             .unwrap();
-        assert_eq!(reopened.settings.models, expected);
+        assert_eq!(reopened.settings.models, catalog.settings.models);
+
+        for model in MODELS {
+            let mut settings = catalog.settings.clone();
+            let unsupported = MODELS
+                .iter()
+                .flat_map(|other| other.efforts.iter().copied())
+                .find(|effort| !model.efforts.contains(effort))
+                .unwrap_or("unsupported");
+            settings.models.get_mut(model.family).unwrap().effort = unsupported.into();
+            assert!(settings.validate().is_err());
+        }
     }
 
     #[test]

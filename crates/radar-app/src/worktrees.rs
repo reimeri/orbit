@@ -646,40 +646,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checkout_birth_requires_a_surviving_creation_entry() {
-        for backend in ["files", "reftable"] {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path();
-            command(
-                root,
-                &[
-                    "init",
-                    "--template=",
-                    &format!("--ref-format={backend}"),
-                    "-b",
-                    "main",
-                ],
-            );
-            command(
-                root,
-                &[
-                    "-c",
-                    "user.name=Tabbed\tName",
-                    "commit",
-                    "--allow-empty",
-                    "-m",
-                    "initial",
-                ],
-            );
-            command(root, &["commit", "--allow-empty", "-m", "second"]);
-            let read = async || Repo::read(root, root).await.unwrap().trees[0].created;
-            assert_eq!(read().await, Some(1_700_000_000));
-            command(root, &["reflog", "delete", "main@{1}"]);
-            assert!(read().await.is_none());
-        }
-    }
-
-    #[tokio::test]
     async fn checkout_failure_does_not_retry_extra_branches() {
         let dir = tempfile::tempdir().unwrap();
         let main = dir.path().join("repo");

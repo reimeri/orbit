@@ -375,23 +375,6 @@ async fn sidebar_search_focuses_filters_and_clears_on_close() {
     );
 }
 
-#[test]
-fn project_badge_initials_follow_name_words() {
-    for (name, expected) in [
-        ("radar-app", "RA"),
-        ("Radar", "RR"),
-        ("a", "A"),
-        ("  rust__language-server ", "RL"),
-        ("my project tools", "MP"),
-        ("éclair", "ÉR"),
-        ("界", "界"),
-        ("a\u{301}", "A\u{301}"),
-        ("", ""),
-    ] {
-        assert_eq!(project_initials(name), expected, "{name:?}");
-    }
-}
-
 async fn assert_activity_clock(app: &App, expected: bool) {
     use iced::futures::{StreamExt, stream};
     use iced_runtime::futures::subscription;

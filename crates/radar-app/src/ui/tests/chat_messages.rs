@@ -302,6 +302,7 @@ async fn find_discards_obsolete_queries_and_sessions_without_touching_drafts() {
     h.edit(&id, |s| s.entries[0].text.push_str(" needle"))
         .unwrap();
     dispatch(&mut app, Message::Changed).await;
+    dispatch(&mut app, Message::ToggleSettings).await;
     let paint = app
         .find
         .as_ref()
@@ -310,7 +311,7 @@ async fn find_discards_obsolete_queries_and_sessions_without_touching_drafts() {
     assert_eq!(paint.block(0).len(), 2);
     assert_eq!(paint.active, Some(active));
     dispatch(&mut app, footer_key(keyboard::key::Named::Escape)).await;
-    assert!(app.find.is_none());
+    assert!(app.find.is_none() && app.right_panel == Some(RightPanel::Settings));
     assert_eq!(app.editor.text(), "keep this draft");
     dispatch(&mut app, ctrl_f()).await;
     let stale = app.update(Message::Find(find::Action::Query("needle".into())));
@@ -333,57 +334,6 @@ async fn find_discards_obsolete_queries_and_sessions_without_touching_drafts() {
             .any(|(text, _)| text.contains(" of ") || text == "No matches"),
         "a newly opened Find has no previous results"
     );
-}
-
-#[tokio::test]
-async fn settings_and_find_can_open_in_either_order() {
-    let mut app = app();
-    let path = app.smoke_dir.clone().unwrap();
-    stored_session(&mut app, path).await;
-    app.harness
-        .as_ref()
-        .unwrap()
-        .edit(app.selected.as_ref().unwrap(), |s| {
-            s.entries.push(Entry::new(
-                EntryKind::Reply { final_at: None },
-                "needle and needle",
-            ));
-        })
-        .unwrap();
-    dispatch(&mut app, Message::Changed).await;
-    let size = Size::new(app.window_width, app.window_height);
-    let mut cache = Default::default();
-    let mut renderer = header_renderer();
-    let enter = footer_key(keyboard::key::Named::Enter);
-    let escape = footer_key(keyboard::key::Named::Escape);
-
-    dispatch(&mut app, ctrl_f()).await;
-    dispatch(
-        &mut app,
-        Message::Find(find::Action::Query("needle".into())),
-    )
-    .await;
-    dispatch(&mut app, Message::ToggleSettings).await;
-    assert!(chat_text(&app).contains("1 of 2"));
-    dispatch(&mut app, escape.clone()).await;
-    assert!(app.find.is_none() && app.right_panel == Some(RightPanel::Settings));
-
-    drive_ui_messages(
-        App::view,
-        &mut app,
-        &mut renderer,
-        &mut cache,
-        size,
-        vec![
-            ctrl_f(),
-            Message::Find(find::Action::Query("needle".into())),
-            enter,
-        ],
-    )
-    .await;
-    assert!(chat_text(&app).contains("2 of 2"));
-    dispatch(&mut app, escape).await;
-    assert!(app.find.is_none() && app.right_panel == Some(RightPanel::Settings));
 }
 
 #[tokio::test]

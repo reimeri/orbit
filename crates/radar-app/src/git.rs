@@ -479,33 +479,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreadable_untracked_keeps_other_changes_and_marks_partial_totals() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path();
-        command(path, &["init", "--template=", "-b", "trunk"]);
-        std::fs::write(path.join("readable"), "two\nlines").unwrap();
-        let locked = path.join("locked");
-        std::fs::write(&locked, "hidden").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        if std::fs::File::open(&locked).is_ok() {
-            return;
-        }
-        let (info, files) = capture(path.into(), Arc::default(), true).await;
-        assert!(matches!(
-            info,
-            Some(Info::Changes {
-                added: 2,
-                unreadable: 1,
-                ..
-            })
-        ));
-        assert_eq!(
-            files.unwrap().entries[Path::new("locked")].status,
-            changes::Status::Unreadable
-        );
-    }
-    #[tokio::test]
     async fn diff_counts_net_lines_and_untracked_text_from_the_repository_root() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

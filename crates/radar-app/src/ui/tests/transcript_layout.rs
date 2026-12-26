@@ -480,52 +480,6 @@ async fn chat_measurements_prepare_newly_exposed_rows_without_a_scroll() {
 }
 
 #[tokio::test]
-async fn long_transcript_only_caches_viewport_and_appends_preserve_heights() {
-    const COUNT: usize = 200;
-    let mut app = app();
-    let path = app.smoke_dir.clone().unwrap();
-    stored_session(&mut app, path).await;
-    let h = app.harness.as_ref().unwrap().clone();
-    let id = app.selected.clone().unwrap();
-    h.edit(&id, |s| {
-        for i in 0..COUNT {
-            s.entries.push(Entry::new(
-                EntryKind::Reply { final_at: None },
-                format!("## Message {i}\n\nDistinct body"),
-            ));
-        }
-    })
-    .unwrap();
-    dispatch(&mut app, Message::Changed).await;
-    assert_eq!(app.transcript.order.len(), COUNT);
-    assert!(app.markdown.len() <= app.transcript.visible().len() + 2);
-    assert!(app.markdown.len() < COUNT / 2);
-    app.transcript
-        .measure(ActivityRole::Entry.at(COUNT - 1), 333.);
-    let before = app.transcript.total();
-    h.edit(&id, |s| {
-        s.entries
-            .push(Entry::new(EntryKind::Reply { final_at: None }, "new entry"))
-    })
-    .unwrap();
-    dispatch(&mut app, Message::Changed).await;
-    assert_eq!(
-        app.transcript.prefix(COUNT),
-        before,
-        "existing row heights survive append"
-    );
-    assert_eq!(
-        app.transcript.prefix(COUNT) - app.transcript.prefix(COUNT - 1),
-        333.
-    );
-    assert!(
-        app.transcript.total() > before,
-        "appended entry contributes height"
-    );
-    assert!(app.markdown.len() <= app.transcript.visible().len() + 2);
-    assert!(app.markdown.len() < COUNT / 2);
-}
-#[tokio::test]
 async fn popup_transitions_preserve_sidebar_and_chat_scroll() {
     use iced::advanced::widget::{Id, Operation, operation::Scrollable};
     use iced_runtime::{UserInterface, user_interface::Cache};

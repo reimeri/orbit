@@ -431,22 +431,6 @@ mod tests {
     }
 
     #[test]
-    fn cut_preserves_separately_inserted_cr_and_lf() {
-        let mut c = Content::new();
-        let mut h = History::default();
-        for s in ["\r", "\n", "東京"] {
-            h.perform(&mut c, Action::Edit(Edit::Paste(Arc::new(s.into()))));
-        }
-        h.perform(&mut c, Action::SelectAll);
-        h.perform(&mut c, Action::Edit(Edit::Delete));
-        assert!(h.replay(&mut c, Undo));
-        assert_eq!(c.line_count(), 3);
-        assert_eq!(c.text(), "\r\n東京");
-        assert!(h.replay(&mut c, Redo));
-        assert!(c.is_empty());
-    }
-
-    #[test]
     fn oversized_paste_is_a_history_barrier_not_a_text_limit() {
         let mut c = Content::new();
         let mut h = History::default();

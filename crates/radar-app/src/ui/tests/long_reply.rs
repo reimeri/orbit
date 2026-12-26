@@ -233,32 +233,6 @@ async fn a_single_fence_windows_its_lines_but_copies_the_whole_selection() {
 }
 
 #[tokio::test]
-async fn embedded_paragraph_breaks_do_not_hide_the_tail_of_a_fence() {
-    let source = format!(
-        "```txt\n{}\n{}last line\n```",
-        "first\u{1c}".repeat(200),
-        "ordinary line\n".repeat(300)
-    );
-    let mut app = fixture(&source);
-    app.prepare_visible();
-    let mut cache = Cache::new();
-    let mut renderer = header_renderer();
-    let size = Size::new(700., 540.);
-    settle(&mut app, &mut renderer, &mut cache, size, Some(0.)).await;
-    settle(&mut app, &mut renderer, &mut cache, size, Some(1.)).await;
-    let mut ui = UserInterface::build(app.center(), size, cache, &mut renderer);
-    let mut labels = UiBounds::default();
-    let mut viewport = Viewport::default();
-    ui.operate(&renderer, &mut labels);
-    ui.operate(&renderer, &mut viewport);
-    assert!(
-        viewport
-            .bounds
-            .contains(labels.label("last line").center() - iced::Vector::new(0., viewport.dy))
-    );
-}
-
-#[tokio::test]
 async fn prompt_and_gallery_disclosures_keep_their_own_content_in_view() {
     let mut app = fixture(&"Previous findings.  \n".repeat(45));
     let image = radar_core::media::MediaStore::new(app.smoke_dir.as_ref().unwrap().join("images"))

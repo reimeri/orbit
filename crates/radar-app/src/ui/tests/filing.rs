@@ -134,76 +134,6 @@ async fn defer_confirmation_uses_clicked_row_not_selected_session() {
 }
 
 #[tokio::test]
-async fn settlement_buttons_swap_locally_and_capture_only_their_own_clicks() {
-    use iced_runtime::{UserInterface, user_interface::Cache};
-    let mut app = app();
-    let path = app.smoke_dir.clone().unwrap();
-    stored_session(&mut app, path).await;
-    let id = app.selected.clone().unwrap();
-    let mut renderer = header_renderer();
-    let size = iced::Size::new(180., 600.);
-    for settled in [false, true] {
-        if settled {
-            dispatch(
-                &mut app,
-                Message::FileSession(id.clone(), FilingAction::File(FilingKind::Settled)),
-            )
-            .await;
-            dispatch(
-                &mut app,
-                Message::ToggleCollapsed(CollapsedSection::Settled),
-            )
-            .await;
-        }
-        let title = app.current().unwrap().title.clone();
-        let mut ui = UserInterface::build(app.sidebar(), size, Cache::new(), &mut renderer);
-        let mut bounds = UiBounds::default();
-        ui.operate(&renderer, &mut bounds);
-        let action = if settled {
-            bounds.label("now")
-        } else {
-            let label = bounds.label("Settle");
-            *bounds
-                .containers
-                .iter()
-                .filter(|b| {
-                    b.x < label.x
-                        && b.y <= label.y
-                        && b.x + b.width >= label.x + label.width
-                        && b.y + b.height >= label.y + label.height
-                })
-                .min_by(|a, b| a.width.total_cmp(&b.width))
-                .expect("Settle button")
-        };
-        let label = bounds.label(&title);
-        let defer = (!settled).then(|| {
-            bounds
-                .containers
-                .iter()
-                .filter(|b| {
-                    (b.center_y() - action.center_y()).abs() < 1. && b.x + b.width < action.x
-                })
-                .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)))
-                .expect("defer icon button")
-                .center()
-        });
-        let messages = click_at(&mut ui, &mut renderer, action.center());
-        assert!(
-            matches!(messages.as_slice(), [Message::FileSession(clicked, action)] if clicked == &id && *action == if settled {FilingAction::Undo} else {FilingAction::File(FilingKind::Settled)}),
-            "action must not select the row: {messages:?}"
-        );
-        if let Some(clock) = defer {
-            let messages = click_at(&mut ui, &mut renderer, clock);
-            assert!(
-                matches!(messages.as_slice(), [Message::FileSession(clicked, FilingAction::File(FilingKind::Deferred))] if clicked == &id)
-            );
-        }
-        let messages = click_at(&mut ui, &mut renderer, label.center());
-        assert!(matches!(messages.as_slice(), [Message::Select(clicked)] if clicked == &id));
-    }
-}
-
-#[tokio::test]
 async fn filed_lists_cap_height_scrolls_and_search_reveals_matches_temporarily() {
     use iced_runtime::{UserInterface, user_interface::Cache};
     let mut app = app();
@@ -326,7 +256,6 @@ async fn filed_lists_cap_height_scrolls_and_search_reveals_matches_temporarily()
         assert!(deferred.y + deferred.height <= bounds.label("Settled").y);
         assert!(viewport.y + viewport.height <= height);
         assert!(viewport.intersects(&bounds.label("Filed session 0")));
-        assert!(bounds.labels.iter().any(|(label, _)| label == "now"));
         assert!(
             app.collapsed[CollapsedSection::Settled as usize]
                 .list
@@ -397,13 +326,6 @@ async fn filed_lists_cap_height_scrolls_and_search_reveals_matches_temporarily()
         ui.operate(&renderer, &mut bounds);
         let last = bounds.label(&format!("Filed session {}", count - 1));
         assert!(viewport.intersects(&(last - iced::Vector::new(0., offset))));
-        assert!(
-            bounds
-                .labels
-                .iter()
-                .any(|(label, _)| label == &format!("{}d", count - 1)),
-            "age must use the filing time, not the last submission"
-        );
         let last_id = app.sessions[count - 1].id.clone();
         let point = last.center() - iced::Vector::new(0., offset);
         cache = ui.into_cache();

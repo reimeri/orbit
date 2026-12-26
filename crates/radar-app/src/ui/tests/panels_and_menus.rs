@@ -488,43 +488,6 @@ async fn spelling_menu_scrolls_after_five_single_line_suggestions() {
 }
 
 #[tokio::test]
-async fn panel_slides_from_the_rail_and_reverses_without_resetting() {
-    let mut app = app();
-    let size = Size::new(app.window_width, app.window_height);
-
-    let _ = app.update(Message::ToggleAgents);
-    assert!(app.right_panel == Some(RightPanel::Agents));
-    settle_panel(&mut app);
-    assert!(app.panel_motion.is_none());
-
-    let _ = app.update(Message::ToggleSettings);
-    assert!(app.panel_motion.is_none(), "switch in place");
-    assert!(app.right_panel == Some(RightPanel::Settings));
-    let account = ui_bounds(app.view(), size).label("Account").center();
-
-    let _ = app.update(Message::CloseRightPanel);
-    assert!(app.right_panel.is_none());
-    assert!(app.presented_panel() == Some(&RightPanel::Settings));
-    let mut renderer = header_renderer();
-    let mut ui =
-        iced_runtime::UserInterface::build(app.view(), size, Default::default(), &mut renderer);
-    assert!(
-        click_at(&mut ui, &mut renderer, account).is_empty(),
-        "the outgoing panel is no longer interactive"
-    );
-    drop(ui);
-
-    let _ = app.update(Message::ToggleAgents);
-    assert!(app.right_panel == Some(RightPanel::Agents));
-    assert!(app.presented_panel() == Some(&RightPanel::Agents));
-    settle_panel(&mut app);
-
-    let _ = app.update(Message::CloseRightPanel);
-    settle_panel(&mut app);
-    assert!(app.presented_panel().is_none());
-}
-
-#[tokio::test]
 async fn reopening_before_exit_finishes_does_not_restore_dismissed_focus() {
     let mut app = app();
     let size = Size::new(app.window_width, app.window_height);

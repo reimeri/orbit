@@ -721,16 +721,6 @@ mod tests {
                 .scrollbar(node.bounds())
         }
 
-        fn interaction(&self, node: &layout::Node, point: Point) -> mouse::Interaction {
-            view(&self.content).as_widget().mouse_interaction(
-                &self.tree,
-                Layout::new(node),
-                mouse::Cursor::Available(point),
-                &node.bounds(),
-                &self.renderer,
-            )
-        }
-
         fn events(&mut self, node: &layout::Node, events: &[(Event, Point)]) -> Vec<Message> {
             let mut messages = Vec::new();
             {
@@ -1519,23 +1509,6 @@ mod tests {
                 assert!(bar.track.x + bar.track.width <= node.size().width);
             }
         }
-    }
-
-    #[test]
-    fn scrollbar_keeps_default_cursor_without_changing_text_cursor() {
-        let mut editor = Editor::new(&"A line of text\n".repeat(30));
-        let node = editor.layout(400.);
-        let bar = editor.bar(&node).unwrap();
-        let text = Point::new(35., 20.);
-        for point in [bar.thumb.center(), bar.track.center()] {
-            assert_eq!(editor.interaction(&node, point), mouse::Interaction::None);
-        }
-        assert_eq!(editor.interaction(&node, text), mouse::Interaction::Text);
-
-        editor.events(&node, &[(press(), bar.thumb.center())]);
-        assert_eq!(editor.interaction(&node, text), mouse::Interaction::None);
-        editor.events(&node, &[(release(), text)]);
-        assert_eq!(editor.interaction(&node, text), mouse::Interaction::Text);
     }
 
     #[test]

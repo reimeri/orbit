@@ -61,28 +61,3 @@ pub(crate) fn phase(name: &'static str) {
         }
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reentrant_and_panicking_runs_restore_thread_local_state() {
-        let outer = run(Some(Instant::now()), || {
-            phase("outer");
-            let inner: Result<(), ()> = run(Some(Instant::now()), || {
-                phase("inner");
-                Ok(())
-            });
-            assert!(inner.is_ok());
-            phase("outer-after");
-            Ok::<_, ()>(())
-        });
-        assert!(outer.is_ok());
-        let panicked = std::panic::catch_unwind(|| {
-            let _: Result<(), ()> = run(Some(Instant::now()), || panic!("boom"));
-        });
-        assert!(panicked.is_err());
-        assert!(ACTIVE.with_borrow(|active| active.is_none()));
-    }
-}

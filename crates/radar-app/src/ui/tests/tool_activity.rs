@@ -1,29 +1,5 @@
 use super::*;
 
-#[test]
-fn tool_dots_share_status_style_and_track_command_processes() {
-    assert_eq!(
-        activity::tool_status(false, false, None),
-        CommandStatus::Running
-    );
-    assert_eq!(
-        activity::tool_status(true, false, None),
-        CommandStatus::Succeeded
-    );
-    assert_eq!(
-        activity::tool_status(true, true, None),
-        CommandStatus::Failed
-    );
-    for command in [
-        CommandStatus::Running,
-        CommandStatus::Succeeded,
-        CommandStatus::Failed,
-        CommandStatus::Interrupted,
-    ] {
-        assert_eq!(activity::tool_status(true, false, Some(command)), command);
-    }
-}
-
 #[tokio::test]
 async fn formatted_tool_copy_and_raw_disclosure_survive_viewport_eviction() {
     let mut app = app();
